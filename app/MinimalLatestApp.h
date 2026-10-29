@@ -65,6 +65,23 @@
 #include <system_error>
 #include <thread>
 
+// Automation evidence names the API it actually ran on. The metrics window, the
+// JSON payload and the completion log must agree, otherwise a Metal run is
+// indistinguishable from a Vulkan one in the acceptance tooling.
+inline const char* backendDisplayName(demo::rhi::BackendType backend)
+{
+  switch(backend)
+  {
+  case demo::rhi::BackendType::d3d12:
+    return "d3d12";
+  case demo::rhi::BackendType::metal:
+    return "metal";
+  case demo::rhi::BackendType::vulkan:
+  default:
+    return "vulkan";
+  }
+}
+
 class MinimalLatestApp
 {
 public:
@@ -5208,8 +5225,7 @@ inline void MinimalLatestApp::beginAutomationMetricsWindow()
   m_automationGpuFrameMs.clear();
   m_automationMetricsWindowStarted = true;
   LOGI("[RHI_METRICS] marker=window-start backend=%s frame=%llu",
-       m_automationOptions.backend == demo::rhi::BackendType::d3d12
-         ? "d3d12" : "vulkan",
+       backendDisplayName(m_automationOptions.backend),
        static_cast<unsigned long long>(m_automationFrame));
 }
 
@@ -5288,9 +5304,7 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
     m_renderer.getRhiHotPathCounters();
   const demo::EditorGpuInteractionDiagnostics interactionDiagnostics =
     m_renderer.editorInteractionDiagnostics();
-  const char* backend =
-    m_automationOptions.backend == demo::rhi::BackendType::d3d12
-      ? "d3d12" : "vulkan";
+  const char* backend = backendDisplayName(m_automationOptions.backend);
 
   std::error_code filesystemError;
   const std::filesystem::path parent =
