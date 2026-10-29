@@ -1967,11 +1967,17 @@ namespace demo
 		return written;
 	}
 
-	static void recordGPUCullingDrawCountReset(rhi::CommandBuffer& cmdBuffer,
-	                                           rhi::BufferHandle indirectBuffer,
-	                                           uint64_t indirectBufferSize,
-	                                           rhi::BufferHandle statsBuffer,
-	                                           rhi::BufferHandle drawCountBuffer)
+	// Only the GPU-written counters need a per-frame reset. The indirect command range
+	// does not: every command a counted draw can reach is rewritten by this frame's
+	// culling dispatch (a tombstone when culled, the compacted command when visible) or by
+	// the transparent visibility patch, and draws are gated by the reset counters. Metal's
+	// ICB builder additionally zeroes every command beyond the GPU count while it copies
+	// the arguments into the prepared command buffer, so the count-buffer indirection that
+	// Metal lacks never exposes a stale command. Filling the whole bounded indirect range
+	// each frame was a carry-over from before that path existed.
+	static void recordGPUCullingCounterReset(rhi::CommandBuffer& cmdBuffer,
+	                                         rhi::BufferHandle statsBuffer,
+	                                         rhi::BufferHandle drawCountBuffer)
 	{
 		if (drawCountBuffer.isNull())
 		{
@@ -1986,12 +1992,6 @@ namespace demo
 		                  rhi::HazardFlags::readBeforeWrite);
 
 		rhi::ComputeEncoder* clear = cmdBuffer.beginComputePass();
-		if (!indirectBuffer.isNull() && indirectBufferSize != 0u)
-		{
-			// Metal 4 has no count-buffer indirect draw. Clearing the bounded
-			// command range guarantees that commands beyond the GPU count are no-ops.
-			clear->fillBuffer(indirectBuffer, 0, indirectBufferSize, 0u);
-		}
 		clear->fillBuffer(drawCountBuffer, 0, sizeof(shaderio::GPUCullDrawCounts), 0u);
 		if (!statsBuffer.isNull())
 		{
@@ -3568,10 +3568,8 @@ namespace demo
 			                            shaderio::LightingUniforms{m_frameLightingState.lightParams});
 			updateLightCullingUniformBuffer(currentFrameIndex, buildLightCullingUniforms(params));
 			updateGPUCullingBuffers(currentFrameIndex, params);
-			recordGPUCullingDrawCountReset(
-				cmdBuffer, frameUserData.gpuCullingIndirectBufferRHI,
-				static_cast<uint64_t>(getGPUCullingIndirectCommandStride())
-					* frameUserData.gpuCullingMeshCapacity * 4u,
+			recordGPUCullingCounterReset(
+				cmdBuffer,
 				frameUserData.gpuCullingStatsBufferRHI,
 				frameUserData.gpuCullingDrawCountBufferRHI);
 			updateShadowCullingBuffers(currentFrameIndex, params);
