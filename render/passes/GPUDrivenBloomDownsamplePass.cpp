@@ -113,9 +113,10 @@ namespace demo
 			},
 		};
 
-		// This pass does not sample the scene-colour / velocity / history slots, so it uses
-		// the table whose attachment-era slots are read-only substitutes.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
+		// Every step samples bloom slots (source / lower level). The opaque lighting table
+		// substitutes those slots with the G-buffer base colour, which fed jittered,
+		// render-resolution albedo into the bloom chain, so bind the table with the real views.
+		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
 		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
 		const rhi::Extent2D bloomHalfExtent = m_renderer->getBloomHalfExtent();
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()

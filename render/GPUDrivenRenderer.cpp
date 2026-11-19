@@ -13216,7 +13216,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			};
 
 			// Variant A: passes that sample none of those slots (light, sky, skybox, forward,
-			// velocity, culling, AO, SSR, bloom downsample).
+			// velocity, culling, AO, SSR). The bloom downsample samples the bloom slots and must
+			// use the full table.
 			std::vector<rhi::ArgumentWrite> lightWrites = writes;
 			for (rhi::ArgumentWrite& write : lightWrites)
 			{
