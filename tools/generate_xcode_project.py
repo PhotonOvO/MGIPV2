@@ -14,16 +14,31 @@ import shlex
 import subprocess
 import sys
 from typing import Iterable, Sequence
+import xml.etree.ElementTree as ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
 MINIMUM_XCODE_MAJOR = 26
 
+# All generated build trees and the workspace live under <repo>/projects.
+PROJECTS_DIR_NAME = "projects"
+
+# CMake names the .xcodeproj after the top-level project() name, which the
+# repository CMakeLists sets per platform for the Xcode generator.
+PROJECT_FILENAMES = {
+    "macos": "DemoMac.xcodeproj",
+    "ios-simulator": "DemoIOSSimulator.xcodeproj",
+    "ios-device": "DemoIOS.xcodeproj",
+}
+
 PLATFORM_OPTIONS = {
     "macos": (
-        "build-macos-xcode{major}",
+        "projects/build-macos-xcode{major}",
         (
             "-DCMAKE_OSX_SYSROOT=macosx",
+            # Pin arm64: an x86_64 CMake running under Rosetta would otherwise
+            # default the whole build (and the Slang download) to x86_64.
+            "-DCMAKE_OSX_ARCHITECTURES=arm64",
             "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0",
             "-DDEMO_ENABLE_METAL4=ON",
             "-DDEMO_ENABLE_VULKAN=OFF",
@@ -31,7 +46,7 @@ PLATFORM_OPTIONS = {
         ),
     ),
     "ios-simulator": (
-        "build-ios-xcode{major}",
+        "projects/build-ios-xcode{major}",
         (
             "-DCMAKE_SYSTEM_NAME=iOS",
             "-DCMAKE_OSX_SYSROOT=iphonesimulator",
@@ -44,7 +59,7 @@ PLATFORM_OPTIONS = {
         ),
     ),
     "ios-device": (
-        "build-ios-device-xcode{major}",
+        "projects/build-ios-device-xcode{major}",
         (
             "-DCMAKE_SYSTEM_NAME=iOS",
             "-DCMAKE_OSX_SYSROOT=iphoneos",
@@ -56,6 +71,18 @@ PLATFORM_OPTIONS = {
             "-DBUILD_TESTING=OFF",
         ),
     ),
+}
+
+
+# "all" configures every Apple platform tree and joins them in one workspace.
+WORKSPACE_PLATFORMS = ("macos", "ios-simulator", "ios-device")
+DEFAULT_WORKSPACE_NAME = "MGIP.xcworkspace"
+
+# Scheme -> xcodebuild destination for the per-platform app targets.
+WORKSPACE_SCHEMES = {
+    "macos": ("Demo", "platform=macOS"),
+    "ios-simulator": ("DemoIOSSimulator", "generic/platform=iOS Simulator"),
+    "ios-device": ("DemoIOSDevice", "generic/platform=iOS"),
 }
 
 
@@ -296,14 +323,90 @@ def configure_command(
     ]
 
 
+def workspace_project_location(workspace_dir: Path, project_path: Path) -> str:
+    relative = os.path.relpath(project_path.resolve(), workspace_dir.resolve())
+    return f"group:{relative}"
+
+
+def existing_workspace_projects(workspace_path: Path) -> list[Path]:
+    """Keep previously exported projects that still exist on disk."""
+    contents = workspace_path / "contents.xcworkspacedata"
+    if not contents.is_file():
+        return []
+    try:
+        tree = ElementTree.parse(contents)
+    except ElementTree.ParseError:
+        return []
+    workspace_dir = workspace_path.parent
+    projects: list[Path] = []
+    for reference in tree.getroot().iter("FileRef"):
+        location = reference.get("location", "")
+        kind, _, value = location.partition(":")
+        if kind not in ("group", "absolute") or not value:
+            continue
+        path = Path(value)
+        if kind == "group":
+            path = workspace_dir / path
+        if path.suffix == ".xcodeproj" and path.is_dir():
+            projects.append(path.resolve())
+    return projects
+
+
+def write_workspace(workspace_path: Path, project_paths: Sequence[Path]) -> Path:
+    """Create or merge an .xcworkspace referencing the given Xcode projects."""
+    workspace_dir = workspace_path.parent
+    merged: list[Path] = []
+    seen: set[Path] = set()
+    for path in [*existing_workspace_projects(workspace_path), *project_paths]:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        merged.append(resolved)
+
+    workspace = ElementTree.Element("Workspace", {"version": "1.0"})
+    for path in merged:
+        ElementTree.SubElement(
+            workspace,
+            "FileRef",
+            {"location": workspace_project_location(workspace_dir, path)},
+        )
+    workspace_path.mkdir(parents=True, exist_ok=True)
+    contents = workspace_path / "contents.xcworkspacedata"
+    ElementTree.indent(workspace, space="   ")
+    ElementTree.ElementTree(workspace).write(
+        contents, encoding="UTF-8", xml_declaration=True
+    )
+    return workspace_path
+
+
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Generate an Xcode project with the newest installed Xcode 26 or newer. "
-            "Xcode 27 prerelease applications are intentionally eligible."
+            "Xcode 27 prerelease applications are intentionally eligible. "
+            "--platform all exports macOS and iOS projects into one MGIP.xcworkspace."
         )
     )
-    parser.add_argument("--platform", choices=PLATFORM_OPTIONS, default="macos")
+    parser.add_argument(
+        "--platform",
+        choices=[*PLATFORM_OPTIONS, "all"],
+        default="macos",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        help=(
+            "Workspace path (default: <source-dir>/" + PROJECTS_DIR_NAME
+            + "/" + DEFAULT_WORKSPACE_NAME + "). "
+            "Existing entries pointing at projects on disk are preserved."
+        ),
+    )
+    parser.add_argument(
+        "--no-workspace",
+        action="store_true",
+        help="Generate only the per-platform .xcodeproj without a workspace.",
+    )
     parser.add_argument(
         "--xcode",
         type=Path,
@@ -339,45 +442,104 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         selected = select_xcode(discover_xcodes())
 
-    build_dir = (
-        args.build_dir.expanduser().absolute()
-        if args.build_dir is not None
-        else default_build_dir(source_dir, args.platform, selected.major)
+    platforms = (
+        WORKSPACE_PLATFORMS if args.platform == "all" else (args.platform,)
     )
+    if args.build_dir is not None and len(platforms) > 1:
+        raise GenerationError("--build-dir cannot be combined with --platform all")
+
     extra_cmake_args = list(args.cmake_args)
     if extra_cmake_args and extra_cmake_args[0] == "--":
         extra_cmake_args.pop(0)
-    command = configure_command(source_dir, build_dir, args.platform, extra_cmake_args)
+
+    build_dirs = {
+        platform: (
+            args.build_dir.expanduser().absolute()
+            if args.build_dir is not None
+            else default_build_dir(source_dir, platform, selected.major)
+        )
+        for platform in platforms
+    }
+    commands = {
+        platform: configure_command(
+            source_dir, build_dirs[platform], platform, extra_cmake_args
+        )
+        for platform in platforms
+    }
+    workspace_path = (
+        args.workspace.expanduser().absolute()
+        if args.workspace is not None
+        else source_dir / PROJECTS_DIR_NAME / DEFAULT_WORKSPACE_NAME
+    )
 
     print(f"Selected: {selected.display_name}")
     print(f"Xcode app: {selected.app_path}")
     print(f"Developer directory: {selected.developer_dir}")
-    print(f"Build directory: {build_dir}")
-    print(f"Configure command: {shlex.join(command)}")
+    for platform in platforms:
+        print(f"[{platform}] Build directory: {build_dirs[platform]}")
+        print(f"[{platform}] Configure command: {shlex.join(commands[platform])}")
+    if not args.no_workspace:
+        print(f"Workspace: {workspace_path}")
     if args.dry_run:
         return 0
     sys.stdout.flush()
 
     environment = os.environ.copy()
     environment["DEVELOPER_DIR"] = str(selected.developer_dir)
-    try:
-        result = subprocess.run(command, env=environment, check=False)
-    except OSError as error:
-        raise GenerationError(f"Could not execute CMake: {error}") from error
-    if result.returncode != 0:
-        return result.returncode
+    project_paths: list[Path] = []
+    for platform in platforms:
+        try:
+            result = subprocess.run(commands[platform], env=environment, check=False)
+        except OSError as error:
+            raise GenerationError(f"Could not execute CMake: {error}") from error
+        if result.returncode != 0:
+            return result.returncode
+        project_path = build_dirs[platform] / PROJECT_FILENAMES[platform]
+        project_paths.append(project_path)
+        print(f"Generated [{platform}]: {project_path}", flush=True)
 
-    project_path = build_dir / "Demo.xcodeproj"
-    print(f"Generated: {project_path}")
+    if args.no_workspace:
+        open_target = project_paths[0]
+    else:
+        open_target = write_workspace(workspace_path, project_paths)
+        print(f"Workspace: {open_target}")
+
     print(
         "Open with: "
-        + shlex.join(("open", "-a", str(selected.app_path), str(project_path)))
+        + shlex.join(("open", "-a", str(selected.app_path), str(open_target)))
     )
-    print(
-        "Build with: "
-        + f"DEVELOPER_DIR={shlex.quote(str(selected.developer_dir))} "
-        + shlex.join(("cmake", "--build", str(build_dir), "--target", "Demo"))
+    developer_prefix = (
+        f"DEVELOPER_DIR={shlex.quote(str(selected.developer_dir))} "
     )
+    if args.no_workspace:
+        platform = platforms[0]
+        scheme = WORKSPACE_SCHEMES[platform][0]
+        print(
+            "Build with: "
+            + developer_prefix
+            + shlex.join(
+                ("cmake", "--build", str(build_dirs[platform]), "--target", scheme)
+            )
+        )
+    else:
+        for platform in platforms:
+            scheme, destination = WORKSPACE_SCHEMES[platform]
+            print(
+                f"Build [{platform}] with: "
+                + developer_prefix
+                + shlex.join(
+                    (
+                        "xcodebuild",
+                        "-workspace",
+                        str(workspace_path),
+                        "-scheme",
+                        scheme,
+                        "-destination",
+                        destination,
+                        "build",
+                    )
+                )
+            )
     return 0
 
 

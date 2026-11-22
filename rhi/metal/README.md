@@ -238,9 +238,10 @@ Use the repository generator instead of assigning `DEVELOPER_DIR` manually:
 The generator scans the system and user application directories, including
 `~/Downloads`, and selects the highest installed Xcode version supported by the
 backend. Xcode prerelease applications are eligible, so an Xcode 27 Beta is
-preferred over an Xcode 26 release. The default output directory includes the
-selected major version, for example `build-macos-xcode27`, so a project never
-reuses an older Xcode's CMake cache.
+preferred over an Xcode 26 release. All generated build trees live under
+`projects/`, and the directory name includes the selected major version, for
+example `projects/build-macos-xcode27`, so a project never reuses an older
+Xcode's CMake cache.
 
 Inspect the selection without generating files:
 
@@ -259,6 +260,54 @@ Force a particular installation when needed:
 The same entry point supports `ios-simulator` and `ios-device`. Additional
 CMake options may be passed after `--`.
 
+### One workspace for macOS and iOS
+
+Export every Apple platform into a single `projects/MGIP.xcworkspace`:
+
+```sh
+./tools/generate_xcode_project.py --platform all
+```
+
+This configures three CMake Xcode trees under `projects/`
+(`build-macos-xcode{major}`, `build-ios-xcode{major}`,
+`build-ios-device-xcode{major}`) and joins their per-platform projects
+(`DemoMac.xcodeproj`, `DemoIOSSimulator.xcodeproj`, `DemoIOS.xcodeproj`) in one
+workspace. Existing workspace entries that still exist on disk are preserved,
+so regenerating a single platform keeps the other projects in the workspace.
+Use `--workspace PATH` to relocate the workspace or `--no-workspace` for the
+legacy single-project export.
+
+All three platforms pin `CMAKE_OSX_ARCHITECTURES=arm64`. This matters when the
+only installed CMake is an x86_64 binary running under Rosetta: without the
+explicit architecture it would default the macOS build (and the Slang compiler
+download) to x86_64 on an Apple Silicon host. `FindSlang.cmake` additionally
+queries `sysctl hw.optional.arm64` so the native aarch64 slangc is selected even
+under Rosetta.
+
+The projects and app schemes are unique across the workspace:
+
+| Project | Scheme | Platform | Build tree |
+| --- | --- | --- | --- |
+| `DemoMac` | `Demo` | macOS | `projects/build-macos-xcode{major}` |
+| `DemoIOSSimulator` | `DemoIOSSimulator` | iOS Simulator (arm64) | `projects/build-ios-xcode{major}` |
+| `DemoIOS` | `DemoIOSDevice` | iOS device (arm64) | `projects/build-ios-device-xcode{major}` |
+
+Command-line builds through the workspace:
+
+```sh
+DEVELOPER_DIR='/path/to/Xcode.app/Contents/Developer' \
+  xcodebuild -workspace projects/MGIP.xcworkspace -scheme Demo \
+    -destination platform=macOS build
+DEVELOPER_DIR='/path/to/Xcode.app/Contents/Developer' \
+  xcodebuild -workspace projects/MGIP.xcworkspace -scheme DemoIOSSimulator \
+    -destination 'generic/platform=iOS Simulator' build
+```
+
+Device builds additionally need a signing team; for compile/link verification
+without certificates pass `CODE_SIGNING_ALLOWED=NO`. The simulator target is
+ad-hoc signed automatically. Library schemes such as `demo_core` exist in every
+project; prefer the three app schemes above to avoid ambiguity.
+
 ## Metal Toolchain
 
 Install the optional shader tools once:
@@ -274,13 +323,13 @@ when building from a terminal. The script also prints the exact build and
 
 ```sh
 DEVELOPER_DIR='/path/to/Xcode.app/Contents/Developer' \
-  cmake --build build-macos-xcode27 --target Demo --parallel
+  cmake --build projects/build-macos-xcode27 --target Demo --parallel
 ```
 
 Compile-only validation must not invoke the produced Metal executables. Move or
 rebuild the artifacts on the macOS 26 machine and run:
 
 ```sh
-ctest --test-dir build-macos-xcode27 -R 'metal4_(source_contract|validation_smoke)' \
+ctest --test-dir projects/build-macos-xcode27 -R 'metal4_(source_contract|validation_smoke)' \
   --output-on-failure
 ```

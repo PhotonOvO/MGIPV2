@@ -18,6 +18,25 @@ if(DEFINED Slang_ROOT AND
   set(Slang_SOURCE_DIR "${Slang_ROOT}" CACHE PATH "Path to the Slang tools" FORCE)
 else()
   string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ARCH_PROC)
+  if(APPLE)
+    # slangc runs on the build host, not the target. An x86_64 CMake running
+    # under Rosetta misreports both CMAKE_SYSTEM_PROCESSOR and
+    # CMAKE_HOST_SYSTEM_PROCESSOR on Apple Silicon (and iOS cross-builds leave
+    # CMAKE_SYSTEM_PROCESSOR empty), so query the hardware directly.
+    execute_process(
+      COMMAND sysctl -n hw.optional.arm64
+      OUTPUT_VARIABLE _SLANG_HOST_ARM64
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_SLANG_HOST_ARM64 STREQUAL "1")
+      set(ARCH_PROC "arm64")
+    else()
+      set(ARCH_PROC "x86_64")
+    endif()
+  elseif(NOT ARCH_PROC)
+    string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" ARCH_PROC)
+  endif()
   if(ARCH_PROC MATCHES "^(arm|aarch64)")
     if(WIN32)
       set(PACKMAN_ARCH "arm64")
@@ -59,6 +78,19 @@ endif()
 
 set(Slang_ROOT "${Slang_SOURCE_DIR}" CACHE PATH "Path to the Slang tools" FORCE)
 mark_as_advanced(Slang_ROOT)
+
+# find_program caches its result, so a slangc path resolved under an older Slang
+# root (e.g. an x86_64 download later replaced by aarch64) would otherwise survive
+# the root change and point at a deleted compiler. Drop stale cache entries so the
+# tools re-resolve under the current root.
+foreach(_slang_tool IN ITEMS Slang_SLANGC_EXECUTABLE Slang_SLANGD_EXECUTABLE)
+  if(DEFINED ${_slang_tool} AND NOT "${${_slang_tool}}" STREQUAL "")
+    string(FIND "${${_slang_tool}}" "${Slang_ROOT}/" _slang_tool_prefix)
+    if(NOT EXISTS "${${_slang_tool}}" OR NOT _slang_tool_prefix EQUAL 0)
+      unset(${_slang_tool} CACHE)
+    endif()
+  endif()
+endforeach()
 
 find_program(Slang_SLANGC_EXECUTABLE
   NAMES slangc.exe slangc

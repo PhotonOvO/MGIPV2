@@ -9,9 +9,11 @@ resources/
 build/
 build_*/
 build-*/
+projects/
 .worktrees/
 .superpowers/
 captures/
+traces/
 resources.pre-submodule-backup-*/
 __pycache__/
 *.py[cod]

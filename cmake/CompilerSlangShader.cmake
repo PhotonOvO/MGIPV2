@@ -652,3 +652,134 @@ function(compile_slang_metal_embedded SOURCE_FILE OUTPUT_DIR)
 
   set(${EMBEDDED_METAL_HEADER_VAR} "${_header_file}" PARENT_SCOPE)
 endfunction()
+
+# ---------------------------------------------------------------------------
+# Metal ray tracing shader compilation (Slang -> HLSL -> DXC -> DXIL -> MSC).
+#
+# Slang's Metal target supports neither inline RayQuery nor dedicated RT stages,
+# so RT shaders are cross-compiled through HLSL/DXIL and converted with the Metal
+# Shader Converter library API (tools/rt_metallib_compile.c). Requires dxc and
+# libmetalirconverter (MSC 4.0+). Intersection-function-buffer mode needs
+# GPUFamilyApple9 + macOS 16/iOS 19+.
+# ---------------------------------------------------------------------------
+
+# Locate the RT toolchain once; sets MGIP_RT_TOOLCHAIN_FOUND and builds the
+# converter helper tool. Safe to call multiple times.
+function(mgip_setup_rt_toolchain)
+  if(TARGET mgip_rt_metallib_compile)
+    set(MGIP_RT_TOOLCHAIN_FOUND TRUE PARENT_SCOPE)
+    return()
+  endif()
+  find_program(MGIP_DXC_EXECUTABLE dxc)
+  find_library(MGIP_METALIRCONVERTER_LIB metalirconverter)
+  find_path(MGIP_METALIRCONVERTER_INCLUDE_DIR metal_irconverter/metal_irconverter.h)
+  if(NOT MGIP_DXC_EXECUTABLE OR NOT MGIP_METALIRCONVERTER_LIB OR NOT MGIP_METALIRCONVERTER_INCLUDE_DIR)
+    message(STATUS "Metal RT toolchain (dxc / libmetalirconverter) not found; RT shader compilation disabled")
+    set(MGIP_RT_TOOLCHAIN_FOUND FALSE PARENT_SCOPE)
+    return()
+  endif()
+  add_executable(mgip_rt_metallib_compile "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/rt_metallib_compile.c")
+  target_include_directories(mgip_rt_metallib_compile PRIVATE "${MGIP_METALIRCONVERTER_INCLUDE_DIR}")
+  target_link_libraries(mgip_rt_metallib_compile PRIVATE "${MGIP_METALIRCONVERTER_LIB}")
+  set(MGIP_RT_TOOLCHAIN_FOUND TRUE PARENT_SCOPE)
+  set(MGIP_DXC_EXECUTABLE "${MGIP_DXC_EXECUTABLE}" PARENT_SCOPE)
+endfunction()
+
+# compile_slang_metal_rt(
+#   NAME <base>                 # output base name
+#   SHADER_FILE <file.slang>    # RT shader containing the stages
+#   STAGES <stage:entry> ...    # e.g. raygen:RayGen closesthit:ClosestHit miss:Miss
+#   RS_SPEC <spec>              # e.g. "srv:t0:1,uav:u0:1"
+#   OUTPUT_DIR <dir>
+#   HEADER_VAR <var>            # receives the list of generated embed headers
+#   [EXTRA_FLAGS ...]           # extra slangc flags
+#   [GPU_FAMILY apple9] [OS_VERSION 26.0.0])
+function(compile_slang_metal_rt)
+  cmake_parse_arguments(RT "" "NAME;SHADER_FILE;RS_SPEC;OUTPUT_DIR;HEADER_VAR;GPU_FAMILY;OS_VERSION" "STAGES;EXTRA_FLAGS" ${ARGN})
+  mgip_setup_rt_toolchain()
+  if(NOT MGIP_RT_TOOLCHAIN_FOUND)
+    message(FATAL_ERROR "compile_slang_metal_rt requires dxc + libmetalirconverter (MSC 4.0+)")
+  endif()
+  if(NOT RT_GPU_FAMILY)
+    set(RT_GPU_FAMILY "apple9")
+  endif()
+  if(NOT RT_OS_VERSION)
+    set(RT_OS_VERSION "26.0.0")
+  endif()
+  file(MAKE_DIRECTORY "${RT_OUTPUT_DIR}")
+
+  set(_stage_dxil_args "")
+  set(_dxil_files "")
+  set(_hlsl_files "")
+  foreach(_stage_pair IN LISTS RT_STAGES)
+    string(REPLACE ":" ";" _parts "${_stage_pair}")
+    list(GET _parts 0 _stage)
+    list(GET _parts 1 _entry)
+    set(_hlsl "${RT_OUTPUT_DIR}/${RT_NAME}.${_entry}.hlsl")
+    set(_dxil "${RT_OUTPUT_DIR}/${RT_NAME}.${_entry}.dxil")
+    add_custom_command(
+      OUTPUT "${_hlsl}"
+      COMMAND "${Slang_SLANGC_EXECUTABLE}" -lang slang -target hlsl
+        -entry "${_entry}" -profile lib_6_3 ${RT_EXTRA_FLAGS}
+        -o "${_hlsl}" "${RT_SHADER_FILE}"
+      MAIN_DEPENDENCY "${RT_SHADER_FILE}"
+      COMMENT "RT Slang->HLSL: ${RT_NAME} ${_entry}"
+      VERBATIM)
+    add_custom_command(
+      OUTPUT "${_dxil}"
+      COMMAND "${MGIP_DXC_EXECUTABLE}" -T lib_6_3 -E "${_entry}" "${_hlsl}" -Fo "${_dxil}"
+      MAIN_DEPENDENCY "${_hlsl}"
+      COMMENT "RT HLSL->DXIL: ${RT_NAME} ${_entry}"
+      VERBATIM)
+    list(APPEND _stage_dxil_args "--stage-dxil" "${_entry}" "${_dxil}")
+    list(APPEND _dxil_files "${_dxil}")
+    list(APPEND _hlsl_files "${_hlsl}")
+  endforeach()
+
+  # Stage flags for the converter tool (raygen/closesthit/miss/...).
+  set(_stage_flags "")
+  foreach(_stage_pair IN LISTS RT_STAGES)
+    string(REPLACE ":" ";" _parts "${_stage_pair}")
+    list(GET _parts 0 _stage)
+    list(GET _parts 1 _entry)
+    list(APPEND _stage_flags "--${_stage}" "${_entry}")
+  endforeach()
+
+  set(_metallibs "")
+  set(_stage_suffixes "")
+  foreach(_stage_pair IN LISTS RT_STAGES)
+    string(REPLACE ":" ";" _parts "${_stage_pair}")
+    list(GET _parts 0 _stage)
+    list(APPEND _metallibs "${RT_OUTPUT_DIR}/${_stage}.metallib")
+    list(APPEND _stage_suffixes "${_stage}")
+  endforeach()
+  list(APPEND _metallibs "${RT_OUTPUT_DIR}/raydispatch.metallib")
+
+  add_custom_command(
+    OUTPUT ${_metallibs}
+    COMMAND "$<TARGET_FILE:mgip_rt_metallib_compile>" - "${RT_OUTPUT_DIR}"
+      ${_stage_flags} ${_stage_dxil_args}
+      --rs "${RT_RS_SPEC}" --gpu-family "${RT_GPU_FAMILY}" --os "${RT_OS_VERSION}"
+    DEPENDS mgip_rt_metallib_compile ${_dxil_files}
+    COMMENT "RT DXIL->metallib (MSC): ${RT_NAME}"
+    VERBATIM)
+
+  set(_headers "")
+  foreach(_metallib IN LISTS _metallibs)
+    get_filename_component(_mb_name "${_metallib}" NAME_WE)
+    set(_header "${_metallib}.h")
+    string(REPLACE "." "_" _var "${RT_NAME}_${_mb_name}_rt")
+    add_custom_command(
+      OUTPUT "${_header}"
+      COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT_FILE=${_metallib}" "-DOUTPUT_FILE=${_header}" "-DVARIABLE_NAME=${_var}"
+        -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedBinary.cmake"
+      MAIN_DEPENDENCY "${_metallib}"
+      DEPENDS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedBinary.cmake"
+      COMMENT "Embedding RT metallib: ${_mb_name}"
+      VERBATIM)
+    list(APPEND _headers "${_header}")
+  endforeach()
+
+  set(${RT_HEADER_VAR} ${_headers} PARENT_SCOPE)
+endfunction()
