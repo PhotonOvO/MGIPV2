@@ -7,6 +7,7 @@
 #include "../../shaders/shader_io.h"
 
 #include <array>
+#include <cmath>
 
 namespace demo
 {
@@ -26,8 +27,70 @@ namespace demo
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
 
+	void GPUDrivenVelocityPass::maybeReadbackVelocity(const PassContext& context, rhi::TextureHandle velTex, rhi::Extent2D ext) const
+	{
+		const uint32_t target = context.params->debugOptions.velocityReadbackFrame;
+		if(target == 0u || m_velDone || velTex.isNull() || ext.width == 0u || m_renderer == nullptr)
+			return;
+		const uint64_t counter = m_renderer->getTemporalFrameCounter();
+		rhi::Device& device = m_renderer->getRHIDevice();
+		const uint64_t texels = uint64_t(ext.width) * ext.height;
+		if(m_velPendingFrame == 0u)
+		{
+			if(counter != target) return;
+			if(m_velBuf.isNull())
+				m_velBuf = device.createBuffer(rhi::BufferDesc{.size = texels * 4u,
+					.usage = rhi::BufferUsageFlags::transferDst,
+					.memoryUsage = rhi::MemoryUsage::gpuToCpu, .debugName = "VelocityReadback"});
+			if(m_velBuf.isNull()) return;
+			context.commandBuffer->barrier(rhi::StageFlags::fragmentShader, rhi::StageFlags::transfer,
+				rhi::HazardFlags::textureWrites);
+			rhi::ComputeEncoder* copy = context.commandBuffer->beginComputePass();
+			rhi::BufferTextureCopyDesc d{};
+			d.buffer = m_velBuf; d.texture = velTex; d.width = ext.width; d.height = ext.height;
+			copy->copyTextureToBuffer(d);
+			context.commandBuffer->endEncoding();
+			m_velPendingFrame = counter;
+			return;
+		}
+		if(counter < m_velPendingFrame + 2u) return;
+		device.waitIdle();
+		const auto* data = static_cast<const uint16_t*>(device.mapBuffer(m_velBuf));
+		if(data == nullptr){ m_velDone = true; return; }
+		const auto decodeHalf = [](uint16_t h) -> float {
+			const uint32_t sign=(h>>15)&1u, exp=(h>>10)&0x1fu, mant=h&0x3ffu;
+			float v;
+			if(exp==0u) v=std::ldexp(float(mant),-24);
+			else if(exp==31u) v=mant? NAN:INFINITY;
+			else v=std::ldexp(float(mant+1024u),int(exp)-25);
+			return sign? -v:v;
+		};
+		double sumAbs=0.0; float maxAbs=0.0f; uint64_t nonZero=0;
+		for(uint64_t i=0;i<texels;++i)
+		{
+			const float vx=decodeHalf(data[i*2u]), vy=decodeHalf(data[i*2u+1u]);
+			const float m=std::max(std::fabs(vx),std::fabs(vy));
+			sumAbs+=m; if(m>maxAbs)maxAbs=m; if(m>1e-5f)++nonZero;
+		}
+		LOGI("[VELOCITY] frame %llu (%ux%u): meanAbs=%.6f maxAbs=%.6f nonZeroPct=%.3f (UV units; pixels=x%.0f)",
+			static_cast<unsigned long long>(m_velPendingFrame), ext.width, ext.height,
+			sumAbs/double(texels), maxAbs, 100.0*double(nonZero)/double(texels), double(ext.width));
+		device.unmapBuffer(m_velBuf);
+		m_velDone = true;
+	}
+
 	void GPUDrivenVelocityPass::execute(const PassContext& context) const
 	{
+		static bool s_diag = false;
+		if(!s_diag && context.params != nullptr && context.params->debugOptions.velocityReadbackFrame != 0u)
+		{
+			s_diag = true;
+			const GPUDrivenSceneView* sv = context.params->gpuDrivenSceneView;
+			LOGI("[VEL-DIAG] execute: renderer=%d cmd=%d exec=%d params=%d cameraAllocValid=%d sceneView=%d velImageNull=%d velViewNull=%d",
+				m_renderer != nullptr, context.commandBuffer != nullptr, context.executor != nullptr,
+				context.params != nullptr, context.cameraAllocValid, sv != nullptr,
+				sv ? sv->velocityImage.isNull() : true, sv ? sv->velocityView.isNull() : true);
+		}
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
 			== nullptr
 			|| !context.cameraAllocValid)
@@ -84,6 +147,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		maybeReadbackVelocity(context, sceneView->velocityImage, extent);
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

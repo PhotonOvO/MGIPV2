@@ -17,5 +17,9 @@ namespace demo
 
 	private:
 		GPUDrivenRenderer* m_renderer{nullptr};
+		mutable rhi::BufferHandle m_velBuf{};
+		mutable uint64_t m_velPendingFrame{0};
+		mutable bool m_velDone{false};
+		void maybeReadbackVelocity(const PassContext& context, rhi::TextureHandle velTex, rhi::Extent2D ext) const;
 	};
 } // namespace demo
