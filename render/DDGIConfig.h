@@ -91,6 +91,15 @@ namespace demo
 		bool flaxGIFreeze{false};
 		bool flaxGISingleStep{false};
 		bool flaxGIDisableIBL{false};
+
+		// --- Hardware ray tracing (inline RayQuery vs scene TLAS) ---
+		// When true, the Flax probe primary trace uses the MSC-compiled inline
+		// RayQuery kernel against the scene TLAS instead of Global-SDF marching.
+		bool flaxGIHardwareRayTracing{false};
+		// Validation mode: RT kernel still marches the SDF for hitTime so the
+		// irradiance is bit-identical to the SDF path, isolating the RT binding /
+		// dispatch / residency plumbing for an exact A/B comparison.
+		bool flaxGIHardwareRTMatchSDF{false};
 	};
 
 	struct FlaxGIDebugStatus

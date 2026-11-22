@@ -8,12 +8,15 @@
 #include "GlobalSurfaceAtlasPass.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 
 #ifdef USE_SLANG
 #include "_autogen/ddgi_flax_classify.slang.h"
 #include "_autogen/ddgi_flax_init_args.slang.h"
 #include "_autogen/ddgi_flax_trace_rays.slang.h"
+#include "_autogen/ddgi_flax_trace_rays_rt.metallib.h"
+#include "_autogen/ddgi_flax_trace_rays_sdfmatch.metallib.h"
 #include "_autogen/ddgi_flax_update_distance.slang.h"
 #include "_autogen/ddgi_flax_update_irradiance.slang.h"
 #include "_autogen/ddgi_flax_debug_views.slang.h"
@@ -669,6 +672,32 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 	  m_compactPipeline = createPipeline(ddgi_flax_init_args_slang, std::size(ddgi_flax_init_args_slang), "CS_CompactActiveProbes", m_initArgsLayout, initArgsPushSize, {256, 1, 1}, 0x1002u);
 	  m_initArgsPipeline = createPipeline(ddgi_flax_init_args_slang, std::size(ddgi_flax_init_args_slang), "CS_UpdateProbesInitArgs", m_initArgsLayout, initArgsPushSize, {1, 1, 1}, 0x1008u);
 	  m_traceRaysPipeline = createPipeline(ddgi_flax_trace_rays_slang, std::size(ddgi_flax_trace_rays_slang), "CS_TraceRays", m_traceRaysLayout, sizeof(FlaxDDGICascadePush), {64, 1, 1}, 0x1004u);
+	  // Hardware-RT variant: MSC inline-RayQuery kernel. The backend hook binds the
+	  // GRS at index 2 and supplies the cascade push via a CBV (no root constants).
+	  {
+		  std::vector<rhi::ArgumentBinding> rtBindings;
+		  rtBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});
+		  m_traceRaysRTLayout = device.createArgumentLayout({.bindings = rtBindings, .debugName = "FlaxDDGI.TraceRaysRT"});
+		  // MSC metallibs are not in the Slang shader catalog; load them directly.
+		  const auto createRTKernelPipeline = [&](const uint8_t* metallib, size_t byteCount, uint32_t variant, const char* name) {
+			  rhi::ShaderLibraryHandle lib = device.createShaderLibrary(rhi::ShaderLibraryDesc{
+				  .format = rhi::ShaderIRFormat::metalLibrary,
+				  .data = std::as_bytes(std::span{metallib, byteCount}),
+				  .debugName = name,
+			  });
+			  const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{m_traceRaysRTLayout}};
+			  const rhi::PipelineBindingSchemaStorage schema{layouts, std::span<const rhi::RootBindingDesc>{}};
+			  const rhi::ComputePipelineDesc desc{
+				  .shaderStage = {.stage = rhi::ShaderStage::compute, .library = lib, .entryPoint = "CS_TraceRays"},
+				  .bindingSchema = schema.view(),
+				  .threadgroupSize = {64, 1, 1},
+				  .specializationVariant = variant,
+			  };
+			  return device.createComputePipeline(desc);
+		  };
+		  m_traceRaysRTPipeline = createRTKernelPipeline(ddgi_flax_trace_rays_rt_metallib, std::size(ddgi_flax_trace_rays_rt_metallib), 0x1009u, "FlaxDDGI.TraceRaysRT");
+		  m_traceRaysMatchPipeline = createRTKernelPipeline(ddgi_flax_trace_rays_sdfmatch_metallib, std::size(ddgi_flax_trace_rays_sdfmatch_metallib), 0x100Au, "FlaxDDGI.TraceRaysSDFMatch");
+	  }
 	  m_distancePipeline = createPipeline(ddgi_flax_update_distance_slang, std::size(ddgi_flax_update_distance_slang), "CS_UpdateDistance", m_distanceLayout, sizeof(FlaxDDGICascadePush), {8, 8, 1}, 0x1005u);
 	  m_irradiancePipeline = createPipeline(ddgi_flax_update_irradiance_slang, std::size(ddgi_flax_update_irradiance_slang), "CS_UpdateIrradiance", m_irradianceLayout, sizeof(FlaxDDGICascadePush), {8, 8, 1}, 0x1006u);
 	  m_debugViewsPipeline = createPipeline(ddgi_flax_debug_views_slang, std::size(ddgi_flax_debug_views_slang), "CS_FlaxGIDebugViews", m_debugViewsLayout, sizeof(FlaxGIDebugViewPush), {8, 8, 1}, 0x1007u);
@@ -777,6 +806,7 @@ void FlaxDDGIPass::shutdownResources()
 	m_debugReadbackSourceFrames.clear();
 	m_frameCount = 0u;
 	if (!m_fallbackSampler.isNull()) { m_device->destroySampler(m_fallbackSampler); m_fallbackSampler = {}; }
+	if (!m_traceReadbackBuffer.isNull()) { m_device->destroyBuffer(m_traceReadbackBuffer); m_traceReadbackBuffer = {}; }
 
 	m_debugSnapshot = {};
 	m_debugAtlasSourceFrame = 0;
@@ -1132,6 +1162,93 @@ void FlaxDDGIPass::executeDebugViews(rhi::CommandBuffer& cmd, const PassContext&
               rhi::HazardFlags::textureWrites);
   cmd.endEvent();
   m_debugAtlasSourceFrame = m_renderer->getTemporalFrameCounter();
+}
+
+void FlaxDDGIPass::maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions) const
+{
+  const uint32_t targetFrame = debugOptions.ddgiTraceReadbackFrame;
+  if(targetFrame == 0u || m_traceReadbackDone || m_flaxResources == nullptr)
+    return;
+  const uint64_t counter = m_renderer->getTemporalFrameCounter();
+  const rhi::Extent2D extent = m_flaxResources->getTraceExtent();
+  if(m_traceReadbackPendingFrame == 0u)
+  {
+    if(counter != targetFrame || extent.width == 0u || extent.height == 0u)
+      return;
+    if(m_traceReadbackBuffer.isNull())
+    {
+      m_traceReadbackBuffer = m_device->createBuffer(rhi::BufferDesc{
+        .size = uint64_t(extent.width) * extent.height * 8u,
+        .usage = rhi::BufferUsageFlags::transferDst,
+        .memoryUsage = rhi::MemoryUsage::gpuToCpu,
+        .debugName = "FlaxDDGI.TraceReadback",
+      });
+    }
+    if(m_traceReadbackBuffer.isNull())
+      return;
+    cmd.barrier(rhi::StageFlags::compute, rhi::StageFlags::transfer,
+                rhi::HazardFlags::textureWrites);
+    rhi::ComputeEncoder* copy = cmd.beginComputePass();
+    rhi::BufferTextureCopyDesc copyDesc{};
+    copyDesc.buffer = m_traceReadbackBuffer;
+    copyDesc.texture = m_flaxResources->getProbesTrace();
+    copyDesc.width = extent.width;
+    copyDesc.height = extent.height;
+    copy->copyTextureToBuffer(copyDesc);
+    cmd.endEncoding();
+    m_traceReadbackPendingFrame = counter;
+    LOGI("[DDGI-RT-verify] probesTrace readback recorded at frame %llu (%ux%u)",
+         static_cast<unsigned long long>(counter), extent.width, extent.height);
+    return;
+  }
+  if(counter < m_traceReadbackPendingFrame + 2u)
+    return;
+  m_device->waitIdle();
+  const auto* data = static_cast<const uint16_t*>(m_device->mapBuffer(m_traceReadbackBuffer));
+  if(data == nullptr)
+  {
+    m_traceReadbackDone = true;
+    return;
+  }
+  const auto decodeHalf = [](uint16_t h) -> float {
+    const uint32_t sign = (h >> 15) & 0x1u;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    float value;
+    if(exp == 0u) value = std::ldexp(static_cast<float>(mant), -24);
+    else if(exp == 31u) value = mant != 0u ? NAN : INFINITY;
+    else value = std::ldexp(static_cast<float>(mant + 1024u), static_cast<int>(exp) - 25);
+    return sign != 0u ? -value : value;
+  };
+  const uint64_t texelCount = uint64_t(extent.width) * extent.height;
+  uint64_t written = 0u, farCount = 0u, brightCount = 0u, zeroRadiance = 0u;
+  double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumDist = 0.0;
+  for(uint64_t i = 0; i < texelCount; ++i)
+  {
+    const float r = decodeHalf(data[i * 4u + 0u]);
+    const float g = decodeHalf(data[i * 4u + 1u]);
+    const float b = decodeHalf(data[i * 4u + 2u]);
+    const float d = decodeHalf(data[i * 4u + 3u]);
+    if(!(d > 0.0f))
+      continue;
+    ++written;
+    sumR += r; sumG += g; sumB += b; sumDist += d;
+    if(d >= 47.5f) ++farCount;
+    if(std::max(std::max(r, g), b) > 4.0f) ++brightCount;
+    if(r + g + b <= 0.0f) ++zeroRadiance;
+  }
+  const double inv = written != 0u ? 1.0 / static_cast<double>(written) : 0.0;
+  LOGI("[DDGI-RT-verify] frame=%llu texels=%llu written=%llu meanRGB=(%.4f,%.4f,%.4f) "
+       "meanDist=%.3f farPct=%.2f brightPct=%.2f zeroRadiancePct=%.2f",
+       static_cast<unsigned long long>(m_traceReadbackPendingFrame),
+       static_cast<unsigned long long>(texelCount),
+       static_cast<unsigned long long>(written),
+       sumR * inv, sumG * inv, sumB * inv, sumDist * inv,
+       100.0 * static_cast<double>(farCount) * inv,
+       100.0 * static_cast<double>(brightCount) * inv,
+       100.0 * static_cast<double>(zeroRadiance) * inv);
+  m_device->unmapBuffer(m_traceReadbackBuffer);
+  m_traceReadbackDone = true;
 }
 
 void FlaxDDGIPass::execute(const PassContext& context) const
@@ -1589,12 +1706,47 @@ void FlaxDDGIPass::execute(const PassContext& context) const
 
     cmd.beginEvent("DDGI.TraceRays");
     {
-      updateEncoder->setPipeline(m_traceRaysPipeline);
-      updateEncoder->setArgumentTable(0, m_traceRaysTables[frameCascadeIndex]);
-      updateEncoder->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&cascadePush, 1}));
-      updateEncoder->dispatchIndirect({
-        m_flaxResources->getUpdateProbesInitArgs(),
-        indirectOffset(cascadeIndex, FlaxDDGIResources::IndirectPass::Trace)});
+      bool rtEncoded = false;
+      const auto& rtConfig = m_renderer->getDDGIConfig();
+      const bool useRTPath = rtConfig.flaxGIHardwareRayTracing || rtConfig.flaxGIHardwareRTMatchSDF;
+      if(useRTPath && !m_traceRaysRTPipeline.isNull())
+      {
+        rhi::SamplerHandle rtSdfSampler = m_fallbackSampler;
+        if(const auto* sdfPass = m_renderer->getGlobalSDFPass())
+          if(!sdfPass->getMeshSDFSampler().isNull()) rtSdfSampler = sdfPass->getMeshSDFSampler();
+        rhi::Device::DDGIRayQueryTraceDesc rtDesc{};
+        rtDesc.pipeline = rtConfig.flaxGIHardwareRTMatchSDF ? m_traceRaysMatchPipeline : m_traceRaysRTPipeline;
+        rtDesc.probesData = m_probesDataView;
+        rtDesc.globalSDF = m_traceSDFView;
+        rtDesc.ddgiData = m_ddgiUniformBuffers[frameIndex];
+        rtDesc.globalAlbedo = m_traceAlbedoView;
+        rtDesc.environment = m_renderer->getIBLEnvironmentView().isNull()
+          ? m_probesIrradianceViewA : m_renderer->getIBLEnvironmentView();
+        rtDesc.probesDataHistory = m_probesDataView;
+        rtDesc.probesDistanceHistory = m_probesDistanceViewA;
+        rtDesc.probesIrradianceHistory = m_probesIrradianceViewA;
+        rtDesc.activeProbes = m_flaxResources->getActiveProbes(cascadeIndex);
+        rtDesc.probesTrace = m_probesTraceView;
+        rtDesc.linearSampler = rtSdfSampler;
+        rtDesc.sdfSampler = rtSdfSampler;
+        rtDesc.dataHistorySampler = m_fallbackSampler;
+        rtDesc.distanceHistorySampler = m_fallbackSampler;
+        rtDesc.irradianceHistorySampler = m_fallbackSampler;
+        rtDesc.cascadeIndex = cascadeIndex;
+        rtDesc.slotIndex = frameCascadeIndex;
+        rtDesc.indirectArgs = m_flaxResources->getUpdateProbesInitArgs();
+        rtDesc.indirectOffset = indirectOffset(cascadeIndex, FlaxDDGIResources::IndirectPass::Trace);
+        rtEncoded = m_device->encodeDDGIRayQueryTrace(cmd, *updateEncoder, rtDesc);
+      }
+      if(!rtEncoded)
+      {
+        updateEncoder->setPipeline(m_traceRaysPipeline);
+        updateEncoder->setArgumentTable(0, m_traceRaysTables[frameCascadeIndex]);
+        updateEncoder->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&cascadePush, 1}));
+        updateEncoder->dispatchIndirect({
+          m_flaxResources->getUpdateProbesInitArgs(),
+          indirectOffset(cascadeIndex, FlaxDDGIResources::IndirectPass::Trace)});
+      }
       if(updateDistanceRequested || updateIrradianceRequested)
       {
         // This visibility barrier is also a compute execution dependency, so
@@ -1646,6 +1798,8 @@ void FlaxDDGIPass::execute(const PassContext& context) const
     }
   }
   cmd.endEncoding();
+
+  maybeRecordTraceReadback(cmd, debugOptions);
 
   if(updateIrradianceRequested)
   {

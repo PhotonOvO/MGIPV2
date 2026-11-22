@@ -85,6 +85,7 @@ private:
   rhi::ArgumentLayoutHandle m_classifyLayout{};
   rhi::ArgumentLayoutHandle m_initArgsLayout{};
   rhi::ArgumentLayoutHandle m_traceRaysLayout{};
+  rhi::ArgumentLayoutHandle m_traceRaysRTLayout{};
   rhi::ArgumentLayoutHandle m_distanceLayout{};
   rhi::ArgumentLayoutHandle m_debugViewsLayout{};
   rhi::ArgumentLayoutHandle m_irradianceLayout{};
@@ -102,6 +103,8 @@ private:
   rhi::PipelineHandle m_initArgsPipeline{};
   rhi::PipelineHandle m_compactPipeline{};
   rhi::PipelineHandle m_traceRaysPipeline{};
+  rhi::PipelineHandle m_traceRaysRTPipeline{};
+  rhi::PipelineHandle m_traceRaysMatchPipeline{};
   rhi::PipelineHandle m_distancePipeline{};
   rhi::PipelineHandle m_debugViewsPipeline{};
   rhi::PipelineHandle m_irradiancePipeline{};
@@ -134,6 +137,11 @@ private:
 	std::vector<rhi::BufferHandle> m_ddgiUniformBuffers;
 	std::vector<rhi::BufferHandle> m_debugReadbackBuffers;
 	mutable std::vector<uint64_t> m_debugReadbackSourceFrames;
+	// One-shot deterministic probesTrace readback for RT-vs-SDF verification.
+	mutable rhi::BufferHandle m_traceReadbackBuffer{};
+	mutable uint64_t m_traceReadbackPendingFrame{0};
+	mutable bool m_traceReadbackDone{false};
+	void maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions) const;
 	mutable uint64_t m_debugAtlasSourceFrame{0};
 	mutable FlaxGIDebugSnapshot m_debugSnapshot{};
 	mutable FlaxGIOutputState m_outputState{};
