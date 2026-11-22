@@ -3,6 +3,7 @@
 #include "../GPUDrivenRenderer.h"
 
 #include <array>
+#include <cstdio>
 
 namespace demo
 {
@@ -33,7 +34,10 @@ namespace demo
 		}
 
 		context.commandBuffer->beginEvent("GPUDrivenPresent");
-		const rhi::Extent2D srcExtent = m_renderer->getSceneViewDepthExtent();
+		// The output texture is display-resolution (post/FinalColor run at the display
+		// extent after MetalFX temporal upscaling), so blit from the display extent,
+		// not the scaled scene render extent.
+		const rhi::Extent2D srcExtent = m_renderer->getDisplayExtent();
 		const rhi::Extent2D dstExtent = m_renderer->getSwapchainExtent();
 		// Wave 6: blit through the registry. Both images are color, single mip/layer, so
 		// the resourceBarrier aspect/range pitfalls that block depth/array textures do not

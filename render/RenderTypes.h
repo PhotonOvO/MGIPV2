@@ -89,12 +89,15 @@ namespace demo
 		bool enableTAA{true};
 		bool enableIBL{true};
 		bool showVelocity{false};
-		int upscalingMode{1}; // 0=Off, 1=TAA, 2=Spatial fallback
+		int upscalingMode{1}; // 0=Off, 1=TAA, 2=Spatial fallback, 3=MetalFX temporal (Metal-only)
+		// MetalFX frame generation (Metal-only): interpolate an extra frame between
+		// rendered frames via a dedicated present thread. Requires upscalingMode==3.
+		bool frameGeneration{false};
 		float postExposure{1.0f};
-		float agxHighlightCompression{0.22f};
-		float agxShadowCompression{0.45f};
-		float bloomIntensity{0.35f};
-		float bloomThreshold{0.8f};
+		float agxHighlightCompression{0.0f};
+		float agxShadowCompression{0.0f};
+		float bloomIntensity{0.1f};
+		float bloomThreshold{3.0f};
 		float taaJitterScale{1.0f};
 		float taaBlendWeight{0.90f};
 		bool taaFilterInput{true};      // Lanczos 输入滤波（去当前帧亚像素抖动）
@@ -108,8 +111,8 @@ namespace demo
 		float colorSaturation{1.0f};
 		float colorContrast{1.0f};
 		float colorGamma{1.0f};
-		float colorLutStrength{0.35f};
-		float vignetteIntensity{0.15f};
+		float colorLutStrength{0.0f};
+		float vignetteIntensity{0.0f};
 		float lensDirtIntensity{0.0f};
 		float iblIntensity{1.0f};
 		int iblDebugMode{0}; // 0=Off, 1=Diffuse, 2=Specular, 3=Fallback ambient, 4=Environment
@@ -136,6 +139,13 @@ namespace demo
 		bool ddgiDebugActiveProbes{true};
 		bool ddgiDebugProbeState{false};
 		int flaxGIDebugMode{0}; // 0=Off, 1=Irradiance, 2=No visibility, 3=Diffuse, 4=Gate, 5=Direct atlas
+		// Verification: at this absolute temporal frame, copy the probesTrace atlas
+		// to CPU and log per-ray radiance/distance statistics (0 = off).
+		uint32_t ddgiTraceReadbackFrame{0};
+		// Verification: consecutive-frame diff of the temporal AA output (0 = off).
+		uint32_t temporalDiffFrame{0};
+		// Verification: read back the velocity texture at this frame (0 = off).
+		uint32_t velocityReadbackFrame{0};
 		float flaxGIDebugScale{1.0f};
 		int flaxGIRayDebugMode{0}; // 0=Normal, 1=Hit albedo, 2=Branch colors
 		bool flaxGIDebugTelemetryEnabled{true};

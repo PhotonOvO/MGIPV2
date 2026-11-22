@@ -82,7 +82,13 @@ namespace demo
 			enc->setPipeline(pipelineHandle);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
-			const rhi::Extent2D sourceExtent = m_renderer->getSceneExtent();
+			const bool readResolvedHistory = (context.params->debugOptions.enableTAA
+				&& !m_renderer->getTAAResolvePipelineHandle().isNull())
+				|| m_renderer->metalFxTemporalActive();
+			// The resolved history (TAA or MetalFX) is display-resolution; the raw HDR
+			// scene color is render-resolution.
+			const rhi::Extent2D sourceExtent = readResolvedHistory
+				? m_renderer->getDisplayExtent() : m_renderer->getSceneExtent();
 			const shaderio::PostProcessUniforms postProcessUniforms{
 				.params0 = glm::vec4(context.params->debugOptions.postExposure,
 				                     context.params->debugOptions.bloomIntensity,
@@ -95,9 +101,7 @@ namespace demo
 				.params2 = glm::vec4(0.0f),
 				.params3 = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
 				.params4 = glm::vec4(0.0f),
-				.params5 = glm::vec4((context.params->debugOptions.enablePostProcessing
-					                     && context.params->debugOptions.enableTAA
-					                     && !m_renderer->getTAAResolvePipelineHandle().isNull())
+				.params5 = glm::vec4((context.params->debugOptions.enablePostProcessing && readResolvedHistory)
 					                     ? 1.0f
 					                     : 0.0f,
 				                     0.0f,

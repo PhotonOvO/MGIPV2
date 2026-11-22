@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 
 namespace NS {
@@ -316,6 +317,12 @@ private:
   std::vector<ResidencySetHandle> m_residencySets;
   std::vector<const MTL::Allocation*> m_nativeAllocations;
   std::vector<NS::Object*> m_retainedResources;
+  // O(1) dedup for retainNative (the vector alone made retain O(n) -> O(n^2)).
+  std::unordered_set<NS::Object*> m_retainedResourceSet;
+  // Argument-table (handle,version) pairs whose texture/sampler resources are already
+  // retained for this command buffer; lets per-draw materialization skip re-retaining
+  // the (constant) bindless array instead of hashing it every draw.
+  std::unordered_set<uint64_t> m_retainedTableVersions;
   std::vector<const MTL::Allocation*> m_automaticResidencyAllocations;
   std::vector<const MTL::Allocation*> m_automaticResidencyScratchAllocations;
   std::vector<const MTL::Allocation*> m_automaticResidencyRemovalScratch;

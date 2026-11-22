@@ -926,6 +926,7 @@ namespace demo
 				.depth = depthFormat,
 				.linearSampler = m_device.sceneLinearSamplerHandle,
 				.imguiRenderer = &m_imguiRenderer,
+				.renderScale = m_sceneRenderScale,
 			};
 			LOGI("RenderDevice::init: scene resources begin");
 			m_swapchainDependent.sceneResources.init(*m_device.device, rhiCmd, sceneResourcesInit);
@@ -1589,21 +1590,36 @@ namespace demo
 			params.recordUi();
 		}
 
-		const rhi::TextureHandle swapchainHandle = getCurrentSwapchainTextureHandle();
-		if (swapchainHandle.isNull())
+		rhi::TextureHandle targetHandle;
+		rhi::TextureViewHandle targetView;
+		if (m_swapchainDependent.swapchain && m_swapchainDependent.swapchain->frameGenerationActive())
 		{
-			return;
+			// FG: draw ImGui into the screen-space overlay (never interpolated); the
+			// present thread alpha-blends it onto each drawable after the copy.
+			targetHandle = m_swapchainDependent.swapchain->frameGenerationUiOverlayTexture();
+			targetView = m_swapchainDependent.swapchain->frameGenerationUiOverlayView();
+			if (!targetHandle.isNull())
+			{
+				const rhi::TextureSubresourceRange range{rhi::TextureAspect::color, 0, 1, 0, 1};
+				const rhi::TextureBarrier toClear{.texture = targetHandle, .before = rhi::ResourceState::General, .after = rhi::ResourceState::General, .range = range};
+				cmdBuffer.resourceBarrier(std::span{&toClear, 1}, {});
+				cmdBuffer.clearColorTexture(targetHandle, range, rhi::ClearColorValue{0.0f, 0.0f, 0.0f, 0.0f});
+			}
 		}
-		const uint32_t imageIndex = m_swapchainDependent.currentImageIndex;
-		const rhi::TextureViewHandle viewHandle = getOrRegisterSwapchainViewHandle(imageIndex);
-		if (viewHandle.isNull())
+		else
+		{
+			targetHandle = getCurrentSwapchainTextureHandle();
+			const uint32_t imageIndex = m_swapchainDependent.currentImageIndex;
+			targetView = getOrRegisterSwapchainViewHandle(imageIndex);
+		}
+		if (targetHandle.isNull() || targetView.isNull())
 		{
 			return;
 		}
 		m_imguiRenderer.render(
 			cmdBuffer,
-			swapchainHandle,
-			viewHandle,
+			targetHandle,
+			targetView,
 			m_swapchainDependent.windowSize,
 			m_perFrame.frameScheduler.currentFrameIndex());
 	}
@@ -3305,6 +3321,28 @@ namespace demo
 	}
 
 
+	void RenderDevice::setSceneRenderScale(float scale)
+	{
+		// Only record the requested scale; the rebuild is consumed at the safe point in
+		// prepareFrameResources (before beginFrame), never mid-recording, so no active
+		// command buffer can retain a destroyed pre-resize texture.
+		m_sceneRenderScale = std::clamp(scale, 0.1f, 1.0f);
+	}
+
+	void RenderDevice::configureFrameGeneration(bool enabled,
+		const rhi::Swapchain::FrameGenerationDesc& desc)
+	{
+		if (m_swapchainDependent.swapchain == nullptr)
+		{
+			return;
+		}
+		m_swapchainDependent.swapchain->setFrameGenerationEnabled(enabled);
+		if (enabled)
+		{
+			m_swapchainDependent.swapchain->setFrameGenerationInputs(desc);
+		}
+	}
+
 	void RenderDevice::rebuildSwapchainDependentResources(std::optional<rhi::Extent2D> requestedViewportSize)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.RebuildSwapchainResources");
@@ -3334,7 +3372,9 @@ namespace demo
 		}
 
 		const rhi::Extent2D gBufferSize = m_swapchainDependent.sceneResources.getSize();
-		if (!extentChanged(gBufferSize, m_swapchainDependent.viewportSize))
+		const bool renderScaleChanged =
+			m_swapchainDependent.sceneResources.getRenderScale() != m_sceneRenderScale;
+		if (!extentChanged(gBufferSize, m_swapchainDependent.viewportSize) && !renderScaleChanged)
 		{
 			return;
 		}
@@ -3350,7 +3390,7 @@ namespace demo
 
 		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
-			m_swapchainDependent.sceneResources.update(rhiCmd, m_swapchainDependent.viewportSize);
+			m_swapchainDependent.sceneResources.update(rhiCmd, m_swapchainDependent.viewportSize, m_sceneRenderScale);
 		});
 
 		for (uint32_t frameIndex = 0; frameIndex < m_perFrame.frameUserData.size(); ++frameIndex)

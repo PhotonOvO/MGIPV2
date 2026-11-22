@@ -183,6 +183,11 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noUi = true;
 		}
+		else if(argument == "--viewer")
+		{
+			options.viewer = true;
+			options.noUi = true;
+		}
 		else if(argument == "--no-post")
 		{
 			options.noPost = true;
@@ -198,6 +203,38 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		else if(argument == "--ssr")
 		{
 			options.ssr = true;
+		}
+		else if(argument == "--ddgi-rt")
+		{
+			options.ddgiHardwareRT = true;
+		}
+		else if(argument == "--ddgi-rt-match")
+		{
+			options.ddgiHardwareRTMatch = true;
+		}
+		else if(argument == "--ddgi-debug")
+		{
+			options.ddgiDebugIrradiance = true;
+		}
+		else if(argument == "--ddgi-no-temporal")
+		{
+			options.ddgiNoTemporal = true;
+		}
+		else if(argument == "--no-jitter")
+		{
+			options.noAaJitter = true;
+		}
+		else if(const std::string_view value = optionValue(argument, "--ddgi-readback"); !value.empty())
+		{
+			options.ddgiTraceReadbackFrame = static_cast<uint32_t>(std::stoul(std::string(value)));
+		}
+		else if(const std::string_view value = optionValue(argument, "--temporal-diff"); !value.empty())
+		{
+			options.temporalDiffFrame = static_cast<uint32_t>(std::stoul(std::string(value)));
+		}
+		else if(const std::string_view value = optionValue(argument, "--velocity-readback"); !value.empty())
+		{
+			options.velocityReadbackFrame = static_cast<uint32_t>(std::stoul(std::string(value)));
 		}
 		else if(argument == "--taa")
 		{

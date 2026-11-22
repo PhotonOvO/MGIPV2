@@ -74,12 +74,8 @@ const MetalBoundTable* findBoundTable(
 const MetalArgumentValue* findArgumentValue(
   const MetalArgumentTableRecord& table, uint32_t binding, uint32_t arrayElement)
 {
-  const auto found = std::find_if(
-    table.values.begin(), table.values.end(),
-    [binding, arrayElement](const MetalArgumentValue& value) {
-      return value.binding == binding && value.arrayElement == arrayElement;
-    });
-  return found == table.values.end() ? nullptr : &*found;
+  // O(1) indexed lookup (was a linear scan over the whole bindless array per call).
+  return table.findValue(binding, arrayElement);
 }
 
 const ArgumentBinding* findLayoutBinding(
@@ -2157,7 +2153,7 @@ void MetalCommandBuffer::clearColorTexture(
      !hasUsage(texture->desc.usage, TextureUsageFlags::transferDst))
   {
     throw std::invalid_argument(
-      "Metal texture clear requires a non-memoryless transfer destination");
+      "Metal texture clear requires a non-memoryless transfer destination: " + texture->debugName);
   }
   const TextureSubresourceRange resolvedRange = resolveTextureRange(
     range, texture->desc, "Metal clear texture");
@@ -2371,6 +2367,7 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
     return nullptr;
   };
 
+  std::unordered_set<uint64_t> newlyRetainedTables;
   for(const MetalArgumentPlacement& placement : pipeline->bindingLayout.arguments)
   {
     const MetalBoundTable* bound = findBoundTable(state, placement.tableSlot);
@@ -2404,6 +2401,16 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
     }
     const MetalDynamicBufferValue* dynamic =
       placement.dynamicOffset ? takeDynamic(placement.tableSlot) : nullptr;
+
+    // Texture/sampler resources of an unchanged (handle,version) table are already
+    // retained for this command buffer; skip re-hashing them on every per-draw
+    // materialization. Buffers are still retained below (few, and may be dynamic).
+    const uint64_t tableVersionKey =
+      (static_cast<uint64_t>(bound->table.index) << 32) |
+      (table->version & 0xFFFFFFFFu);
+    const bool skipTextureRetain = m_retainedTableVersions.count(tableVersionKey) != 0;
+    if(!skipTextureRetain)
+      newlyRetainedTables.insert(tableVersionKey);
 
     for(uint32_t element = 0; element < placement.arrayCount; ++element)
     {
@@ -2469,9 +2476,10 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
             resources().tryGetTexture(view->parentTexture);
           if(parent == nullptr || parent->nativeTexture == nullptr)
             throw std::runtime_error("Metal texture view references a stale parent texture");
-          retainNative(asObject(parent->nativeTexture));
+          if(!skipTextureRetain)
+            retainNative(asObject(parent->nativeTexture));
         }
-        if(view->nativeTextureView != nullptr)
+        if(view->nativeTextureView != nullptr && !skipTextureRetain)
           retainNative(asObject(view->nativeTextureView));
       }
 
@@ -2494,10 +2502,12 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
           snapshot->setSamplerState(sampler->nativeSampler->gpuResourceID(),
                                     placement.samplerIndex + element);
         }
-        retainNative(asObject(sampler->nativeSampler));
+        if(!skipTextureRetain)
+          retainNative(asObject(sampler->nativeSampler));
       }
     }
   }
+  m_retainedTableVersions.insert(newlyRetainedTables.begin(), newlyRetainedTables.end());
 
   for(const MetalRootPlacement& placement : pipeline->bindingLayout.roots)
   {
@@ -2745,12 +2755,8 @@ void MetalCommandBuffer::rebuildAutomaticResidencySet()
 
 void MetalCommandBuffer::retainNative(NS::Object* object)
 {
-  if(object == nullptr ||
-     std::find(m_retainedResources.begin(), m_retainedResources.end(), object) !=
-       m_retainedResources.end())
-  {
+  if(object == nullptr || !m_retainedResourceSet.insert(object).second)
     return;
-  }
   object->retain();
   m_retainedResources.push_back(object);
 }
@@ -2760,6 +2766,8 @@ void MetalCommandBuffer::releaseRetainedResources() noexcept
   for(NS::Object* object : m_retainedResources)
     object->release();
   m_retainedResources.clear();
+  m_retainedResourceSet.clear();
+  m_retainedTableVersions.clear();
 }
 
 void MetalCommandBuffer::trackArgumentTable(ArgumentTableHandle value)
@@ -2952,7 +2960,8 @@ void MetalCommandBuffer::validateForSubmit(const MetalQueue& queue)
       throw std::runtime_error("Metal submission references a stale buffer");
   for(TextureHandle handle : m_textures)
     if(m_resourceTable->tryGetTexture(handle) == nullptr)
-      throw std::runtime_error("Metal submission references a stale texture");
+      throw std::runtime_error("Metal submission references a stale texture (index=" +
+        std::to_string(handle.index) + " gen=" + std::to_string(handle.generation) + ")");
   for(TextureViewHandle handle : m_textureViews)
     if(m_resourceTable->tryGetTextureView(handle) == nullptr)
       throw std::runtime_error("Metal submission references a stale texture view");

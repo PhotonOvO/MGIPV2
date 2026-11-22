@@ -28,6 +28,9 @@ namespace demo
 			rhi::SamplerHandle linearSampler{};
 			rhi::SampleCount sampleCount{rhi::SampleCount::count1};
 			ImGuiRhiRenderer* imguiRenderer{nullptr};
+			// Scene targets (GBuffer/HDR/depth/velocity) render at size*renderScale;
+			// post/output/history stay at the display size. 1.0 = native.
+			float renderScale{1.0f};
 		};
 
 		SceneResources() = default;
@@ -35,10 +38,15 @@ namespace demo
 
 		void init(rhi::Device& device, rhi::CommandBuffer& cmd, const CreateInfo& createInfo);
 		void deinit();
-		void update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize);
+		void update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize, float renderScale = 1.0f);
+		[[nodiscard]] float getRenderScale() const { return m_createInfo.renderScale; }
 
 		[[nodiscard]] ImTextureID getImTextureID(uint32_t i = 0) const;
 		[[nodiscard]] rhi::Extent2D getSize() const;
+		// Display-resolution extent (post/output/history). getSize() is the display size.
+		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return getSize(); }
+		// Render-resolution extent of the scene targets (size * renderScale).
+		[[nodiscard]] rhi::Extent2D getRenderExtent() const;
 		[[nodiscard]] rhi::TextureHandle getColorImage(uint32_t i = 0) const;
 		[[nodiscard]] rhi::TextureHandle getDepthImage() const;
 		[[nodiscard]] rhi::TextureViewHandle getColorImageView(uint32_t i = 0) const;

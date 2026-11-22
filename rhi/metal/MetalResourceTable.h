@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -110,9 +111,23 @@ struct MetalArgumentTableRecord
   ArgumentLayoutHandle layout{};
   ArgumentTableLifetime lifetime{ArgumentTableLifetime::persistent};
   std::vector<MetalArgumentValue> values;
+  // O(1) lookup from (binding, arrayElement) to values[] index. The values vector
+  // is fixed-size after creation (updated in place), so this is built once and
+  // avoids a linear scan per binding on the per-draw materialization hot path.
+  std::unordered_map<uint64_t, uint32_t> valueIndex;
   std::string debugName;
   uint64_t version{1};
   SubmissionTokenSet pendingUses{};
+
+  static uint64_t valueKey(uint32_t binding, uint32_t arrayElement)
+  {
+    return (static_cast<uint64_t>(binding) << 32) | arrayElement;
+  }
+  const MetalArgumentValue* findValue(uint32_t binding, uint32_t arrayElement) const
+  {
+    const auto it = valueIndex.find(valueKey(binding, arrayElement));
+    return it == valueIndex.end() ? nullptr : &values[it->second];
+  }
 };
 
 struct MetalArgumentPlacement

@@ -1,6 +1,7 @@
 #include "MetalDevice.h"
 
 #include "MetalCommandAllocator.h"
+#include "MetalCommandBuffer.h"
 #include "MetalCommon.h"
 #include "MetalPipelines.h"
 #include "MetalSurface.h"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -195,6 +197,10 @@ void MetalDevice::init(const DeviceCreateInfo& createInfo)
     if(m_compiler == nullptr)
       throw std::runtime_error(errorMessage("MTLDevice::newCompiler", error));
 
+    // MetalFX temporal upscaling is optional; unsupported devices fall back to
+    // the native-resolution path.
+    m_temporalUpscaler.init(m_device, m_compiler);
+
     MetalBuiltinPipelines builtins = compileMetalBuiltinPipelines(
       *m_device, *m_compiler, createInfo.enableValidationLayers);
     m_blitPipeline = builtins.blit;
@@ -320,6 +326,8 @@ void MetalDevice::deinit()
   if(m_indexedIndirectUInt32Pipeline != nullptr) m_indexedIndirectUInt32Pipeline->release();
   if(m_blitPipeline != nullptr) m_blitPipeline->release();
   if(m_textureViewPool != nullptr) m_textureViewPool->release();
+  m_temporalUpscaler.shutdown();
+  m_sceneAS.destroy();
   if(m_compiler != nullptr) m_compiler->release();
   m_textureViewPool = nullptr;
   m_blitPipeline = nullptr;
@@ -949,6 +957,9 @@ ArgumentTableHandle MetalDevice::createArgumentTable(
   {
     for(uint32_t element = 0; element < binding.arrayCount; ++element)
     {
+      record.valueIndex.emplace(
+        MetalArgumentTableRecord::valueKey(binding.binding, element),
+        static_cast<uint32_t>(record.values.size()));
       record.values.push_back(MetalArgumentValue{
         .binding = binding.binding,
         .arrayElement = element,
@@ -1019,14 +1030,11 @@ void MetalDevice::updateArgumentTable(
     {
       throw std::invalid_argument("Metal argument write references a stale sampler");
     }
-    auto found = std::find_if(
-      table->values.begin(), table->values.end(),
-      [&write](const MetalArgumentValue& value) {
-        return value.binding == write.binding &&
-               value.arrayElement == write.arrayElement;
-      });
-    if(found == table->values.end())
+    const auto indexIt = table->valueIndex.find(
+      MetalArgumentTableRecord::valueKey(write.binding, write.arrayElement));
+    if(indexIt == table->valueIndex.end())
       throw std::runtime_error("Metal argument table storage is inconsistent");
+    MetalArgumentValue* found = &table->values[indexIt->second];
     if(argumentValueMatchesWrite(*found, write))
       continue;
     *found = MetalArgumentValue{
@@ -1420,6 +1428,201 @@ TextureHandle MetalDevice::registerSwapchainTexture(
 void MetalDevice::unregisterSwapchainTexture(TextureHandle handle)
 {
   destroyTexture(handle);
+}
+
+bool MetalDevice::supportsTemporalUpscaling() const
+{
+  return m_temporalUpscaler.supported();
+}
+
+TextureHandle MetalDevice::encodeTemporalUpscale(
+  CommandBuffer& commandBuffer, const TemporalUpscaleDesc& desc)
+{
+  validateInitialized("MetalDevice::encodeTemporalUpscale");
+  if(!m_temporalUpscaler.supported() || desc.inputWidth == 0 || desc.inputHeight == 0 ||
+     desc.outputWidth == 0 || desc.outputHeight == 0)
+    return {};
+  auto& metalCommandBuffer = static_cast<MetalCommandBuffer&>(commandBuffer);
+  MTL4::CommandBuffer* nativeCommandBuffer =
+    const_cast<MTL4::CommandBuffer*>(metalCommandBuffer.nativeHandle());
+  if(nativeCommandBuffer == nullptr)
+    return {};
+  const MetalTextureRecord* color = m_resources->tryGetTexture(desc.color);
+  const MetalTextureRecord* depth = m_resources->tryGetTexture(desc.depth);
+  const MetalTextureRecord* motion = m_resources->tryGetTexture(desc.motion);
+  if(color == nullptr || depth == nullptr || motion == nullptr ||
+     color->nativeTexture == nullptr || depth->nativeTexture == nullptr ||
+     motion->nativeTexture == nullptr)
+    return {};
+
+  m_temporalUpscaler.resize(desc.inputWidth, desc.inputHeight,
+                            desc.outputWidth, desc.outputHeight, desc.depthReversed);
+
+  // Prefer an external output (e.g. the TAA history texture the post chain already
+  // reads); otherwise the backend owns and registers a display-res output.
+  MTL::Texture* externalOutput = nullptr;
+  if(!desc.output.isNull())
+  {
+    const MetalTextureRecord* outputRecord = m_resources->tryGetTexture(desc.output);
+    if(outputRecord != nullptr)
+      externalOutput = outputRecord->nativeTexture;
+  }
+  if(externalOutput != nullptr)
+  {
+    m_temporalUpscaler.encode(nativeCommandBuffer, color->nativeTexture,
+                              depth->nativeTexture, motion->nativeTexture,
+                              desc.jitterX, desc.jitterY, desc.resetHistory, externalOutput);
+    // MetalFX writes the output from its own dispatches; make the next RHI
+    // encoder wait for them (the pass graph only declares fragment stages).
+    metalCommandBuffer.barrier(StageFlags::all, StageFlags::all, HazardFlags::textureWrites);
+    return desc.output;
+  }
+
+  MTL::Texture* output = m_temporalUpscaler.outputTexture();
+  if(output == nullptr)
+    return {};
+  if(m_temporalUpscaleOutputHandle.isNull())
+  {
+    TextureDesc outputDesc{};
+    outputDesc.format = TextureFormat::rgba16Sfloat;
+    outputDesc.usage = TextureUsageFlags::sampled | TextureUsageFlags::colorAttachment |
+                       TextureUsageFlags::storage;
+    outputDesc.extent = {desc.outputWidth, desc.outputHeight, 1};
+    outputDesc.debugName = "MetalFXTemporalOutput";
+    m_temporalUpscaleOutputHandle = registerSwapchainTexture(output, outputDesc);
+  }
+  m_temporalUpscaler.encode(nativeCommandBuffer, color->nativeTexture,
+                            depth->nativeTexture, motion->nativeTexture,
+                            desc.jitterX, desc.jitterY, desc.resetHistory);
+  metalCommandBuffer.barrier(StageFlags::all, StageFlags::all, HazardFlags::textureWrites);
+  return m_temporalUpscaleOutputHandle;
+}
+
+bool MetalDevice::buildSceneAccelerationStructure(
+  const std::vector<SceneBlasGeometryDesc>& meshes,
+  const std::vector<SceneInstanceDesc>& instances)
+{
+  validateInitialized("MetalDevice::buildSceneAccelerationStructure");
+  std::vector<SceneBlasInput> blasInputs;
+  blasInputs.reserve(meshes.size());
+  for(const auto& m : meshes)
+  {
+    const MetalBufferRecord* vb = m_resources->tryGetBuffer(m.vertexBuffer);
+    const MetalBufferRecord* ib = m_resources->tryGetBuffer(m.indexBuffer);
+    if(vb == nullptr || ib == nullptr || vb->nativeBuffer == nullptr || ib->nativeBuffer == nullptr)
+      return false;
+    SceneBlasInput b;
+    b.vertexBuffer = vb->nativeBuffer;
+    b.vertexBufferOffset = m.vertexBufferOffset;
+    b.vertexStride = m.vertexStride;
+    b.vertexCount = m.vertexCount;
+    b.indexBuffer = ib->nativeBuffer;
+    b.indexBufferOffset = m.indexBufferOffset;
+    b.indexCount = m.indexCount;
+    blasInputs.push_back(b);
+  }
+  std::vector<SceneInstanceInput> instInputs;
+  instInputs.reserve(instances.size());
+  for(const auto& i : instances)
+  {
+    SceneInstanceInput s;
+    s.blasIndex = i.blasIndex;
+    std::memcpy(s.transform, i.transform, sizeof(s.transform));
+    s.opaque = i.opaque;
+    instInputs.push_back(s);
+  }
+  return m_sceneAS.build(m_device, blasInputs, instInputs);
+}
+
+bool MetalDevice::sceneAccelerationStructureValid() const
+{
+  return m_sceneAS.valid();
+}
+
+uint64_t MetalDevice::sceneTlasResourceID() const
+{
+  return m_sceneAS.valid() ? m_sceneAS.tlas()->gpuResourceID()._impl : 0;
+}
+
+bool MetalDevice::encodeDDGIRayQueryTrace(
+  CommandBuffer& commandBuffer, ComputeEncoder& encoder, const DDGIRayQueryTraceDesc& desc)
+{
+  validateInitialized("MetalDevice::encodeDDGIRayQueryTrace");
+  if(!m_sceneAS.valid())
+    return false;
+  auto* metalCmd = dynamic_cast<MetalCommandBuffer*>(&commandBuffer);
+  if(metalCmd == nullptr)
+    return false;
+  if(!m_ddgiRT.ensureCapacity(m_device, desc.slotIndex + 1))
+    return false;
+  if(m_ddgiRTLayout.isNull())
+  {
+    std::vector<ArgumentBinding> bindings;
+    bindings.push_back({2, ArgumentType::storageBuffer, ShaderStage::compute, 1});
+    m_ddgiRTLayout = createArgumentLayout({.bindings = bindings, .debugName = "DDGI.RT.GRS"});
+  }
+  // One GRS buffer + argument table per in-flight slot (MSC top-level argument
+  // buffer synchronization: the GPU must not see a later CPU overwrite).
+  while(m_ddgiRTGrsBuffers.size() <= desc.slotIndex)
+  {
+    const uint32_t slot = static_cast<uint32_t>(m_ddgiRTGrsBuffers.size());
+    MetalBufferRecord rec;
+    rec.nativeBuffer = m_ddgiRT.grsBuffer(slot);
+    rec.owned = false;
+    rec.debugName = "DDGI.RT.GRS";
+    rec.desc.size = rec.nativeBuffer->length();
+    const BufferHandle grsHandle = m_resources->registerBuffer(std::move(rec));
+    const ArgumentTableHandle table = createArgumentTable(
+      {.layout = m_ddgiRTLayout, .lifetime = ArgumentTableLifetime::persistent});
+    ArgumentWrite w{};
+    w.binding = 2;
+    w.type = ArgumentType::storageBuffer;
+    w.buffer = grsHandle;
+    w.accessIntent = ArgumentAccessIntent::readWrite;
+    updateArgumentTable(table, ArgumentWriteBatch{&w, 1});
+    m_ddgiRTGrsBuffers.push_back(grsHandle);
+    m_ddgiRTTables.push_back(table);
+  }
+  auto texId = [&](TextureViewHandle h) -> uint64_t {
+    const auto* r = m_resources->tryGetTextureView(h); return r ? r->resourceId : 0; };
+  auto buf = [&](BufferHandle h) -> MTL::Buffer* {
+    const auto* r = m_resources->tryGetBuffer(h); return r ? r->nativeBuffer : nullptr; };
+  auto smp = [&](SamplerHandle h) -> MTL::SamplerState* {
+    const auto* r = m_resources->tryGetSampler(h); return r ? r->nativeSampler : nullptr; };
+  MetalDDGIRayTracing::Binding b;
+  b.probesDataID = texId(desc.probesData);
+  b.globalSDFID = texId(desc.globalSDF);
+  b.ddgiData = buf(desc.ddgiData);
+  b.ddgiDataSize = b.ddgiData ? b.ddgiData->length() : 0;
+  b.globalAlbedoID = texId(desc.globalAlbedo);
+  b.environmentID = texId(desc.environment);
+  b.probesDataHistoryID = texId(desc.probesDataHistory);
+  b.probesDistanceHistoryID = texId(desc.probesDistanceHistory);
+  b.probesIrradianceHistoryID = texId(desc.probesIrradianceHistory);
+  b.activeProbes = buf(desc.activeProbes);
+  b.activeProbesSize = b.activeProbes ? b.activeProbes->length() : 0;
+  b.probesTraceID = texId(desc.probesTrace);
+  b.linearSampler = smp(desc.linearSampler);
+  b.sdfSampler = smp(desc.sdfSampler);
+  b.dataHistorySampler = smp(desc.dataHistorySampler);
+  b.distanceHistorySampler = smp(desc.distanceHistorySampler);
+  b.irradianceHistorySampler = smp(desc.irradianceHistorySampler);
+  b.cascadeIndex = desc.cascadeIndex;
+  m_ddgiRT.update(desc.slotIndex, b, m_sceneAS.tlas());
+  // Residency: TLAS/BLAS/scratch + the GRS argument buffers.
+  metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.tlas()));
+  for(uint32_t i = 0; i < m_sceneAS.blasCount(); ++i)
+    metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.blas(i)));
+  if(m_sceneAS.scratch() != nullptr)
+    metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.scratch()));
+  std::vector<const MTL::Allocation*> allocs;
+  m_ddgiRT.collectAllocations(allocs);
+  for(const auto* a : allocs)
+    metalCmd->trackNativeAllocation(a);
+  encoder.setPipeline(desc.pipeline);
+  encoder.setArgumentTable(0, m_ddgiRTTables[desc.slotIndex]);
+  encoder.dispatchIndirect({desc.indirectArgs, desc.indirectOffset});
+  return true;
 }
 
 void MetalDevice::releaseActiveResources()

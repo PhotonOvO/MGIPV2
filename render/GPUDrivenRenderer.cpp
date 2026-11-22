@@ -5180,10 +5180,21 @@ namespace demo
 		m_editorPickTablePool.reserve(64u);
 		m_editorPickAvailableTables.reserve(64u);
 
+		// The editor_highlight module puts every global in each entry-point
+		// signature. With register() removed, Slang's dense Metal ABI is
+		// mask->buffer 0, output->buffer 1, push->buffer 2, tokens->texture 0,
+		// depth->texture 1. Reserve all four bindings (in binding order) so the
+		// composed argument table reproduces those indices; the compute entry
+		// point leaves the unused mask (buffer 0) unwritten.
 		const std::array sampleBindings{
 			rhi::ArgumentBinding{
 				.binding = 0u,
 				.type = rhi::ArgumentType::sampledTexture,
+				.visibility = rhi::ShaderStage::compute,
+			},
+			rhi::ArgumentBinding{
+				.binding = 1u,
+				.type = rhi::ArgumentType::storageBuffer,
 				.visibility = rhi::ShaderStage::compute,
 			},
 			rhi::ArgumentBinding{
@@ -5201,6 +5212,10 @@ namespace demo
 			.bindings = sampleBindings,
 			.debugName = "editor-pick-sample-layout",
 		});
+		// Same shared module ABI as the sample layout. The graphics entry points
+		// only reference tokens (texture 0), mask (buffer 0) and push (buffer 2),
+		// but depth/output bindings must still be reserved so push constants land
+		// at buffer 2; they are left unwritten.
 		const std::array highlightBindings{
 			rhi::ArgumentBinding{
 				.binding = 0u,
@@ -5209,6 +5224,16 @@ namespace demo
 			},
 			rhi::ArgumentBinding{
 				.binding = 1u,
+				.type = rhi::ArgumentType::storageBuffer,
+				.visibility = rhi::ShaderStage::fragment,
+			},
+			rhi::ArgumentBinding{
+				.binding = 2u,
+				.type = rhi::ArgumentType::sampledTexture,
+				.visibility = rhi::ShaderStage::fragment,
+			},
+			rhi::ArgumentBinding{
+				.binding = 3u,
 				.type = rhi::ArgumentType::storageBuffer,
 				.visibility = rhi::ShaderStage::fragment,
 			},
@@ -5239,11 +5264,30 @@ namespace demo
 		m_editorHighlightShaderLibrary = loadEmbeddedSpirvLibrary(
 			device, editor_highlight_slang, "editor-highlight");
 
+		// The editor_picking module declares only drawData (set 2 binding 1); its
+		// Metal ABI is camera->buffer 0, drawData->buffer 1. Build a matching lean
+		// draw layout instead of reusing mdiDrawLayout (whose extra draw binding
+		// shifts drawData to buffer 2 and leaves the picking shader's buffer 1
+		// unset). On non-Metal backends mdiDrawLayout already contains only this
+		// binding, so the layouts are equivalent there.
+		const std::array pickingDrawBindings{
+			rhi::ArgumentBinding{
+				.binding = shaderio::LBindDrawModelMdi,
+				.type = rhi::ArgumentType::storageBuffer,
+				.visibility = rhi::ShaderStage::allGraphics,
+			},
+		};
+		m_editorPickingDrawLayout = device.createArgumentLayout({
+			.bindings = pickingDrawBindings,
+			.debugName = "editor-picking-draw-layout",
+		});
+
 		const auto& mdiLayouts = m_renderer.m_device.mdiArgumentLayouts;
 		const bool mdiLayoutsValid = std::all_of(
 			mdiLayouts.begin(), mdiLayouts.end(),
 			[](rhi::ArgumentLayoutHandle layout) { return !layout.isNull(); });
-		if (mdiLayoutsValid && !m_editorPickingShaderLibrary.isNull())
+		if (mdiLayoutsValid && !m_editorPickingShaderLibrary.isNull() &&
+			!m_editorPickingDrawLayout.isNull())
 		{
 			const std::array vertexBindings{
 				rhi::VertexBindingDesc{
@@ -5299,8 +5343,10 @@ namespace demo
 					.debugName = "editor-picking-draw",
 				},
 			};
+			const std::array pickingLayouts{
+				mdiLayouts[0], mdiLayouts[1], m_editorPickingDrawLayout};
 			const rhi::PipelineBindingSchemaStorage schema{
-				mdiLayouts, rootBindings};
+				pickingLayouts, rootBindings};
 			rhi::GraphicsPipelineDesc desc{
 				.shaderStages = shaderStages,
 				.vertexInput = {vertexBindings, vertexAttributes},
@@ -5447,12 +5493,10 @@ namespace demo
 					.debugName = "editor-highlight-frame",
 				});
 			}
-			const rhi::ArgumentLayoutHandle mdiDrawLayout =
-				m_renderer.m_device.mdiArgumentLayouts[2u];
-			if (!mdiDrawLayout.isNull())
+			if (!m_editorPickingDrawLayout.isNull())
 			{
 				frame.pickingDrawTable = device.createArgumentTable({
-					.layout = mdiDrawLayout,
+					.layout = m_editorPickingDrawLayout,
 					.lifetime = rhi::ArgumentTableLifetime::persistent,
 					.debugName = "editor-picking-draw-frame",
 				});
@@ -5633,6 +5677,8 @@ namespace demo
 				device.destroyArgumentLayout(m_editorHighlightLayout);
 			if (!m_editorPickSampleLayout.isNull())
 				device.destroyArgumentLayout(m_editorPickSampleLayout);
+			if (!m_editorPickingDrawLayout.isNull())
+				device.destroyArgumentLayout(m_editorPickingDrawLayout);
 		}
 		catch (...)
 		{
@@ -5647,6 +5693,7 @@ namespace demo
 		m_editorPickingShaderLibrary = {};
 		m_editorHighlightLayout = {};
 		m_editorPickSampleLayout = {};
+		m_editorPickingDrawLayout = {};
 		m_editorPickingFormatsSupported = false;
 	}
 
@@ -8215,14 +8262,24 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			markPreviewMaterial(previousPreview);
 			markPreviewMaterial(m_editorMaterialColorPreview);
 		}
+		// Record the render scale and consume it through the full resize() path (which
+		// rebuilds scene targets AND refreshes HiZ / pass bindings), never mid-recording.
+		const float requestedRenderScale = std::clamp(params.debugOptions.renderScale, 0.1f, 1.0f);
+		const bool renderScaleChanged =
+			requestedRenderScale != m_renderer.getSceneResources().getRenderScale();
+		setSceneRenderScale(requestedRenderScale);
 		// GPUDrivenRenderer owns all extent-dependent resources layered over
 		// RenderDevice. Consume viewport changes before refreshing scene handles or
-		// preparing temporal state, leaving RenderDevice's internal resize check as a
-		// compatibility no-op for this path.
-		const rhi::Extent2D currentSceneExtent = getSceneExtent();
-		if (params.viewportSize.width > 0u && params.viewportSize.height > 0u
-			&& (params.viewportSize.width != currentSceneExtent.width
-				|| params.viewportSize.height != currentSceneExtent.height))
+		// preparing temporal state. Viewport resize compares against the DISPLAY extent
+		// (window size), not the render extent, which is scaled by renderScale.
+		const rhi::Extent2D currentDisplayExtent = getDisplayExtent();
+		if (renderScaleChanged)
+		{
+			resize(currentDisplayExtent);
+		}
+		else if (params.viewportSize.width > 0u && params.viewportSize.height > 0u
+			&& (params.viewportSize.width != currentDisplayExtent.width
+				|| params.viewportSize.height != currentDisplayExtent.height))
 		{
 			resize(params.viewportSize);
 		}
@@ -8463,8 +8520,27 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_temporalCameraUniforms.unjitteredInverseViewProjection = unjitteredCamera.inverseViewProjection;
 			m_temporalCameraUniforms.prevUnjitteredViewProjection = m_previousCameraUniforms.viewProjection;
 			m_temporalCameraUniforms.prevJitteredViewProjection = m_previousJitteredViewProjection;
+			// Decide whether MetalFX temporal upscaling replaces the internal TAA resolve.
+			m_metalFxTemporalActive = gpuParams.debugOptions.enablePostProcessing
+				&& gpuParams.debugOptions.upscalingMode == 3
+				&& getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
+				&& getRHIDevice().supportsTemporalUpscaling();
+			if (m_metalFxTemporalActive)
+			{
+				static bool loggedMetalFx = false;
+				if (!loggedMetalFx)
+				{
+					loggedMetalFx = true;
+					const rhi::Extent2D renderExtent = getSceneExtent();
+					const rhi::Extent2D displayExtent = getDisplayExtent();
+					LOGI("[METALFX] temporal upscaling active: render=%ux%u -> display=%ux%u (scale=%.2f)",
+					     renderExtent.width, renderExtent.height, displayExtent.width, displayExtent.height,
+					     gpuParams.debugOptions.renderScale);
+				}
+			}
 			const rhi::Extent2D temporalExtent = getSceneExtent();
-			if (gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA
+			if (gpuParams.debugOptions.enablePostProcessing
+				&& (gpuParams.debugOptions.enableTAA || m_metalFxTemporalActive)
 				&& temporalExtent.width > 0u && temporalExtent.height > 0u)
 			{
 				const uint64_t jitterIndex = m_temporalFrameCounter + 1u;
@@ -8488,6 +8564,38 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_temporalCameraUniforms.inverseViewProjection = glm::inverse(m_temporalCameraUniforms.viewProjection);
 			}
 			gpuParams.cameraUniforms = &m_temporalCameraUniforms;
+
+			// MetalFX frame generation: interpolate an extra frame between rendered
+			// frames and dual-present. Only meaningful alongside temporal upscaling.
+			const bool frameGenRequested =
+				gpuParams.debugOptions.frameGeneration && m_metalFxTemporalActive;
+			if (frameGenRequested)
+			{
+				rhi::Swapchain::FrameGenerationDesc fgDesc{};
+				fgDesc.depth = getSceneDepthImage();
+				fgDesc.motion = getVelocityImage();
+				// Engine velocity is (currentUv - previousUv) in framebuffer UV; MetalFX
+				// wants previous->current pixel displacement => negate, scale by full extent.
+				fgDesc.motionScaleX = -static_cast<float>(temporalExtent.width);
+				fgDesc.motionScaleY = -static_cast<float>(temporalExtent.height);
+				fgDesc.jitterX = m_currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
+				// Framebuffer Y-down vs NDC Y-up: negate the Y pixel jitter.
+				fgDesc.jitterY = -m_currentTAAJitterUv.y * static_cast<float>(temporalExtent.height);
+				const glm::mat4& proj = params.cameraUniforms->projection;
+				fgDesc.fovRadians = 2.0f * std::atan(1.0f / proj[1][1]);
+				// Reversed-Z [0,1] perspective depth row: near = B/(1+A), far = B/A.
+				const float projA = proj[2][2];
+				const float projB = proj[3][2];
+				fgDesc.nearZ = (1.0f + projA) != 0.0f ? projB / (1.0f + projA) : 0.1f;
+				fgDesc.farZ = projA != 0.0f ? projB / projA : 1000.0f;
+				fgDesc.aspect = static_cast<float>(temporalExtent.width)
+					/ static_cast<float>(std::max(1u, temporalExtent.height));
+				m_renderer.configureFrameGeneration(true, fgDesc);
+			}
+			else
+			{
+				m_renderer.configureFrameGeneration(false, {});
+			}
 		}
 		{
 			if (isMeshletRenderingActive())
@@ -10006,6 +10114,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_transformHistoryByDrawRecord.push_back(makeSubmittedTransformHistory(drawRecord.worldTransform));
 		}
 
+		// Hardware-RT scene acceleration structure (Metal only; no-op on other backends).
+		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
+		{
+			const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(), m_sceneDrawRecords,
+				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
+				getMeshPool().getSharedVertexBufferRHIHandle(),
+				getMeshPool().getSharedIndexBufferRHIHandle());
+			LOGI("[SceneRT] acceleration structure rebuilt=%d tlasID=%llu draws=%zu",
+			     rtBuilt ? 1 : 0,
+			     static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
+			     m_sceneDrawRecords.size());
+		}
+
 		bool hasCompleteInstanceMeshletPayload =
 			m_enableExperimentalMeshletPath && !uploadResult.drawRecords.empty();
 		for (const SceneUploadResult::SceneDrawRecord& drawRecord : uploadResult.drawRecords)
@@ -11145,6 +11266,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				++m_sceneTopologyVersion;
 			}
 			m_sceneTransactionRendererStateLease = std::move(publishedState);
+			// Hardware-RT scene acceleration structure (Metal only; no-op elsewhere).
+			if (m_sceneTransactionRendererStateLease != nullptr &&
+				getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
+			{
+				const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(),
+					m_sceneTransactionRendererStateLease->upload.drawRecords,
+					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
+					getMeshPool().getSharedVertexBufferRHIHandle(),
+					getMeshPool().getSharedIndexBufferRHIHandle());
+				LOGI("[SceneRT] TLAS rebuilt=%d tlasID=%llu draws=%zu", rtBuilt ? 1 : 0,
+					static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
+					m_sceneTransactionRendererStateLease->upload.drawRecords.size());
+			}
 		}
 		if (m_sceneTransactionRendererStateLease != nullptr &&
 			m_sceneTransactionRendererStateLease->registry != nullptr &&

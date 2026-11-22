@@ -48,7 +48,7 @@ namespace demo
 
 		const rhi::TextureHandle outputImage = m_renderer->getOutputTextureImage();
 		const rhi::TextureViewHandle outputView = m_renderer->getOutputTextureView();
-		const rhi::Extent2D outputExtent = m_renderer->getSceneExtent();
+		const rhi::Extent2D outputExtent = m_renderer->getDisplayExtent();
 		if (outputImage.isNull() || outputView.isNull() || outputExtent.width == 0u || outputExtent.height == 0u)
 		{
 			return;
@@ -137,8 +137,9 @@ namespace demo
 					                     std::clamp(context.params->debugOptions.agxHighlightCompression,
 					                                0.0f, 0.5f)),
 				.params5 = glm::vec4((context.params->debugOptions.enablePostProcessing
-					                     && context.params->debugOptions.enableTAA
-					                     && !m_renderer->getTAAResolvePipelineHandle().isNull())
+					                     && ((context.params->debugOptions.enableTAA
+					                          && !m_renderer->getTAAResolvePipelineHandle().isNull())
+					                         || m_renderer->metalFxTemporalActive()))
 					                     ? 1.0f
 					                     : 0.0f,
 					                     std::clamp(context.params->debugOptions.agxShadowCompression,

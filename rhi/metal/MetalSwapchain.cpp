@@ -14,6 +14,7 @@
 #include <QuartzCore/CAMetalLayer.hpp>
 
 #include <stdexcept>
+#include <cstdio>
 
 namespace demo::rhi::metal {
 
@@ -52,6 +53,9 @@ void MetalSwapchain::deinit()
   }
   releaseCurrentDrawable();
   destroyImageResources();
+  unregisterFgUiOverlays();
+  m_frameGen.shutdown();
+  m_frameGenReady = false;
   m_images.clear();
   m_device = nullptr;
   m_queue = nullptr;
@@ -112,6 +116,119 @@ void MetalSwapchain::rebuild()
       m_needsRebuild = true;
       throw;
     }
+    ensureFrameGeneration();
+    if(m_frameGenReady)
+    {
+      m_frameGen.drainPendingPresents();
+      unregisterFgUiOverlays();
+      m_frameGen.resize(m_extent.width, m_extent.height);
+      registerFgUiOverlays();
+    }
+  }
+}
+
+void MetalSwapchain::ensureFrameGeneration()
+{
+  if(!m_frameGenEnabled || m_frameGenReady || m_device == nullptr || m_layer == nullptr)
+    return;
+  // Target doubled display rate; 1/120s minimum present duration is a safe default
+  // for a 60Hz render cadence interpolated to 120Hz.
+  m_frameGenReady = m_frameGen.init(m_device->nativeDevice(), m_device->compiler(),
+                                    m_layer, 1.0f / 120.0f);
+}
+
+void MetalSwapchain::setFrameGenerationEnabled(bool enabled)
+{
+  if(m_frameGenEnabled == enabled)
+    return;
+  m_frameGenEnabled = enabled;
+  if(enabled)
+  {
+    ensureFrameGeneration();
+    if(m_frameGenReady && m_extent.width > 0 && m_extent.height > 0)
+    {
+      m_frameGen.drainPendingPresents();
+      unregisterFgUiOverlays();
+      m_frameGen.resize(m_extent.width, m_extent.height);
+      registerFgUiOverlays();
+    }
+  }
+  else
+  {
+    m_frameGen.drainPendingPresents();
+  }
+}
+
+void MetalSwapchain::setFrameGenerationInputs(const FrameGenerationDesc& desc)
+{
+  m_fgInputs = desc;
+}
+
+bool MetalSwapchain::frameGenerationActive() const
+{
+  return m_frameGenEnabled && m_frameGenReady && m_frameGen.supported();
+}
+
+TextureHandle MetalSwapchain::frameGenerationUiOverlayTexture() const
+{
+  if(!frameGenerationActive()) return {};
+  return m_fgUiOverlayHandles[m_frameGen.currentBufferIndex()];
+}
+
+TextureViewHandle MetalSwapchain::frameGenerationUiOverlayView() const
+{
+  if(!frameGenerationActive()) return {};
+  return m_fgUiOverlayViews[m_frameGen.currentBufferIndex()];
+}
+
+void MetalSwapchain::registerFgUiOverlays()
+{
+  if(m_device == nullptr) return;
+  for(uint32_t i = 0; i < 3; ++i)
+  {
+    MTL::Texture* overlay = m_frameGen.uiOverlayAt(i);
+    if(overlay == nullptr) continue;
+    const TextureDesc desc{
+      .dimension = TextureDimension::e2D,
+      .format = TextureFormat::rgba8Unorm,
+      .usage = TextureUsageFlags::colorAttachment | TextureUsageFlags::sampled | TextureUsageFlags::transferDst,
+      .extent = {m_extent.width, m_extent.height, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .sampleCount = SampleCount::count1,
+      .memoryUsage = MemoryUsage::gpuOnly,
+      .debugName = "FG UI overlay",
+    };
+    m_fgUiOverlayHandles[i] = m_device->registerSwapchainTexture(overlay, desc);
+    m_fgUiOverlayViews[i] = m_device->createTextureView(TextureViewCreateDesc{
+      .image = m_fgUiOverlayHandles[i],
+      .format = TextureFormat::rgba8Unorm,
+      .viewType = ImageViewType::e2D,
+      .aspect = TextureAspect::color,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+      .debugName = "FG UI overlay view",
+    });
+  }
+}
+
+void MetalSwapchain::unregisterFgUiOverlays()
+{
+  if(m_device == nullptr) return;
+  for(uint32_t i = 0; i < 3; ++i)
+  {
+    if(m_fgUiOverlayViews[i].isValid())
+    {
+      m_device->destroyTextureView(m_fgUiOverlayViews[i]);
+      m_fgUiOverlayViews[i] = {};
+    }
+    if(m_fgUiOverlayHandles[i].isValid())
+    {
+      m_device->destroyTexture(m_fgUiOverlayHandles[i]);
+      m_fgUiOverlayHandles[i] = {};
+    }
   }
 }
 
@@ -132,6 +249,20 @@ AcquireResult MetalSwapchain::acquireNextImage()
     throw std::runtime_error("MetalSwapchain has no presentation composition image");
   }
   retireImagePresentation(image);
+
+  // Frame generation: the present thread acquires drawables itself, so the RHI
+  // acquire only provides the composition image and skips drawable acquisition.
+  if(frameGenerationActive())
+  {
+    m_currentDrawable = nullptr;
+    m_hasAcquiredImage = true;
+    m_presentEncoded = false;
+    return AcquireResult{
+      .texture = image.texture,
+      .imageIndex = imageIndex,
+      .status = AcquireResult::Status::success,
+    };
+  }
 
   CA::MetalDrawable* drawable = m_layer->nextDrawable();
   if(drawable == nullptr)
@@ -170,6 +301,37 @@ AcquireResult MetalSwapchain::acquireNextImage()
 
 void MetalSwapchain::encodePresent(CommandBuffer& commandBuffer)
 {
+  if(frameGenerationActive())
+  {
+    auto* metalCommandBuffer = dynamic_cast<MetalCommandBuffer*>(&commandBuffer);
+    if(metalCommandBuffer == nullptr)
+      throw std::invalid_argument("MetalSwapchain received a foreign command buffer");
+    ImageResource& image = m_images[m_frameImageIndex];
+    const MetalResourceTable& rt = m_device->resourceTable();
+    const MetalTextureRecord* composition = rt.tryGetTexture(image.texture);
+    const MetalTextureRecord* depth = rt.tryGetTexture(m_fgInputs.depth);
+    const MetalTextureRecord* motion = rt.tryGetTexture(m_fgInputs.motion);
+    MTL4::CommandBuffer* nativeCommandBuffer =
+      const_cast<MTL4::CommandBuffer*>(metalCommandBuffer->nativeHandle());
+    if(composition != nullptr && composition->nativeTexture != nullptr &&
+       nativeCommandBuffer != nullptr)
+    {
+      if(image.presentResidencySet != nullptr)
+        nativeCommandBuffer->useResidencySet(image.presentResidencySet);
+      m_frameGen.encodeBackBufferCopy(nativeCommandBuffer, composition->nativeTexture);
+      if(depth != nullptr && depth->nativeTexture != nullptr &&
+         motion != nullptr && motion->nativeTexture != nullptr)
+      {
+        m_frameGen.encodeInterpolation(nativeCommandBuffer,
+          depth->nativeTexture, motion->nativeTexture,
+          m_fgInputs.motionScaleX, m_fgInputs.motionScaleY,
+          m_fgInputs.jitterX, m_fgInputs.jitterY,
+          m_fgInputs.fovRadians, m_fgInputs.nearZ, m_fgInputs.farZ, m_fgInputs.aspect);
+      }
+    }
+    m_presentEncoded = true;
+    return;
+  }
   if(!m_hasAcquiredImage || m_currentDrawable == nullptr)
     return;
   auto* metalCommandBuffer = dynamic_cast<MetalCommandBuffer*>(&commandBuffer);
@@ -191,6 +353,19 @@ void MetalSwapchain::encodePresent(CommandBuffer& commandBuffer)
 
 PresentResult MetalSwapchain::present()
 {
+  if(frameGenerationActive())
+  {
+    // The frame (with interpolation) was committed by endFrame; signal completion
+    // so the present thread can copy the interpolated frame, then hand off for
+    // dual presentation.
+    m_queue->nativeQueue()->signalEvent(m_frameGen.frameEvent(),
+                                        m_frameGen.advanceFrameSignal());
+    m_frameGen.present();
+    m_hasAcquiredImage = false;
+    m_presentEncoded = false;
+    m_frameImageIndex = (m_frameImageIndex + 1u) % m_maxFramesInFlight;
+    return PresentResult{.status = PresentResult::Status::success};
+  }
   if(!m_hasAcquiredImage || m_currentDrawable == nullptr)
     return PresentResult{.status = PresentResult::Status::outOfDate};
   if(!m_presentEncoded)

@@ -34,7 +34,25 @@ else()
   set(DEMO_PLATFORM_IOS OFF)
 endif()
 
-project(Demo VERSION 1.0 LANGUAGES C CXX)
+# Per-platform Xcode project names keep the shared MGIP.xcworkspace readable
+# (DemoMac / DemoIOSSimulator / DemoIOS instead of three "Demo" projects).
+# Other generators and platforms keep the historical "Demo" project name.
+if(CMAKE_GENERATOR STREQUAL "Xcode")
+  if(DEMO_PLATFORM_IOS)
+    string(TOLOWER "${CMAKE_OSX_SYSROOT}" DEMO_PROJECT_SYSROOT_LOWER)
+    if(DEMO_PROJECT_SYSROOT_LOWER MATCHES "iphonesimulator")
+      set(DEMO_PROJECT_NAME DemoIOSSimulator)
+    else()
+      set(DEMO_PROJECT_NAME DemoIOS)
+    endif()
+  else()
+    set(DEMO_PROJECT_NAME DemoMac)
+  endif()
+else()
+  set(DEMO_PROJECT_NAME Demo)
+endif()
+
+project(${DEMO_PROJECT_NAME} VERSION 1.0 LANGUAGES C CXX)
 
 # Keep the editor transaction serialization sources explicit for bounded build
 # and dependency audits. Debug keeps the project-wide runtime checks enabled.
@@ -115,6 +133,7 @@ if(APPLE AND DEMO_ENABLE_METAL4)
   find_library(DEMO_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
   find_library(DEMO_FOUNDATION_FRAMEWORK Foundation REQUIRED)
   find_library(DEMO_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+  find_library(DEMO_METALFX_FRAMEWORK MetalFX REQUIRED)
 
   set(DEMO_METAL4_GENERATED_INCLUDE_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/_metal4")
@@ -143,6 +162,14 @@ if(APPLE AND DEMO_ENABLE_METAL4)
     rhi/metal/MetalPipelines.cpp
     rhi/metal/MetalSwapchain.h
     rhi/metal/MetalSwapchain.cpp
+    rhi/metal/MetalFXTemporalUpscaler.h
+    rhi/metal/MetalFXTemporalUpscaler.cpp
+    rhi/metal/MetalFXFrameGeneration.h
+    rhi/metal/MetalFXFrameGeneration.cpp
+    rhi/metal/MetalSceneAccelerationStructure.h
+    rhi/metal/MetalSceneAccelerationStructure.cpp
+    rhi/metal/MetalDDGIRayTracing.h
+    rhi/metal/MetalDDGIRayTracing.cpp
   )
 
   function(demo_configure_metal4_target target_name)
@@ -150,6 +177,7 @@ if(APPLE AND DEMO_ENABLE_METAL4)
       "${CMAKE_CURRENT_LIST_DIR}"
       "${metal_cpp_SOURCE_DIR}"
       "${DEMO_METAL4_GENERATED_INCLUDE_DIR}"
+      "/usr/local/include"
     )
     target_compile_definitions(${target_name} PUBLIC DEMO_HAS_METAL4=1)
     target_compile_options(${target_name} PRIVATE
@@ -161,6 +189,7 @@ if(APPLE AND DEMO_ENABLE_METAL4)
       "${DEMO_QUARTZCORE_FRAMEWORK}"
       "${DEMO_FOUNDATION_FRAMEWORK}"
       "${DEMO_COREFOUNDATION_FRAMEWORK}"
+      "${DEMO_METALFX_FRAMEWORK}"
     )
   endfunction()
 endif()
@@ -1342,7 +1371,6 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 include(CompilerSlangShader)
 include(CompilerGlslShader)
 include(DownloadPackage)
-find_package(Vulkan REQUIRED)
 set(DEMO_VULKAN_HEADER_DIR "" CACHE PATH "Optional Vulkan header directory to use before the platform SDK headers")
 if(DEMO_ENABLE_VULKAN)
   find_package(Vulkan REQUIRED)
@@ -1380,6 +1408,18 @@ if(NOT ANDROID)
   set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(SDL)
+endif()
+# volk is linked unconditionally by demo_core, so it needs Vulkan headers even
+# in Metal-only builds (iOS has no local Vulkan SDK for FindVulkan to use).
+if(NOT DEMO_ENABLE_VULKAN)
+  FetchContent_Declare(
+    VulkanHeaders
+    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+    GIT_TAG v1.4.368
+  )
+  FetchContent_MakeAvailable(VulkanHeaders)
+  set(VULKAN_HEADERS_INSTALL_DIR "${vulkanheaders_SOURCE_DIR}" CACHE PATH
+    "Vulkan headers for volk in Metal-only builds" FORCE)
 endif()
 FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk.git GIT_TAG master)
 FetchContent_MakeAvailable(volk)
@@ -1490,6 +1530,10 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 file(GLOB SHADER_SLANG_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.slang")
+# The hardware-RT DDGI variant uses inline RayQuery and is compiled via
+# Slang->HLSL->DXC->MSC (tools/rt_demo/ddgi_compile.c), not Slang->Metal.
+list(REMOVE_ITEM SHADER_SLANG_FILES
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -2305,6 +2349,8 @@ add_library(demo_core STATIC
   render/MeshLodBuilder.cpp
   render/MeshPool.h
   render/MeshPool.cpp
+  render/SceneRayTracingStructure.h
+  render/SceneRayTracingStructure.cpp
   render/Camera.h
   render/Camera.cpp
   render/SceneViewResolver.h
@@ -2539,9 +2585,19 @@ if(ANDROID)
   add_library(DemoAndroid SHARED app/AndroidNativeApp.cpp)
   target_link_libraries(DemoAndroid PRIVATE demo_core)
 elseif(DEMO_PLATFORM_IOS)
-  add_executable(DemoIOS MACOSX_BUNDLE app/MinimalLatestApp.cpp)
-  target_link_libraries(DemoIOS PRIVATE demo_core)
-  set_target_properties(DemoIOS PROPERTIES
+  # Unique per-SDK target names keep Xcode schemes unambiguous when the macOS,
+  # simulator, and device projects are joined in one MGIP.xcworkspace.
+  if(DEMO_METAL_SDK STREQUAL "iphonesimulator")
+    set(DEMO_IOS_APP_TARGET DemoIOSSimulator)
+  else()
+    set(DEMO_IOS_APP_TARGET DemoIOSDevice)
+  endif()
+  add_executable(${DEMO_IOS_APP_TARGET} MACOSX_BUNDLE
+    app/MinimalLatestApp.cpp
+    app/editor/EditorTransactionPath.cpp
+  )
+  target_link_libraries(${DEMO_IOS_APP_TARGET} PRIVATE demo_core)
+  set_target_properties(${DEMO_IOS_APP_TARGET} PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_LIST_DIR}/app/ios/Info.plist.in"
     MACOSX_BUNDLE_BUNDLE_NAME "MGIP Demo"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.happyelements.mgip.demo"
@@ -2554,7 +2610,7 @@ elseif(DEMO_PLATFORM_IOS)
   )
 
   if(DEMO_METAL_SDK STREQUAL "iphonesimulator")
-    set_target_properties(DemoIOS PROPERTIES
+    set_target_properties(${DEMO_IOS_APP_TARGET} PROPERTIES
       XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "YES"
       XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "YES"
       XCODE_ATTRIBUTE_AD_HOC_CODE_SIGNING_ALLOWED "YES"
@@ -2562,10 +2618,10 @@ elseif(DEMO_PLATFORM_IOS)
     )
   endif()
 
-  add_custom_command(TARGET DemoIOS POST_BUILD
+  add_custom_command(TARGET ${DEMO_IOS_APP_TARGET} POST_BUILD
     COMMAND "${CMAKE_COMMAND}"
       "-DSOURCE_RESOURCES_DIR=${CMAKE_CURRENT_LIST_DIR}/resources"
-      "-DBUNDLE_DIR=$<TARGET_BUNDLE_DIR:DemoIOS>"
+      "-DBUNDLE_DIR=$<TARGET_BUNDLE_DIR:${DEMO_IOS_APP_TARGET}>"
       -P "${CMAKE_CURRENT_LIST_DIR}/cmake/CopyIOSBundleResources.cmake"
     COMMENT "Copying iOS scene resources into the application bundle"
     VERBATIM
@@ -2831,6 +2887,8 @@ set(CONVERT_DDS_BC7_SCRIPT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/tools/convert_dds_t
 # RESOURCE PREP - Copy resources and generate a manual texture conversion script
 #====================================================================================
 set(DEMO_RESOURCES_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/resources")
+# Desktop-only resource prep; the iOS bundle uses CopyIOSBundleResources.cmake.
+if(TARGET Demo)
 set(DEMO_RESOURCES_OUTPUT_DIR "$<TARGET_FILE_DIR:Demo>/resources")
 
 file(GENERATE
@@ -2861,6 +2919,7 @@ if(WIN32)
 else()
   add_dependencies(Demo copy_demo_resources)
 endif()
+endif() # TARGET Demo
 
 # --- RHI Boundary Guard (VER-01) ---
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -2883,7 +2942,13 @@ add_custom_target(check_rhi_boundary
 #             (Phase 7 Plan 02). Do not enable earlier — wedges builds during Phases 2-6.
 option(DEMO_SKIP_BOUNDARY_CHECK "Skip RHI boundary guard during normal builds (for inner-loop speed; not for acceptance gate)" OFF)
 if(NOT DEMO_SKIP_BOUNDARY_CHECK)
-  add_dependencies(Demo check_rhi_boundary)
+  if(TARGET Demo)
+    add_dependencies(Demo check_rhi_boundary)
+  elseif(TARGET DemoIOSSimulator)
+    add_dependencies(DemoIOSSimulator check_rhi_boundary)
+  elseif(TARGET DemoIOSDevice)
+    add_dependencies(DemoIOSDevice check_rhi_boundary)
+  endif()
 endif()
 if(TARGET editor_ui_os_replay_acceptance)
   add_dependencies(editor_ui_os_replay_acceptance

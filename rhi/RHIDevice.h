@@ -6,6 +6,7 @@
 #include "RHICapabilities.h"
 #include "RHICommandAllocator.h"
 #include "RHIDebugCounters.h"
+#include "RHIEncoder.h"
 #include "RHIHandles.h"
 #include "RHIPipeline.h"
 #include "RHIQueue.h"
@@ -160,6 +161,92 @@ namespace demo::rhi
 		virtual SamplerHandle createSampler(const SamplerDesc&) = 0;
 
 		virtual void destroySampler(SamplerHandle) = 0;
+
+		// --- Temporal upscaling (MetalFX on Metal; unsupported elsewhere) --------
+		// Reconstructs a display-resolution image from input-resolution color +
+		// depth + motion + sub-pixel jitter. The backend owns the output texture;
+		// the returned handle is stable until the next resize/deinit and is fed to
+		// the post chain in place of the internal TAA resolve.
+		struct TemporalUpscaleDesc
+		{
+			TextureHandle color{};   // input-resolution HDR color
+			TextureHandle depth{};   // input-resolution depth
+			TextureHandle motion{};  // input-resolution motion vectors (RG16F)
+			TextureHandle output{};  // optional external display-res output (needs storage usage); if null the backend owns one
+			uint32_t inputWidth{0};
+			uint32_t inputHeight{0};
+			uint32_t outputWidth{0};
+			uint32_t outputHeight{0};
+			float jitterX{0.0f};     // pixel-space Halton offset (-0.5..0.5)
+			float jitterY{0.0f};
+			bool depthReversed{true};
+			bool resetHistory{false};
+		};
+		virtual bool supportsTemporalUpscaling() const { return false; }
+		virtual TextureHandle encodeTemporalUpscale(CommandBuffer&, const TemporalUpscaleDesc&)
+		{
+			return {};
+		}
+
+		// --- Scene ray-tracing acceleration structure (Metal on Metal; no-op elsewhere) ---
+		// Builds BLAS-per-mesh + instance TLAS from scene geometry for hardware RT
+		// (DDGI / reflections). Indices must be local to each mesh's vertex range.
+		struct SceneBlasGeometryDesc
+		{
+			BufferHandle vertexBuffer{};
+			uint64_t vertexBufferOffset{0};
+			uint32_t vertexStride{48};
+			uint32_t vertexCount{0};
+			BufferHandle indexBuffer{};
+			uint64_t indexBufferOffset{0};
+			uint32_t indexCount{0};
+		};
+		struct SceneInstanceDesc
+		{
+			uint32_t blasIndex{0};
+			float transform[16]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+			bool opaque{true};
+		};
+		virtual bool buildSceneAccelerationStructure(
+			const std::vector<SceneBlasGeometryDesc>&,
+			const std::vector<SceneInstanceDesc>&) { return false; }
+		virtual bool sceneAccelerationStructureValid() const { return false; }
+		// Native TLAS resource ID for RT shader binding (0 when invalid).
+		virtual uint64_t sceneTlasResourceID() const { return 0; }
+
+		// --- DDGI hardware-RT probe trace (inline RayQuery vs scene TLAS) ---
+		// Encodes the MSC-compiled inline-RayQuery DDGI trace kernel using the
+		// Metal shader converter GRS + descriptor-table binding model, makes the
+		// TLAS/BLAS and argument buffers resident, and issues the indirect
+		// dispatch on the supplied compute encoder. Returns false when the
+		// backend has no hardware-RT path (caller falls back to SDF marching).
+		struct DDGIRayQueryTraceDesc
+		{
+			PipelineHandle pipeline{};              // MSC inline-RayQuery kernel
+			TextureViewHandle probesData{};         // t0
+			TextureViewHandle globalSDF{};          // t1 (Texture3D)
+			BufferHandle ddgiData{};                // t4 (StructuredBuffer)
+			TextureViewHandle globalAlbedo{};       // t5 (Texture3D)
+			TextureViewHandle environment{};        // t6
+			TextureViewHandle probesDataHistory{};      // t7
+			TextureViewHandle probesDistanceHistory{};  // t8
+			TextureViewHandle probesIrradianceHistory{};// t9
+			BufferHandle activeProbes{};            // u0 (RWStructuredBuffer)
+			TextureViewHandle probesTrace{};        // u1 (RWTexture2D)
+			SamplerHandle linearSampler{};          // s0
+			SamplerHandle sdfSampler{};             // s1
+			SamplerHandle dataHistorySampler{};     // s2
+			SamplerHandle distanceHistorySampler{}; // s3
+			SamplerHandle irradianceHistorySampler{}; // s4
+			uint32_t cascadeIndex{0};               // b0 CBV (FlaxDDGICascadePush)
+			// Unique in-flight slot (frame*cascade). Each slot gets its own GRS /
+			// descriptor tables so CPU writes cannot race ahead of GPU reads.
+			uint32_t slotIndex{0};
+			BufferHandle indirectArgs{};
+			uint64_t indirectOffset{0};
+		};
+		virtual bool encodeDDGIRayQueryTrace(
+			CommandBuffer&, ComputeEncoder&, const DDGIRayQueryTraceDesc&) { return false; }
 
 		// --- Argument layout / table ---
 		virtual ArgumentLayoutHandle createArgumentLayout(const ArgumentLayoutDesc&) = 0;

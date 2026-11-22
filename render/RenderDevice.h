@@ -147,7 +147,12 @@ namespace demo
 		void bindStaticPassResources(PassExecutor& passExecutor,
 		                             const StaticPassTextureStates& textureStates) const;
 		void waitForIdle();
-		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_swapchainDependent.sceneResources.getSize(); }
+		// Render-resolution extent of the scene targets (drives scene/velocity/AO/HiZ).
+		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_swapchainDependent.sceneResources.getRenderExtent(); }
+		// Display-resolution extent (post/output/present).
+		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_swapchainDependent.sceneResources.getSize(); }
+		void setSceneRenderScale(float scale);
+		void configureFrameGeneration(bool enabled, const rhi::Swapchain::FrameGenerationDesc& desc);
 
 		// LightPass support
 		PipelineHandle getLightPipelineHandle() const;
@@ -1137,6 +1142,7 @@ namespace demo
 		std::array<uint64_t, editor::kSceneDeviceIdleReasonCount> m_sceneDeviceIdleCounts{};
 #endif
 		SwapchainDependentResources m_swapchainDependent;
+		float m_sceneRenderScale{1.0f};
 		PerFrameResources m_perFrame;
 		PerPassResources m_perPass;
 		PerDrawData m_perDraw;

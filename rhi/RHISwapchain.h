@@ -65,6 +65,32 @@ public:
   // Returns the negotiated swapchain format as a portable TextureFormat.
   // D3D12/Metal stubs inherit this default and return undefined until the backend overrides.
   virtual TextureFormat getFormat() const { return TextureFormat::undefined; }
+
+  // --- Frame generation (MetalFX on Metal; no-op elsewhere) ------------------
+  // When enabled the backend interpolates an extra frame between rendered frames
+  // and owns dual presentation. Inputs are render-resolution depth/motion plus
+  // camera/jitter metadata; color is the backend's final display-res frame.
+  struct FrameGenerationDesc
+  {
+    TextureHandle depth{};
+    TextureHandle motion{};
+    float motionScaleX{0.0f};
+    float motionScaleY{0.0f};
+    float jitterX{0.0f};
+    float jitterY{0.0f};
+    float fovRadians{1.0f};
+    float nearZ{0.1f};
+    float farZ{1000.0f};
+    float aspect{1.0f};
+  };
+  virtual void setFrameGenerationEnabled(bool /*enabled*/) {}
+  virtual void setFrameGenerationInputs(const FrameGenerationDesc& /*desc*/) {}
+  virtual bool frameGenerationActive() const { return false; }
+  // FG UI overlay: when FG is active the render layer draws ImGui into this overlay
+  // instead of the composition, so the UI is never interpolated; the present thread
+  // alpha-blends it onto each drawable. Returns null handles when FG is inactive.
+  virtual TextureHandle frameGenerationUiOverlayTexture() const { return {}; }
+  virtual TextureViewHandle frameGenerationUiOverlayView() const { return {}; }
   // Native swapchain handles are backend-internal. Cast to VulkanSwapchain for
 };
 

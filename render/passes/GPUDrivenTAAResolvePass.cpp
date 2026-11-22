@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 namespace demo
@@ -19,8 +20,10 @@ namespace demo
 
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenTAAResolvePass::getDependencies() const
 	{
-		static const std::array<PassResourceDependency, 4> dependencies = {
+		static const std::array<PassResourceDependency, 5> dependencies = {
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
+			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
 			                                rhi::ResourceState::ShaderRead),
 			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
 			                                rhi::ResourceState::ShaderRead),
@@ -33,6 +36,77 @@ namespace demo
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
 
+	void GPUDrivenTAAResolvePass::maybeRecordTemporalDiff(const PassContext& context, rhi::TextureHandle output) const
+	{
+		const uint32_t target = context.params->debugOptions.temporalDiffFrame;
+		if(target == 0u || m_diffStage >= 3u || output.isNull() || m_renderer == nullptr)
+			return;
+		const uint64_t counter = m_renderer->getTemporalFrameCounter();
+		const rhi::Extent2D ext = m_renderer->getDisplayExtent();
+		if(ext.width == 0u || ext.height == 0u)
+			return;
+		const uint64_t texels = uint64_t(ext.width) * ext.height;
+		const uint64_t bytes = texels * 8u; // rgba16float
+		rhi::Device& device = m_renderer->getRHIDevice();
+		auto ensureBuf = [&](rhi::BufferHandle& b){
+			if(b.isNull())
+				b = device.createBuffer(rhi::BufferDesc{.size = bytes,
+					.usage = rhi::BufferUsageFlags::transferDst,
+					.memoryUsage = rhi::MemoryUsage::gpuToCpu, .debugName = "TemporalDiff"});
+		};
+		auto recordCopy = [&](rhi::BufferHandle buf){
+			context.commandBuffer->barrier(rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
+				rhi::StageFlags::transfer, rhi::HazardFlags::textureWrites);
+			rhi::ComputeEncoder* copy = context.commandBuffer->beginComputePass();
+			rhi::BufferTextureCopyDesc d{};
+			d.buffer = buf; d.texture = output; d.width = ext.width; d.height = ext.height;
+			copy->copyTextureToBuffer(d);
+			context.commandBuffer->endEncoding();
+		};
+		if(m_diffStage == 0u)
+		{
+			if(counter != target) return;
+			ensureBuf(m_diffBufA); if(m_diffBufA.isNull()) return;
+			recordCopy(m_diffBufA); m_diffStage = 1u; return;
+		}
+		if(m_diffStage == 1u)
+		{
+			if(counter != target + 16u) return;
+			ensureBuf(m_diffBufB); if(m_diffBufB.isNull()) return;
+			recordCopy(m_diffBufB); m_diffStage = 2u; return;
+		}
+		if(counter < target + 18u) return;
+		device.waitIdle();
+		const auto* a = static_cast<const uint16_t*>(device.mapBuffer(m_diffBufA));
+		const auto* b = static_cast<const uint16_t*>(device.mapBuffer(m_diffBufB));
+		if(a == nullptr || b == nullptr){ m_diffStage = 3u; return; }
+		const auto decodeHalf = [](uint16_t h) -> float {
+			const uint32_t sign = (h >> 15) & 0x1u, exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;
+			float v;
+			if(exp == 0u) v = std::ldexp(static_cast<float>(mant), -24);
+			else if(exp == 31u) v = mant != 0u ? NAN : INFINITY;
+			else v = std::ldexp(static_cast<float>(mant + 1024u), static_cast<int>(exp) - 25);
+			return sign != 0u ? -v : v;
+		};
+		double sum = 0.0; float maxd = 0.0f; uint64_t n = 0;
+		for(uint64_t i = 0; i < texels; ++i)
+		{
+			for(uint32_t c = 0; c < 3u; ++c)
+			{
+				const float va = decodeHalf(a[i*4u+c]), vb = decodeHalf(b[i*4u+c]);
+				const float d = std::fabs(va - vb);
+				sum += d; if(d > maxd) maxd = d; ++n;
+			}
+		}
+		const double mean = n != 0 ? sum / static_cast<double>(n) : 0.0;
+		LOGI("[TEMPORAL-DIFF] frames %llu vs %llu (gap16, %ux%u): meanAbsDiff=%.5f  maxAbsDiff=%.4f  (HDR linear)",
+			static_cast<unsigned long long>(target), static_cast<unsigned long long>(target+16),
+			ext.width, ext.height, mean, maxd);
+		device.unmapBuffer(m_diffBufA);
+		device.unmapBuffer(m_diffBufB);
+		m_diffStage = 3u;
+	}
+
 	void GPUDrivenTAAResolvePass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
@@ -43,6 +117,54 @@ namespace demo
 
 		const DebugPassOptions& options = context.params->debugOptions;
 		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
+
+		// MetalFX temporal upscaling replaces the internal TAA resolve: it reconstructs
+		// the display-resolution image from render-res color+depth+motion and writes it
+		// into the history texture the post chain already reads.
+		if (m_renderer->metalFxTemporalActive())
+		{
+			const rhi::Extent2D renderExtent = m_renderer->getSceneExtent();
+			const rhi::Extent2D displayExtent = m_renderer->getDisplayExtent();
+			if (sceneView != nullptr && !sceneView->sceneColorHdrImage.isNull()
+				&& !sceneView->velocityImage.isNull()
+				&& !sceneView->sceneColorHistoryWriteImage.isNull()
+				&& !m_renderer->getSceneDepthImage().isNull()
+				&& renderExtent.width > 0u && renderExtent.height > 0u
+				&& displayExtent.width > 0u && displayExtent.height > 0u)
+			{
+				rhi::Device::TemporalUpscaleDesc upscaleDesc{};
+				upscaleDesc.color = sceneView->sceneColorHdrImage;
+				upscaleDesc.depth = m_renderer->getSceneDepthImage();
+				upscaleDesc.motion = sceneView->velocityImage;
+				upscaleDesc.output = sceneView->sceneColorHistoryWriteImage;
+				upscaleDesc.inputWidth = renderExtent.width;
+				upscaleDesc.inputHeight = renderExtent.height;
+				upscaleDesc.outputWidth = displayExtent.width;
+				upscaleDesc.outputHeight = displayExtent.height;
+				// Reversed-Z Metal projection has clip.w = -view.z, so adding jitterNdc to
+				// projection[2][0/1] shifts content NDC by -jitterNdc. The content's
+				// framebuffer pixel shift (what MetalFX's jitterOffset must equal) is:
+				//   X: -jitterNdc.x * W/2  (no Y flip)  -> negate
+				//   Y: +jitterNdc.y * H/2  (NDC->fb Y flip cancels the -) -> keep sign
+				// m_currentTAAJitterUv = jitterNdc * 0.5.
+				upscaleDesc.jitterX = -m_renderer->getCurrentTAAJitterUv().x * static_cast<float>(renderExtent.width);
+				upscaleDesc.jitterY = m_renderer->getCurrentTAAJitterUv().y * static_cast<float>(renderExtent.height);
+				upscaleDesc.depthReversed = true;
+				upscaleDesc.resetHistory = !m_renderer->isMetalFxHistoryValid();
+				context.commandBuffer->beginEvent("MetalFXTemporalUpscale");
+				const rhi::TextureHandle upscaled =
+					m_renderer->getRHIDevice().encodeTemporalUpscale(*context.commandBuffer, upscaleDesc);
+				context.commandBuffer->endEvent();
+				if (!upscaled.isNull())
+				{
+					m_renderer->markTAAResolveHistoryWrittenThisFrame();
+					m_renderer->setMetalFxHistoryValid(true);
+				}
+			}
+			maybeRecordTemporalDiff(context, sceneView != nullptr ? sceneView->sceneColorHistoryWriteImage : rhi::TextureHandle{});
+			return;
+		}
+
 		const rhi::Extent2D extent = m_renderer->getSceneExtent();
 		const PipelineHandle pipelineHandle = m_renderer->getTAAResolveExecutionPipelineHandle();
 		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);

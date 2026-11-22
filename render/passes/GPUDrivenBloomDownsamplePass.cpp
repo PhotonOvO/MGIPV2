@@ -70,7 +70,9 @@ namespace demo
 
 		const PipelineHandle downsamplePipeline = m_renderer->getBloomDownsamplePipelineHandle();
 		const PipelineHandle upsamplePipeline = m_renderer->getBloomUpsamplePipelineHandle();
-		const std::array<BloomStep, 8> steps{
+		// 3-level bloom (half/quarter/eighth) instead of 5: dropping the widest mips
+		// removes the very wide "dreamy" glow spread; the halo stays tight around highlights.
+		const std::array<BloomStep, 4> steps{
 			BloomStep{
 				m_renderer->getBloomQuarterImage(), m_renderer->getBloomQuarterView(),
 				m_renderer->getBloomQuarterExtent(), m_renderer->getBloomHalfExtent(),
@@ -82,33 +84,13 @@ namespace demo
 				kPassBloomEighthHandle, downsamplePipeline, 6u, 0u, 1.0f
 			},
 			BloomStep{
-				m_renderer->getBloomSixteenthImage(), m_renderer->getBloomSixteenthView(),
-				m_renderer->getBloomSixteenthExtent(), m_renderer->getBloomEighthExtent(),
-				kPassBloomSixteenthHandle, downsamplePipeline, 13u, 0u, 1.0f
-			},
-			BloomStep{
-				m_renderer->getBloomThirtySecondImage(), m_renderer->getBloomThirtySecondView(),
-				m_renderer->getBloomThirtySecondExtent(), m_renderer->getBloomSixteenthExtent(),
-				kPassBloomThirtySecondHandle, downsamplePipeline, 14u, 0u, 1.0f
-			},
-			BloomStep{
-				m_renderer->getBloomUpsampleSixteenthImage(), m_renderer->getBloomUpsampleSixteenthView(),
-				m_renderer->getBloomUpsampleSixteenthExtent(), m_renderer->getBloomThirtySecondExtent(),
-				kPassBloomUpsampleSixteenthHandle, upsamplePipeline, 14u, 15u, 1.0f
-			},
-			BloomStep{
-				m_renderer->getBloomUpsampleEighthImage(), m_renderer->getBloomUpsampleEighthView(),
-				m_renderer->getBloomUpsampleEighthExtent(), m_renderer->getBloomSixteenthExtent(),
-				kPassBloomUpsampleEighthHandle, upsamplePipeline, 13u, 16u, 1.0f
-			},
-			BloomStep{
 				m_renderer->getBloomUpsampleQuarterImage(), m_renderer->getBloomUpsampleQuarterView(),
 				m_renderer->getBloomUpsampleQuarterExtent(), m_renderer->getBloomEighthExtent(),
-				kPassBloomUpsampleQuarterHandle, upsamplePipeline, 6u, 17u, 1.0f
+				kPassBloomUpsampleQuarterHandle, upsamplePipeline, 6u, 13u, 1.0f
 			},
 			BloomStep{
 				m_renderer->getBloomOutputImage(), m_renderer->getBloomOutputView(),
-				m_renderer->getBloomOutputExtent(), m_renderer->getBloomQuarterExtent(),
+				m_renderer->getBloomOutputExtent(), m_renderer->getBloomUpsampleQuarterExtent(),
 				kPassBloomOutputHandle, upsamplePipeline, 5u, 18u, 1.0f
 			},
 		};

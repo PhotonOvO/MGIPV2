@@ -147,6 +147,11 @@ namespace demo
 		[[nodiscard]] const char* getBackendName() const;
 		[[nodiscard]] GPUDrivenRuntimeStats getGPUDrivenRuntimeStats() const;
 		[[nodiscard]] bool isExperimentalMeshletPathEnabled() const;
+		// MetalFX temporal upscaling (and therefore frame generation) is available.
+		[[nodiscard]] bool supportsTemporalUpscaling() const
+		{
+			return gpuDriven().getRHIDevice().supportsTemporalUpscaling();
+		}
 
 	private:
 		GPUDrivenRenderer& gpuDriven() { return m_gpuDrivenRenderer; }

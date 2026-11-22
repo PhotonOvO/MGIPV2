@@ -101,9 +101,20 @@ public:
     uint32_t motionFrames{60u};
     uint32_t holdFrames{60u};
     bool noUi{false};
+    // Performance viewer: hide the editor/ImGui UI (full-screen 3D only) and
+    // enable MetalFX temporal upscaling at 0.5x render scale plus frame generation.
+    bool viewer{false};
     bool noPost{false};
     bool noDdgi{false};
     bool ddgiSmoke{false};
+    bool ddgiHardwareRT{false};
+    bool ddgiHardwareRTMatch{false};
+    bool ddgiDebugIrradiance{false};
+    bool ddgiNoTemporal{false};
+    bool noAaJitter{false};
+    uint32_t ddgiTraceReadbackFrame{0};
+    uint32_t temporalDiffFrame{0};
+    uint32_t velocityReadbackFrame{0};
     bool taa{false};
     // Enables screen-space reflections without a UI, so the SSR pass can be exercised (and its
     // per-frame argument-table path observed) under automation.
@@ -293,6 +304,51 @@ public:
     m_debugOptions.enableGPUMeshletOcclusionCulling = false;
     m_debugOptions.enableIBL = false;
     m_debugOptions.enableSSR = m_automationOptions.ssr;
+    if(m_automationOptions.viewer)
+    {
+      // Performance-viewer defaults; runtime hotkeys / the Temporal panel adjust
+      // renderScale, upscalingMode and frameGeneration from here.
+      m_debugOptions.enablePostProcessing = true;
+      m_debugOptions.enableTAA = false;
+      m_debugOptions.upscalingMode = 3; // MetalFX temporal
+      m_debugOptions.renderScale = 0.5f;
+      m_debugOptions.frameGeneration = true;
+    }
+    else if(m_automationOptions.mode == AutomationMode::none && !m_automationOptions.taa
+            && !m_automationOptions.noPost && m_automationOptions.editorVisualCase.empty()
+            && m_automationOptions.metricsOutputPath.empty() && m_renderer.supportsTemporalUpscaling())
+    {
+      // Interactive default on capable Metal devices: MetalFX temporal upscaling plus
+      // frame generation. F1 / F2 (or the Temporal panel) turn them off at runtime;
+      // automation and evidence runs keep their defaults. MetalFX runs in the post chain.
+      m_debugOptions.enablePostProcessing = true;
+      m_debugOptions.enableTAA = false;
+      m_debugOptions.upscalingMode = 3; // MetalFX temporal
+      m_debugOptions.renderScale = 0.5f;
+      m_debugOptions.frameGeneration = true;
+    }
+
+    if(m_automationOptions.ddgiHardwareRT || m_automationOptions.ddgiHardwareRTMatch || m_automationOptions.ddgiNoTemporal)
+    {
+      demo::DDGIConfig ddgiConfig = m_renderer.getDDGIConfig();
+      ddgiConfig.flaxGIHardwareRayTracing = m_automationOptions.ddgiHardwareRT;
+      ddgiConfig.flaxGIHardwareRTMatchSDF = m_automationOptions.ddgiHardwareRTMatch;
+      if(m_automationOptions.ddgiNoTemporal)
+        ddgiConfig.probeHistoryWeight = 0.0f; // immediate trace result, no accumulation
+      m_renderer.setDDGIConfig(ddgiConfig);
+    }
+
+    if(m_automationOptions.ddgiDebugIrradiance)
+    {
+      m_debugOptions.flaxGIDebugMode = 1; // Irradiance-only visualization
+    }
+    m_debugOptions.ddgiTraceReadbackFrame = m_automationOptions.ddgiTraceReadbackFrame;
+    m_debugOptions.temporalDiffFrame = m_automationOptions.temporalDiffFrame;
+    m_debugOptions.velocityReadbackFrame = m_automationOptions.velocityReadbackFrame;
+    if(m_automationOptions.noAaJitter)
+    {
+      m_debugOptions.taaJitterScale = 0.0f; // temporal AA on, but no subpixel jitter
+    }
 
 
     ImGui::GetIO().ConfigFlags = ImGuiConfigFlags_DockingEnable;
@@ -902,6 +958,7 @@ private:
         }
         framePhase = "ImGuiFrameBegin";
       }
+      handlePerformanceHotkeys();
       framePhase = "RuntimeProfiler";
       {
         demo::profiling::ScopedCpuRange runtimeProfilerRange("AppPreRecord.RuntimeProfiler");
@@ -1245,8 +1302,13 @@ private:
             ImGui::Checkbox("Catmull-Rom History", &m_debugOptions.taaCatmullRom);
           }
           ImGui::SliderFloat("Render Scale", &m_debugOptions.renderScale, 0.5f, 1.0f, "%.2f");
-          const char* upscaleModes[] = {"Off", "TAA", "Spatial"};
-          ImGui::Combo("Upscaling Mode", &m_debugOptions.upscalingMode, upscaleModes, IM_ARRAYSIZE(upscaleModes));
+          const char* upscaleModes[] = {"Off", "TAA", "Spatial", "MetalFX"};
+          if(ImGui::Combo("Upscaling Mode", &m_debugOptions.upscalingMode, upscaleModes, IM_ARRAYSIZE(upscaleModes)))
+          {
+            m_debugOptions.enableTAA = (m_debugOptions.upscalingMode == 1);
+          }
+          ImGui::Checkbox("Frame Generation (MetalFX)", &m_debugOptions.frameGeneration);
+          ImGui::TextDisabled("Hotkeys: F1 FG | F2 mode | F3/F4 scale | F5/F6 bloom int | F7/F8 bloom thresh | F11 fullscreen");
           ImGui::TreePop();
         }
         if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Bloom"))
@@ -1713,9 +1775,10 @@ private:
         frameParams.gltfModel      = nullptr;
         frameParams.cameraUniforms = &m_cameraUniforms;
         frameParams.editorViewportMetrics =
-            m_editorViewportMetrics.valid() ? &m_editorViewportMetrics : nullptr;
+            m_editorViewportMetrics.valid() && !m_automationOptions.viewer
+                ? &m_editorViewportMetrics : nullptr;
         frameParams.editorOverlayFrame =
-            m_editorGizmoAdapter != nullptr &&
+            !m_automationOptions.viewer && m_editorGizmoAdapter != nullptr &&
                     m_editorGizmoAdapter->snapshot().has_value()
                 ? &*m_editorGizmoAdapter->snapshot()
                 : nullptr;
@@ -1737,6 +1800,12 @@ private:
           frameParams.debugOptions.enablePostProcessing = true;
           frameParams.debugOptions.enableTAA = true;
           frameParams.debugOptions.upscalingMode = 1;
+        }
+        if(m_automationOptions.viewer)
+        {
+          // Defaults live in m_debugOptions (set at init) and are runtime-adjustable
+          // via hotkeys / the Temporal panel; only force the post-processing path.
+          frameParams.debugOptions.enablePostProcessing = true;
         }
         if(m_automationOptions.noDdgi)
         {
@@ -2230,6 +2299,8 @@ private:
   void writeAutomationMetrics() const;
   void writeEditorVisualState() const;
   [[nodiscard]] bool isEditorVisualEnabled() const noexcept;
+  // Runtime MetalFX / performance controls (work even with the editor UI hidden).
+  void handlePerformanceHotkeys();
   void logAutomationMarker(const char* marker) const;
   void resetSceneCameraNavigation();
   [[nodiscard]] bool populateActiveSceneCameraUniforms(shaderio::CameraUniforms& uniforms) const;
@@ -4018,6 +4089,58 @@ inline void MinimalLatestApp::advanceP6NativeInteraction(
          static_cast<unsigned long long>(m_automationFrame),
          m_p6NativeHitPoint.x, m_p6NativeHitPoint.y,
          m_p6NativeBlankPoint.x, m_p6NativeBlankPoint.y);
+  }
+}
+
+inline void MinimalLatestApp::handlePerformanceHotkeys()
+{
+  // F1 toggle frame generation; F2 cycle upscaling Off->TAA->MetalFX;
+  // F3 / F4 decrease / increase render scale. Adjustments persist in
+  // m_debugOptions and are consumed by the next frame.
+  if(ImGui::IsKeyPressed(ImGuiKey_F1))
+  {
+    m_debugOptions.frameGeneration = !m_debugOptions.frameGeneration;
+    LOGI("[PERF] frame generation %s", m_debugOptions.frameGeneration ? "ON" : "OFF");
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F2))
+  {
+    // Off(0) -> TAA(1) -> MetalFX(3) -> Off(0)
+    const int next = m_debugOptions.upscalingMode == 0 ? 1
+                   : m_debugOptions.upscalingMode == 1 ? 3 : 0;
+    m_debugOptions.upscalingMode = next;
+    m_debugOptions.enableTAA = (next == 1);
+    const char* name = next == 0 ? "Off" : next == 1 ? "TAA" : "MetalFX";
+    LOGI("[PERF] upscaling mode = %s", name);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F3))
+  {
+    m_debugOptions.renderScale = std::max(0.5f, m_debugOptions.renderScale - 0.05f);
+    LOGI("[PERF] render scale = %.2f", m_debugOptions.renderScale);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F4))
+  {
+    m_debugOptions.renderScale = std::min(1.0f, m_debugOptions.renderScale + 0.05f);
+    LOGI("[PERF] render scale = %.2f", m_debugOptions.renderScale);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F5))
+  {
+    m_debugOptions.bloomIntensity = std::max(0.0f, m_debugOptions.bloomIntensity - 0.05f);
+    LOGI("[PERF] bloom intensity = %.2f", m_debugOptions.bloomIntensity);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F6))
+  {
+    m_debugOptions.bloomIntensity = std::min(2.0f, m_debugOptions.bloomIntensity + 0.05f);
+    LOGI("[PERF] bloom intensity = %.2f", m_debugOptions.bloomIntensity);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F7))
+  {
+    m_debugOptions.bloomThreshold = std::max(0.0f, m_debugOptions.bloomThreshold - 0.25f);
+    LOGI("[PERF] bloom threshold = %.2f", m_debugOptions.bloomThreshold);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F8))
+  {
+    m_debugOptions.bloomThreshold = std::min(8.0f, m_debugOptions.bloomThreshold + 0.25f);
+    LOGI("[PERF] bloom threshold = %.2f", m_debugOptions.bloomThreshold);
   }
 }
 
@@ -7202,18 +7325,18 @@ inline void MinimalLatestApp::updateCameraInput()
       if(glfwGetKey(m_window, GLFW_KEY_Q) == GLFW_PRESS) moveDir.y += 1.0f;
       if(glfwGetKey(m_window, GLFW_KEY_E) == GLFW_PRESS) moveDir.y -= 1.0f;
 
-      static bool f1Pressed = false;
-      if(glfwGetKey(m_window, GLFW_KEY_F1) == GLFW_PRESS)
+      static bool f11Pressed = false;
+      if(glfwGetKey(m_window, GLFW_KEY_F11) == GLFW_PRESS)
       {
-        if(!f1Pressed)
+        if(!f11Pressed)
         {
-          f1Pressed = true;
+          f11Pressed = true;
           toggleFullscreen();
         }
       }
       else
       {
-        f1Pressed = false;
+        f11Pressed = false;
       }
 
       demo::Camera& navigationCamera =

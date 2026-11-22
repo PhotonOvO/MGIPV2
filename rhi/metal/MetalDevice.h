@@ -3,6 +3,9 @@
 #include "../RHIDevice.h"
 #include "MetalQueue.h"
 #include "MetalResourceTable.h"
+#include "MetalFXTemporalUpscaler.h"
+#include "MetalSceneAccelerationStructure.h"
+#include "MetalDDGIRayTracing.h"
 
 #include <array>
 #include <memory>
@@ -104,12 +107,26 @@ public:
 
   [[nodiscard]] MTL::Device* nativeDevice() const noexcept { return m_device; }
   [[nodiscard]] MTL4::Compiler* compiler() const noexcept { return m_compiler; }
+  [[nodiscard]] MetalFXTemporalUpscaler& temporalUpscaler() noexcept { return m_temporalUpscaler; }
   [[nodiscard]] MetalResourceTable& resourceTable() noexcept { return *m_resources; }
   [[nodiscard]] const MetalResourceTable& resourceTable() const noexcept { return *m_resources; }
 
   TextureHandle registerSwapchainTexture(MTL::Texture* texture,
                                          const TextureDesc& desc);
   void unregisterSwapchainTexture(TextureHandle handle);
+
+  bool supportsTemporalUpscaling() const override;
+  TextureHandle encodeTemporalUpscale(CommandBuffer& commandBuffer,
+                                      const TemporalUpscaleDesc& desc) override;
+
+  bool buildSceneAccelerationStructure(
+      const std::vector<SceneBlasGeometryDesc>& meshes,
+      const std::vector<SceneInstanceDesc>& instances) override;
+  bool sceneAccelerationStructureValid() const override;
+  uint64_t sceneTlasResourceID() const override;
+  bool encodeDDGIRayQueryTrace(CommandBuffer& commandBuffer,
+                               ComputeEncoder& encoder,
+                               const DDGIRayQueryTraceDesc& desc) override;
 
 private:
   enum class RetirementKind : uint8_t
@@ -141,6 +158,13 @@ private:
   DeviceCreateInfo m_createInfo{};
   MTL::Device* m_device{nullptr};
   MTL4::Compiler* m_compiler{nullptr};
+  MetalFXTemporalUpscaler m_temporalUpscaler{};
+  MetalSceneAccelerationStructure m_sceneAS{};
+  MetalDDGIRayTracing m_ddgiRT{};
+  std::vector<BufferHandle> m_ddgiRTGrsBuffers;
+  ArgumentLayoutHandle m_ddgiRTLayout{};
+  std::vector<ArgumentTableHandle> m_ddgiRTTables;
+  TextureHandle m_temporalUpscaleOutputHandle{};
   MTL::ComputePipelineState* m_blitPipeline{nullptr};
   MTL::ComputePipelineState* m_indexedIndirectUInt32Pipeline{nullptr};
   MTL::ComputePipelineState* m_indexedIndirectUInt16Pipeline{nullptr};

@@ -17,5 +17,10 @@ namespace demo
 
 	private:
 		GPUDrivenRenderer* m_renderer{nullptr};
+		// One-shot consecutive-frame diff of the temporal output (objective jitter metric).
+		mutable rhi::BufferHandle m_diffBufA{};
+		mutable rhi::BufferHandle m_diffBufB{};
+		mutable uint32_t m_diffStage{0};
+		void maybeRecordTemporalDiff(const PassContext& context, rhi::TextureHandle output) const;
 	};
 } // namespace demo

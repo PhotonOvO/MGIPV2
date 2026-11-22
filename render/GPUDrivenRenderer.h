@@ -7,6 +7,7 @@
 #include "HiZDepthPyramid.h"
 #include "IBLResources.h"
 #include "MeshletConverter.h"
+#include "SceneRayTracingStructure.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
 #include "passes/GPUDrivenCullingPass.h"
 #include "passes/GPUDrivenDepthPrepass.h"
@@ -568,6 +569,8 @@ namespace demo
 
 		[[nodiscard]] const GPUDrivenRuntimeStats& getRuntimeStats() const { return m_runtimeStats; }
 		[[nodiscard]] bool isTAAHistoryValid() const { return m_taaHistoryValid; }
+		[[nodiscard]] bool isMetalFxHistoryValid() const { return m_metalFxHistoryValid; }
+		void setMetalFxHistoryValid(bool valid) { m_metalFxHistoryValid = valid; }
 		[[nodiscard]] bool didTAAResolveWriteHistoryThisFrame() const
 		{
 			return m_taaHistoryWrittenThisFrame;
@@ -1127,6 +1130,10 @@ namespace demo
 		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_lightResources.getActivePointLightCount(); }
 		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_lightResources.getActiveSpotLightCount(); }
 		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_renderer.getSceneExtent(); }
+		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_renderer.getDisplayExtent(); }
+		void setSceneRenderScale(float scale) { m_renderer.setSceneRenderScale(scale); }
+		// MetalFX temporal upscaling replaces the internal TAA resolve when active.
+		[[nodiscard]] bool metalFxTemporalActive() const { return m_metalFxTemporalActive; }
 		[[nodiscard]] rhi::TextureFormat getSceneDepthFormat() const { return m_renderer.getSceneDepthFormat(); }
 		[[nodiscard]] rhi::TextureHandle getSceneDepthImage() const { return m_renderer.getSceneDepthImage(); }
 
@@ -1819,6 +1826,8 @@ namespace demo
 		glm::vec3 m_visibilitySortCameraPosition{0.0f};
 		std::vector<shaderio::DrawUniforms> m_persistentDrawData;
 		std::vector<SceneUploadResult::SceneDrawRecord> m_sceneDrawRecords;
+		// Hardware-RT scene acceleration structure (Metal); rebuilt on scene publication.
+		SceneRayTracingStructure m_sceneRT;
 		std::vector<SubmittedTransformHistory> m_transformHistoryByDrawRecord;
 		std::vector<PersistentDrawIdentity> m_drawIdentityByDrawIndex;
 		std::vector<std::vector<uint32_t>> m_drawIndicesByDrawRecord;
@@ -2003,6 +2012,12 @@ namespace demo
 		bool m_editorPickingFormatsSupported{false};
 		rhi::ArgumentLayoutHandle m_editorPickSampleLayout{};
 		rhi::ArgumentLayoutHandle m_editorHighlightLayout{};
+		// Picking-only draw layout: the editor_picking shader module declares just
+		// drawData (set 2 binding 1), so its Metal ABI places drawData at buffer 1.
+		// It must NOT reuse mdiDrawLayout, which carries an extra draw binding to
+		// preserve the MDI module ABI (drawData at buffer 2) and would leave the
+		// picking shader's buffer 1 unset.
+		rhi::ArgumentLayoutHandle m_editorPickingDrawLayout{};
 		rhi::ShaderLibraryHandle m_editorPickingShaderLibrary{};
 		rhi::ShaderLibraryHandle m_editorHighlightShaderLibrary{};
 		PipelineHandle m_editorPickingOpaquePipeline{};
@@ -2081,6 +2096,9 @@ namespace demo
 		shaderio::CameraUniforms m_previousCameraUniforms{};
 		glm::mat4 m_previousJitteredViewProjection{1.0f};
 		glm::vec2 m_currentTAAJitterUv{0.0f};
+		// Set per-frame: MetalFX temporal upscaling is active (replaces TAA resolve).
+		bool m_metalFxTemporalActive{false};
+		bool m_metalFxHistoryValid{false};
 		glm::vec2 m_previousTAAJitterUv{0.0f};
 		bool m_previousCameraValid{false};
 		bool m_taaHistoryValid{false};

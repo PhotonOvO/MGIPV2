@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../RHISwapchain.h"
+#include "MetalFXFrameGeneration.h"
 
 #include <vector>
 
@@ -44,6 +45,15 @@ public:
   [[nodiscard]] uint32_t getRequestedImageCount() const override;
   [[nodiscard]] TextureFormat getFormat() const override;
 
+  // MetalFX frame generation: when enabled, the present thread owns drawable
+  // acquisition and dual (interpolated + real) presentation; the normal RHI
+  // acquire/encodePresent/present drawable path is bypassed.
+  void setFrameGenerationEnabled(bool enabled) override;
+  void setFrameGenerationInputs(const FrameGenerationDesc& desc) override;
+  [[nodiscard]] bool frameGenerationActive() const override;
+  [[nodiscard]] TextureHandle frameGenerationUiOverlayTexture() const override;
+  [[nodiscard]] TextureViewHandle frameGenerationUiOverlayView() const override;
+
 private:
   struct ImageResource
   {
@@ -56,6 +66,9 @@ private:
 
   void createImageResources();
   void destroyImageResources();
+  void ensureFrameGeneration();
+  void registerFgUiOverlays();
+  void unregisterFgUiOverlays();
   void retireImagePresentation(ImageResource& image);
   void releaseCurrentDrawable() noexcept;
 
@@ -72,6 +85,12 @@ private:
   bool m_hasAcquiredImage{false};
   bool m_presentEncoded{false};
   bool m_needsRebuild{true};
+  MetalFXFrameGeneration m_frameGen{};
+  bool m_frameGenEnabled{false};
+  bool m_frameGenReady{false};
+  FrameGenerationDesc m_fgInputs{};
+  TextureHandle m_fgUiOverlayHandles[3]{};
+  TextureViewHandle m_fgUiOverlayViews[3]{};
 };
 
 }  // namespace demo::rhi::metal

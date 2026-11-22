@@ -101,16 +101,19 @@ namespace demo
 		*this = SceneResources{};
 	}
 
-	void SceneResources::update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize)
+	void SceneResources::update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize, float renderScale)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.SceneResources.Resize");
-		if (newSize.width == m_createInfo.size.width && newSize.height == m_createInfo.size.height)
+		const float clampedScale = std::clamp(renderScale, 0.1f, 1.0f);
+		if (newSize.width == m_createInfo.size.width && newSize.height == m_createInfo.size.height &&
+			clampedScale == m_createInfo.renderScale)
 		{
 			return;
 		}
 
 		destroy();
 		m_createInfo.size = newSize;
+		m_createInfo.renderScale = clampedScale;
 		create(cmd);
 	}
 
@@ -122,6 +125,15 @@ namespace demo
 	rhi::Extent2D SceneResources::getSize() const
 	{
 		return m_createInfo.size;
+	}
+
+	rhi::Extent2D SceneResources::getRenderExtent() const
+	{
+		const float scale = std::clamp(m_createInfo.renderScale, 0.1f, 1.0f);
+		return rhi::Extent2D{
+			std::max(1u, static_cast<uint32_t>(static_cast<float>(m_createInfo.size.width) * scale)),
+			std::max(1u, static_cast<uint32_t>(static_cast<float>(m_createInfo.size.height) * scale)),
+		};
 	}
 
 	rhi::TextureHandle SceneResources::getColorImage(uint32_t i) const
@@ -168,6 +180,8 @@ namespace demo
 	{
 		VKDEMO_CPU_SCOPE("Renderer.SceneResources.Create");
 		const auto numColor = static_cast<uint32_t>(m_createInfo.color.size());
+		// Scene targets render at renderScale; post/output/history stay at display size.
+		const rhi::Extent2D renderExtent = getRenderExtent();
 
 		// Centralizes RHI view creation. Debug naming flows through the desc debugName
 		// (backend names both images and views). levelCount/baseMip/swizzle default to
@@ -224,7 +238,7 @@ namespace demo
 			const std::string imageName = "SceneColor" + std::to_string(c);
 			const rhi::TextureDesc imageInfo =
 				makeTextureDesc(m_createInfo.color[c],
-				                m_createInfo.size,
+				                renderExtent,
 				                gbufferTargetUsage,
 				                m_createInfo.sampleCount,
 				                1,
@@ -252,7 +266,7 @@ namespace demo
 		// Create HDR scene color and mobile bloom targets for the GPU-driven post chain.
 		{
 			m_resources.sceneColorHdrImage.image =
-				createImage(makeTextureDesc(kSceneColorHdrFormat, m_createInfo.size, colorTargetUsage,
+				createImage(makeTextureDesc(kSceneColorHdrFormat, renderExtent, colorTargetUsage,
 				                            rhi::SampleCount::count1, 1, "GPUDrivenSceneColorHDR"));
 
 			m_resources.sceneColorHdrView = createView(m_resources.sceneColorHdrImage.image, kSceneColorHdrFormat,
@@ -337,7 +351,7 @@ namespace demo
 			                  m_resources.bloomOutputView);
 
 			m_resources.velocityImage.image =
-				createImage(makeTextureDesc(kVelocityFormat, m_createInfo.size, colorTargetUsage,
+				createImage(makeTextureDesc(kVelocityFormat, renderExtent, colorTargetUsage,
 				                            rhi::SampleCount::count1, 1, "GPUDrivenVelocity"));
 
 			m_resources.velocityView = createView(m_resources.velocityImage.image, kVelocityFormat,
@@ -349,7 +363,7 @@ namespace demo
 			{
 				const std::string imageName = "GPUDrivenSceneColorHistory" + std::to_string(historyIndex);
 				m_resources.sceneColorHistoryImages[historyIndex].image =
-					createImage(makeTextureDesc(kSceneColorHdrFormat, m_createInfo.size, colorTargetUsage,
+					createImage(makeTextureDesc(kSceneColorHdrFormat, m_createInfo.size, colorTargetUsage | rhi::TextureUsageFlags::storage,
 					                            rhi::SampleCount::count1, 1, imageName.c_str()));
 
 				m_resources.sceneColorHistoryViews[historyIndex] =
@@ -421,7 +435,7 @@ namespace demo
 		{
 			m_resources.depthImage.image =
 				createImage(makeTextureDesc(m_createInfo.depth,
-				                            m_createInfo.size,
+				                            renderExtent,
 				                            rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 				                            m_createInfo.sampleCount,
 				                            1,
@@ -431,8 +445,8 @@ namespace demo
 			                                   rhi::TextureAspect::depth, "SceneDepthView");
 
 			m_resources.depthPyramidExtent = {
-				std::max(1u, (m_createInfo.size.width + 1u) / 2u),
-				std::max(1u, (m_createInfo.size.height + 1u) / 2u),
+				std::max(1u, (renderExtent.width + 1u) / 2u),
+				std::max(1u, (renderExtent.height + 1u) / 2u),
 			};
 			m_resources.depthPyramidMipCount = computeMipCount(m_resources.depthPyramidExtent);
 
