@@ -15,17 +15,23 @@ struct EditorHighlightPushConstants
     float4 color;
 };
 
+// No explicit HLSL register() slots: Slang's Metal codegen maps register numbers
+// directly to sparse [[buffer(n)]]/[[texture(n)]] indices (push constants at 0),
+// which the renderer's dense, binding-ordered argument layout cannot represent.
+// Relying on vk::binding alone yields the same dense Metal ABI as every other
+// module (buffers in binding order, push constants last); Vulkan uses vk::binding
+// and D3D12 uses logical set/binding reflection, so neither needs register().
 [[vk::binding(0, 0)]]
-Texture2D<uint> occurrenceTokens : register(t0);
+Texture2D<uint> occurrenceTokens;
 
 [[vk::binding(1, 0)]]
-ByteAddressBuffer highlightedTokenMask : register(t1);
+ByteAddressBuffer highlightedTokenMask;
 
 [[vk::binding(2, 0)]]
-Texture2D<float> editorPickingDepth : register(t2);
+Texture2D<float> editorPickingDepth;
 
 [[vk::binding(3, 0)]]
-RWByteAddressBuffer editorPickingSampleOutput : register(u3);
+RWByteAddressBuffer editorPickingSampleOutput;
 
 [[vk::push_constant]]
 ConstantBuffer<EditorHighlightPushConstants> editorHighlight;
