@@ -42,6 +42,9 @@ struct MetalBoundTable
   uint32_t slot{0};
   ArgumentTableHandle table{};
   ShaderStage stages{ShaderStage::none};
+  // Version of the bound table record at bind time; a same-handle rebind with a
+  // newer version still needs a full re-encode.
+  uint64_t version{0};
 };
 
 struct MetalDynamicBufferValue
@@ -77,7 +80,14 @@ struct MetalEncoderBindingState
   std::vector<MetalRootValue> roots;
   std::vector<MetalVertexBufferValue> vertexBuffers;
   MTL4::ArgumentTable* snapshot{nullptr};
+  // Full re-encode of the composed argument table (pipeline/tables/roots moved).
   bool dirty{true};
+  // Only per-draw dynamic offsets moved; the composed table can be patched in
+  // place instead of re-encoding every placement (the bindless texture array
+  // makes a full re-encode O(arrayCount) per draw).
+  bool dynamicDirty{false};
+  // Only vertex-buffer bindings moved; re-encode just the vertex placements.
+  bool vertexDirty{false};
 
   void reset();
 };
@@ -105,6 +115,38 @@ struct MetalPreparedIndexedIndirect
 };
 
 class MetalCommandBuffer;
+
+// Ordered, de-duplicated handle list. The vector preserves insertion order for
+// residency/submission walks; the set makes per-command de-duplication O(1)
+// instead of the O(n) linear scan that made per-draw binding O(n^2).
+template <typename T>
+class TrackedHandleList
+{
+public:
+  void add(T value)
+  {
+    if(!value.isValid())
+      throw std::invalid_argument(
+        "Metal command recording received an invalid handle");
+    if(m_seen.insert(value).second)
+      m_values.push_back(value);
+  }
+
+  void clear()
+  {
+    m_values.clear();
+    m_seen.clear();
+  }
+
+  [[nodiscard]] auto begin() const { return m_values.begin(); }
+  [[nodiscard]] auto end() const { return m_values.end(); }
+  [[nodiscard]] bool empty() const { return m_values.empty(); }
+  [[nodiscard]] size_t size() const { return m_values.size(); }
+
+private:
+  std::vector<T> m_values;
+  std::unordered_set<T, HandleHash> m_seen;
+};
 
 class MetalRenderEncoder final : public RenderEncoder
 {
@@ -309,10 +351,10 @@ private:
 
   std::vector<ArgumentTableHandle> m_argumentTables;
   std::vector<PipelineHandle> m_pipelines;
-  std::vector<BufferHandle> m_buffers;
-  std::vector<TextureHandle> m_textures;
-  std::vector<TextureViewHandle> m_textureViews;
-  std::vector<SamplerHandle> m_samplers;
+  TrackedHandleList<BufferHandle> m_buffers;
+  TrackedHandleList<TextureHandle> m_textures;
+  TrackedHandleList<TextureViewHandle> m_textureViews;
+  TrackedHandleList<SamplerHandle> m_samplers;
   std::vector<QueryPoolHandle> m_queryPools;
   std::vector<ResidencySetHandle> m_residencySets;
   std::vector<const MTL::Allocation*> m_nativeAllocations;

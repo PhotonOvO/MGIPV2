@@ -286,6 +286,8 @@ void MetalEncoderBindingState::reset()
   vertexBuffers.clear();
   snapshot = nullptr;
   dirty = true;
+  dynamicDirty = false;
+  vertexDirty = false;
 }
 
 void MetalRenderEncoder::prepare(
@@ -343,6 +345,8 @@ void MetalRenderEncoder::setPipeline(PipelineHandle pipelineHandle)
 
   m_bindings.pipeline = pipelineHandle;
   m_bindings.dirty = true;
+  m_bindings.dynamicDirty = false;
+  m_bindings.vertexDirty = false;
   m_bindings.snapshot = nullptr;
   m_owner->trackPipeline(pipelineHandle);
   m_owner->retainNative(asObject(pipeline->nativeRenderPipeline));
@@ -411,14 +415,25 @@ void MetalRenderEncoder::setArgumentTable(
   {
     throw std::invalid_argument("Metal render argument table requires graphics-stage visibility");
   }
-  if(m_owner->resources().tryGetArgumentTable(table) == nullptr)
+  const MetalArgumentTableRecord* tableRecord =
+    m_owner->resources().tryGetArgumentTable(table);
+  if(tableRecord == nullptr)
     throw std::invalid_argument("Metal render argument-table binding is stale");
   MetalBoundTable* bound = findValue(
     m_bindings.tables, [slot](const MetalBoundTable& value) { return value.slot == slot; });
+  // A repeated binding of the same table version for a slot only moves the
+  // dynamic offsets committed below, so the composed snapshot can be patched in
+  // place instead of re-encoding every placement (the bindless texture array
+  // makes a full re-encode O(arrayCount) per draw, which dominated CPU frame
+  // time). A same-handle rebind with a newer version still needs a full encode.
+  const bool sameTable = bound != nullptr && bound->table == table &&
+                         bound->stages == stages &&
+                         bound->version == tableRecord->version;
   if(bound == nullptr)
-    m_bindings.tables.push_back(MetalBoundTable{slot, table, stages});
+    m_bindings.tables.push_back(
+      MetalBoundTable{slot, table, stages, tableRecord->version});
   else
-    *bound = MetalBoundTable{slot, table, stages};
+    *bound = MetalBoundTable{slot, table, stages, tableRecord->version};
   std::erase_if(m_bindings.dynamicBuffers,
                 [slot](const MetalDynamicBufferValue& value) {
                   return value.tableSlot == slot;
@@ -432,7 +447,10 @@ void MetalRenderEncoder::setArgumentTable(
                 [slot](const MetalDynamicBufferValue& value) {
                   return value.tableSlot == slot;
                 });
-  m_bindings.dirty = true;
+  if(sameTable)
+    m_bindings.dynamicDirty = true;
+  else
+    m_bindings.dirty = true;
   m_owner->trackArgumentTable(table);
   m_owner->recordCommand([stages, slot, table](MetalCommandBuffer& owner) {
     owner.m_renderEncoder.setArgumentTable(stages, slot, table);
@@ -574,7 +592,10 @@ void MetalRenderEncoder::bindVertexBuffers(
       *bound = {binding, value.buffer, value.offset};
     m_owner->trackBuffer(value.buffer);
   }
-  m_bindings.dirty = true;
+  // Vertex-buffer bindings are encoded into the composed argument table, but
+  // they are independent of the argument tables and roots. Mark only the vertex
+  // placements dirty so the bindless texture array is not re-encoded per draw.
+  m_bindings.vertexDirty = true;
   std::vector<VertexBufferBinding> replayBindings(bindings.begin(), bindings.end());
   m_owner->recordCommand(
     [firstBinding, replayBindings = std::move(replayBindings)](
@@ -2303,43 +2324,54 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
   const MetalPipelineRecord* pipeline = resources().tryGetPipeline(state.pipeline);
   if(pipeline == nullptr || pipeline->kind != expectedKind)
     throw std::runtime_error("Metal argument-table materialization requires a matching pipeline");
-  if(!state.dirty)
+  // Rebuild the composed table only when the pipeline, argument tables or roots
+  // moved. A repeated table binding or a vertex-buffer change only moves the
+  // per-draw bindings, which are patched into the existing snapshot below.
+  const bool fullRematerialize = state.dirty || state.snapshot == nullptr;
+  if(!fullRematerialize && !state.dynamicDirty && !state.vertexDirty)
     return state.snapshot;
-  if(pipeline->bindingLayout.bufferCount == 0 &&
+  if(fullRematerialize &&
+     pipeline->bindingLayout.bufferCount == 0 &&
      pipeline->bindingLayout.textureCount == 0 &&
      pipeline->bindingLayout.samplerCount == 0)
   {
     state.snapshot = nullptr;
     state.dirty = false;
+    state.dynamicDirty = false;
+    state.vertexDirty = false;
     return nullptr;
   }
 
-  MTL4::ArgumentTable* snapshot = allocator().allocateArgumentTable(
-    pipeline->bindingLayout.bufferCount,
-    pipeline->bindingLayout.textureCount,
-    pipeline->bindingLayout.samplerCount,
-    "Metal4 composed argument table");
-
+  MTL4::ArgumentTable* snapshot = state.snapshot;
   MTL::ArgumentEncoder* nestedEncoder = pipeline->nestedArgumentEncoder;
-  if(pipeline->bindingLayout.nestedArgumentBufferIndex != kInvalidMetalBinding)
+  if(fullRematerialize)
   {
-    if(nestedEncoder == nullptr)
-      throw std::runtime_error("Metal pipeline has no nested argument encoder");
-    const NS::UInteger encodedLength = nestedEncoder->encodedLength();
-    const NS::UInteger encodedAlignment = nestedEncoder->alignment();
-    if(encodedLength == 0 ||
-       encodedAlignment > std::numeric_limits<uint32_t>::max())
+    snapshot = allocator().allocateArgumentTable(
+      pipeline->bindingLayout.bufferCount,
+      pipeline->bindingLayout.textureCount,
+      pipeline->bindingLayout.samplerCount,
+      "Metal4 composed argument table");
+
+    if(pipeline->bindingLayout.nestedArgumentBufferIndex != kInvalidMetalBinding)
     {
-      throw std::runtime_error("Metal nested argument-buffer layout is invalid");
+      if(nestedEncoder == nullptr)
+        throw std::runtime_error("Metal pipeline has no nested argument encoder");
+      const NS::UInteger encodedLength = nestedEncoder->encodedLength();
+      const NS::UInteger encodedAlignment = nestedEncoder->alignment();
+      if(encodedLength == 0 ||
+         encodedAlignment > std::numeric_limits<uint32_t>::max())
+      {
+        throw std::runtime_error("Metal nested argument-buffer layout is invalid");
+      }
+      const MetalRootDataAllocation nestedArguments =
+        allocator().allocateArgumentData(
+          encodedLength, static_cast<uint32_t>(encodedAlignment));
+      nestedEncoder->setArgumentBuffer(
+        nestedArguments.buffer, nestedArguments.offset);
+      snapshot->setAddress(
+        nestedArguments.gpuAddress,
+        pipeline->bindingLayout.nestedArgumentBufferIndex);
     }
-    const MetalRootDataAllocation nestedArguments =
-      allocator().allocateArgumentData(
-        encodedLength, static_cast<uint32_t>(encodedAlignment));
-    nestedEncoder->setArgumentBuffer(
-      nestedArguments.buffer, nestedArguments.offset);
-    snapshot->setAddress(
-      nestedArguments.gpuAddress,
-      pipeline->bindingLayout.nestedArgumentBufferIndex);
   }
 
   std::vector<std::pair<uint32_t, uint32_t>> dynamicOrdinals;
@@ -2370,6 +2402,10 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
   std::unordered_set<uint64_t> newlyRetainedTables;
   for(const MetalArgumentPlacement& placement : pipeline->bindingLayout.arguments)
   {
+    // Incremental patch: argument tables and roots are unchanged, so only the
+    // placements carrying a dynamic offset need re-encoding.
+    if(!fullRematerialize && !placement.dynamicOffset)
+      continue;
     const MetalBoundTable* bound = findBoundTable(state, placement.tableSlot);
     if(bound == nullptr)
       continue;
@@ -2509,8 +2545,11 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
   }
   m_retainedTableVersions.insert(newlyRetainedTables.begin(), newlyRetainedTables.end());
 
+  // Root bindings are pass-invariant; only the full re-encode touches them.
   for(const MetalRootPlacement& placement : pipeline->bindingLayout.roots)
   {
+    if(!fullRematerialize)
+      break;
     if(placement.bufferIndex == kInvalidMetalBinding)
       continue;
     const MetalRootValue* value = nullptr;
@@ -2569,44 +2608,54 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
     }
   }
 
-  for(const MetalVertexPlacement& placement : pipeline->bindingLayout.vertexBuffers)
+  // Vertex-buffer bindings are the only static-table placements that move per
+  // draw, so re-encode them whenever they changed.
+  if(fullRematerialize || state.vertexDirty)
   {
-    const auto found = std::find_if(
-      state.vertexBuffers.begin(), state.vertexBuffers.end(),
-      [&placement](const MetalVertexBufferValue& value) {
-        return value.binding == placement.binding;
-      });
-    if(found == state.vertexBuffers.end())
-      continue;
-    const MetalBufferRecord* buffer = resources().tryGetBuffer(found->buffer);
-    if(buffer == nullptr)
-      throw std::runtime_error("Metal vertex table references a stale buffer");
-    checkedEnd(found->offset, 0, buffer->desc.size, "Metal vertex table binding");
-    snapshot->setAddress(buffer->nativeBuffer->gpuAddress() + found->offset,
-                         placement.bufferIndex);
-    trackBuffer(found->buffer);
-    retainNative(asObject(buffer->nativeBuffer));
+    for(const MetalVertexPlacement& placement : pipeline->bindingLayout.vertexBuffers)
+    {
+      const auto found = std::find_if(
+        state.vertexBuffers.begin(), state.vertexBuffers.end(),
+        [&placement](const MetalVertexBufferValue& value) {
+          return value.binding == placement.binding;
+        });
+      if(found == state.vertexBuffers.end())
+        continue;
+      const MetalBufferRecord* buffer = resources().tryGetBuffer(found->buffer);
+      if(buffer == nullptr)
+        throw std::runtime_error("Metal vertex table references a stale buffer");
+      checkedEnd(found->offset, 0, buffer->desc.size, "Metal vertex table binding");
+      snapshot->setAddress(buffer->nativeBuffer->gpuAddress() + found->offset,
+                           placement.bufferIndex);
+      trackBuffer(found->buffer);
+      retainNative(asObject(buffer->nativeBuffer));
+    }
   }
 
-  for(const MetalBoundTable& bound : state.tables)
+  if(fullRematerialize)
   {
-    const MetalArgumentTableRecord* table =
-      resources().tryGetArgumentTable(bound.table);
-    if(table == nullptr)
-      throw std::runtime_error("Metal argument-table snapshot source is stale");
-    const MetalArgumentTableSnapshotSource source{bound.table, table->version};
-    const auto duplicate = std::find_if(
-      m_argumentTableSnapshotSources.begin(), m_argumentTableSnapshotSources.end(),
-      [&source](const MetalArgumentTableSnapshotSource& existing) {
-        return existing.table == source.table &&
-               existing.version == source.version;
-      });
-    if(duplicate == m_argumentTableSnapshotSources.end())
-      m_argumentTableSnapshotSources.push_back(source);
+    for(const MetalBoundTable& bound : state.tables)
+    {
+      const MetalArgumentTableRecord* table =
+        resources().tryGetArgumentTable(bound.table);
+      if(table == nullptr)
+        throw std::runtime_error("Metal argument-table snapshot source is stale");
+      const MetalArgumentTableSnapshotSource source{bound.table, table->version};
+      const auto duplicate = std::find_if(
+        m_argumentTableSnapshotSources.begin(), m_argumentTableSnapshotSources.end(),
+        [&source](const MetalArgumentTableSnapshotSource& existing) {
+          return existing.table == source.table &&
+                 existing.version == source.version;
+        });
+      if(duplicate == m_argumentTableSnapshotSources.end())
+        m_argumentTableSnapshotSources.push_back(source);
+    }
   }
 
   state.snapshot = snapshot;
   state.dirty = false;
+  state.dynamicDirty = false;
+  state.vertexDirty = false;
   return snapshot;
 }
 
@@ -2782,22 +2831,22 @@ void MetalCommandBuffer::trackPipeline(PipelineHandle value)
 
 void MetalCommandBuffer::trackBuffer(BufferHandle value)
 {
-  trackUnique(m_buffers, value);
+  m_buffers.add(value);
 }
 
 void MetalCommandBuffer::trackTexture(TextureHandle value)
 {
-  trackUnique(m_textures, value);
+  m_textures.add(value);
 }
 
 void MetalCommandBuffer::trackTextureView(TextureViewHandle value)
 {
-  trackUnique(m_textureViews, value);
+  m_textureViews.add(value);
 }
 
 void MetalCommandBuffer::trackSampler(SamplerHandle value)
 {
-  trackUnique(m_samplers, value);
+  m_samplers.add(value);
 }
 
 void MetalCommandBuffer::trackQueryPool(QueryPoolHandle value)

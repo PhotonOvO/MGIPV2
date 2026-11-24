@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace demo::rhi {
@@ -21,6 +22,21 @@ struct Handle
   constexpr explicit operator bool() const noexcept { return isValid(); }
 
   constexpr bool operator==(const Handle&) const = default;
+};
+
+// Hash for handle-keyed containers. The pair is packed into a single 64-bit
+// value; the tag makes the type distinct so a buffer handle never aliases a
+// texture handle in a shared set.
+struct HandleHash
+{
+  template <typename Tag>
+  [[nodiscard]] size_t operator()(const Handle<Tag>& handle) const noexcept
+  {
+    const uint64_t packed =
+      (static_cast<uint64_t>(handle.index) << 32) |
+      static_cast<uint64_t>(handle.generation);
+    return static_cast<size_t>(packed ^ (packed >> 29));
+  }
 };
 
 struct BufferTag;
