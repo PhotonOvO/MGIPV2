@@ -883,6 +883,7 @@ private:
       // Keep the frame marker at the function boundary for optional native
       // profiler integrations; the function call itself is the frame boundary.
       demo::profiling::ScopedCpuRange frameCpuRange("Frame");
+      const auto bottleneckStart = std::chrono::steady_clock::now();
       const char* framePhase = "FrameStart";
       try
       {
@@ -1860,6 +1861,38 @@ private:
       beginAutomationMetricsWindow();
       submitSceneFrame(frameParams);
       recordAutomationMetricsFrame();
+      // Opt-in frame-budget diagnostics (MGIP_PROFILE_FRAME=1): per-frame CPU wall
+      // time vs summed pass CPU/GPU time plus the per-pass breakdown.
+      static const bool profileFrameLog = std::getenv("MGIP_PROFILE_FRAME") != nullptr;
+      if(profileFrameLog && m_gpuSmokeFrameCount > 0 && (m_gpuSmokeFrameCount % 120) == 0)
+      {
+        const double cpuWallMs = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - bottleneckStart).count();
+        const auto snap = m_renderer.getRuntimeProfileSnapshot();
+        double cpuPassMs = 0.0, gpuMs = 0.0;
+        for(double v : snap.cpuPassDurationsMs) cpuPassMs += std::max(0.0, v);
+        for(double v : snap.gpuPassDurationsMs) gpuMs += std::max(0.0, v);
+        LOGI("[BOTTLENECK] frame=%llu cpuWall=%.3fms cpuPass=%.3fms gpu=%.3fms gpuValid=%d",
+             static_cast<unsigned long long>(m_gpuSmokeFrameCount), cpuWallMs, cpuPassMs, gpuMs,
+             snap.gpuValid ? 1 : 0);
+        // Per-pass CPU/GPU breakdown to locate the recording bottleneck.
+        {
+          std::vector<size_t> order(snap.passNames.size());
+          for(size_t i = 0; i < order.size(); ++i) order[i] = i;
+          std::sort(order.begin(), order.end(), [&](size_t a, size_t b){
+            const double ca = a < snap.cpuPassDurationsMs.size() ? snap.cpuPassDurationsMs[a] : 0.0;
+            const double cb = b < snap.cpuPassDurationsMs.size() ? snap.cpuPassDurationsMs[b] : 0.0;
+            return ca > cb;
+          });
+          for(size_t k = 0; k < order.size() && k < 12; ++k)
+          {
+            const size_t i = order[k];
+            const double c = i < snap.cpuPassDurationsMs.size() ? snap.cpuPassDurationsMs[i] : 0.0;
+            const double g = i < snap.gpuPassDurationsMs.size() ? snap.gpuPassDurationsMs[i] : 0.0;
+            LOGI("[PASS_COST] %-40s cpu=%.3fms gpu=%.3fms", snap.passNames[i].c_str(), c, g);
+          }
+        }
+      }
       ++m_gpuSmokeFrameCount;
       if(!m_loggedFirstFrame)
       {
