@@ -2293,6 +2293,8 @@ add_library(demo_core STATIC
   render/PassExecutor.h
   render/FrameScheduler.h
   render/FrameScheduler.cpp
+  render/RenderThread.h
+  render/RenderThread.cpp
   render/UploadManager.h
   render/UploadManager.cpp
   render/SceneResources.cpp

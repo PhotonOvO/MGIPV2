@@ -31,6 +31,7 @@
 #include <mgif/scene_editor/SceneChangeCanonicalizer.h>
 #endif
 #include "../render/RendererFacade.h"
+#include "../render/RenderThread.h"
 #include "../rhi/RHISurface.h"
 #include "../render/Camera.h"
 #ifndef GLM_ENABLE_EXPERIMENTAL
@@ -49,6 +50,7 @@
 #include <optional>
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstring>
@@ -261,6 +263,17 @@ public:
     }
     m_surface = m_renderer.createSurface();
     m_renderer.init(m_window, *m_surface, m_vSync);
+    // Headless 3D viewer: record the 3D submission on a serial render thread so the
+    // next frame's app logic overlaps the command recording. The editor path keeps
+    // the inline submission because its ImGui/editor state is owned by the main thread.
+    // MGIP_NO_RENDER_THREAD=1 forces the inline path for A/B checks.
+    m_renderThreadEnabled =
+        m_automationOptions.viewer &&
+        std::getenv("MGIP_NO_RENDER_THREAD") == nullptr;
+    if(m_renderThreadEnabled)
+    {
+      m_renderThread.start();
+    }
     // The app layer pumps SDL events through glfwPollEvents() (see
     // app/GlfwSdl3Compat.h). Forward every event to the ImGui SDL3 backend
     // before the compat layer dispatches it to the editor's own callbacks.
@@ -860,6 +873,8 @@ public:
     m_editorViewportRuntime.reset();
     m_editorController.reset();
     resetPublishedEditorScene();
+    // Drain the render worker before any renderer teardown touches shared state.
+    m_renderThread.stop();
     m_renderer.shutdown(*m_surface);
     glfwDestroyWindow(m_window);
   }
@@ -903,6 +918,7 @@ private:
       if(std::optional<demo::DDGIConfig> pendingConfig = m_pendingDDGIConfig.consume())
       {
         framePhase = "ApplyPendingDDGIConfig";
+        waitForRenderThreadIdle();
         m_renderer.setDDGIConfig(*pendingConfig);
       }
 
@@ -1131,6 +1147,7 @@ private:
            && (requestedViewportSize.width != m_viewportSize.width || requestedViewportSize.height != m_viewportSize.height))
         {
           m_viewportSize = requestedViewportSize;
+          waitForRenderThreadIdle();
           m_renderer.resize(m_viewportSize);
           m_camera.setPerspective(45.0f, static_cast<float>(m_viewportSize.width) / static_cast<float>(m_viewportSize.height), 0.1f, 100.0f);
           // Camera uniforms were populated before viewport handling. Refresh them
@@ -1857,6 +1874,7 @@ private:
       }
 
       framePhase = "AutomationCaptureSync";
+      const auto tPreEnd = std::chrono::steady_clock::now();
       waitForAutomationCaptureHandshake();
       framePhase = "Render.3DSubmit";
       beginAutomationMetricsWindow();
@@ -1872,7 +1890,7 @@ private:
       {
         const double cpuWallMs = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - bottleneckStart).count();
-        const auto snap = m_renderer.getRuntimeProfileSnapshot();
+        const auto snap = renderProfileSnapshot();
         double cpuPassMs = 0.0, gpuMs = 0.0;
         for(double v : snap.cpuPassDurationsMs) cpuPassMs += std::max(0.0, v);
         for(double v : snap.gpuPassDurationsMs) gpuMs += std::max(0.0, v);
@@ -1882,10 +1900,14 @@ private:
         const auto msSince = [](const auto& a, const auto& b) {
           return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        LOGI("[PHASE] pre=%.3fms submit=%.3fms post=%.3fms",
-             msSince(bottleneckStart, phasePreSubmit),
+        // `pre` is app logic, `submit` is the render-thread hand-off (which includes
+        // waiting for the previous frame's recording), `worker` is the render thread's
+        // own recording+submit time.
+        LOGI("[PHASE] pre=%.3fms sync=%.3fms submit=%.3fms worker=%.3fms",
+             msSince(bottleneckStart, tPreEnd),
+             msSince(tPreEnd, phasePreSubmit),
              msSince(phasePreSubmit, phaseSubmit),
-             msSince(phaseSubmit, phasePost));
+             m_lastRenderThreadMs.load());
         // Per-pass CPU/GPU breakdown to locate the recording bottleneck.
         {
           std::vector<size_t> order(snap.passNames.size());
@@ -1985,13 +2007,89 @@ private:
   {
     // This is the single desktop render submission site for one runFrame call.
     demo::profiling::ScopedCpuRange rendererFacadeRange("Render.3DSubmit");
-    m_renderer.render(params);
+    if(!m_renderThreadEnabled)
+    {
+      m_renderer.render(params);
+      return;
+    }
+
+    // Pipeline: the previous frame's recording must have finished before the slot
+    // (and the renderer state it touches) is reused. The wait is what overlaps the
+    // app logic above with the previous frame's recording.
+    m_renderThread.waitIdle();
+
+    // ImGui is owned by the main thread: finish the frame here (Render + hidden
+    // draw data) and hand the renderer an empty UI pass so the worker never
+    // touches the ImGui context.
+    if(params.renderUi && params.recordUi)
+    {
+      params.recordUi();
+    }
+
+    RenderThreadFrameSlot& slot = m_renderThreadSlot;
+    slot.scene = m_projectedSceneAsset;
+    slot.camera = params.cameraUniforms != nullptr ? *params.cameraUniforms
+                                                   : shaderio::CameraUniforms{};
+    slot.params = params;
+    slot.params.cameraUniforms = &slot.camera;
+    slot.params.renderUi = false;
+    slot.params.recordUi = nullptr;
+    // Keep the scene alive for the worker even if the next frame publishes a new
+    // projection; the spans point into the referenced (immutable) asset.
+    if(slot.scene != nullptr)
+    {
+      slot.params.sceneLights = slot.scene->lights;
+      slot.params.sceneLightSceneNodes = slot.scene->nodes;
+    }
+    m_renderThread.submit([this]() {
+      const auto t0 = std::chrono::steady_clock::now();
+      m_renderer.render(m_renderThreadSlot.params);
+      m_lastRenderThreadMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+      // Publish the profile for the UI/profiler without making those readers
+      // wait for the worker (they observe a one-frame-old snapshot instead).
+      demo::RuntimeProfileSnapshot snapshot = m_renderer.getRuntimeProfileSnapshot();
+      std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
+      m_renderThreadProfile = std::move(snapshot);
+    });
+  }
+
+  // Blocks until the render worker has finished its outstanding recording.
+  // Must be called before the main thread touches renderer state that the
+  // worker reads or writes while recording.
+  void waitForRenderThreadIdle()
+  {
+    if(m_renderThreadEnabled)
+    {
+      m_renderThread.waitIdle();
+    }
+  }
+
+  // Profile snapshot that is safe to read while the render worker is recording.
+  // When the worker owns the renderer we return the snapshot it published after
+  // the previous frame instead of blocking on the in-flight render.
+  demo::RuntimeProfileSnapshot renderProfileSnapshot()
+  {
+    if(!m_renderThreadEnabled)
+    {
+      return m_renderer.getRuntimeProfileSnapshot();
+    }
+    std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
+    return m_renderThreadProfile;
+  }
+
+  // Full renderer drain: finish the recorded frame, then wait for the GPU.
+  void waitForRendererIdle()
+  {
+    waitForRenderThreadIdle();
+    m_renderer.waitForIdle();
   }
 
   void toggleFullscreen()
   {
     if(m_fullscreen)
     {
+      waitForRenderThreadIdle();
       m_renderer.setFullscreen(false, nullptr);
       glfwSetWindowAttrib(m_window, GLFW_FLOATING, GLFW_FALSE);
       glfwSetWindowAttrib(m_window, GLFW_DECORATED, GLFW_TRUE);
@@ -2014,8 +2112,10 @@ private:
       m_fullscreen = true;
 #ifdef _WIN32
       HMONITOR hmonitor = MonitorFromWindow(glfwGetWin32Window(m_window), MONITOR_DEFAULTTONEAREST);
+      waitForRenderThreadIdle();
       m_renderer.setFullscreen(true, static_cast<void*>(hmonitor));
 #else
+      waitForRenderThreadIdle();
       m_renderer.setFullscreen(true, nullptr);
 #endif
     }
@@ -2026,6 +2126,21 @@ private:
   demo::rhi::Extent2D                               m_windowSize{1920, 1080};
   demo::rhi::Extent2D                               m_viewportSize{1920, 1080};
   demo::RendererFacade                              m_renderer;
+  // Optional game/render split: the 3D submission for a frame runs on this
+  // serial worker so the next frame's app logic overlaps the recording. Only
+  // enabled for the headless 3D viewer path (see renderThreadEnabled()).
+  demo::RenderThread                               m_renderThread;
+  bool                                              m_renderThreadEnabled{false};
+  struct RenderThreadFrameSlot
+  {
+    demo::RenderParams params{};
+    shaderio::CameraUniforms camera{};
+    std::shared_ptr<const demo::SceneAsset> scene;
+  };
+  RenderThreadFrameSlot                             m_renderThreadSlot{};
+  std::atomic<double>                               m_lastRenderThreadMs{0.0};
+  std::mutex                                        m_renderThreadProfileMutex;
+  demo::RuntimeProfileSnapshot                      m_renderThreadProfile{};
   demo::editor::ui::EditorRendererAdapter           m_editorRendererAdapter;
   bool                       m_vSync{false};
   bool                       m_loggedFirstFrame{false};
@@ -3375,7 +3490,7 @@ inline void MinimalLatestApp::onEditorLiveFrameRendered()
       demo::editor::testing::ReplayStatus::passed;
   m_editorLiveResult.passed = true;
   m_editorLiveRendererIdleWaited = true;
-  m_renderer.waitForIdle();
+  waitForRendererIdle();
   writeEditorLiveEvidence(false);
   waitForAutomationCaptureHandshake(
       m_editorLiveMarker.c_str(), "post-render");
@@ -3816,7 +3931,7 @@ inline void MinimalLatestApp::advanceEditorOsReplayAfterRender()
   {
     failEditorOsReplay(m_editorOsReplayRuntime->error());
   }
-  m_renderer.waitForIdle();
+  waitForRendererIdle();
   m_editorOsGpuIdleWaited = true;
   const bool published = m_editorOsReplayRuntime->onFrameRendered();
   if(m_editorOsReplayRuntime->failed())
@@ -5173,7 +5288,7 @@ inline void MinimalLatestApp::waitForAutomationCaptureHandshake(
     // Drain the backend before every visual screenshot fence so the state and
     // pixels observe a completed preceding frame, not a CPU-only submit.
     m_editorVisualGpuIdleWaited = true;
-    m_renderer.waitForIdle();
+    waitForRendererIdle();
   }
 
   if(m_editorVisualEnabled && m_editorVisualStage != EditorVisualStage::idle)
@@ -5403,8 +5518,7 @@ inline void MinimalLatestApp::recordAutomationMetricsFrame()
     return;
   }
 
-  const demo::RuntimeProfileSnapshot snapshot =
-    m_renderer.getRuntimeProfileSnapshot();
+  const demo::RuntimeProfileSnapshot snapshot = renderProfileSnapshot();
   if(!snapshot.cpuPassDurationsMs.empty())
   {
     const double cpuMs = std::accumulate(
@@ -6811,6 +6925,11 @@ inline void MinimalLatestApp::publishPendingEditorProjection()
   if(isEditorTransactionEnabled() && !m_editorTransactionEnqueueError.empty())
   {
     failEditorTransaction(m_editorTransactionEnqueueError);
+  }
+  // Publishing mutates renderer scene state that the render worker may be reading.
+  if(m_editorRendererAdapter.hasPending())
+  {
+    waitForRenderThreadIdle();
   }
   while(m_editorRendererAdapter.hasPending())
   {
@@ -8483,7 +8602,7 @@ inline void MinimalLatestApp::updateRuntimeProfiler()
 {
   try
   {
-    const demo::RuntimeProfileSnapshot snapshot = m_renderer.getRuntimeProfileSnapshot();
+    const demo::RuntimeProfileSnapshot snapshot = renderProfileSnapshot();
     if(snapshot.passNames.empty())
     {
       return;
