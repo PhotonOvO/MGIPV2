@@ -238,7 +238,10 @@ void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
       m_fgResidencySet->addAllocation(m_interpolationOutputs[i]);
       if(m_uiOverlays[i] != nullptr) m_fgResidencySet->addAllocation(m_uiOverlays[i]);
     }
-    if(m_uiBlendArgTable != nullptr) m_fgResidencySet->addAllocation(reinterpret_cast<const MTL::Allocation*>(m_uiBlendArgTable));
+    // MTL4::ArgumentTable is an NS::Referencing object, not an MTL::Allocation;
+    // adding it here made the driver treat the table as an allocation and
+    // faulted in -[AGXResidencySet _commitAddedAllocations:...]. Argument
+    // tables are made resident through the encoder, not the residency set.
     m_fgResidencySet->commit();
   }
   m_width = width;
