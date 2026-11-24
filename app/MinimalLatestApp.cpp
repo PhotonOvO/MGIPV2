@@ -192,6 +192,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noPost = true;
 		}
+		else if(argument == "--no-fg")
+		{
+			options.noFrameGeneration = true;
+		}
 		else if(argument == "--no-ddgi")
 		{
 			options.noDdgi = true;

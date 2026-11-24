@@ -105,6 +105,7 @@ public:
     // enable MetalFX temporal upscaling at 0.5x render scale plus frame generation.
     bool viewer{false};
     bool noPost{false};
+    bool noFrameGeneration{false};
     bool noDdgi{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
@@ -312,7 +313,7 @@ public:
       m_debugOptions.enableTAA = false;
       m_debugOptions.upscalingMode = 3; // MetalFX temporal
       m_debugOptions.renderScale = 0.5f;
-      m_debugOptions.frameGeneration = true;
+      m_debugOptions.frameGeneration = !m_automationOptions.noFrameGeneration;
     }
     else if(m_automationOptions.mode == AutomationMode::none && !m_automationOptions.taa
             && !m_automationOptions.noPost && m_automationOptions.editorVisualCase.empty()
@@ -1859,8 +1860,11 @@ private:
       waitForAutomationCaptureHandshake();
       framePhase = "Render.3DSubmit";
       beginAutomationMetricsWindow();
+      const auto phasePreSubmit = std::chrono::steady_clock::now();
       submitSceneFrame(frameParams);
+      const auto phaseSubmit = std::chrono::steady_clock::now();
       recordAutomationMetricsFrame();
+      const auto phasePost = std::chrono::steady_clock::now();
       // Opt-in frame-budget diagnostics (MGIP_PROFILE_FRAME=1): per-frame CPU wall
       // time vs summed pass CPU/GPU time plus the per-pass breakdown.
       static const bool profileFrameLog = std::getenv("MGIP_PROFILE_FRAME") != nullptr;
@@ -1875,6 +1879,13 @@ private:
         LOGI("[BOTTLENECK] frame=%llu cpuWall=%.3fms cpuPass=%.3fms gpu=%.3fms gpuValid=%d",
              static_cast<unsigned long long>(m_gpuSmokeFrameCount), cpuWallMs, cpuPassMs, gpuMs,
              snap.gpuValid ? 1 : 0);
+        const auto msSince = [](const auto& a, const auto& b) {
+          return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        LOGI("[PHASE] pre=%.3fms submit=%.3fms post=%.3fms",
+             msSince(bottleneckStart, phasePreSubmit),
+             msSince(phasePreSubmit, phaseSubmit),
+             msSince(phaseSubmit, phasePost));
         // Per-pass CPU/GPU breakdown to locate the recording bottleneck.
         {
           std::vector<size_t> order(snap.passNames.size());
