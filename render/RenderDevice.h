@@ -982,6 +982,10 @@ namespace demo
 			};
 
 			std::vector<MeshEntry> meshes;
+			// O(1) lookup for the per-draw mesh resolve, keyed by packed handle
+			// (generation << 32 | index). The per-draw linear scan over `meshes` made
+			// the direct-draw recording O(draws * meshes).
+			std::unordered_map<uint64_t, size_t> meshIndexByHandle;
 			std::vector<TextureEntry> textures;
 			std::vector<MaterialEntry> materials;
 			rhi::ArgumentLayoutHandle descriptorLayout{};

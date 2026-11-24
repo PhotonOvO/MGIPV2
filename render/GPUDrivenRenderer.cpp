@@ -3106,6 +3106,10 @@ namespace demo
 				.handle = {handle.index, handle.generation},
 				.record = record,
 			});
+			deviceRecords.meshIndexByHandle.emplace(
+				(static_cast<uint64_t>(handle.generation) << 32u) |
+					static_cast<uint64_t>(handle.index),
+				deviceRecords.meshes.size() - 1u);
 		}
 
 		deviceRecords.textures.reserve(generation->plan.textures.size());
@@ -9751,12 +9755,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return nullptr;
 		}
-		for (const auto &entry : resources->meshes)
+		const auto found = resources->meshIndexByHandle.find(packMeshHandleKey(handle));
+		if (found != resources->meshIndexByHandle.end() &&
+			found->second < resources->meshes.size())
 		{
-			if (entry.handle == handle)
-			{
-				return &entry.record;
-			}
+			return &resources->meshes[found->second].record;
 		}
 #else
 		(void)handle;
