@@ -92,6 +92,16 @@ namespace demo
 		bool flaxGISingleStep{false};
 		bool flaxGIDisableIBL{false};
 
+		// --- Pure ray-traced GI (RTGI) ---
+		// Independent of the probe pipeline: a screen-space compute pass traces
+		// hemisphere rays against the scene TLAS and feeds the lighting pass.
+		bool rtgiEnabled{false};
+		uint32_t rtgiRaysPerPixel{8u};
+		float rtgiIntensity{1.0f};
+		float rtgiMaxDistance{30.0f};
+		float rtgiNormalBias{0.02f};
+		float rtgiEnvironmentIntensity{1.0f};
+
 		// --- Hardware ray tracing (inline RayQuery vs scene TLAS) ---
 		// When true, the Flax probe primary trace uses the MSC-compiled inline
 		// RayQuery kernel against the scene TLAS instead of Global-SDF marching.

@@ -8292,6 +8292,15 @@ namespace demo
 		return {};
 	}
 
+	rhi::BufferHandle RenderDevice::getGBufferMdiDrawDataBufferRHIHandle(uint32_t frameIndex) const
+	{
+		if (frameIndex >= m_perFrame.frameUserData.size())
+		{
+			return {};
+		}
+		return m_perFrame.frameUserData[frameIndex].gbufferMdiDrawDataBufferRHI;
+	}
+
 	rhi::ArgumentTableHandle RenderDevice::getGBufferMDIDrawArgumentTable(uint32_t frameIndex) const
 	{
 		if (frameIndex < m_perFrame.frameUserData.size())

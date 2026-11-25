@@ -6,6 +6,7 @@
 #include "MetalFXTemporalUpscaler.h"
 #include "MetalSceneAccelerationStructure.h"
 #include "MetalDDGIRayTracing.h"
+#include "MetalRTGIRayTracing.h"
 
 #include <array>
 #include <memory>
@@ -127,6 +128,9 @@ public:
   bool encodeDDGIRayQueryTrace(CommandBuffer& commandBuffer,
                                ComputeEncoder& encoder,
                                const DDGIRayQueryTraceDesc& desc) override;
+  bool encodeRTGIRayQueryTrace(CommandBuffer& commandBuffer,
+                               ComputeEncoder& encoder,
+                               const RTGIRayQueryTraceDesc& desc) override;
 
 private:
   enum class RetirementKind : uint8_t
@@ -164,6 +168,10 @@ private:
   std::vector<BufferHandle> m_ddgiRTGrsBuffers;
   ArgumentLayoutHandle m_ddgiRTLayout{};
   std::vector<ArgumentTableHandle> m_ddgiRTTables;
+  MetalRTGIRayTracing m_rtgiRT{};
+  std::vector<BufferHandle> m_rtgiRTGrsBuffers;
+  ArgumentLayoutHandle m_rtgiRTLayout{};
+  std::vector<ArgumentTableHandle> m_rtgiRTTables;
   TextureHandle m_temporalUpscaleOutputHandle{};
   MTL::ComputePipelineState* m_blitPipeline{nullptr};
   MTL::ComputePipelineState* m_indexedIndirectUInt32Pipeline{nullptr};

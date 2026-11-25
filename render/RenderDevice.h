@@ -306,6 +306,8 @@ namespace demo
 		rhi::ArgumentTableHandle getDrawArgumentTable(uint32_t frameIndex) const;
 		rhi::ArgumentTableHandle getMDIDrawArgumentTable(uint32_t frameIndex) const;
 		rhi::ArgumentTableHandle getGBufferMDIDrawArgumentTable(uint32_t frameIndex) const;
+		// Per-draw uniform buffer (indexed by draw/instance id) used by RTGI hit shading.
+		rhi::BufferHandle getGBufferMdiDrawDataBufferRHIHandle(uint32_t frameIndex) const;
 		rhi::ArgumentTableHandle getDepthMDIDrawArgumentTable(uint32_t frameIndex) const;
 		rhi::ArgumentTableHandle getCSMShadowMDIDrawArgumentTable(uint32_t frameIndex, uint32_t cascadeIndex) const;
 		void ensureGPUDrivenPersistentIndirectStream(uint32_t frameIndex, uint32_t requiredDrawCount);

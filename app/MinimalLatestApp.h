@@ -342,6 +342,15 @@ public:
       m_debugOptions.frameGeneration = true;
     }
 
+    // MGIP_RTGI=1 enables the pure ray-traced GI path from the command line so it
+    // can be exercised without opening the Settings panel.
+    if(std::getenv("MGIP_RTGI") != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiEnabled = true;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
     if(m_automationOptions.ddgiHardwareRT || m_automationOptions.ddgiHardwareRTMatch || m_automationOptions.ddgiNoTemporal)
     {
       demo::DDGIConfig ddgiConfig = m_renderer.getDDGIConfig();
@@ -8370,6 +8379,23 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
     config.enabled = enabled;
     configChanged = true;
   }
+  ImGui::SeparatorText("Ray-traced GI (RTGI)");
+  configChanged |= ImGui::Checkbox("Enable RTGI (hardware RT)", &config.rtgiEnabled);
+  if(config.rtgiEnabled)
+  {
+    int rtgiRays = static_cast<int>(config.rtgiRaysPerPixel);
+    if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
+    {
+      config.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
+      configChanged = true;
+    }
+    configChanged |= ImGui::SliderFloat("RTGI Intensity", &config.rtgiIntensity, 0.1f, 4.0f, "%.2f");
+    configChanged |= ImGui::SliderFloat("RTGI Max Distance", &config.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
+    configChanged |= ImGui::SliderFloat("RTGI Env Intensity", &config.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
+    ImGui::TextDisabled(config.enabled ? "RTGI replaces probe GI while enabled." :
+                                         "Enable GI to composite RTGI irradiance.");
+  }
+
   int mode = config.runtimeMode == demo::DDGIRuntimeMode::flaxStyle ? 1 : 0;
   const char* modes[] = {"Current DDGI", "FlaxGI"};
   if(ImGui::Combo("GI Runtime", &mode, modes, IM_ARRAYSIZE(modes)))

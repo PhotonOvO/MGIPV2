@@ -783,3 +783,87 @@ function(compile_slang_metal_rt)
 
   set(${RT_HEADER_VAR} ${_headers} PARENT_SCOPE)
 endfunction()
+
+# ---------------------------------------------------------------------------
+# Inline-RayQuery compute kernel (Slang -> HLSL cs_6_5 -> DXC -> DXIL -> MSC).
+#
+# The DDGI/RTGI GI kernels are compute shaders that use RayQuery.TraceRayInline,
+# which Slang's Metal target does not support. They share one MSC root-signature
+# shape: descriptor table SRV t0.., UAV u0.., sampler s0.., CBV b0. The GRS is
+# built at runtime by the backend helper; this rule only produces the metallib
+# and embeds it as a C header.
+#
+# compile_slang_metal_rt_kernel(
+#   NAME <base> SHADER_FILE <file.slang> ENTRY <EntryPoint>
+#   OUTPUT_DIR <dir> HEADER_VAR <var>
+#   [SRV <n>] [UAV <n>] [SMP <n>] [VARIABLE_NAME <id>] [EXTRA_FLAGS ...])
+function(compile_slang_metal_rt_kernel)
+  cmake_parse_arguments(K "" "NAME;SHADER_FILE;ENTRY;OUTPUT_DIR;HEADER_VAR;SRV;UAV;SMP;VARIABLE_NAME" "EXTRA_FLAGS" ${ARGN})
+  mgip_setup_rt_toolchain()
+  if(NOT MGIP_RT_TOOLCHAIN_FOUND)
+    message(FATAL_ERROR "compile_slang_metal_rt_kernel requires dxc + libmetalirconverter (MSC 4.0+)")
+  endif()
+  if(NOT K_SRV)
+    set(K_SRV 11)
+  endif()
+  if(NOT K_UAV)
+    set(K_UAV 2)
+  endif()
+  if(NOT K_SMP)
+    set(K_SMP 5)
+  endif()
+  if(NOT K_VARIABLE_NAME)
+    string(MAKE_C_IDENTIFIER "${K_NAME}_metallib" K_VARIABLE_NAME)
+  endif()
+
+  if(NOT TARGET mgip_rt_kernel_compile)
+    add_executable(mgip_rt_kernel_compile
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/rt_kernel_compile.c")
+    target_include_directories(mgip_rt_kernel_compile PRIVATE
+      "${MGIP_METALIRCONVERTER_INCLUDE_DIR}")
+    target_link_libraries(mgip_rt_kernel_compile PRIVATE "${MGIP_METALIRCONVERTER_LIB}")
+  endif()
+
+  file(MAKE_DIRECTORY "${K_OUTPUT_DIR}")
+  set(_root "${CMAKE_CURRENT_LIST_DIR}")
+  get_filename_component(_project_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+  set(_hlsl "${K_OUTPUT_DIR}/${K_NAME}.hlsl")
+  set(_dxil "${K_OUTPUT_DIR}/${K_NAME}.dxil")
+  set(_metallib "${K_OUTPUT_DIR}/${K_NAME}.metallib")
+  set(_header "${_metallib}.h")
+
+  add_custom_command(
+    OUTPUT "${_hlsl}"
+    COMMAND "${Slang_SLANGC_EXECUTABLE}" -lang slang -target hlsl
+      -entry "${K_ENTRY}" -stage compute -profile cs_6_5
+      -I"${_project_root}" -I"${_project_root}/shaders"
+      ${K_EXTRA_FLAGS} -o "${_hlsl}" "${K_SHADER_FILE}"
+    MAIN_DEPENDENCY "${K_SHADER_FILE}"
+    COMMENT "RT kernel Slang->HLSL: ${K_NAME} ${K_ENTRY}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${_dxil}"
+    COMMAND "${MGIP_DXC_EXECUTABLE}" -T cs_6_5 -E "${K_ENTRY}" "${_hlsl}" -Fo "${_dxil}"
+    MAIN_DEPENDENCY "${_hlsl}"
+    COMMENT "RT kernel HLSL->DXIL: ${K_NAME} ${K_ENTRY}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${_metallib}"
+    COMMAND "$<TARGET_FILE:mgip_rt_kernel_compile>"
+      "${_dxil}" "${K_ENTRY}" "${_metallib}" "${K_SRV}" "${K_UAV}" "${K_SMP}"
+    DEPENDS mgip_rt_kernel_compile "${_dxil}"
+    COMMENT "RT kernel DXIL->metallib (MSC): ${K_NAME}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${_header}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-DINPUT_FILE=${_metallib}" "-DOUTPUT_FILE=${_header}"
+      "-DVARIABLE_NAME=${K_VARIABLE_NAME}"
+      -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedBinary.cmake"
+    MAIN_DEPENDENCY "${_metallib}"
+    DEPENDS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedBinary.cmake"
+    COMMENT "Embedding RT kernel metallib: ${K_NAME}"
+    VERBATIM)
+
+  set(${K_HEADER_VAR} "${_header}" PARENT_SCOPE)
+endfunction()

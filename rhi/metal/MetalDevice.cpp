@@ -1625,6 +1625,113 @@ bool MetalDevice::encodeDDGIRayQueryTrace(
   return true;
 }
 
+bool MetalDevice::encodeRTGIRayQueryTrace(
+  CommandBuffer& commandBuffer, ComputeEncoder& encoder, const RTGIRayQueryTraceDesc& desc)
+{
+  validateInitialized("MetalDevice::encodeRTGIRayQueryTrace");
+  if(!m_sceneAS.valid())
+    return false;
+  auto* metalCmd = dynamic_cast<MetalCommandBuffer*>(&commandBuffer);
+  if(metalCmd == nullptr)
+    return false;
+  if(!m_rtgiRT.ensureCapacity(m_device, desc.slotIndex + 1))
+    return false;
+  if(m_rtgiRTLayout.isNull())
+  {
+    std::vector<ArgumentBinding> bindings;
+    bindings.push_back({2, ArgumentType::storageBuffer, ShaderStage::compute, 1});
+    m_rtgiRTLayout = createArgumentLayout({.bindings = bindings, .debugName = "RTGI.RT.GRS"});
+  }
+  while(m_rtgiRTGrsBuffers.size() <= desc.slotIndex)
+  {
+    const uint32_t slot = static_cast<uint32_t>(m_rtgiRTGrsBuffers.size());
+    MetalBufferRecord rec;
+    rec.nativeBuffer = m_rtgiRT.grsBuffer(slot);
+    rec.owned = false;
+    rec.debugName = "RTGI.RT.GRS";
+    rec.desc.size = rec.nativeBuffer->length();
+    const BufferHandle grsHandle = m_resources->registerBuffer(std::move(rec));
+    const ArgumentTableHandle table = createArgumentTable(
+      {.layout = m_rtgiRTLayout, .lifetime = ArgumentTableLifetime::persistent});
+    ArgumentWrite write{};
+    write.binding = 2;
+    write.type = ArgumentType::storageBuffer;
+    write.buffer = grsHandle;
+    write.accessIntent = ArgumentAccessIntent::readWrite;
+    updateArgumentTable(table, ArgumentWriteBatch{&write, 1});
+    m_rtgiRTGrsBuffers.push_back(grsHandle);
+    m_rtgiRTTables.push_back(table);
+  }
+  auto texId = [&](TextureViewHandle handle) -> uint64_t {
+    const auto* record = m_resources->tryGetTextureView(handle);
+    return record ? record->resourceId : 0; };
+  auto buffer = [&](BufferHandle handle) -> MTL::Buffer* {
+    const auto* record = m_resources->tryGetBuffer(handle);
+    return record ? record->nativeBuffer : nullptr; };
+  auto sampler = [&](SamplerHandle handle) -> MTL::SamplerState* {
+    const auto* record = m_resources->tryGetSampler(handle);
+    return record ? record->nativeSampler : nullptr; };
+
+  MetalRTGIRayTracing::Binding binding;
+  binding.environmentID = texId(desc.environment);
+  binding.gbufferPackedID = texId(desc.gbufferPacked);
+  binding.depthID = texId(desc.sceneDepth);
+  binding.drawData = buffer(desc.drawData);
+  binding.drawDataSize = binding.drawData ? binding.drawData->length() : 0;
+  binding.outputID = texId(desc.output);
+  binding.linearSampler = sampler(desc.linearSampler);
+
+  MetalRTGIRayTracing::Params& params = binding.params;
+  std::memcpy(params.inverseViewProjection, desc.inverseViewProjection, sizeof(params.inverseViewProjection));
+  params.cameraPosition[0] = desc.cameraPosition[0];
+  params.cameraPosition[1] = desc.cameraPosition[1];
+  params.cameraPosition[2] = desc.cameraPosition[2];
+  params.cameraPosition[3] = 1.0f;
+  params.sunDirection[0] = desc.sunDirection[0];
+  params.sunDirection[1] = desc.sunDirection[1];
+  params.sunDirection[2] = desc.sunDirection[2];
+  params.sunDirection[3] = desc.sunIntensity;
+  params.sunColor[0] = desc.sunColor[0];
+  params.sunColor[1] = desc.sunColor[1];
+  params.sunColor[2] = desc.sunColor[2];
+  params.sunColor[3] = 1.0f;
+  const float width = static_cast<float>(std::max(desc.outputWidth, 1u));
+  const float height = static_cast<float>(std::max(desc.outputHeight, 1u));
+  params.extentAndInvExtent[0] = width;
+  params.extentAndInvExtent[1] = height;
+  params.extentAndInvExtent[2] = 1.0f / width;
+  params.extentAndInvExtent[3] = 1.0f / height;
+  params.params0[0] = desc.maxDistance;
+  params.params0[1] = static_cast<float>(std::max(desc.raysPerPixel, 1u));
+  params.params0[2] = desc.intensity;
+  params.params0[3] = static_cast<float>(desc.frameIndex);
+  params.params1[0] = desc.normalBias;
+  params.params1[1] = desc.hitBias;
+  params.params1[2] = desc.environmentIntensity;
+  params.params1[3] = 0.0f;
+
+  m_rtgiRT.update(desc.slotIndex, binding, m_sceneAS.tlas());
+
+  metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.tlas()));
+  for(uint32_t i = 0; i < m_sceneAS.blasCount(); ++i)
+    metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.blas(i)));
+  if(m_sceneAS.scratch() != nullptr)
+    metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.scratch()));
+  std::vector<const MTL::Allocation*> allocations;
+  m_rtgiRT.collectAllocations(allocations);
+  for(const MTL::Allocation* allocation : allocations)
+    metalCmd->trackNativeAllocation(allocation);
+
+  encoder.setPipeline(desc.pipeline);
+  encoder.setArgumentTable(0, m_rtgiRTTables[desc.slotIndex]);
+  encoder.dispatch(DispatchDesc{
+    .groupCountX = (desc.outputWidth + 7u) / 8u,
+    .groupCountY = (desc.outputHeight + 7u) / 8u,
+    .groupCountZ = 1u,
+  });
+  return true;
+}
+
 void MetalDevice::releaseActiveResources()
 {
   for(const ResidencySetHandle handle : collectHandles<ResidencySetHandle>(

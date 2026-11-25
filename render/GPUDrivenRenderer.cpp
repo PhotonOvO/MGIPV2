@@ -17,6 +17,7 @@
 #include "_autogen/ao_denoise.slang.h"
 #include "_autogen/clustered_light_cull.slang.h"
 #include "_autogen/gtao.slang.h"
+#include "_autogen/rtgi_trace.metallib.h"
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_culling.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
@@ -85,7 +86,7 @@ namespace demo
 		constexpr float kGPUDrivenHiZNearRejectEpsilon = 1.0e-4f;
 		constexpr float kGPUDrivenHiZLargeObjectFootprintThreshold = 192.0f;
 		constexpr float kGPUDrivenHiZFastCameraFallbackDistance = 8.0f;
-		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 23u;
+		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 24u;
 		constexpr uint32_t kGPUDrivenLightPassDepthTextureIndex = kPackedGBufferTargetCount;
 		constexpr uint32_t kGPUDrivenLightPassSceneColorHdrIndex = kPackedGBufferTargetCount + 1u;
 		constexpr uint32_t kGPUDrivenLightPassBloomHalfIndex = kPackedGBufferTargetCount + 2u;
@@ -111,6 +112,7 @@ namespace demo
 		constexpr uint32_t kGPUDrivenLightPassFlaxProbesDataIndex = kPackedGBufferTargetCount + 20u;
 		constexpr uint32_t kGPUDrivenLightPassFlaxProbesDistanceIndex = kPackedGBufferTargetCount + 21u;
 		constexpr uint32_t kGPUDrivenLightPassFlaxProbesIrradianceIndex = kPackedGBufferTargetCount + 22u;
+		constexpr uint32_t kGPUDrivenLightPassRTGIIrradianceIndex = kPackedGBufferTargetCount + 23u;
 		static_assert(kGPUDrivenLightPassTextureCount == shaderio::LLightingTextureCapacity,
 		              "Metal lighting texture array must match the RHI lighting table");
 		constexpr rhi::TextureFormat kGPUDrivenAOFormat          = rhi::TextureFormat::r16Sfloat;
@@ -12338,7 +12340,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		};
 		if (m_phase7HalfExtent.width == halfExtent.width && m_phase7HalfExtent.height == halfExtent.height
 			&& !m_aoRawImage.isNull() && !m_aoDenoisedImage.isNull() && !m_ssrRawImage.isNull()
-			&& !m_ssrDenoisedImage.isNull() && !m_shadowAtlasImage.isNull())
+			&& !m_ssrDenoisedImage.isNull() && !m_shadowAtlasImage.isNull() && !m_rtgiImage.isNull())
 		{
 			return;
 		}
@@ -12354,6 +12356,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		destroyTarget(m_ssrRawImage, m_ssrRawView);
 		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
 		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
+		if (!m_rtgiView.isNull()) getRHIDevice().destroyTextureView(m_rtgiView);
+		if (!m_rtgiImage.isNull()) getRHIDevice().destroyTexture(m_rtgiImage);
+		m_rtgiView = {};
+		m_rtgiImage = {};
 		m_phase7HalfExtent = halfExtent;
 
 		const auto createImageResource = [&](rhi::TextureFormat format, rhi::Extent2D extent,
@@ -12421,12 +12427,30 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                    rhi::TextureAspect::color, m_ssrRawImage, m_ssrRawView, &kSSRClearBlack);
 		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
 		                    rhi::TextureAspect::color, m_ssrDenoisedImage, m_ssrDenoisedView, &kSSRClearBlack);
+		createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, kStorageColorUsage,
+		                    rhi::TextureAspect::color, m_rtgiImage, m_rtgiView, &kSSRClearBlack);
 		createImageResource(rhi::TextureFormat::d32Sfloat, m_shadowAtlasExtent,
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
 	}
 
-		void GPUDrivenRenderer::bindPhase7PassResources()
+		bool GPUDrivenRenderer::isRTGIEnabled() const
+	{
+		return getDDGIConfig().rtgiEnabled && !m_rtgiPipeline.isNull() && !m_rtgiView.isNull();
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::getRTGIDrawDataBuffer(uint32_t frameIndex) const
+	{
+		return m_renderer.getGBufferMdiDrawDataBufferRHIHandle(frameIndex);
+	}
+
+	bool GPUDrivenRenderer::encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
+	                                   const rhi::Device::RTGIRayQueryTraceDesc& desc) const
+	{
+		return getRHIDevice().encodeRTGIRayQueryTrace(cmd, encoder, desc);
+	}
+
+	void GPUDrivenRenderer::bindPhase7PassResources()
 		{
 		// The AO/SSR denoised images are written by their compute passes (leaving them in General)
 		// and then sampled through the lighting texture array. Registering them here is what lets
@@ -12565,6 +12589,32 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                                                   "kernelSSRDenoise",
 		                                                   m_aoArgumentLayout,
 		                                                   sizeof(shaderio::GPUDrivenSSRPushConstants), 0x6304u);
+
+		// RTGI: MSC inline-RayQuery kernel. The GRS/descriptor tables are built by
+		// the Metal backend hook (encodeRTGIRayQueryTrace), so the pipeline only
+		// declares the single GRS storage-buffer argument and no root constants.
+		{
+			std::vector<rhi::ArgumentBinding> rtgiBindings;
+			rtgiBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});
+			const rhi::ArgumentLayoutHandle rtgiLayout = getRHIDevice().createArgumentLayout(
+				{.bindings = rtgiBindings, .debugName = "RTGI.GRS"});
+			const rhi::ShaderLibraryHandle rtgiLibrary = getRHIDevice().createShaderLibrary(
+				rhi::ShaderLibraryDesc{
+					.format = rhi::ShaderIRFormat::metalLibrary,
+					.data = std::as_bytes(std::span{rtgi_trace_metallib, std::size(rtgi_trace_metallib)}),
+					.debugName = "RTGI.Trace",
+				});
+			const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{rtgiLayout}};
+			const rhi::PipelineBindingSchemaStorage rtgiSchema{
+				layouts, std::span<const rhi::RootBindingDesc>{}};
+			m_rtgiPipeline = getRHIDevice().createComputePipeline(rhi::ComputePipelineDesc{
+				.shaderStage = {.stage = rhi::ShaderStage::compute, .library = rtgiLibrary,
+				                .entryPoint = "CS_TraceRTGI"},
+				.bindingSchema = rtgiSchema.view(),
+				.threadgroupSize = {8, 8, 1},
+				.specializationVariant = 0x7001u,
+			});
+		}
 #endif
 	}
 
@@ -12574,6 +12624,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		getRHIDevice().destroyPipeline(m_aoDenoisePipelineHandle);
 		getRHIDevice().destroyPipeline(m_ssrTracePipelineHandle);
 		getRHIDevice().destroyPipeline(m_ssrDenoisePipelineHandle);
+		getRHIDevice().destroyPipeline(m_rtgiPipeline);
+		m_rtgiPipeline = {};
 		m_gtaoPipelineHandle = {};
 		m_aoDenoisePipelineHandle = {};
 		m_ssrTracePipelineHandle = {};
@@ -13019,7 +13071,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		const float flaxGIDebugMode = static_cast<float>(std::max(params.debugOptions.flaxGIDebugMode, 0));
 		const float flaxGIDebugScale = std::max(params.debugOptions.flaxGIDebugScale, 0.0f);
-		lightingUniforms.light.ddgiParams2 = glm::vec4(0.0f, flaxGIDebugMode, flaxGIDebugScale, 0.0f);
+		const float rtgiFlag = isRTGIEnabled() ? 1.0f : 0.0f;
+		lightingUniforms.light.ddgiParams2 = glm::vec4(0.0f, flaxGIDebugMode, flaxGIDebugScale, rtgiFlag);
 		const FlaxGIOutputSnapshot flaxOutput = m_flaxDDGIPass != nullptr
 			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions)
 			: FlaxGIOutputSnapshot{};
@@ -13051,7 +13104,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				          static_cast<float>(irradianceExtent.height),
 				          static_cast<float>(depthExtent.width));
 			lightingUniforms.light.ddgiParams2 =
-				glm::vec4(static_cast<float>(depthExtent.height), flaxGIDebugMode, flaxGIDebugScale, 0.0f);
+				glm::vec4(static_cast<float>(depthExtent.height), flaxGIDebugMode, flaxGIDebugScale,
+				          isRTGIEnabled() ? 1.0f : 0.0f);
 			lightingUniforms.light.ddgiProbePositionAddress =
 				m_ddgiProbeVolume.getProbePositionAddress().value;
 
@@ -13190,6 +13244,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassIBLEnvironmentIndex] = viewOr(m_iblEnvironmentView, fallbackColor);
 		texViews[kGPUDrivenLightPassAOIndex] = viewOr(m_aoDenoisedView, fallbackDepth);
 		texViews[kGPUDrivenLightPassSSRIndex] = viewOr(m_ssrDenoisedView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_rtgiView, fallbackColor);
 		// Current DDGI follows the renderer-wide temporal parity. FlaxGI uses
 		// its own published-output state: an updating frame binds the pending
 		// write atlas, while a frozen frame remains pinned to the last complete
@@ -13281,6 +13336,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		if (!flaxIrradianceView.isNull())
 		{
 			writes[kGPUDrivenLightPassFlaxProbesIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
+		}
+		if (!m_rtgiView.isNull())
+		{
+			writes[kGPUDrivenLightPassRTGIIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
 		writes.push_back(rhi::ArgumentWrite{
 			.binding = shaderio::LBindShadowMap, .type = rhi::ArgumentType::combinedImageSampler,

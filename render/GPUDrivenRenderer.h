@@ -856,6 +856,15 @@ namespace demo
 		[[nodiscard]] rhi::TextureHandle getAORawImageHandle() const { return m_aoRawImage; }
 		[[nodiscard]] rhi::TextureHandle getAODenoisedImageHandle() const { return m_aoDenoisedImage; }
 
+		// --- Pure ray-traced GI (RTGI) ---
+		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_rtgiView; }
+		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
+		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
+		[[nodiscard]] bool isRTGIEnabled() const;
+		[[nodiscard]] rhi::BufferHandle getRTGIDrawDataBuffer(uint32_t frameIndex) const;
+		bool encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
+		                const rhi::Device::RTGIRayQueryTraceDesc& desc) const;
+
 		[[nodiscard]] PipelineHandle getAOTracePipelineHandle() const { return m_gtaoPipelineHandle; }
 		[[nodiscard]] PipelineHandle getAODenoisePipelineHandle() const { return m_aoDenoisePipelineHandle; }
 
@@ -2030,6 +2039,10 @@ namespace demo
 		// Phase-7 compute targets: RHI-owned textures + their sampled/storage views.
 		rhi::TextureHandle m_aoRawImage{};
 		rhi::TextureViewHandle m_aoRawView{};
+		// RTGI screen-space irradiance target (render resolution, rgba16f).
+		rhi::TextureHandle m_rtgiImage{};
+		rhi::TextureViewHandle m_rtgiView{};
+		PipelineHandle m_rtgiPipeline{};
 		rhi::TextureHandle m_aoDenoisedImage{};
 		rhi::TextureViewHandle m_aoDenoisedView{};
 		rhi::TextureHandle m_ssrRawImage{};

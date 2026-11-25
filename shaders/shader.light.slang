@@ -99,6 +99,8 @@ STATIC_CONST int kDDGIDepthAtlasIndex              = 22;
 STATIC_CONST int kFlaxDDGIProbesDataIndex          = 23;
 STATIC_CONST int kFlaxDDGIProbesDistanceIndex      = 24;
 STATIC_CONST int kFlaxDDGIProbesIrradianceIndex    = 25;
+// Pure RT GI: screen-space irradiance produced by the inline-RayQuery RTGI kernel.
+STATIC_CONST int kRTGIIrradianceIndex              = 26;
 STATIC_CONST float PI                   = 3.14159265359;
 STATIC_CONST float TWO_PI               = 6.28318530718;
 STATIC_CONST float kEquirectSpecularFallbackWeight = 1.0;
@@ -778,6 +780,19 @@ bool ddgiSamplingEnabled()
     return lighting.light.ddgiGridDimsAndEnabled.w > 0.5 && lighting.light.ddgiParams0.x > 0.0;
 }
 
+// RTGI gate: reuses the reserved ddgiParams2.w flag. When set, the indirect
+// diffuse term comes from the ray-traced screen-space irradiance texture and the
+// probe pipelines are bypassed entirely.
+bool rtgiEnabled()
+{
+    return lighting.light.ddgiParams2.w > 0.5;
+}
+
+vec3 sampleRTGIIrradiance(vec2 uv)
+{
+    return max(getBindlessTexture(kRTGIIrradianceIndex).SampleLevel(uv, 0.0).rgb, float3(0.0, 0.0, 0.0));
+}
+
 // Samples the DDGI probe volume for world-space irradiance at the shaded
 // point. Wo follows LuxGI SampleProbe.comp: the surface-to-camera direction.
 vec3 evaluateDDGIIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
@@ -792,7 +807,7 @@ vec3 evaluateDDGIIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
 // seamlessly, providing automatic hole-filling with energy-conserving blending.
 // Wave D3-1: also takes the shaded world position so the indirect diffuse term
 // can blend toward DDGI probe irradiance when the DDGI gate is on.
-vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float metallic, float roughness, float ao, float4 ssr)
+vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float metallic, float roughness, float ao, float4 ssr, float2 rtgiUv)
 {
     const uint ddgiDebugMode = flaxGIDebugMode();
     if(ddgiDebugMode != 0u)
@@ -835,6 +850,28 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
             return ddgiIrradiance * baseColor / PI * debugScale;
         }
         return ddgiIrradiance * debugScale;
+    }
+
+    if(rtgiEnabled())
+    {
+        const vec3 F0rtgi = lerp(vec3(0.04, 0.04, 0.04), baseColor, metallic);
+        const float NdotVrtgi = max(dot(N, V), 0.001);
+        const vec3 Frtgi = Fresnel_Schlick_Roughness(NdotVrtgi, F0rtgi, roughness);
+        const vec3 kDrtgi = (1.0 - Frtgi) * (1.0 - metallic);
+        vec3 rtgiDiffuse = kDrtgi * sampleRTGIIrradiance(rtgiUv) * baseColor / PI * ao;
+        // Keep a small IBL specular term so rough metals do not go black.
+        vec3 rtgiSpecular = vec3(0.0, 0.0, 0.0);
+        if(lighting.light.iblParams.x > 0.5 && lighting.light.iblParams.w > 0.5)
+        {
+            const float maxMipRtgi = max(lighting.light.iblParams.z, 0.0);
+            const vec3 Rrtgi = reflect(-V, N);
+            const vec3 prefilteredRtgi = sampleEquirectEnvironment(Rrtgi, roughness * maxMipRtgi);
+            const vec3 ssrRadianceRtgi = lerp(prefilteredRtgi, ssr.rgb, saturate(ssr.a));
+            rtgiSpecular = ssrRadianceRtgi * (Frtgi * approximateEnvironmentBRDF(NdotVrtgi, roughness).x
+                + approximateEnvironmentBRDF(NdotVrtgi, roughness).y)
+                * max(lighting.light.iblParams.y, 0.0) * kEquirectSpecularFallbackWeight;
+        }
+        return rtgiDiffuse + rtgiSpecular;
     }
 
     const bool useIBL = lighting.light.iblParams.x > 0.5 && lighting.light.iblParams.w > 0.5;
@@ -1119,7 +1156,7 @@ float4 fragmentMain(VSOutput input) : SV_Target
     // Evaluate SSR first so its confidence can drive IBL specular blending, avoiding the
     // double-count that results from adding SSR on top of full IBL specular.
     float4 ssr = evaluateSSR(input.uv, N, V, baseColor, metallic, roughness);
-    vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr);
+    vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr, input.uv);
     DirectionalLightEvaluation directional =
         evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
     vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);
@@ -1162,7 +1199,7 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
 
     // Evaluate SSR first so its confidence can drive IBL specular blending.
     float4 ssr = evaluateSSR(input.uv, N, V, baseColor, metallic, roughness);
-    vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr);
+    vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr, input.uv);
     DirectionalLightEvaluation directional =
         evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
     vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);

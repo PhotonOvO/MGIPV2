@@ -170,6 +170,7 @@ if(APPLE AND DEMO_ENABLE_METAL4)
     rhi/metal/MetalSceneAccelerationStructure.cpp
     rhi/metal/MetalDDGIRayTracing.h
     rhi/metal/MetalDDGIRayTracing.cpp
+    rhi/metal/MetalRTGIRayTracing.cpp
   )
 
   function(demo_configure_metal4_target target_name)
@@ -1533,7 +1534,8 @@ file(GLOB SHADER_SLANG_FILES CONFIGURE_DEPENDS
 # The hardware-RT DDGI variant uses inline RayQuery and is compiled via
 # Slang->HLSL->DXC->MSC (tools/rt_demo/ddgi_compile.c), not Slang->Metal.
 list(REMOVE_ITEM SHADER_SLANG_FILES
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang")
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -1662,6 +1664,18 @@ if(USE_SLANG)
         "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.shadow.slang"
         "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.forward.slang"
     )
+    # Pure ray-traced GI: inline-RayQuery compute kernel (Slang->HLSL->DXC->MSC).
+    compile_slang_metal_rt_kernel(
+      NAME rtgi_trace
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang"
+      ENTRY CS_TraceRTGI
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_RTGI_KERNEL_HEADER
+      SRV 11
+      UAV 2
+      SMP 5)
+    list(APPEND GENERATED_SHADER_METAL_HEADERS
+      "${DEMO_RTGI_KERNEL_HEADER}")
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_METAL4_BUILTIN_SHADER_HEADER}")
     add_custom_target(demo_metal_shader_libraries
