@@ -12,8 +12,13 @@ bool SceneRayTracingStructure::rebuild(
   const std::vector<SceneUploadResult::SceneDrawRecord>& drawRecords,
   const std::function<const MeshRecord*(MeshHandle)>& meshLookup,
   rhi::BufferHandle sharedVertexArray,
-  rhi::BufferHandle sharedIndexArray)
+  rhi::BufferHandle sharedIndexArray,
+  std::vector<InstanceShading>* outInstanceShading)
 {
+  if(outInstanceShading != nullptr)
+  {
+    outInstanceShading->clear();
+  }
   m_valid = false;
   // One BLAS per unique mesh; each draw record becomes an instance.
   std::vector<rhi::Device::SceneBlasGeometryDesc> meshes;
@@ -55,6 +60,13 @@ bool SceneRayTracingStructure::rebuild(
     std::memcpy(inst.transform, glm::value_ptr(rec.worldTransform), sizeof(inst.transform));
     inst.opaque = (rec.alphaMode == 0u);
     instances.push_back(inst);
+    if (outInstanceShading != nullptr)
+    {
+      InstanceShading shading;
+      shading.baseColor = mesh->baseColorFactor;
+      shading.material = glm::vec4(mesh->metallicFactor, mesh->roughnessFactor, 0.0f, 0.0f);
+      outInstanceShading->push_back(shading);
+    }
   }
   if(meshes.empty() || instances.empty())
     return false;

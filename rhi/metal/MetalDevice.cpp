@@ -1676,7 +1676,8 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
   binding.environmentID = texId(desc.environment);
   binding.gbufferPackedID = texId(desc.gbufferPacked);
   binding.depthID = texId(desc.sceneDepth);
-  binding.gbufferBaseColorID = texId(desc.gbufferBaseColor);
+  binding.instanceShading = buffer(desc.instanceShading);
+  binding.instanceShadingSize = binding.instanceShading ? binding.instanceShading->length() : 0;
   binding.drawData = buffer(desc.drawData);
   binding.drawDataSize = binding.drawData ? binding.drawData->length() : 0;
   binding.outputID = texId(desc.output);

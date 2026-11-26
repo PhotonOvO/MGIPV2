@@ -16,9 +16,14 @@
 [[vk::binding(1, 0)]] Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
 [[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
 [[vk::binding(4, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
-// Hit-surface re-projection: sampling the GBuffer at the hit's screen position gives
-// the real per-material albedo/normal so the bounce is not a flat ambient term.
-[[vk::binding(7, 0)]] Texture2D<float4> gbufferBaseColor DEMO_REGISTER(t5);
+// Per-instance material, indexed by CommittedInstanceID(). Built on the CPU in the
+// exact TLAS instance order, so no screen-space re-projection is needed.
+struct RTGIInstance
+{
+    float4 baseColor; // rgb = albedo, a unused
+    float4 material;  // x = metallic, y = roughness
+};
+[[vk::binding(7, 0)]] StructuredBuffer<RTGIInstance> instanceShading DEMO_REGISTER(t3);
 
 [[vk::binding(5, 0)]] SamplerState linearSampler         DEMO_REGISTER(s0);
 [[vk::binding(6, 0)]] RWTexture2D<float4> rtgiOut        DEMO_REGISTER(u0);
@@ -176,31 +181,17 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
+            // TLAS shading: the instance id indexes the CPU-built material buffer
+            // directly, so off-screen geometry is shaded correctly too.
+            const uint instanceId = query.CommittedInstanceID();
             const float3 hitPosition = radianceOffset + rayDir * query.CommittedRayT();
-
-            // Re-project the hit into the GBuffer to recover its material albedo and
-            // world normal. The per-instance draw-data buffer is intentionally NOT used
-            // here: the TLAS instance id can drift from the draw-record slot and a bad
-            // read poisons the accumulator with NaN (which tone-maps to black).
-            float3 hitAlbedo = float3(0.6f, 0.6f, 0.6f);
-            float3 hitNormal = -rayDir;
-            const float4 hitClip = mul(rtgiParams.viewProjection, float4(hitPosition, 1.0));
-            if (hitClip.w > 1.0e-4f)
-            {
-                const float2 hitUv = rtgiNdcToFramebufferUv(hitClip.xy / hitClip.w);
-                if (all(hitUv >= 0.0f) && all(hitUv <= 1.0f))
-                {
-                    const float4 baseSample = gbufferBaseColor.SampleLevel(linearSampler, hitUv, 0.0f);
-                    const float4 packedSample = gbufferPacked.SampleLevel(linearSampler, hitUv, 0.0f);
-                    if (max(baseSample.r, max(baseSample.g, baseSample.b)) > 0.01f)
-                        hitAlbedo = baseSample.rgb;
-                    const float3 sampledNormal = rtgiDecodeNormalOct(packedSample.rg);
-                    if (dot(sampledNormal, sampledNormal) > 0.1f)
-                        hitNormal = sampledNormal;
-                }
-            }
+            const RTGIInstance instance = instanceShading[instanceId];
+            float3 hitAlbedo = instance.baseColor.rgb;
             if (max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b)) < 0.01f)
                 hitAlbedo = float3(0.6f, 0.6f, 0.6f);
+            // Inline RayQuery exposes no geometric normal; the incoming ray is the
+            // stand-in outgoing direction until vertex-based triangle normals land.
+            const float3 hitNormal = -rayDir;
 
             // One bounce: sky irradiance arrives along the hit normal, direct sun is
             // cosine weighted. The light pass applies the diffuse /PI and the view

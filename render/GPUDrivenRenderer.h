@@ -862,6 +862,10 @@ namespace demo
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
 		[[nodiscard]] rhi::BufferHandle getRTGIDrawDataBuffer(uint32_t frameIndex) const;
+		// Instance-ordered material buffer for RTGI (indexed by CommittedInstanceID).
+		void uploadRTGIInstanceShading(
+			const std::vector<SceneRayTracingStructure::InstanceShading>& shading);
+		[[nodiscard]] rhi::BufferHandle getRTGIInstanceBuffer() const;
 		bool encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
 		                const rhi::Device::RTGIRayQueryTraceDesc& desc) const;
 
@@ -2043,6 +2047,9 @@ namespace demo
 		rhi::TextureHandle m_rtgiImage{};
 		rhi::TextureViewHandle m_rtgiView{};
 		PipelineHandle m_rtgiPipeline{};
+		rhi::BufferHandle m_rtgiInstanceBuffer{};
+		size_t m_rtgiInstanceCapacity{0u};
+		uint32_t m_rtgiInstanceCount{0u};
 		rhi::TextureHandle m_aoDenoisedImage{};
 		rhi::TextureViewHandle m_aoDenoisedView{};
 		rhi::TextureHandle m_ssrRawImage{};

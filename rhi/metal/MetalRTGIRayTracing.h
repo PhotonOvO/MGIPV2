@@ -34,7 +34,8 @@ public:
     uint64_t environmentID{0};      // t0
     uint64_t gbufferPackedID{0};    // t1
     uint64_t depthID{0};            // t2
-    uint64_t gbufferBaseColorID{0}; // t5
+    MTL::Buffer* instanceShading{nullptr}; // t3 (StructuredBuffer<RTGIInstance>)
+    uint64_t instanceShadingSize{0};
     MTL::Buffer* drawData{nullptr}; // t3 (StructuredBuffer<DrawUniforms>)
     uint64_t drawDataSize{0};
     uint64_t outputID{0};           // u0 (RWTexture2D)

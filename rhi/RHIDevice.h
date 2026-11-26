@@ -256,7 +256,7 @@ namespace demo::rhi
 			PipelineHandle pipeline{};            // MSC inline-RayQuery kernel
 			TextureViewHandle environment{};      // t0 (equirect)
 			TextureViewHandle gbufferPacked{};    // t1 (oct normal, metallic, ao)
-			TextureViewHandle gbufferBaseColor{}; // t5 (base colour + roughness)
+			BufferHandle instanceShading{};       // t3 (instance-ordered RTGIInstance array)
 			TextureViewHandle sceneDepth{};       // t2
 			BufferHandle drawData{};              // t3 (StructuredBuffer<DrawUniforms>)
 			TextureViewHandle output{};           // u0 (RWTexture2D irradiance)

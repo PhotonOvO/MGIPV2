@@ -98,7 +98,7 @@ namespace demo
 			rtgiDesc.pipeline = m_renderer->getRTGIPipelineHandle();
 			rtgiDesc.environment = m_renderer->getIBLEnvironmentView();
 			rtgiDesc.gbufferPacked = sceneView->gbufferViews[1];
-			rtgiDesc.gbufferBaseColor = sceneView->gbufferViews[0];
+			rtgiDesc.instanceShading = m_renderer->getRTGIInstanceBuffer();
 			rtgiDesc.sceneDepth = sceneView->sceneDepthView;
 			rtgiDesc.drawData = m_renderer->getRTGIDrawDataBuffer(context.frameIndex);
 			rtgiDesc.output = m_renderer->getRTGIView();

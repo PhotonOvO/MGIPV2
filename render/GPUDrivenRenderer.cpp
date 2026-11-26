@@ -10124,10 +10124,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Hardware-RT scene acceleration structure (Metal only; no-op on other backends).
 		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
 		{
+			std::vector<SceneRayTracingStructure::InstanceShading> rtgiShading;
 			const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(), m_sceneDrawRecords,
 				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
 				getMeshPool().getSharedVertexBufferRHIHandle(),
-				getMeshPool().getSharedIndexBufferRHIHandle());
+				getMeshPool().getSharedIndexBufferRHIHandle(),
+				&rtgiShading);
+			uploadRTGIInstanceShading(rtgiShading);
 			LOGI("[SceneRT] acceleration structure rebuilt=%d tlasID=%llu draws=%zu",
 			     rtBuilt ? 1 : 0,
 			     static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
@@ -11277,11 +11280,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			if (m_sceneTransactionRendererStateLease != nullptr &&
 				getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
 			{
+				std::vector<SceneRayTracingStructure::InstanceShading> rtgiShading;
 				const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(),
 					m_sceneTransactionRendererStateLease->upload.drawRecords,
 					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
 					getMeshPool().getSharedVertexBufferRHIHandle(),
-					getMeshPool().getSharedIndexBufferRHIHandle());
+					getMeshPool().getSharedIndexBufferRHIHandle(),
+					&rtgiShading);
+				uploadRTGIInstanceShading(rtgiShading);
 				LOGI("[SceneRT] TLAS rebuilt=%d tlasID=%llu draws=%zu", rtBuilt ? 1 : 0,
 					static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
 					m_sceneTransactionRendererStateLease->upload.drawRecords.size());
@@ -12436,7 +12442,46 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
 	}
 
-		bool GPUDrivenRenderer::isRTGIEnabled() const
+		void GPUDrivenRenderer::uploadRTGIInstanceShading(
+		const std::vector<SceneRayTracingStructure::InstanceShading>& shading)
+	{
+		m_rtgiInstanceCount = static_cast<uint32_t>(shading.size());
+		if (shading.empty())
+		{
+			return;
+		}
+		if (m_rtgiInstanceCapacity < shading.size() || m_rtgiInstanceBuffer.isNull())
+		{
+			if (!m_rtgiInstanceBuffer.isNull())
+			{
+				getRHIDevice().destroyBuffer(m_rtgiInstanceBuffer);
+				m_rtgiInstanceBuffer = {};
+			}
+			const size_t capacity = std::max<size_t>(shading.size(), 64u);
+			m_rtgiInstanceBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
+				.size = sizeof(SceneRayTracingStructure::InstanceShading) * capacity,
+				.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
+				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
+				.allowGpuAddress = true,
+				.debugName = "RTGI.InstanceShading",
+			});
+			m_rtgiInstanceCapacity = capacity;
+		}
+		void* mapped = getRHIDevice().mapBuffer(m_rtgiInstanceBuffer);
+		if (mapped != nullptr)
+		{
+			std::memcpy(mapped, shading.data(),
+			            sizeof(SceneRayTracingStructure::InstanceShading) * shading.size());
+			getRHIDevice().unmapBuffer(m_rtgiInstanceBuffer);
+		}
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::getRTGIInstanceBuffer() const
+	{
+		return m_rtgiInstanceBuffer;
+	}
+
+	bool GPUDrivenRenderer::isRTGIEnabled() const
 	{
 		return getDDGIConfig().rtgiEnabled && !m_rtgiPipeline.isNull() && !m_rtgiView.isNull();
 	}

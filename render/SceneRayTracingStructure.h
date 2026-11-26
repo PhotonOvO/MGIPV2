@@ -7,6 +7,7 @@
 // DDGI / reflections. No backend headers are included here (RHI boundary).
 
 #include "../rhi/RHIDevice.h"
+#include <glm/glm.hpp>
 #include "MeshPool.h"
 #include "RenderTypes.h"
 #include <cstdint>
@@ -24,11 +25,19 @@ public:
   // draw-record mesh handle to its MeshRecord (MeshPool or scene-transaction). A
   // mesh uses its own vertexBuffer/indexBuffer when present, else the shared arena
   // handles + per-mesh offsets. Returns false on non-RT backends / empty geometry.
+  // Per-instance material, in the exact order instances are appended to the TLAS.
+  // RTGI indexes this with CommittedInstanceID(), so it must never be reordered.
+  struct InstanceShading
+  {
+    glm::vec4 baseColor{1.0f};
+    glm::vec4 material{0.0f, 1.0f, 0.0f, 0.0f}; // x = metallic, y = roughness
+  };
   bool rebuild(rhi::Device& device,
                const std::vector<SceneUploadResult::SceneDrawRecord>& drawRecords,
                const std::function<const MeshRecord*(MeshHandle)>& meshLookup,
                rhi::BufferHandle sharedVertexArray = {},
-               rhi::BufferHandle sharedIndexArray = {});
+               rhi::BufferHandle sharedIndexArray = {},
+               std::vector<InstanceShading>* outInstanceShading = nullptr);
 
   void destroy(rhi::Device& device);
 
