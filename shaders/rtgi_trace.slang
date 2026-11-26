@@ -15,7 +15,6 @@
 [[vk::binding(0, 0)]] Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
 [[vk::binding(1, 0)]] Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
 [[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
-[[vk::binding(3, 0)]] StructuredBuffer<DrawUniformsStorage> drawData DEMO_REGISTER(t3); // hit albedo per instance
 [[vk::binding(4, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
 // Hit-surface re-projection: sampling the GBuffer at the hit's screen position gives
 // the real per-material albedo/normal so the bounce is not a flat ambient term.
@@ -177,13 +176,13 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            const uint instanceId = query.CommittedInstanceID();
             const float3 hitPosition = radianceOffset + rayDir * query.CommittedRayT();
 
             // Re-project the hit into the GBuffer to recover its material albedo and
-            // world normal. Off-screen / behind-camera hits fall back to the instance
-            // base colour and the incoming ray direction.
-            float3 hitAlbedo = drawData[instanceId].baseColorFactor.rgb;
+            // world normal. The per-instance draw-data buffer is intentionally NOT used
+            // here: the TLAS instance id can drift from the draw-record slot and a bad
+            // read poisons the accumulator with NaN (which tone-maps to black).
+            float3 hitAlbedo = float3(0.6f, 0.6f, 0.6f);
             float3 hitNormal = -rayDir;
             const float4 hitClip = mul(rtgiParams.viewProjection, float4(hitPosition, 1.0));
             if (hitClip.w > 1.0e-4f)
@@ -217,7 +216,12 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
-    const float3 irradiance = accumulated * (1.0f / float(raysPerPixel));
+    float3 irradiance = accumulated * (1.0f / float(raysPerPixel));
+    // Guard against NaN/inf from degenerate directions; the tone mapper would turn
+    // those into pure black and hide the whole indirect term.
+    if (!all(isfinite(irradiance)))
+        irradiance = float3(0.0f, 0.0f, 0.0f);
+    irradiance = clamp(irradiance, float3(0.0f, 0.0f, 0.0f), float3(64.0f, 64.0f, 64.0f));
     rtgiOut[dispatchThreadId.xy] =
         float4(irradiance * max(rtgiParams.params0.z, 0.0f), 1.0f);
 }
