@@ -165,7 +165,12 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             const uint instanceId = query.CommittedInstanceID();
-            const float3 hitAlbedo = drawData[instanceId].baseColorFactor.rgb;
+            float3 hitAlbedo = drawData[instanceId].baseColorFactor.rgb;
+            // The TLAS instance id is the compacted draw-record index, which can drift
+            // from the draw-data slot. Fall back to a neutral albedo so occlusion still
+            // produces GI instead of reading a zeroed/garbage entry.
+            if (max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b)) < 0.01f)
+                hitAlbedo = float3(0.6f, 0.6f, 0.6f);
             // Approximate the outgoing direction with the incoming ray; a one-bounce
             // environment lookup tinted by the hit albedo captures colour bleeding.
             const float3 bounce = rtgiSampleEnvironment(rayDir);

@@ -128,10 +128,8 @@ namespace demo
 			rtgiDesc.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
 			rtgiDesc.outputWidth = extent.width;
 			rtgiDesc.outputHeight = extent.height;
-			if (!m_renderer->encodeRTGI(*context.commandBuffer, *rtgiEncoder, rtgiDesc))
-			{
-				// No hardware-RT path (e.g. non-Metal backend): leave RTGI disabled.
-			}
+			// No hardware-RT path (non-Metal backend / no TLAS) leaves RTGI inert.
+			(void)m_renderer->encodeRTGI(*context.commandBuffer, *rtgiEncoder, rtgiDesc);
 			context.commandBuffer->endEncoding();
 			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::fragmentShader,
 			                               rhi::HazardFlags::textureWrites);
