@@ -1248,6 +1248,40 @@ private:
           const char* iblDebugModes[] = {"Off", "Diffuse", "Specular", "Fallback", "Environment"};
           ImGui::Combo("IBL Debug", &m_debugOptions.iblDebugMode, iblDebugModes, IM_ARRAYSIZE(iblDebugModes));
         }
+        ImGui::Separator();
+        ImGui::Text("Global Illumination");
+        {
+          // RTGI is a probe-free alternative to DDGI/FlaxGI: it traces hemisphere
+          // rays against the scene TLAS in the deferred lighting pass. The config is
+          // applied through the same frame-deferred path as the FlaxGI panel so the
+          // active frame is never mutated mid-record.
+          demo::DDGIConfig giConfig = m_renderer.getDDGIConfig();
+          bool giChanged = false;
+          giChanged |= ImGui::Checkbox("Enable RTGI (ray-traced GI)", &giConfig.rtgiEnabled);
+          if(giConfig.rtgiEnabled)
+          {
+            int rtgiRays = static_cast<int>(giConfig.rtgiRaysPerPixel);
+            if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
+            {
+              giConfig.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
+              giChanged = true;
+            }
+            giChanged |= ImGui::SliderFloat("RTGI Intensity", &giConfig.rtgiIntensity, 0.1f, 4.0f, "%.2f");
+            giChanged |= ImGui::SliderFloat("RTGI Max Distance", &giConfig.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
+            giChanged |= ImGui::SliderFloat("RTGI Env Intensity", &giConfig.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
+            ImGui::TextDisabled(giConfig.enabled
+                ? "RTGI replaces probe GI irradiance while enabled."
+                : "Enable GI above to composite RTGI into lighting.");
+          }
+          giChanged |= ImGui::Checkbox("Enable GI", &giConfig.enabled);
+          ImGui::SameLine();
+          ImGui::TextDisabled("(DDGI/Flax + RTGI gate)");
+          if(giChanged)
+          {
+            m_pendingDDGIConfig.defer(giConfig);
+          }
+        }
+        ImGui::Separator();
         ImGui::SliderFloat("Shadow Distance", &m_lightSettings.shadowDistance, 10.0f, 250.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Shadow Strength", &m_lightSettings.shadowStrength, 0.0f, 1.0f);
         ImGui::SliderFloat("Normal Bias", &m_lightSettings.normalBias, 0.0001f, 0.02f, "%.4f", ImGuiSliderFlags_Logarithmic);
