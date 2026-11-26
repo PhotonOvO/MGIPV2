@@ -801,7 +801,15 @@ function(compile_slang_metal_rt_kernel)
   cmake_parse_arguments(K "" "NAME;SHADER_FILE;ENTRY;OUTPUT_DIR;HEADER_VAR;SRV;UAV;SMP;VARIABLE_NAME" "EXTRA_FLAGS" ${ARGN})
   mgip_setup_rt_toolchain()
   if(NOT MGIP_RT_TOOLCHAIN_FOUND)
-    message(FATAL_ERROR "compile_slang_metal_rt_kernel requires dxc + libmetalirconverter (MSC 4.0+)")
+    # Cross toolchains (iOS) do not resolve the host MSC libs. Keep the build
+    # configuring by emitting an empty header; the caller compiles the kernel
+    # out via the availability define.
+    message(STATUS "MSC RT kernel toolchain not found; skipping ${K_NAME} (RTGI disabled)")
+    file(MAKE_DIRECTORY "${K_OUTPUT_DIR}")
+    set(_stub "${K_OUTPUT_DIR}/${K_NAME}.metallib.h")
+    file(WRITE "${_stub}" "static const unsigned char ${K_VARIABLE_NAME}[] = {0u};\n")
+    set(${K_HEADER_VAR} "${_stub}" PARENT_SCOPE)
+    return()
   endif()
   if(NOT K_SRV)
     set(K_SRV 11)

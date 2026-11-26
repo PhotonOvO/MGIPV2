@@ -1674,6 +1674,9 @@ if(USE_SLANG)
       SRV 11
       UAV 2
       SMP 5)
+    if(MGIP_RT_TOOLCHAIN_FOUND)
+      add_compile_definitions(DEMO_HAS_RTGI_KERNEL=1)
+    endif()
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_RTGI_KERNEL_HEADER}")
     list(APPEND GENERATED_SHADER_METAL_HEADERS

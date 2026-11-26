@@ -17,7 +17,9 @@
 #include "_autogen/ao_denoise.slang.h"
 #include "_autogen/clustered_light_cull.slang.h"
 #include "_autogen/gtao.slang.h"
+#if DEMO_HAS_RTGI_KERNEL
 #include "_autogen/rtgi_trace.metallib.h"
+#endif
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_culling.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
@@ -12590,6 +12592,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                                                   m_aoArgumentLayout,
 		                                                   sizeof(shaderio::GPUDrivenSSRPushConstants), 0x6304u);
 
+#if DEMO_HAS_RTGI_KERNEL
 		// RTGI: MSC inline-RayQuery kernel. The GRS/descriptor tables are built by
 		// the Metal backend hook (encodeRTGIRayQueryTrace), so the pipeline only
 		// declares the single GRS storage-buffer argument and no root constants.
@@ -12615,6 +12618,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.specializationVariant = 0x7001u,
 			});
 		}
+#endif
 #endif
 	}
 
