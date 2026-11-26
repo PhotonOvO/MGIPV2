@@ -19,6 +19,7 @@ public:
   // Matches RTGIParams in shaders/rtgi_trace.slang (160 bytes, 16B aligned).
   struct Params
   {
+    float viewProjection[16];
     float inverseViewProjection[16];
     float cameraPosition[4];
     float sunDirection[4];
@@ -33,6 +34,7 @@ public:
     uint64_t environmentID{0};      // t0
     uint64_t gbufferPackedID{0};    // t1
     uint64_t depthID{0};            // t2
+    uint64_t gbufferBaseColorID{0}; // t5
     MTL::Buffer* drawData{nullptr}; // t3 (StructuredBuffer<DrawUniforms>)
     uint64_t drawDataSize{0};
     uint64_t outputID{0};           // u0 (RWTexture2D)

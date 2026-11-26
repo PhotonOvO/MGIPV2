@@ -1676,12 +1676,14 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
   binding.environmentID = texId(desc.environment);
   binding.gbufferPackedID = texId(desc.gbufferPacked);
   binding.depthID = texId(desc.sceneDepth);
+  binding.gbufferBaseColorID = texId(desc.gbufferBaseColor);
   binding.drawData = buffer(desc.drawData);
   binding.drawDataSize = binding.drawData ? binding.drawData->length() : 0;
   binding.outputID = texId(desc.output);
   binding.linearSampler = sampler(desc.linearSampler);
 
   MetalRTGIRayTracing::Params& params = binding.params;
+  std::memcpy(params.viewProjection, desc.viewProjection, sizeof(params.viewProjection));
   std::memcpy(params.inverseViewProjection, desc.inverseViewProjection, sizeof(params.inverseViewProjection));
   params.cameraPosition[0] = desc.cameraPosition[0];
   params.cameraPosition[1] = desc.cameraPosition[1];

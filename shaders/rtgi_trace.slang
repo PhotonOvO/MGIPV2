@@ -17,12 +17,16 @@
 [[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
 [[vk::binding(3, 0)]] StructuredBuffer<DrawUniformsStorage> drawData DEMO_REGISTER(t3); // hit albedo per instance
 [[vk::binding(4, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
+// Hit-surface re-projection: sampling the GBuffer at the hit's screen position gives
+// the real per-material albedo/normal so the bounce is not a flat ambient term.
+[[vk::binding(7, 0)]] Texture2D<float4> gbufferBaseColor DEMO_REGISTER(t5);
 
 [[vk::binding(5, 0)]] SamplerState linearSampler         DEMO_REGISTER(s0);
 [[vk::binding(6, 0)]] RWTexture2D<float4> rtgiOut        DEMO_REGISTER(u0);
 
 struct RTGIParams
 {
+    float4x4 viewProjection;
     float4x4 inverseViewProjection;
     float4 cameraPosition;     // xyz = camera world position
     float4 sunDirection;       // xyz = normalized direction TO the sun, w = sun intensity
@@ -43,6 +47,15 @@ float2 rtgiFramebufferUvToNdc(float2 uv)
     ndc.y = -ndc.y;
 #endif
     return ndc;
+}
+
+float2 rtgiNdcToFramebufferUv(float2 ndc)
+{
+    float2 uv = ndc * 0.5 + 0.5;
+#if DEMO_FRAMEBUFFER_Y_FLIP
+    uv.y = 1.0 - uv.y;
+#endif
+    return uv;
 }
 
 float2 rtgiDirectionToEquirectUV(float3 direction)
@@ -165,18 +178,38 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             const uint instanceId = query.CommittedInstanceID();
+            const float3 hitPosition = radianceOffset + rayDir * query.CommittedRayT();
+
+            // Re-project the hit into the GBuffer to recover its material albedo and
+            // world normal. Off-screen / behind-camera hits fall back to the instance
+            // base colour and the incoming ray direction.
             float3 hitAlbedo = drawData[instanceId].baseColorFactor.rgb;
-            // The TLAS instance id is the compacted draw-record index, which can drift
-            // from the draw-data slot. Fall back to a neutral albedo so occlusion still
-            // produces GI instead of reading a zeroed/garbage entry.
+            float3 hitNormal = -rayDir;
+            const float4 hitClip = mul(rtgiParams.viewProjection, float4(hitPosition, 1.0));
+            if (hitClip.w > 1.0e-4f)
+            {
+                const float2 hitUv = rtgiNdcToFramebufferUv(hitClip.xy / hitClip.w);
+                if (all(hitUv >= 0.0f) && all(hitUv <= 1.0f))
+                {
+                    const float4 baseSample = gbufferBaseColor.SampleLevel(linearSampler, hitUv, 0.0f);
+                    const float4 packedSample = gbufferPacked.SampleLevel(linearSampler, hitUv, 0.0f);
+                    if (max(baseSample.r, max(baseSample.g, baseSample.b)) > 0.01f)
+                        hitAlbedo = baseSample.rgb;
+                    const float3 sampledNormal = rtgiDecodeNormalOct(packedSample.rg);
+                    if (dot(sampledNormal, sampledNormal) > 0.1f)
+                        hitNormal = sampledNormal;
+                }
+            }
             if (max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b)) < 0.01f)
                 hitAlbedo = float3(0.6f, 0.6f, 0.6f);
-            // Approximate the outgoing direction with the incoming ray; a one-bounce
-            // environment lookup tinted by the hit albedo captures colour bleeding.
-            const float3 bounce = rtgiSampleEnvironment(rayDir);
-            const float sunNdotL = saturate(dot(-rayDir, normalize(rtgiParams.sunDirection.xyz)));
-            const float3 sun = rtgiParams.sunColor.rgb * (rtgiParams.sunDirection.w * sunNdotL);
-            accumulated += max(hitAlbedo, float3(0, 0, 0)) * (bounce + sun);
+
+            // One bounce: sky irradiance arrives along the hit normal, direct sun is
+            // cosine weighted. The light pass applies the diffuse /PI and the view
+            // material's base colour.
+            const float3 skyIrradiance = rtgiSampleEnvironment(hitNormal);
+            const float sunNdotL = saturate(dot(hitNormal, normalize(rtgiParams.sunDirection.xyz)));
+            const float3 sunRadiance = rtgiParams.sunColor.rgb * (rtgiParams.sunDirection.w * sunNdotL);
+            accumulated += max(hitAlbedo, float3(0, 0, 0)) * (skyIrradiance + sunRadiance);
         }
         else
         {

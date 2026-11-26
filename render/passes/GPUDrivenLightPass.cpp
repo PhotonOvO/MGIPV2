@@ -98,6 +98,7 @@ namespace demo
 			rtgiDesc.pipeline = m_renderer->getRTGIPipelineHandle();
 			rtgiDesc.environment = m_renderer->getIBLEnvironmentView();
 			rtgiDesc.gbufferPacked = sceneView->gbufferViews[1];
+			rtgiDesc.gbufferBaseColor = sceneView->gbufferViews[0];
 			rtgiDesc.sceneDepth = sceneView->sceneDepthView;
 			rtgiDesc.drawData = m_renderer->getRTGIDrawDataBuffer(context.frameIndex);
 			rtgiDesc.output = m_renderer->getRTGIView();
@@ -105,6 +106,8 @@ namespace demo
 			rtgiDesc.slotIndex = context.frameIndex;
 			const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
 			const glm::mat4 inverseViewProjection = glm::inverse(camera.viewProjection);
+			std::memcpy(rtgiDesc.viewProjection, glm::value_ptr(camera.viewProjection),
+			            sizeof(rtgiDesc.viewProjection));
 			std::memcpy(rtgiDesc.inverseViewProjection, glm::value_ptr(inverseViewProjection),
 			            sizeof(rtgiDesc.inverseViewProjection));
 			rtgiDesc.cameraPosition[0] = camera.cameraPosition.x;

@@ -256,12 +256,14 @@ namespace demo::rhi
 			PipelineHandle pipeline{};            // MSC inline-RayQuery kernel
 			TextureViewHandle environment{};      // t0 (equirect)
 			TextureViewHandle gbufferPacked{};    // t1 (oct normal, metallic, ao)
+			TextureViewHandle gbufferBaseColor{}; // t5 (base colour + roughness)
 			TextureViewHandle sceneDepth{};       // t2
 			BufferHandle drawData{};              // t3 (StructuredBuffer<DrawUniforms>)
 			TextureViewHandle output{};           // u0 (RWTexture2D irradiance)
 			SamplerHandle linearSampler{};        // s0
 			uint32_t slotIndex{0};                // per-in-flight GRS / descriptor set
 			// b0 CBV (matches RTGIParams in shaders/rtgi_trace.slang).
+			float viewProjection[16]{};
 			float inverseViewProjection[16]{};
 			float cameraPosition[3]{};
 			float sunDirection[3]{};

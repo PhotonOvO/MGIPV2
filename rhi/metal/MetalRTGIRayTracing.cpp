@@ -122,6 +122,7 @@ void MetalRTGIRayTracing::update(uint32_t slot, const Binding& b, MTL::Accelerat
   setTex(srv[0], b.environmentID);
   setTex(srv[1], b.gbufferPackedID);
   setTex(srv[2], b.depthID);
+  setTex(srv[5], b.gbufferBaseColorID);
   if(b.drawData != nullptr)
     IRDescriptorTableSetBuffer(&srv[3], b.drawData->gpuAddress(), structuredMetadata(b.drawDataSize));
 
