@@ -797,17 +797,14 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
         const float rtgiMaterialAO = saturate(
             getBindlessTexture(kGBufferPackedNormalMaterialIndex).SampleLevel(rtgiUv, 0.0).a);
         vec3 rtgiDiffuse = kDrtgi * sampleRTGIIrradiance(rtgiUv) * baseColor / PI * rtgiMaterialAO;
-        // T5.1: traced RT reflection replaces SSR/IBL specular. a < 0 marks a pixel
-        // that was not traced (above roughness cutoff, sky, or reflections disabled
-        // -> target cleared to a=-1), so fall back to prefiltered IBL there. The
-        // reflection target stores incident radiance only; apply the split-sum weight.
+        // 1.B Pure HWRT Reflection: traced specular replaces SSR/IBL specular on glossy
+        // pixels; rough untraced pixels (a < 0) use the already-occluded RTGI irradiance / PI
+        // as rough specular lobe radiance (prevents outdoor sky leaking onto shadowed interiors).
         const vec4 Rrt = getBindlessTexture(kRTReflectionIndex).SampleLevel(rtgiUv, 0.0);
         vec3 Lspec;
         if(Rrt.a < 0.0)
         {
-            const float maxMipRtgi = max(lighting.light.iblParams.z, 0.0);
-            const vec3 Rrtgi = reflect(-V, N);
-            Lspec = sampleEquirectEnvironment(Rrtgi, roughness * maxMipRtgi);
+            Lspec = sampleRTGIIrradiance(rtgiUv) / PI;
         }
         else
         {

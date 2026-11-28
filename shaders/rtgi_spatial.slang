@@ -62,7 +62,7 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float4 center = spatialInput.Load(int3(coord, 0));
     const float centerHistory = center.a;
     const float centerDepth = spatialDepth.Load(int3(centerFull, 0));
-    if(centerDepth <= 0.0001)
+    if(centerDepth <= 0.0001 || centerHistory < 0.0)
     {
         spatialOutput[dispatchThreadId.xy] = center;
         return;
@@ -91,6 +91,10 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
             const int2 sampleFull = clamp(int2((float2(sampleCoord) + 0.5) * invSize * float2(fullSize)),
                                           int2(0, 0), fullSize - int2(1, 1));
             const float4 s = spatialInput.Load(int3(sampleCoord, 0));
+            if(s.a < 0.0)
+            {
+                continue;
+            }
             const float sDepth = spatialDepth.Load(int3(sampleFull, 0));
             const float3 sNormal = decodeNormalOct(spatialNormal.Load(int3(sampleFull, 0)).rg);
 

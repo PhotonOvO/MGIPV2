@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
+#include "rt/RayScheduler.h"
 #include "rt/SignalReconstruction.h"
 #include "rt/StochasticDirectLightFeature.h"
 #include "scene/GPUGeometryMaterialDB.h"
@@ -862,6 +863,8 @@ namespace demo
 		}
 		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_signalReconstruction; }
 		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_signalReconstruction; }
+		[[nodiscard]] const RayScheduler& getRayScheduler() const { return m_rayScheduler; }
+		[[nodiscard]] RayScheduler& getRayScheduler() { return m_rayScheduler; }
 		[[nodiscard]] const StochasticDirectLightFeature& getStochasticDirectLightFeature() const
 		{
 			return m_stochasticDirectLightFeature;
@@ -918,6 +921,7 @@ namespace demo
 			rhi::AccelerationStructureHandle tlas,
 			rhi::TextureViewHandle prevDepthView,
 			rhi::BufferHandle materialBuffer,
+			rhi::BufferHandle activeReflectionTilesBuffer,
 			std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 			rhi::TextureViewHandle outputView,
 			rhi::SamplerHandle linearSampler,
@@ -2116,6 +2120,7 @@ namespace demo
 		// all spatiotemporal denoisers and multi-bounce reprojection.
 		TemporalSurfaceHistory m_temporalSurfaceHistory;
 		SignalReconstruction m_signalReconstruction{};
+		RayScheduler m_rayScheduler{};
 		StochasticDirectLightFeature m_stochasticDirectLightFeature{};
 		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};

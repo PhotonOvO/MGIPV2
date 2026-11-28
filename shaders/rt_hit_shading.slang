@@ -23,6 +23,7 @@
 [[vk::binding(10, 0)]] Texture2D<float4> prevHDRTex       DEMO_REGISTER(t9); // multi-bounce feedback
 [[vk::binding(11, 0)]] Texture2D<float>  prevDepthTex     DEMO_REGISTER(t11);
 [[vk::binding(12, 0)]] StructuredBuffer<RTMaterialData> rtMaterials DEMO_REGISTER(t12);
+[[vk::binding(13, 0)]] StructuredBuffer<uint> activeReflectionTiles DEMO_REGISTER(t13);
 [[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);

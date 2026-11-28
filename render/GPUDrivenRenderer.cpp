@@ -12296,6 +12296,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		m_temporalSurfaceHistory.init(getRHIDevice(), frameCount);
 		m_signalReconstruction.initialize(m_renderer);
+		m_rayScheduler.initialize(m_renderer);
 		m_stochasticDirectLightFeature.initialize(m_renderer);
 
 		resizePhase7Resources();
@@ -12331,6 +12332,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// shutdown; just drop our handle references here.
 		m_temporalSurfaceHistory.shutdown();
 		m_signalReconstruction.shutdown(m_renderer);
+		m_rayScheduler.shutdown(m_renderer);
 		m_stochasticDirectLightFeature.shutdown(m_renderer);
 		m_aoArgumentTables.clear();
 		m_aoDenoiseArgumentTables.clear();
@@ -12473,6 +12475,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
 			                    &kSSRClearBlack);
 			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent);
+			m_rayScheduler.ensureExtent(m_renderer, rtgiExtent);
 			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent);
 		};
 
@@ -13095,7 +13098,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
 		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			const std::array<rhi::ArgumentBinding, 14> srvBindings{{
+			const std::array<rhi::ArgumentBinding, 15> srvBindings{{
 				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -13109,6 +13112,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{10, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 				{11, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{12, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{13, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
@@ -13422,6 +13426,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::AccelerationStructureHandle tlas,
 		rhi::TextureViewHandle prevDepthView,
 		rhi::BufferHandle materialBuffer,
+		rhi::BufferHandle activeReflectionTilesBuffer,
 		std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 		rhi::TextureViewHandle outputView,
 		rhi::SamplerHandle linearSampler,
@@ -13468,6 +13473,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = tlas});
 		addTex(11, prevDepthView);
 		addBuf(12, materialBuffer);
+		addBuf(13, activeReflectionTilesBuffer);
 		const uint32_t texLimit = static_cast<uint32_t>(std::min<size_t>(
 			bindlessMaterialTextures.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures));
 		for (uint32_t i = 0; i < texLimit; ++i)
@@ -13744,10 +13750,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& params.debugOptions.enableAO && !m_aoDenoisedView.isNull()
 			&& !m_gtaoPipelineHandle.isNull() && !m_aoDenoisePipelineHandle.isNull();
 		const bool aoActive = isRTAOActive() || gtaoActive;
+		const bool ssrActive = !isRTGIEnabled()
+			&& params.debugOptions.enableSSR && !m_ssrRawView.isNull()
+			&& !m_ssrTracePipelineHandle.isNull() && !m_ssrDenoisePipelineHandle.isNull();
 		lightingUniforms.light.phase7Info =
 			glm::vec4(aoActive ? 1.0f : 0.0f,
-			          params.debugOptions.enableSSR && !m_ssrRawView.isNull() && !m_ssrTracePipelineHandle.isNull()
-			              && !m_ssrDenoisePipelineHandle.isNull() ? 1.0f : 0.0f, // SSR: same guard as AO
+			          ssrActive ? 1.0f : 0.0f,
 			          isRTGIEnabled() ? static_cast<float>(getDDGIConfig().rtgiDebugView) : 0.0f,
 			          isHybridRTDirectLightingActive() ? 1.0f : 0.0f);
 		// DDGI sampling (Wave D3-1): only flag the path on when every GPU-side

@@ -156,9 +156,11 @@ namespace demo
 		context.commandBuffer->beginEvent("RTGITracePass");
 		asManager.bindResidency(*context.commandBuffer);
 
+		const auto& rayScheduler = m_renderer->getRayScheduler();
 		const auto dispatchKernel = [&](PipelineHandle pipeline,
 		                                rhi::TextureViewHandle outputView,
-		                                const RTGIParamsCBV& cbv)
+		                                const RTGIParamsCBV& cbv,
+		                                rhi::BufferHandle indirectArgsBuffer)
 		{
 			const TransientAllocator::Allocation cbvAlloc =
 				context.transientAllocator->allocate(sizeof(RTGIParamsCBV), 256u);
@@ -183,6 +185,7 @@ namespace demo
 				asManager.getTLAS(),
 				m_renderer->getRTGIPrevDepthView(),
 				geomMatDB.getMaterialBuffer(),
+				rayScheduler.getActiveTileBuffer(),
 				bindlessTexViews,
 				outputView,
 				m_renderer->getLinearClampSampler(),
@@ -199,15 +202,25 @@ namespace demo
 			enc->setArgumentTable(1, tables.uav);
 			enc->setArgumentTable(2, tables.sampler);
 			enc->setArgumentTable(3, tables.cbv);
-			enc->dispatch(rhi::DispatchDesc{
-				.groupCountX = (outputWidth + 7u) / 8u,
-				.groupCountY = (outputHeight + 7u) / 8u,
-				.groupCountZ = 1u,
-			});
+			if (!indirectArgsBuffer.isNull())
+			{
+				enc->dispatchIndirect(rhi::DispatchIndirectDesc{
+					.argsBuffer = indirectArgsBuffer,
+					.offset = 0u,
+				});
+			}
+			else
+			{
+				enc->dispatch(rhi::DispatchDesc{
+					.groupCountX = (outputWidth + 7u) / 8u,
+					.groupCountY = (outputHeight + 7u) / 8u,
+					.groupCountZ = 1u,
+				});
+			}
 			context.commandBuffer->endEncoding();
 		};
 
-		dispatchKernel(m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params);
+		dispatchKernel(m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
 
 		if (rtgiConfig.rtgiReflectionsEnabled && !m_renderer->getRTReflectionPipelineHandle().isNull()
 			&& !m_renderer->getRTReflectionRawView().isNull()
@@ -217,9 +230,21 @@ namespace demo
 			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
 			reflParams.params0[2] = 1.0f;
 			reflParams.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
+			// 1.B Pure HWRT Reflection: 8x8 Tile Classify + Stream Compaction -> dispatchIndirect
+			// (skips sky and rough tiles above roughnessCutoff completely).
+			const bool classified = rayScheduler.classifyReflectionTiles(
+				m_renderer->getRenderDevice(),
+				context,
+				rhi::Extent2D{outputWidth, outputHeight},
+				rtgiConfig.rtgiReflectionRoughnessCutoff,
+				sceneView->gbufferViews[0],
+				sceneView->sceneDepthView,
+				m_renderer->getRTReflectionRawView());
+			reflParams.params4[3] = classified ? 1.0f : 0.0f;
 			dispatchKernel(m_renderer->getRTReflectionPipelineHandle(),
 			               m_renderer->getRTReflectionRawView(),
-			               reflParams);
+			               reflParams,
+			               classified ? rayScheduler.getIndirectArgsBuffer() : rhi::BufferHandle{});
 		}
 
 		context.commandBuffer->barrier(rhi::StageFlags::compute,

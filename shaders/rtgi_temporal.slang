@@ -111,7 +111,14 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float depth = temporalDepth.Load(int3(fullCoord, 0));
     if(depth <= 0.0001)
     {
-        temporalOutput[dispatchThreadId.xy] = float4(raw.rgb, 0.0);
+        temporalOutput[dispatchThreadId.xy] = float4(raw.rgb, isParallaxReflection ? -1.0 : 0.0);
+        return;
+    }
+    // Preserve untraced reflection sentinel (a < 0) for rough pixels so lighting
+    // smoothly falls back to prefiltered IBL without darkening rough surfaces.
+    if(isParallaxReflection && raw.a < 0.0)
+    {
+        temporalOutput[dispatchThreadId.xy] = float4(0.0, 0.0, 0.0, -1.0);
         return;
     }
 

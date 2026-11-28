@@ -37,8 +37,19 @@ float3 rtgiSampleGGXVNDF(float3 Ve, float alpha, float u1, float u2)
 }
 
 [numthreads(8, 8, 1)]
-void CS_TraceRTReflection(uint3 dispatchThreadId : SV_DispatchThreadID)
+void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
+                          uint3 groupThreadId : SV_GroupThreadID,
+                          uint3 rawDispatchId : SV_DispatchThreadID)
 {
+    uint2 dispatchThreadId = rawDispatchId.xy;
+    if (rtgiParams.params4.w > 0.5f)
+    {
+        const uint packedTile = activeReflectionTiles[groupId.x];
+        const uint tileX = packedTile & 0xFFFFu;
+        const uint tileY = (packedTile >> 16u) & 0xFFFFu;
+        dispatchThreadId = uint2(tileX * 8u + groupThreadId.x, tileY * 8u + groupThreadId.y);
+    }
+
     const uint2 extent = uint2(rtgiParams.extentAndInvExtent.xy + 0.5f);
     if (dispatchThreadId.x >= extent.x || dispatchThreadId.y >= extent.y)
         return;
