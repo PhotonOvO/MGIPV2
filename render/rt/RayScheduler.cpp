@@ -8,6 +8,7 @@
 #include "_autogen/rt_reflection_classify.slang.h"
 #endif
 
+#include "../../common/logger.h"
 #include <array>
 #include <cstring>
 #include <span>
@@ -29,6 +30,11 @@ namespace demo
 			.entries = entries.data(),
 			.entryCount = static_cast<uint32_t>(entries.size()),
 		});
+		for (uint32_t i = 0; i < 3u; ++i)
+		{
+			m_classifyTables[i] = renderDevice.createPersistentArgumentTable(
+				m_classifyLayout, "ray-scheduler-refl-classify");
+		}
 
 #ifdef USE_SLANG
 		rhi::Device& device = renderDevice.getRHIDevice();
@@ -94,6 +100,17 @@ namespace demo
 			.debugName = "RayScheduler.ReflectionIndirectArgs",
 			.structuredElementStride = sizeof(uint32_t),
 		});
+		for (uint32_t i = 0; i < 2u; ++i)
+		{
+			m_statsReadbackBuffers[i] = device.createBuffer(rhi::BufferDesc{
+				.size = 4u * sizeof(uint32_t),
+				.usage = rhi::BufferUsageFlags::transferDst,
+				.memoryUsage = rhi::MemoryUsage::gpuToCpu,
+				.debugName = i == 0u ? "RayScheduler.StatsReadback0" : "RayScheduler.StatsReadback1",
+			});
+		}
+		m_readbackCount = 0u;
+		m_loggedTileStats = false;
 		m_tileCapacity = requiredTiles;
 	}
 
@@ -102,6 +119,11 @@ namespace demo
 		rhi::Device& device = renderDevice.getRHIDevice();
 		if (!m_activeTileBuffer.isNull()) device.destroyBuffer(m_activeTileBuffer);
 		if (!m_indirectArgsBuffer.isNull()) device.destroyBuffer(m_indirectArgsBuffer);
+		for (uint32_t i = 0; i < 2u; ++i)
+		{
+			if (!m_statsReadbackBuffers[i].isNull()) device.destroyBuffer(m_statsReadbackBuffers[i]);
+			m_statsReadbackBuffers[i] = {};
+		}
 		m_activeTileBuffer = {};
 		m_indirectArgsBuffer = {};
 		m_tileCapacity = 0u;
@@ -113,6 +135,11 @@ namespace demo
 		rhi::Device& device = renderDevice.getRHIDevice();
 		if (!m_classifyPipeline.isNull()) device.destroyPipeline(m_classifyPipeline);
 		if (!m_classifyShaderLib.isNull()) device.destroyShaderLibrary(m_classifyShaderLib);
+		for (uint32_t i = 0; i < 3u; ++i)
+		{
+			if (!m_classifyTables[i].isNull()) renderDevice.destroyArgumentTable(m_classifyTables[i]);
+			m_classifyTables[i] = {};
+		}
 		if (!m_classifyLayout.isNull()) device.destroyArgumentLayout(m_classifyLayout);
 		m_classifyPipeline = {};
 		m_classifyShaderLib = {};
@@ -166,11 +193,10 @@ namespace demo
 			{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = m_indirectArgsBuffer},
 			{.binding = 4, .type = rhi::ArgumentType::storageTexture, .textureView = reflectionRawOutView},
 		}};
-		const rhi::ArgumentTableHandle table = renderDevice.createTemporaryArgumentTable(
-			m_classifyLayout, writes.data(), static_cast<uint32_t>(writes.size()),
-			ArgumentSlot::shaderSpecific, "ray-scheduler-refl-classify");
+		const rhi::ArgumentTableHandle table = m_classifyTables[context.frameIndex % 3u];
 		if (table.isNull())
 			return false;
+		renderDevice.getRHIDevice().updateArgumentTable(table, writes);
 
 		const shaderio::GPUDrivenAOPushConstants push{
 			.params0 = glm::vec4(static_cast<float>(traceExtent.width),
@@ -186,8 +212,39 @@ namespace demo
 		enc->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
 		enc->dispatch(rhi::DispatchDesc{tilesX, tilesY, 1u});
 		context.commandBuffer->endEncoding();
-		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
+		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute | rhi::StageFlags::transfer,
 		                               rhi::HazardFlags::bufferWrites | rhi::HazardFlags::textureWrites);
+
+		// Non-blocking double-buffered readback of active reflection tile count.
+		const uint32_t writeSlot = static_cast<uint32_t>(context.frameNumber & 1u);
+		const uint32_t readSlot = writeSlot ^ 1u;
+		if (m_readbackCount >= 2u && !m_statsReadbackBuffers[readSlot].isNull())
+		{
+			rhi::Device& device = renderDevice.getRHIDevice();
+			if (const void* mapped = device.mapBuffer(m_statsReadbackBuffers[readSlot]))
+			{
+				uint32_t vals[4]{};
+				std::memcpy(vals, mapped, sizeof(vals));
+				device.unmapBuffer(m_statsReadbackBuffers[readSlot]);
+				m_lastStats.activeTiles = vals[0];
+				m_lastStats.totalTiles = vals[3] > 0u ? vals[3] : totalTiles;
+				if (!m_loggedTileStats && m_readbackCount >= 10u && m_lastStats.totalTiles > 0u)
+				{
+					m_loggedTileStats = true;
+					const float pct = 100.0f * static_cast<float>(m_lastStats.activeTiles)
+						/ static_cast<float>(m_lastStats.totalTiles);
+					LOGI("[RayScheduler] reflection tile compaction: %u / %u active tiles (%.1f%% active, %.1f%% skipped)",
+					     m_lastStats.activeTiles, m_lastStats.totalTiles, pct, 100.0f - pct);
+				}
+			}
+		}
+		if (!m_statsReadbackBuffers[writeSlot].isNull())
+		{
+			rhi::ComputeEncoder* statsEnc = context.commandBuffer->beginComputePass();
+			statsEnc->copyBuffer(m_indirectArgsBuffer, 0u, m_statsReadbackBuffers[writeSlot], 0u, 4u * sizeof(uint32_t));
+			context.commandBuffer->endEncoding();
+			++m_readbackCount;
+		}
 		return true;
 	}
 } // namespace demo

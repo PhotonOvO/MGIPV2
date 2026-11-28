@@ -30,6 +30,12 @@ namespace demo
 		                             rhi::TextureViewHandle depthView,
 		                             rhi::TextureViewHandle reflectionRawOutView) const;
 
+		struct ReflectionTileStats
+		{
+			uint32_t activeTiles{0u};
+			uint32_t totalTiles{0u};
+		};
+
 		[[nodiscard]] bool isReady() const
 		{
 			return !m_classifyPipeline.isNull() && !m_activeTileBuffer.isNull()
@@ -38,16 +44,22 @@ namespace demo
 		[[nodiscard]] rhi::BufferHandle getActiveTileBuffer() const { return m_activeTileBuffer; }
 		[[nodiscard]] rhi::BufferHandle getIndirectArgsBuffer() const { return m_indirectArgsBuffer; }
 		[[nodiscard]] uint32_t getTotalTileCapacity() const { return m_tileCapacity; }
+		[[nodiscard]] ReflectionTileStats getLastReflectionTileStats() const { return m_lastStats; }
 
 	private:
 		void destroyBuffers(RenderDevice& renderDevice);
 
 		rhi::ArgumentLayoutHandle m_classifyLayout{};
+		rhi::ArgumentTableHandle m_classifyTables[3]{};
 		rhi::ShaderLibraryHandle m_classifyShaderLib{};
 		PipelineHandle m_classifyPipeline{};
 
 		uint32_t m_tileCapacity{0u};
 		rhi::BufferHandle m_activeTileBuffer{};
 		rhi::BufferHandle m_indirectArgsBuffer{};
+		rhi::BufferHandle m_statsReadbackBuffers[2]{};
+		mutable uint32_t m_readbackCount{0u};
+		mutable bool m_loggedTileStats{false};
+		mutable ReflectionTileStats m_lastStats{};
 	};
 } // namespace demo

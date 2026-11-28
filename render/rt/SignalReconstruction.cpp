@@ -90,6 +90,22 @@ namespace demo
 			.entries = spatialEntries.data(),
 			.entryCount = static_cast<uint32_t>(spatialEntries.size()),
 		});
+		for (uint32_t f = 0; f < kFrameSlots; ++f)
+		{
+			for (uint32_t i = 0; i < kTemporalPoolPerFrame; ++i)
+			{
+				m_temporalTables[f][i] = renderDevice.createPersistentArgumentTable(
+					m_temporalLayout, "signal-recon-temporal");
+			}
+			for (uint32_t i = 0; i < kSpatialPoolPerFrame; ++i)
+			{
+				m_spatialTables[f][i] = renderDevice.createPersistentArgumentTable(
+					m_spatialLayout, "signal-recon-spatial");
+			}
+		}
+		m_lastPoolFrameNumber = ~0ull;
+		m_temporalPoolCursor = 0u;
+		m_spatialPoolCursor = 0u;
 
 #ifdef USE_SLANG
 		createComputeShaderPipeline(
@@ -172,6 +188,19 @@ namespace demo
 		m_spatialPipeline = {};
 		m_temporalShaderLib = {};
 		m_spatialShaderLib = {};
+		for (uint32_t f = 0; f < kFrameSlots; ++f)
+		{
+			for (uint32_t i = 0; i < kTemporalPoolPerFrame; ++i)
+			{
+				if (!m_temporalTables[f][i].isNull()) renderDevice.destroyArgumentTable(m_temporalTables[f][i]);
+				m_temporalTables[f][i] = {};
+			}
+			for (uint32_t i = 0; i < kSpatialPoolPerFrame; ++i)
+			{
+				if (!m_spatialTables[f][i].isNull()) renderDevice.destroyArgumentTable(m_spatialTables[f][i]);
+				m_spatialTables[f][i] = {};
+			}
+		}
 		if (!m_temporalLayout.isNull()) device.destroyArgumentLayout(m_temporalLayout);
 		if (!m_spatialLayout.isNull()) device.destroyArgumentLayout(m_spatialLayout);
 		m_temporalLayout = {};
@@ -189,6 +218,13 @@ namespace demo
 		}
 		const uint32_t gx = (req.extent.width + 7u) / 8u;
 		const uint32_t gy = (req.extent.height + 7u) / 8u;
+		if (m_lastPoolFrameNumber != context.frameNumber)
+		{
+			m_lastPoolFrameNumber = context.frameNumber;
+			m_temporalPoolCursor = 0u;
+			m_spatialPoolCursor = 0u;
+		}
+		const uint32_t frameSlot = context.frameIndex % kFrameSlots;
 
 		// Stage 1: Temporal accumulation (surface motion vector or parallax reflection).
 		rhi::TextureViewHandle spatialSource = req.rawView;
@@ -215,11 +251,13 @@ namespace demo
 				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
 				{.binding = 9, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer0View},
 			}};
-			const rhi::ArgumentTableHandle table = renderDevice.createTemporaryArgumentTable(
-				m_temporalLayout, writes.data(), static_cast<uint32_t>(writes.size()),
-				ArgumentSlot::shaderSpecific, "signal-recon-temporal-table");
+			const rhi::ArgumentTableHandle table =
+				(m_temporalPoolCursor < kTemporalPoolPerFrame)
+					? m_temporalTables[frameSlot][m_temporalPoolCursor++]
+					: rhi::ArgumentTableHandle{};
 			if (!table.isNull())
 			{
+				renderDevice.getRHIDevice().updateArgumentTable(table, writes);
 				const float signalMode =
 					(req.kind == SignalKind::SpecularReflection) ? 1.0f : 0.0f;
 				const shaderio::GPUDrivenAOPushConstants push{
@@ -260,13 +298,15 @@ namespace demo
 					{.binding = 3, .type = rhi::ArgumentType::storageTexture, .textureView = dest},
 					{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer0View},
 				}};
-				const rhi::ArgumentTableHandle table = renderDevice.createTemporaryArgumentTable(
-					m_spatialLayout, writes.data(), static_cast<uint32_t>(writes.size()),
-					ArgumentSlot::shaderSpecific, "signal-recon-spatial-table");
+				const rhi::ArgumentTableHandle table =
+					(m_spatialPoolCursor < kSpatialPoolPerFrame)
+						? m_spatialTables[frameSlot][m_spatialPoolCursor++]
+						: rhi::ArgumentTableHandle{};
 				if (table.isNull())
 				{
 					break;
 				}
+				renderDevice.getRHIDevice().updateArgumentTable(table, writes);
 				const shaderio::GPUDrivenAOPushConstants push{
 					.params0 = glm::vec4(static_cast<float>(req.extent.width),
 					                     static_cast<float>(req.extent.height),

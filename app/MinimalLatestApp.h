@@ -1354,6 +1354,31 @@ private:
           else
           {
             giChanged |= ImGui::Checkbox("Enable GI", &giConfig.enabled);
+            if(rtAvailable)
+            {
+              ImGui::SeparatorText("Hybrid RT Direct & AO (non-RTGI mode)");
+              giChanged |= ImGui::Checkbox("Stochastic RT Direct Lighting", &giConfig.hybridRTDirectLightingEnabled);
+              if(giConfig.hybridRTDirectLightingEnabled)
+              {
+                float sunDeg = glm::degrees(giConfig.rtSunAngularRadius);
+                if(ImGui::SliderFloat("Sun Angular Radius (deg)", &sunDeg, 0.0f, 3.0f, "%.2f"))
+                {
+                  giConfig.rtSunAngularRadius = glm::radians(sunDeg);
+                  giChanged = true;
+                }
+              }
+              giChanged |= ImGui::Checkbox("Enable RTAO (replaces GTAO)", &giConfig.rtaoEnabled);
+              if(giConfig.rtaoEnabled)
+              {
+                giChanged |= ImGui::SliderFloat("RTAO Radius (m)", &giConfig.rtaoRadius, 0.5f, 10.0f, "%.1f");
+                int rtaoRays = static_cast<int>(giConfig.rtaoRaysPerPixel);
+                if(ImGui::SliderInt("RTAO Rays / Pixel", &rtaoRays, 1, 4))
+                {
+                  giConfig.rtaoRaysPerPixel = static_cast<uint32_t>(std::max(rtaoRays, 1));
+                  giChanged = true;
+                }
+              }
+            }
           }
           if(giChanged)
           {
@@ -2330,6 +2355,9 @@ private:
   bool m_automationMetricsWindowStarted{false};
   std::vector<double> m_automationCpuFrameMs;
   std::vector<double> m_automationGpuFrameMs;
+  std::vector<std::string> m_automationPassNames;
+  std::vector<double> m_automationPassGpuSumMs;
+  uint32_t m_automationPassGpuSamples{0u};
 
   std::string m_p6NativeCase;
   std::filesystem::path m_p6NativeFixturePath;
@@ -5650,6 +5678,9 @@ inline void MinimalLatestApp::beginAutomationMetricsWindow()
   m_renderer.resetRhiHotPathCounters();
   m_automationCpuFrameMs.clear();
   m_automationGpuFrameMs.clear();
+  m_automationPassNames.clear();
+  m_automationPassGpuSumMs.clear();
+  m_automationPassGpuSamples = 0u;
   m_automationMetricsWindowStarted = true;
   LOGI("[RHI_METRICS] marker=window-start backend=%s frame=%llu",
        backendDisplayName(m_automationOptions.backend),
@@ -5683,6 +5714,19 @@ inline void MinimalLatestApp::recordAutomationMetricsFrame()
         return total + std::max(0.0, value);
       });
     m_automationGpuFrameMs.push_back(gpuMs);
+    if(m_automationPassNames.empty() && snapshot.passNames.size() == snapshot.gpuPassDurationsMs.size())
+    {
+      m_automationPassNames = snapshot.passNames;
+      m_automationPassGpuSumMs.assign(snapshot.gpuPassDurationsMs.size(), 0.0);
+    }
+    if(m_automationPassGpuSumMs.size() == snapshot.gpuPassDurationsMs.size())
+    {
+      for(size_t i = 0; i < snapshot.gpuPassDurationsMs.size(); ++i)
+      {
+        m_automationPassGpuSumMs[i] += std::max(0.0, snapshot.gpuPassDurationsMs[i]);
+      }
+      ++m_automationPassGpuSamples;
+    }
   }
 }
 
@@ -5779,8 +5823,19 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
          << "  " << std::quoted("timings") << ": {" << std::endl;
   writeSummary("cpu_pass_sum", cpu, true);
   writeSummary("gpu_pass_sum", gpu, false);
-  output << "  }," << std::endl
-         << "  " << std::quoted("hot_path_counters") << ": {" << std::endl
+  output << "  }," << std::endl;
+  if(m_automationPassGpuSamples > 0u && m_automationPassNames.size() == m_automationPassGpuSumMs.size())
+  {
+    output << "  " << std::quoted("per_pass_gpu_ms") << ": {" << std::endl;
+    for(size_t i = 0; i < m_automationPassNames.size(); ++i)
+    {
+      const double avgMs = m_automationPassGpuSumMs[i] / static_cast<double>(m_automationPassGpuSamples);
+      output << "    " << std::quoted(m_automationPassNames[i]) << ": " << avgMs
+             << (i + 1u < m_automationPassNames.size() ? "," : "") << std::endl;
+    }
+    output << "  }," << std::endl;
+  }
+  output << "  " << std::quoted("hot_path_counters") << ": {" << std::endl
          << "    " << std::quoted("command_buffer_begins") << ": "
          << counters.commandBufferBegins << ',' << std::endl
          << "    " << std::quoted("encoder_begins") << ": "
@@ -8520,7 +8575,25 @@ inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& c
   changed |= ImGui::SliderFloat("RTGI Max Distance", &config.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
   changed |= ImGui::SliderFloat("RTGI Env Intensity", &config.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
 
-  ImGui::SeparatorText("RT Reflections");
+  ImGui::SeparatorText("Hybrid RT Direct Lighting (2.B)");
+  changed |= ImGui::Checkbox("Stochastic RT Direct (skips CSM/ShadowAtlas)", &config.hybridRTDirectLightingEnabled);
+  if(config.hybridRTDirectLightingEnabled)
+  {
+    float sunDeg = glm::degrees(config.rtSunAngularRadius);
+    if(ImGui::SliderFloat("Sun Angular Radius (deg)", &sunDeg, 0.0f, 3.0f, "%.2f"))
+    {
+      config.rtSunAngularRadius = glm::radians(sunDeg);
+      changed = true;
+    }
+    int sunRays = static_cast<int>(config.rtDirectShadowRaysPerPixel);
+    if(ImGui::SliderInt("Direct Sun Shadow Rays / Pixel", &sunRays, 1, 4))
+    {
+      config.rtDirectShadowRaysPerPixel = static_cast<uint32_t>(std::max(sunRays, 1));
+      changed = true;
+    }
+  }
+
+  ImGui::SeparatorText("Pure HWRT Reflections (1.B)");
   changed |= ImGui::Checkbox("Enable RT Reflections", &config.rtgiReflectionsEnabled);
   if(config.rtgiReflectionsEnabled)
   {
@@ -8531,6 +8604,14 @@ inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& c
       changed = true;
     }
     changed |= ImGui::SliderFloat("Reflection Roughness Cutoff", &config.rtgiReflectionRoughnessCutoff, 0.0f, 1.0f, "%.2f");
+    const auto tileStats = m_renderer.getReflectionTileStats();
+    if(tileStats.totalTiles > 0u)
+    {
+      const float activePct = 100.0f * static_cast<float>(tileStats.activeTiles)
+        / static_cast<float>(tileStats.totalTiles);
+      ImGui::Text("Tile Compaction: %u / %u active (%.1f%% skipped)",
+                  tileStats.activeTiles, tileStats.totalTiles, 100.0f - activePct);
+    }
   }
 
   ImGui::SeparatorText("Hit Shading");

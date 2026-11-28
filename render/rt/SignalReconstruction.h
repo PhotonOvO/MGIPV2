@@ -75,8 +75,17 @@ namespace demo
 	private:
 		void destroyScratch(RenderDevice& renderDevice);
 
+		static constexpr uint32_t kFrameSlots = 3u;
+		static constexpr uint32_t kTemporalPoolPerFrame = 8u;
+		static constexpr uint32_t kSpatialPoolPerFrame = 24u;
+
 		rhi::ArgumentLayoutHandle m_temporalLayout{};
 		rhi::ArgumentLayoutHandle m_spatialLayout{};
+		rhi::ArgumentTableHandle m_temporalTables[kFrameSlots][kTemporalPoolPerFrame]{};
+		rhi::ArgumentTableHandle m_spatialTables[kFrameSlots][kSpatialPoolPerFrame]{};
+		mutable uint64_t m_lastPoolFrameNumber{~0ull};
+		mutable uint32_t m_temporalPoolCursor{0u};
+		mutable uint32_t m_spatialPoolCursor{0u};
 		rhi::ShaderLibraryHandle m_temporalShaderLib{};
 		rhi::ShaderLibraryHandle m_spatialShaderLib{};
 		PipelineHandle m_temporalPipeline{};

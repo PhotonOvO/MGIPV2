@@ -93,7 +93,7 @@ namespace demo
 		float rtgiEnvironmentIntensity{1.0f};
 		// Trace resolution scale (T1.2): 1.0 = full res, 0.5 = half res. Raw/history
 		// targets are sized by this; resolved outputs stay full resolution.
-		float rtgiResolutionScale{1.0f};
+		float rtgiResolutionScale{0.5f};
 		// RT reflections (T3.1): replace SSR/IBL specular with traced GGX reflections.
 		bool rtgiReflectionsEnabled{true};
 		uint32_t rtgiReflectionRaysPerPixel{4u};

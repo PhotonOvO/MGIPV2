@@ -133,6 +133,18 @@ namespace demo
 		m_cbvLayout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
 			.bindings = cbvBindings, .debugName = "rt-direct-cbv"});
 
+		for (uint32_t i = 0; i < kFrameSlots; ++i)
+		{
+			m_directSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rt-direct-srv");
+			m_directUavTables[i] = renderDevice.createPersistentArgumentTable(m_directUavLayout, "rt-direct-uav");
+			m_directSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rt-direct-smp");
+			m_directCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rt-direct-cbv");
+			m_rtaoSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rtao-srv");
+			m_rtaoUavTables[i] = renderDevice.createPersistentArgumentTable(m_rtaoUavLayout, "rtao-uav");
+			m_rtaoSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rtao-smp");
+			m_rtaoCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rtao-cbv");
+		}
+
 #if defined(DEMO_HAS_RT_DIRECT_LIGHT_KERNEL) && DEMO_HAS_RT_DIRECT_LIGHT_KERNEL
 		{
 			const std::array<rhi::ArgumentLayoutHandle, 4> layouts{
@@ -239,6 +251,22 @@ namespace demo
 		if (!m_rtaoPipeline.isNull()) device.destroyPipeline(m_rtaoPipeline);
 		if (!m_directShaderLib.isNull()) device.destroyShaderLibrary(m_directShaderLib);
 		if (!m_rtaoShaderLib.isNull()) device.destroyShaderLibrary(m_rtaoShaderLib);
+		for (uint32_t i = 0; i < kFrameSlots; ++i)
+		{
+			const auto destroyTbl = [&](rhi::ArgumentTableHandle& t)
+			{
+				if (!t.isNull()) renderDevice.destroyArgumentTable(t);
+				t = {};
+			};
+			destroyTbl(m_directSrvTables[i]);
+			destroyTbl(m_directUavTables[i]);
+			destroyTbl(m_directSmpTables[i]);
+			destroyTbl(m_directCbvTables[i]);
+			destroyTbl(m_rtaoSrvTables[i]);
+			destroyTbl(m_rtaoUavTables[i]);
+			destroyTbl(m_rtaoSmpTables[i]);
+			destroyTbl(m_rtaoCbvTables[i]);
+		}
 		if (!m_srvLayout.isNull()) device.destroyArgumentLayout(m_srvLayout);
 		if (!m_directUavLayout.isNull()) device.destroyArgumentLayout(m_directUavLayout);
 		if (!m_rtaoUavLayout.isNull()) device.destroyArgumentLayout(m_rtaoUavLayout);
@@ -363,16 +391,18 @@ namespace demo
 			 .offset = cbvAlloc.offset, .size = sizeof(RTDirectParamsCBV)},
 		}};
 
-		const auto srvTable = rd.createTemporaryArgumentTable(m_srvLayout, srvWrites.data(),
-			static_cast<uint32_t>(srvWrites.size()), ArgumentSlot::shaderSpecific, "rt-direct-srv");
-		const auto uavTable = rd.createTemporaryArgumentTable(m_directUavLayout, uavWrites.data(),
-			static_cast<uint32_t>(uavWrites.size()), ArgumentSlot::shaderSpecific, "rt-direct-uav");
-		const auto smpTable = rd.createTemporaryArgumentTable(m_samplerLayout, smpWrites.data(),
-			static_cast<uint32_t>(smpWrites.size()), ArgumentSlot::shaderSpecific, "rt-direct-smp");
-		const auto cbvTable = rd.createTemporaryArgumentTable(m_cbvLayout, cbvWrites.data(),
-			static_cast<uint32_t>(cbvWrites.size()), ArgumentSlot::shaderSpecific, "rt-direct-cbv");
+		const uint32_t slot = context.frameIndex % kFrameSlots;
+		const auto srvTable = m_directSrvTables[slot];
+		const auto uavTable = m_directUavTables[slot];
+		const auto smpTable = m_directSmpTables[slot];
+		const auto cbvTable = m_directCbvTables[slot];
 		if (srvTable.isNull() || uavTable.isNull() || smpTable.isNull() || cbvTable.isNull())
 			return;
+		rhi::Device& dev = rd.getRHIDevice();
+		dev.updateArgumentTable(srvTable, srvWrites);
+		dev.updateArgumentTable(uavTable, uavWrites);
+		dev.updateArgumentTable(smpTable, smpWrites);
+		dev.updateArgumentTable(cbvTable, cbvWrites);
 
 		context.commandBuffer->beginEvent("StochasticDirectLightPass");
 		asManager.bindResidency(*context.commandBuffer);
@@ -409,7 +439,7 @@ namespace demo
 		base.temporalEnabled = true;
 		base.spatialEnabled = true;
 		base.maxHistoryFrames = 8u;
-		base.spatialIterations = 2u;
+		base.spatialIterations = 1u;
 		base.varianceClampSigma = 1.75f;
 
 		{
@@ -529,16 +559,18 @@ namespace demo
 			 .offset = cbvAlloc.offset, .size = sizeof(RTAOParamsCBV)},
 		}};
 
-		const auto srvTable = rd.createTemporaryArgumentTable(m_srvLayout, srvWrites.data(),
-			static_cast<uint32_t>(srvWrites.size()), ArgumentSlot::shaderSpecific, "rtao-srv");
-		const auto uavTable = rd.createTemporaryArgumentTable(m_rtaoUavLayout, uavWrites.data(),
-			static_cast<uint32_t>(uavWrites.size()), ArgumentSlot::shaderSpecific, "rtao-uav");
-		const auto smpTable = rd.createTemporaryArgumentTable(m_samplerLayout, smpWrites.data(),
-			static_cast<uint32_t>(smpWrites.size()), ArgumentSlot::shaderSpecific, "rtao-smp");
-		const auto cbvTable = rd.createTemporaryArgumentTable(m_cbvLayout, cbvWrites.data(),
-			static_cast<uint32_t>(cbvWrites.size()), ArgumentSlot::shaderSpecific, "rtao-cbv");
+		const uint32_t slot = context.frameIndex % kFrameSlots;
+		const auto srvTable = m_rtaoSrvTables[slot];
+		const auto uavTable = m_rtaoUavTables[slot];
+		const auto smpTable = m_rtaoSmpTables[slot];
+		const auto cbvTable = m_rtaoCbvTables[slot];
 		if (srvTable.isNull() || uavTable.isNull() || smpTable.isNull() || cbvTable.isNull())
 			return;
+		rhi::Device& dev = rd.getRHIDevice();
+		dev.updateArgumentTable(srvTable, srvWrites);
+		dev.updateArgumentTable(uavTable, uavWrites);
+		dev.updateArgumentTable(smpTable, smpWrites);
+		dev.updateArgumentTable(cbvTable, cbvWrites);
 
 		context.commandBuffer->beginEvent("RTAOPass");
 		asManager.bindResidency(*context.commandBuffer);

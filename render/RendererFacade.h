@@ -157,6 +157,10 @@ namespace demo
 		{
 			return !gpuDriven().getRTGIPipelineHandle().isNull();
 		}
+		[[nodiscard]] RayScheduler::ReflectionTileStats getReflectionTileStats() const
+		{
+			return gpuDriven().getRayScheduler().getLastReflectionTileStats();
+		}
 
 	private:
 		GPUDrivenRenderer& gpuDriven() { return m_gpuDrivenRenderer; }

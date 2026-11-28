@@ -34,11 +34,22 @@ namespace demo
 	private:
 		void destroyTargets(RenderDevice& renderDevice);
 
+		static constexpr uint32_t kFrameSlots = 3u;
+
 		rhi::ArgumentLayoutHandle m_srvLayout{};
 		rhi::ArgumentLayoutHandle m_directUavLayout{};
 		rhi::ArgumentLayoutHandle m_rtaoUavLayout{};
 		rhi::ArgumentLayoutHandle m_samplerLayout{};
 		rhi::ArgumentLayoutHandle m_cbvLayout{};
+
+		rhi::ArgumentTableHandle m_directSrvTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_directUavTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_directSmpTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_directCbvTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_rtaoSrvTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_rtaoUavTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_rtaoSmpTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_rtaoCbvTables[kFrameSlots]{};
 
 		rhi::ShaderLibraryHandle m_directShaderLib{};
 		rhi::ShaderLibraryHandle m_rtaoShaderLib{};

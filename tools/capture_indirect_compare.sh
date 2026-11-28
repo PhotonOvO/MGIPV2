@@ -29,7 +29,8 @@ capture() {
 
 capture "nogi" --no-ddgi
 capture "flax_ddgi"
-capture "rtgi" --rtgi
+capture "rtao_rt_direct" --rtao --rt-direct --no-ddgi
+capture "hybrid_rt" --rtgi
 
 rm -rf Cache/
 ls -lh "$OUT_DIR"/sponza_cloister_*.png

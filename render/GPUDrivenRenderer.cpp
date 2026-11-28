@@ -12353,9 +12353,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			std::max(1u, (sceneExtent.width + 1u) / 2u),
 			std::max(1u, (sceneExtent.height + 1u) / 2u)
 		};
-		// RTGI trace resolution (T1.2): raw/history targets scale with rtgiResolutionScale;
-		// resolved outputs stay full resolution. A scale change must rebuild the targets.
-		const float rtgiScale = std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f);
+		// RTGI trace + denoise targets scale with rtgiResolutionScale (default 0.5x on PC
+		// for 4x diffuse GI speedup); furnace mode stays 1.0x for exact readback parity.
+		const float rtgiScale = isRTGIFurnaceEnabled()
+			? 1.0f
+			: std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f);
 		const rhi::Extent2D rtgiExtent{
 			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.width) * rtgiScale)),
 			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.height) * rtgiScale))
@@ -12468,12 +12470,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				                    rhi::TextureAspect::color, m_rtReflectionHistory[i], m_rtReflectionHistoryView[i],
 				                    &kSSRClearBlack);
 			}
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, rtgiUsage,
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
 			                    rhi::TextureAspect::color, m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView,
 			                    &kSSRClearBlack);
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, rtgiUsage,
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
-			                    &kSSRClearBlack);
+			                    &kRTReflectionNoTrace);
 			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent);
 			m_rayScheduler.ensureExtent(m_renderer, rtgiExtent);
 			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent);
@@ -13129,6 +13131,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_rtgiUavLayout = getRHIDevice().createArgumentLayout({.bindings = uavBindings, .debugName = "RTGI.UAV"});
 			m_rtgiSamplerLayout = getRHIDevice().createArgumentLayout({.bindings = smpBindings, .debugName = "RTGI.SMP"});
 			m_rtgiCbvLayout = getRHIDevice().createArgumentLayout({.bindings = cbvBindings, .debugName = "RTGI.CBV"});
+			for (uint32_t f = 0; f < 3u; ++f)
+			{
+				for (uint32_t v = 0; v < 2u; ++v)
+				{
+					m_rtgiSrvTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiSrvLayout, "rtgi-trace-srv");
+					m_rtgiUavTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiUavLayout, "rtgi-trace-uav");
+					m_rtgiSamplerTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiSamplerLayout, "rtgi-trace-smp");
+					m_rtgiCbvTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiCbvLayout, "rtgi-trace-cbv");
+				}
+			}
 
 			const std::array<rhi::ArgumentLayoutHandle, 4> layouts{{
 				m_rtgiSrvLayout, m_rtgiUavLayout, m_rtgiSamplerLayout, m_rtgiCbvLayout
@@ -13181,6 +13193,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_rtgiPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtReflectionPipeline);
 		m_rtReflectionPipeline = {};
+		for (uint32_t f = 0; f < 3u; ++f)
+		{
+			for (uint32_t v = 0; v < 2u; ++v)
+			{
+				const auto destroyTbl = [&](rhi::ArgumentTableHandle& t)
+				{
+					if (!t.isNull()) m_renderer.destroyArgumentTable(t);
+					t = {};
+				};
+				destroyTbl(m_rtgiSrvTables[f][v]);
+				destroyTbl(m_rtgiUavTables[f][v]);
+				destroyTbl(m_rtgiSamplerTables[f][v]);
+				destroyTbl(m_rtgiCbvTables[f][v]);
+			}
+		}
 		if (!m_rtgiSrvLayout.isNull())
 		{
 			getRHIDevice().destroyArgumentLayout(m_rtgiSrvLayout);
@@ -13413,6 +13440,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	}
 
 	GPUDrivenRenderer::RTGITraceTables GPUDrivenRenderer::acquireRTGITraceArgumentTables(
+		uint32_t frameIndex,
+		uint32_t passVariantIndex,
 		rhi::TextureViewHandle environmentView,
 		rhi::TextureViewHandle gbufferPackedView,
 		rhi::TextureViewHandle sceneDepthView,
@@ -13502,18 +13531,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			},
 		}};
 
-		result.srv = m_renderer.createTemporaryArgumentTable(
-			m_rtgiSrvLayout, srvWrites.data(), static_cast<uint32_t>(srvWrites.size()),
-			ArgumentSlot::shaderSpecific, "rtgi-trace-srv");
-		result.uav = m_renderer.createTemporaryArgumentTable(
-			m_rtgiUavLayout, uavWrites.data(), static_cast<uint32_t>(uavWrites.size()),
-			ArgumentSlot::shaderSpecific, "rtgi-trace-uav");
-		result.sampler = m_renderer.createTemporaryArgumentTable(
-			m_rtgiSamplerLayout, smpWrites.data(), static_cast<uint32_t>(smpWrites.size()),
-			ArgumentSlot::shaderSpecific, "rtgi-trace-smp");
-		result.cbv = m_renderer.createTemporaryArgumentTable(
-			m_rtgiCbvLayout, cbvWrites.data(), static_cast<uint32_t>(cbvWrites.size()),
-			ArgumentSlot::shaderSpecific, "rtgi-trace-cbv");
+		const uint32_t f = frameIndex % 3u;
+		const uint32_t v = passVariantIndex & 1u;
+		result.srv = m_rtgiSrvTables[f][v];
+		result.uav = m_rtgiUavTables[f][v];
+		result.sampler = m_rtgiSamplerTables[f][v];
+		result.cbv = m_rtgiCbvTables[f][v];
+		if (result.srv.isNull() || result.uav.isNull() || result.sampler.isNull() || result.cbv.isNull())
+		{
+			return {};
+		}
+		rhi::Device& dev = getRHIDevice();
+		dev.updateArgumentTable(result.srv, srvWrites);
+		dev.updateArgumentTable(result.uav, uavWrites);
+		dev.updateArgumentTable(result.sampler, smpWrites);
+		dev.updateArgumentTable(result.cbv, cbvWrites);
 		return result;
 	}
 

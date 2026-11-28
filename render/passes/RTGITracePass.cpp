@@ -157,7 +157,8 @@ namespace demo
 		asManager.bindResidency(*context.commandBuffer);
 
 		const auto& rayScheduler = m_renderer->getRayScheduler();
-		const auto dispatchKernel = [&](PipelineHandle pipeline,
+		const auto dispatchKernel = [&](uint32_t variantIndex,
+		                                PipelineHandle pipeline,
 		                                rhi::TextureViewHandle outputView,
 		                                const RTGIParamsCBV& cbv,
 		                                rhi::BufferHandle indirectArgsBuffer)
@@ -172,6 +173,8 @@ namespace demo
 			context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTGIParamsCBV));
 
 			const auto tables = m_renderer->acquireRTGITraceArgumentTables(
+				context.frameIndex,
+				variantIndex,
 				envView,
 				sceneView->gbufferViews[1],
 				sceneView->sceneDepthView,
@@ -220,7 +223,7 @@ namespace demo
 			context.commandBuffer->endEncoding();
 		};
 
-		dispatchKernel(m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
+		dispatchKernel(0u, m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
 
 		if (rtgiConfig.rtgiReflectionsEnabled && !m_renderer->getRTReflectionPipelineHandle().isNull()
 			&& !m_renderer->getRTReflectionRawView().isNull()
@@ -241,7 +244,8 @@ namespace demo
 				sceneView->sceneDepthView,
 				m_renderer->getRTReflectionRawView());
 			reflParams.params4[3] = classified ? 1.0f : 0.0f;
-			dispatchKernel(m_renderer->getRTReflectionPipelineHandle(),
+			dispatchKernel(1u,
+			               m_renderer->getRTReflectionPipelineHandle(),
 			               m_renderer->getRTReflectionRawView(),
 			               reflParams,
 			               classified ? rayScheduler.getIndirectArgsBuffer() : rhi::BufferHandle{});

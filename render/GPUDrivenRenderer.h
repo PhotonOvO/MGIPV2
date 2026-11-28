@@ -908,6 +908,8 @@ namespace demo
 			rhi::ArgumentTableHandle cbv{};
 		};
 		[[nodiscard]] RTGITraceTables acquireRTGITraceArgumentTables(
+			uint32_t frameIndex,
+			uint32_t passVariantIndex,
 			rhi::TextureViewHandle environmentView,
 			rhi::TextureViewHandle gbufferPackedView,
 			rhi::TextureViewHandle sceneDepthView,
@@ -2126,6 +2128,10 @@ namespace demo
 		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiSamplerLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiCbvLayout{};
+		rhi::ArgumentTableHandle m_rtgiSrvTables[3][2]{};
+		rhi::ArgumentTableHandle m_rtgiUavTables[3][2]{};
+		rhi::ArgumentTableHandle m_rtgiSamplerTables[3][2]{};
+		rhi::ArgumentTableHandle m_rtgiCbvTables[3][2]{};
 		PipelineHandle m_rtgiPipeline{};
 		PipelineHandle m_rtReflectionPipeline{};
 		uint32_t m_rtgiInstanceCount{0u};
