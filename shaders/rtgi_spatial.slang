@@ -1,8 +1,7 @@
-// rtgi_spatial.slang — a-trous 5x5 spatial denoise for the RTGI diffuse / RT
-// reflection targets (T4.2). Edge-stopping weights on depth, normal and luminance
-// keep edges sharp while removing the low-ray-count noise. Each iteration doubles
-// the step (1/2/4); the final iteration writes the full-res resolved target.
-// Reuses a 3-sampled + 1-storage argument layout and the AO push constants.
+// rtgi_spatial.slang — unified 5x5 A-Trous spatial denoiser for Hybrid RT signals
+// (Diffuse RTGI, Pure RT Reflection, Stochastic Direct Diffuse/Specular, RTAO).
+// Edge-stopping weights on depth, normal, luminance, and roughness keep material
+// and geometry boundaries sharp across arbitrary resolution scales.
 #include "shader_io.h"
 
 [[vk::binding(0, 0)]]
@@ -13,6 +12,8 @@ Texture2D<float> spatialDepth;
 Texture2D<float4> spatialNormal;
 [[vk::binding(3, 0)]]
 RWTexture2D<float4> spatialOutput;
+[[vk::binding(4, 0)]]
+Texture2D<float4> spatialGBuffer0;
 
 [[vk::push_constant]]
 ConstantBuffer<GPUDrivenAOPushConstants> spatialPush;
@@ -47,13 +48,34 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
     const int step = int(spatialPush.params0.z);
     const float depthScale = spatialPush.params1.x;
     const float normalPower = spatialPush.params1.y;
-    // historyLen is carried in alpha; short history -> stronger filtering.
-    const float centerHistory = spatialInput.Load(int3(coord, 0)).a;
+    const float lumScaleBase = spatialPush.params1.z;
+    const float roughnessWeight = spatialPush.params1.w;
+
+    uint fullW = size.x;
+    uint fullH = size.y;
+    spatialDepth.GetDimensions(fullW, fullH);
+    const int2 fullSize = int2(max(fullW, 1u), max(fullH, 1u));
+    const float2 invSize = 1.0 / float2(size);
+    const int2 centerFull = clamp(int2((float2(coord) + 0.5) * invSize * float2(fullSize)),
+                                  int2(0, 0), fullSize - int2(1, 1));
 
     const float4 center = spatialInput.Load(int3(coord, 0));
-    const float centerDepth = spatialDepth.Load(int3(coord, 0));
-    const float3 centerNormal = decodeNormalOct(spatialNormal.Load(int3(coord, 0)).rg);
+    const float centerHistory = center.a;
+    const float centerDepth = spatialDepth.Load(int3(centerFull, 0));
+    if(centerDepth <= 0.0001)
+    {
+        spatialOutput[dispatchThreadId.xy] = center;
+        return;
+    }
+
+    const float3 centerNormal = decodeNormalOct(spatialNormal.Load(int3(centerFull, 0)).rg);
+    const float centerRoughness = saturate(spatialGBuffer0.Load(int3(centerFull, 0)).a);
     const float centerLum = luminance(center.rgb);
+
+    // History-adaptive luminance edge-stopping: relax on fresh disoccluded pixels
+    // (history <= 2) to hide single-frame noise, tighten once converged.
+    const float historyConfidence = saturate(centerHistory / 4.0);
+    const float lumScale = lumScaleBase * lerp(0.4, 1.0, historyConfidence);
 
     // B3-spline a-trous kernel (outer product of [1/16,1/4,3/8,1/4,1/16]).
     const float k[5] = { 0.0625, 0.25, 0.375, 0.25, 0.0625 };
@@ -66,20 +88,27 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
         for(int x = -2; x <= 2; ++x)
         {
             const int2 sampleCoord = clamp(coord + int2(x, y) * step, int2(0, 0), int2(size) - int2(1, 1));
+            const int2 sampleFull = clamp(int2((float2(sampleCoord) + 0.5) * invSize * float2(fullSize)),
+                                          int2(0, 0), fullSize - int2(1, 1));
             const float4 s = spatialInput.Load(int3(sampleCoord, 0));
-            const float sDepth = spatialDepth.Load(int3(sampleCoord, 0));
-            const float3 sNormal = decodeNormalOct(spatialNormal.Load(int3(sampleCoord, 0)).rg);
+            const float sDepth = spatialDepth.Load(int3(sampleFull, 0));
+            const float3 sNormal = decodeNormalOct(spatialNormal.Load(int3(sampleFull, 0)).rg);
 
             const float depthWeight = exp(-abs(sDepth - centerDepth) * depthScale);
             const float normalWeight = pow(max(dot(sNormal, centerNormal), 0.0), normalPower);
-            const float lumWeight = exp(-abs(luminance(s.rgb) - centerLum) * spatialPush.params1.z);
+            const float lumWeight = exp(-abs(luminance(s.rgb) - centerLum) * lumScale);
+            float roughWeight = 1.0;
+            if(roughnessWeight > 0.0)
+            {
+                const float sRoughness = saturate(spatialGBuffer0.Load(int3(sampleFull, 0)).a);
+                roughWeight = exp(-abs(sRoughness - centerRoughness) * roughnessWeight);
+            }
             const float kernelWeight = k[x + 2] * k[y + 2];
-            const float w = kernelWeight * depthWeight * normalWeight * lumWeight;
+            const float w = kernelWeight * depthWeight * normalWeight * lumWeight * roughWeight;
             sum += s.rgb * w;
             weightSum += w;
         }
     }
     const float3 filtered = weightSum > 0.0 ? sum / weightSum : center.rgb;
-    // Preserve the history-length alpha for the next stage / debug.
     spatialOutput[dispatchThreadId.xy] = float4(filtered, centerHistory);
 }

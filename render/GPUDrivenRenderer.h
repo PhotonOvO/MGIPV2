@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
+#include "rt/SignalReconstruction.h"
 #include "scene/GPUGeometryMaterialDB.h"
 #include "scene/TemporalSurfaceHistory.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
@@ -858,14 +859,11 @@ namespace demo
 		{
 			return m_temporalSurfaceHistory.getPrevDepthView();
 		}
-		// Batch-6 denoise (T4.1/T4.2): temporal + a-trous spatial write the resolved targets.
-		[[nodiscard]] PipelineHandle getRTGITemporalPipelineHandle() const { return m_rtgiTemporalPipeline; }
-		[[nodiscard]] PipelineHandle getRTGISpatialPipelineHandle() const { return m_rtgiSpatialPipeline; }
-		[[nodiscard]] rhi::ArgumentLayoutHandle getRTGITemporalLayout() const { return m_rtgiTemporalLayout; }
-		[[nodiscard]] rhi::ArgumentLayoutHandle getRTGISpatialLayout() const { return m_rtgiSpatialLayout; }
+		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_signalReconstruction; }
+		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_signalReconstruction; }
+		[[nodiscard]] RenderDevice& getRenderDevice() { return m_renderer; }
 		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_rtgiDiffuseHistoryView[i]; }
 		[[nodiscard]] rhi::TextureViewHandle getRTReflectionHistoryView(uint32_t i) const { return m_rtReflectionHistoryView[i]; }
-		[[nodiscard]] rhi::TextureViewHandle getRTGIDenoiseTempView(uint32_t i) const { return m_rtgiDenoiseTempView[i]; }
 		[[nodiscard]] rhi::TextureViewHandle getRTGIDiffuseResolvedView() const { return m_rtgiDiffuseResolvedView; }
 		[[nodiscard]] rhi::TextureViewHandle getRTReflectionResolvedView() const { return m_rtReflectionResolvedView; }
 		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseRawImage() const { return m_rtgiDiffuseRaw; }
@@ -960,17 +958,6 @@ namespace demo
 		// frames allocate nothing. Safe to hold for the slot's lifetime; the device owns the table.
 		[[nodiscard]] rhi::ArgumentTableHandle
 		acquireSSRTempArgumentTable(rhi::BufferHandle cameraBuffer, uint32_t cameraOffset);
-
-		// Batch-6 denoise per-frame temporary argument tables (frame-lifetime handles).
-		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGITemporalTable(
-			rhi::TextureViewHandle rawView, rhi::TextureViewHandle historyRead,
-			rhi::TextureViewHandle depthView, rhi::TextureViewHandle normalView,
-			rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle velocityView,
-			rhi::TextureViewHandle prevNormalView, rhi::TextureViewHandle historyWrite,
-			rhi::BufferHandle cameraBuffer, uint32_t cameraOffset);
-		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGISpatialTable(
-			rhi::TextureViewHandle inputView, rhi::TextureViewHandle depthView,
-			rhi::TextureViewHandle normalView, rhi::TextureViewHandle outputView);
 
 		// Opaque snapshot of the per-frame bitonic visibility-sort resources, so the
 		// visibility-sort pass can record without reaching into renderer internals.
@@ -2103,12 +2090,7 @@ namespace demo
 		// Unified previous-frame surface history (PrevDepth + PrevNormal) shared by
 		// all spatiotemporal denoisers and multi-bounce reprojection.
 		TemporalSurfaceHistory m_temporalSurfaceHistory;
-		PipelineHandle m_rtgiTemporalPipeline{};
-		PipelineHandle m_rtgiSpatialPipeline{};
-		rhi::ArgumentLayoutHandle m_rtgiTemporalLayout{};
-		rhi::ArgumentLayoutHandle m_rtgiSpatialLayout{};
-		rhi::TextureHandle m_rtgiDenoiseTemp[2]{};
-		rhi::TextureViewHandle m_rtgiDenoiseTempView[2]{};
+		SignalReconstruction m_signalReconstruction{};
 		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiSamplerLayout{};

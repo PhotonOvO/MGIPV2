@@ -20,10 +20,6 @@ namespace demo
 		void execute(const PassContext& context) const override;
 
 	private:
-		void denoiseTarget(const PassContext& context, rhi::TextureViewHandle rawView,
-		                   rhi::TextureViewHandle historyRead, rhi::TextureViewHandle historyWrite,
-		                   rhi::TextureViewHandle resolvedView, rhi::TextureHandle rawImage,
-		                   rhi::TextureHandle historyWriteImage, rhi::TextureHandle resolvedImage) const;
 		GPUDrivenRenderer* m_renderer{nullptr};
 	};
 } // namespace demo

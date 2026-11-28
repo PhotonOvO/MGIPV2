@@ -2416,6 +2416,7 @@ add_library(demo_core STATIC
   render/MeshPool.cpp
   render/rt/AccelerationStructureManager.h
   render/rt/AccelerationStructureManager.cpp
+  render/rt/SignalReconstruction.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

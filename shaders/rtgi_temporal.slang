@@ -1,8 +1,15 @@
-// rtgi_temporal.slang — temporal accumulation for RTGI diffuse / RT reflection.
-// Reprojects the current pixel using the pre-lighting Velocity buffer (motion vectors),
-// bilinearly samples history with per-tap depth + normal disocclusion rejection
-// (PrevDepth + PrevNormal from TemporalSurfaceHistory), blends by 1/historyLen,
-// and clamps to the 3x3 raw neighborhood to suppress ghosting.
+// rtgi_temporal.slang — unified temporal accumulation for Hybrid RT signals
+// (Diffuse RTGI, Pure RT Reflection, Stochastic Direct Diffuse/Specular, RTAO).
+//
+// Features:
+//  - Surface motion-vector reprojection (`temporalVelocity`) with per-tap
+//    joint depth + normal disocclusion rejection (`PrevDepth` + `PrevNormal`).
+//  - Parallax-Aware Reflection Reprojection (`params0.w > 0.5`): computes the
+//    virtual reflected world point using `raw.a` (hit distance) and blends
+//    between virtual-point reprojection (smooth) and surface reprojection (rough).
+//  - Optional 3x3 neighborhood variance clamping (`params1.x > 0.0`) to suppress
+//    fireflies and fast-shadow ghosting while preserving exact white-furnace
+//    averages when sigma == 0.
 #include "shader_io.h"
 
 [[vk::binding(0, 0)]]
@@ -23,6 +30,8 @@ RWTexture2D<float4> temporalOutput;
 Texture2D<float2> temporalVelocity;
 [[vk::binding(8, 0)]]
 Texture2D<float2> temporalPrevNormal;
+[[vk::binding(9, 0)]]
+Texture2D<float4> temporalGBuffer0;
 
 [[vk::push_constant]]
 ConstantBuffer<GPUDrivenAOPushConstants> temporalPush;
@@ -34,6 +43,15 @@ float2 temporalFbUvToNdc(float2 uv)
     ndc.y = -ndc.y;
 #endif
     return ndc;
+}
+
+float2 temporalNdcToFbUv(float2 ndc)
+{
+    float2 uv = ndc * 0.5 + 0.5;
+#if DEMO_FRAMEBUFFER_Y_FLIP
+    uv.y = 1.0 - uv.y;
+#endif
+    return uv;
 }
 
 float3 temporalDecodeNormalOct(float2 encoded)
@@ -80,6 +98,8 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const int2 coord = int2(dispatchThreadId.xy);
     const float2 uv = (float2(coord) + 0.5) / float2(size);
     const float maxFrames = max(temporalPush.params0.z, 1.0);
+    const bool isParallaxReflection = temporalPush.params0.w > 0.5;
+    const float varianceClampSigma = temporalPush.params1.x;
 
     uint fullW = size.x;
     uint fullH = size.y;
@@ -96,12 +116,37 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     const float3 currNormal = temporalDecodeNormalOct(temporalNormal.Load(int3(fullCoord, 0)).rg);
+    const float roughness = saturate(temporalGBuffer0.Load(int3(fullCoord, 0)).a);
     const float2 velocity = temporalVelocity.Load(int3(fullCoord, 0));
-    const float2 prevUv = uv - velocity;
+    const float2 surfacePrevUv = uv - velocity;
 
     const float3 worldPos = temporalReconstructWorld(uv, depth);
     const float4 prevClip = mul(camera.prevUnjitteredViewProjection, float4(worldPos, 1.0));
     const float expectedPrevViewZ = prevClip.w > 1.0e-4 ? prevClip.w : temporalLinearize(depth);
+
+    // For specular reflections, compute parallax-aware virtual-hit reprojection UV
+    // using the reflected ray hit distance stored in raw.a (dominant on smooth surfaces).
+    float2 prevUv = surfacePrevUv;
+    float parallaxFactor = 0.0;
+    if(isParallaxReflection && raw.a > 0.01)
+    {
+        const float3 viewVec = worldPos - camera.cameraPosition;
+        const float viewDist = length(viewVec);
+        if(viewDist > 1.0e-4)
+        {
+            const float3 virtualPos = worldPos + (viewVec / viewDist) * min(raw.a, 50.0);
+            const float4 prevVirtualClip = mul(camera.prevUnjitteredViewProjection, float4(virtualPos, 1.0));
+            if(prevVirtualClip.w > 1.0e-4)
+            {
+                const float2 parallaxUv = temporalNdcToFbUv(prevVirtualClip.xy / prevVirtualClip.w);
+                if(all(parallaxUv >= float2(0.0, 0.0)) && all(parallaxUv <= float2(1.0, 1.0)))
+                {
+                    parallaxFactor = saturate(1.0 - roughness * 2.0);
+                    prevUv = lerp(surfacePrevUv, parallaxUv, parallaxFactor);
+                }
+            }
+        }
+    }
 
     float3 historyColor = float3(0, 0, 0);
     float historyLen = 0.0;
@@ -114,6 +159,9 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         float3 acc = float3(0, 0, 0);
         float wsum = 0.0;
         float lenAcc = 0.0;
+        // Relax depth/normal tolerance slightly for parallax-shifted reflection taps.
+        const float depthTol = lerp(0.05, 0.12, parallaxFactor);
+        const float normalTol = lerp(0.85, 0.70, parallaxFactor);
         [unroll]
         for(int j = 0; j <= 1; ++j)
         {
@@ -128,43 +176,53 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                 const float prevViewZ = temporalLinearize(prevDepth);
                 const float relErr = abs(prevViewZ - expectedPrevViewZ) / max(expectedPrevViewZ, 1.0e-4);
                 const float3 prevN = temporalDecodeNormalOct(temporalPrevNormal.Load(int3(tapFull, 0)));
-                const float normalAgree = dot(currNormal, prevN);
-                if(prevDepth > 0.0001 && relErr < 0.03 && normalAgree > 0.90)
+                const float nDot = dot(currNormal, prevN);
+                if(prevDepth > 0.0001 && relErr < depthTol && nDot > normalTol)
                 {
                     const float4 h = temporalHistory.Load(int3(tap, 0));
-                    acc += h.rgb * bw;
-                    lenAcc += h.a * bw;
-                    wsum += bw;
+                    if(h.a > 0.0)
+                    {
+                        acc += h.rgb * bw;
+                        lenAcc += h.a * bw;
+                        wsum += bw;
+                    }
                 }
             }
         }
-        if(wsum > 0.0)
+        if(wsum > 1.0e-4)
         {
             historyColor = acc / wsum;
             historyLen = lenAcc / wsum;
         }
     }
 
-    historyLen = min(historyLen + 1.0, maxFrames);
-    const float alpha = 1.0 / historyLen;
-    float3 result = lerp(historyColor, raw.rgb, alpha);
-
-    // 3x3 neighborhood min/max clamp of the raw signal to suppress ghosting.
-    float3 mn = raw.rgb;
-    float3 mx = raw.rgb;
-    [unroll]
-    for(int y = -1; y <= 1; ++y)
+    // Optional 3x3 neighborhood variance clamp (suppresses fireflies & stale shadow trails).
+    if(historyLen > 0.0 && varianceClampSigma > 0.0)
     {
+        float3 m1 = float3(0, 0, 0);
+        float3 m2 = float3(0, 0, 0);
         [unroll]
-        for(int x = -1; x <= 1; ++x)
+        for(int ny = -1; ny <= 1; ++ny)
         {
-            const int2 c = clamp(coord + int2(x, y), int2(0, 0), int2(size) - int2(1, 1));
-            const float3 s = temporalRaw.Load(int3(c, 0)).rgb;
-            mn = min(mn, s);
-            mx = max(mx, s);
+            [unroll]
+            for(int nx = -1; nx <= 1; ++nx)
+            {
+                const int2 sc = clamp(coord + int2(nx, ny), int2(0, 0), int2(size) - int2(1, 1));
+                const float3 c = temporalRaw.Load(int3(sc, 0)).rgb;
+                m1 += c;
+                m2 += c * c;
+            }
         }
+        const float3 mean = m1 * (1.0 / 9.0);
+        const float3 stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0, 0, 0)));
+        const float3 boxMin = max(mean - stddev * varianceClampSigma, float3(0, 0, 0));
+        const float3 boxMax = mean + stddev * varianceClampSigma;
+        historyColor = clamp(historyColor, boxMin, boxMax);
     }
-    result = clamp(result, mn, mx);
 
-    temporalOutput[dispatchThreadId.xy] = float4(result, historyLen);
+    // Standard exponential / running average: alpha = 1 / min(historyLen + 1, maxFrames).
+    const float newLen = min(historyLen + 1.0, maxFrames);
+    const float alpha = 1.0 / newLen;
+    const float3 blended = historyLen > 0.0 ? lerp(historyColor, raw.rgb, alpha) : raw.rgb;
+    temporalOutput[dispatchThreadId.xy] = float4(max(blended, float3(0, 0, 0)), newLen);
 }
