@@ -202,8 +202,14 @@ void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
   m_interpolator = desc->newFrameInterpolator(m_device, m_compiler);
   desc->release();
 
-  auto* texDesc = MTL::TextureDescriptor::texture2DDescriptor(
-    MTL::PixelFormatBGRA8Unorm, width, height, false);
+  // Use alloc()->init() (+1 owned) instead of texture2DDescriptor() (+0
+  // autoreleased) so explicit release() never double-releases on pool drain.
+  auto* texDesc = MTL::TextureDescriptor::alloc()->init();
+  texDesc->setTextureType(MTL::TextureType2D);
+  texDesc->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+  texDesc->setWidth(width);
+  texDesc->setHeight(height);
+  texDesc->setMipmapLevelCount(1);
   texDesc->setStorageMode(MTL::StorageModePrivate);
   for(uint32_t i = 0; i < kNumBuffers; ++i)
   {
@@ -218,8 +224,12 @@ void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
 
   // Screen-space UI overlay (RGBA8 so ImGui alpha blends correctly). Rendered by
   // the render layer, alpha-blended onto the drawable by the present thread.
-  auto* uiDesc = MTL::TextureDescriptor::texture2DDescriptor(
-    MTL::PixelFormatRGBA8Unorm, width, height, false);
+  auto* uiDesc = MTL::TextureDescriptor::alloc()->init();
+  uiDesc->setTextureType(MTL::TextureType2D);
+  uiDesc->setPixelFormat(MTL::PixelFormatRGBA8Unorm);
+  uiDesc->setWidth(width);
+  uiDesc->setHeight(height);
+  uiDesc->setMipmapLevelCount(1);
   uiDesc->setStorageMode(MTL::StorageModePrivate);
   uiDesc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
   for(uint32_t i = 0; i < kNumBuffers; ++i)

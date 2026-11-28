@@ -96,9 +96,15 @@ void MetalFXTemporalUpscaler::resize(uint32_t inputWidth, uint32_t inputHeight,
   m_scaler->setMotionVectorScaleY(static_cast<float>(inputHeight));
 
   // MetalFX writes the output via internal compute, so ShaderWrite is required
-  // (missing it silently yields a black image).
-  auto* texDesc = MTL::TextureDescriptor::texture2DDescriptor(
-    MTL::PixelFormatRGBA16Float, outputWidth, outputHeight, /*mipmapped*/ false);
+  // (missing it silently yields a black image). Use alloc()->init() (+1 owned)
+  // rather than the autoreleased texture2DDescriptor factory so release() is
+  // balanced even on worker threads without a per-frame autorelease pool.
+  auto* texDesc = MTL::TextureDescriptor::alloc()->init();
+  texDesc->setTextureType(MTL::TextureType2D);
+  texDesc->setPixelFormat(MTL::PixelFormatRGBA16Float);
+  texDesc->setWidth(outputWidth);
+  texDesc->setHeight(outputHeight);
+  texDesc->setMipmapLevelCount(1);
   texDesc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite |
                     MTL::TextureUsageRenderTarget);
   texDesc->setStorageMode(MTL::StorageModePrivate);
