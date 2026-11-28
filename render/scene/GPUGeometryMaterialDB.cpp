@@ -138,7 +138,7 @@ namespace demo
 			const PackedMeshSlice& slice = packedMeshes[sliceIndex];
 			const MaterialResolve mat = materialLookup(rec, *mesh);
 
-			SceneRayTracingStructure::InstanceShading shading{};
+			RTInstanceShading shading{};
 			shading.baseColor = mat.baseColorFactor;
 			shading.material = glm::vec4(mat.metallicFactor, mat.roughnessFactor, 1.0f,
 			                             static_cast<float>(mat.alphaMode));
@@ -252,7 +252,7 @@ namespace demo
 			}
 			const uint32_t capacity = std::max<uint32_t>(m_instanceCount, 64u);
 			m_instanceShadingBuffer = device.createBuffer(rhi::BufferDesc{
-				.size = sizeof(SceneRayTracingStructure::InstanceShading) * static_cast<uint64_t>(capacity),
+				.size = sizeof(RTInstanceShading) * static_cast<uint64_t>(capacity),
 				.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 				.allowGpuAddress = true,
@@ -263,7 +263,7 @@ namespace demo
 		if (void* mapped = device.mapBuffer(m_instanceShadingBuffer))
 		{
 			std::memcpy(mapped, m_cpuInstanceShading.data(),
-			            sizeof(SceneRayTracingStructure::InstanceShading) * m_cpuInstanceShading.size());
+			            sizeof(RTInstanceShading) * m_cpuInstanceShading.size());
 			device.unmapBuffer(m_instanceShadingBuffer);
 		}
 

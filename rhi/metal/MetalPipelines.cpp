@@ -2,6 +2,7 @@
 
 #include "_autogen/MetalBuiltins.metallib.h"
 #include "MetalCommon.h"
+#include "MetalMscDescriptorBridge.h"
 #include "../../common/logger.h"
 
 #include <Metal/MTL4Compiler.hpp>
@@ -265,11 +266,6 @@ MTL::Function* makeMetalFunction(
 
 }  // namespace
 
-// MSC inline-RayQuery kernels read the global root signature (top_level_global_ab)
-// from a fixed buffer index (kIRArgumentBufferBindPoint in metal_irconverter_runtime),
-// not from the compacted Slang binding order. Reserve that slot for the GRS.
-static constexpr uint32_t kMscGrsArgumentBufferIndex = 2;
-
 MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
   const PipelineBindingSchemaDesc& schema, const VertexInputLayoutDesc& vertexInput,
   const MetalResourceTable& resources, bool useNestedResourceArgumentBuffer,
@@ -281,6 +277,44 @@ MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
     throw std::invalid_argument("Metal pipeline binding schema is invalid");
 
   MetalPipelineBindingLayout result;
+  if(mscGrsBinding)
+  {
+    result.isMscRootSignature = true;
+    result.bufferCount = kMscGlobalRootSignatureBufferIndex + 1u;
+    for(const PipelineArgumentSlotDesc& slot : schema.argumentSlots)
+    {
+      const MetalArgumentLayoutRecord* layout =
+        resources.tryGetArgumentLayout(slot.layout);
+      if(layout == nullptr)
+        throw std::invalid_argument("Metal pipeline references a stale argument layout");
+      result.stages |= slot.visibility;
+      for(const ArgumentBinding& binding : layout->bindings)
+      {
+        const uint32_t endReg = binding.binding + binding.arrayCount;
+        if(slot.slot == 0u)
+          result.mscSrvCount = std::max(result.mscSrvCount, endReg);
+        else if(slot.slot == 1u)
+          result.mscUavCount = std::max(result.mscUavCount, endReg);
+        else if(slot.slot == 2u)
+          result.mscSamplerCount = std::max(result.mscSamplerCount, endReg);
+      }
+    }
+    for(const RootBindingDesc& root : schema.rootBindings)
+    {
+      result.roots.push_back(MetalRootPlacement{
+        .slot = root.slot,
+        .kind = root.kind,
+        .visibility = root.visibility,
+        .size = root.size,
+        .alignment = root.alignment,
+        .dynamicBuffer = root.dynamicBuffer,
+        .bufferIndex = kInvalidMetalBinding,
+      });
+      result.stages |= root.visibility;
+    }
+    return result;
+  }
+
   uint32_t nestedArgumentCount = 0;
   std::vector<PipelineArgumentSlotDesc> slots(schema.argumentSlots.begin(),
                                                schema.argumentSlots.end());
@@ -310,17 +344,8 @@ MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
       {
       case ArgumentType::uniformBuffer:
       case ArgumentType::storageBuffer:
-        if(mscGrsBinding)
-        {
-          placement.bufferIndex = kMscGrsArgumentBufferIndex;
-          result.bufferCount = std::max(result.bufferCount,
-                                        kMscGrsArgumentBufferIndex + binding.arrayCount);
-        }
-        else
-        {
-          placement.bufferIndex = result.bufferCount;
-          result.bufferCount += binding.arrayCount;
-        }
+        placement.bufferIndex = result.bufferCount;
+        result.bufferCount += binding.arrayCount;
         break;
       case ArgumentType::sampledTexture:
       case ArgumentType::storageTexture:
@@ -577,24 +602,7 @@ MetalPipelineRecord compileMetalComputePipeline(
   MetalPipelineRecord result;
   result.kind = MetalPipelineKind::compute;
   result.debugName = std::string(desc.shaderStage.entryPoint);
-  // MSC-compiled inline-RayQuery kernels bind only the GRS as a single storage
-  // buffer at the fixed index kMscGrsArgumentBufferIndex with no root bindings.
-  // Require an exact single-binding match so regular multi-buffer compute
-  // shaders (e.g. gpuCullingMain, clustered_light_cull) that also happen to
-  // declare a storage buffer at binding 2 keep their compacted Metal slots.
-  bool mscGrsBinding = false;
-  if(desc.bindingSchema.argumentSlots.size() == 1 &&
-     desc.bindingSchema.rootBindings.empty())
-  {
-    const MetalArgumentLayoutRecord* layout =
-      resources.tryGetArgumentLayout(desc.bindingSchema.argumentSlots[0].layout);
-    if(layout != nullptr && layout->bindings.size() == 1 &&
-       layout->bindings[0].binding == kMscGrsArgumentBufferIndex &&
-       layout->bindings[0].type == ArgumentType::storageBuffer)
-    {
-      mscGrsBinding = true;
-    }
-  }
+  const bool mscGrsBinding = (desc.bindingABI == ComputeBindingABI::mscRootSignature);
   result.bindingLayout = buildMetalPipelineBindingLayout(
     desc.bindingSchema, {}, resources, false, mscGrsBinding);
   result.specializationVariant = desc.specializationVariant;

@@ -8,9 +8,31 @@
 #include <cmath>
 #include <cstring>
 #include <glm/gtc/type_ptr.hpp>
+#include <span>
 
 namespace demo
 {
+	namespace
+	{
+		// Matches RTGIParams in shaders/rt_hit_shading.slang (256 bytes, 16B aligned).
+		struct alignas(16) RTGIParamsCBV
+		{
+			float viewProjection[16]{};
+			float inverseViewProjection[16]{};
+			float cameraPosition[4]{};
+			float sunDirection[4]{};
+			float sunColor[4]{};
+			float extentAndInvExtent[4]{};
+			float params0[4]{};
+			float params1[4]{};
+			float prevViewProjection[16]{};
+			float params2[4]{};
+			float params3[4]{};
+			float params4[4]{};
+		};
+		static_assert(sizeof(RTGIParamsCBV) == 336u);
+	} // namespace
+
 	RTGITracePass::RTGITracePass(GPUDrivenRenderer* renderer)
 		: m_renderer(renderer)
 	{
@@ -18,11 +40,6 @@ namespace demo
 
 	PassNode::HandleSlice<PassResourceDependency> RTGITracePass::getDependencies() const
 	{
-		// The trace samples gbuffer1 (oct normal) and scene depth through the GRS
-		// descriptor table; declare them as compute ShaderRead so PassExecutor puts
-		// them in the sampled layout before the dispatch (mirrors GPUDrivenSSRPass).
-		// The irradiance output is renderer-private (no pass handle) and is covered
-		// by the trailing compute barrier.
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
 			                                rhi::ResourceState::ShaderRead),
@@ -41,7 +58,8 @@ namespace demo
 		}
 
 		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || context.params->cameraUniforms == nullptr)
+		const AccelerationStructureManager& asManager = m_renderer->getASManager();
+		if (sceneView == nullptr || context.params->cameraUniforms == nullptr || !asManager.isValid())
 		{
 			return;
 		}
@@ -51,129 +69,150 @@ namespace demo
 			return;
 		}
 
-		context.commandBuffer->beginEvent("RTGITracePass");
+		const rhi::Extent2D traceExtent = m_renderer->getRTGITraceExtent();
+		const uint32_t outputWidth = traceExtent.width != 0u ? traceExtent.width : extent.width;
+		const uint32_t outputHeight = traceExtent.height != 0u ? traceExtent.height : extent.height;
 
-		// Pure RT GI: trace hemisphere rays against the scene TLAS; the deferred
-		// lighting pass reads the resulting screen-space irradiance.
-		rhi::ComputeEncoder* rtgiEncoder = context.commandBuffer->beginComputePass();
-		rhi::Device::RTGIRayQueryTraceDesc rtgiDesc{};
-		rtgiDesc.pipeline = m_renderer->getRTGIPipelineHandle();
-		rtgiDesc.environment = m_renderer->getIBLEnvironmentView();
-		rtgiDesc.gbufferPacked = sceneView->gbufferViews[1];
-		rtgiDesc.instanceShading = m_renderer->getRTGIInstanceBuffer();
-		rtgiDesc.sceneDepth = sceneView->sceneDepthView;
-		rtgiDesc.output = m_renderer->getRTGIView();
-		rtgiDesc.linearSampler = m_renderer->getLinearClampSampler();
-		rtgiDesc.slotIndex = context.frameIndex;
 		const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
 		const glm::mat4 inverseViewProjection = glm::inverse(camera.viewProjection);
-		std::memcpy(rtgiDesc.viewProjection, glm::value_ptr(camera.viewProjection),
-		            sizeof(rtgiDesc.viewProjection));
-		std::memcpy(rtgiDesc.inverseViewProjection, glm::value_ptr(inverseViewProjection),
-		            sizeof(rtgiDesc.inverseViewProjection));
-		rtgiDesc.cameraPosition[0] = camera.cameraPosition.x;
-		rtgiDesc.cameraPosition[1] = camera.cameraPosition.y;
-		rtgiDesc.cameraPosition[2] = camera.cameraPosition.z;
 		const glm::vec3 sunDirection = glm::normalize(-context.params->lightSettings.direction);
-		rtgiDesc.sunDirection[0] = sunDirection.x;
-		rtgiDesc.sunDirection[1] = sunDirection.y;
-		rtgiDesc.sunDirection[2] = sunDirection.z;
-		rtgiDesc.sunIntensity = 1.0f;
-		rtgiDesc.sunColor[0] = context.params->lightSettings.color.r;
-		rtgiDesc.sunColor[1] = context.params->lightSettings.color.g;
-		rtgiDesc.sunColor[2] = context.params->lightSettings.color.b;
 		const demo::DDGIConfig& rtgiConfig = m_renderer->getDDGIConfig();
-		rtgiDesc.maxDistance = rtgiConfig.rtgiMaxDistance;
-		rtgiDesc.raysPerPixel = rtgiConfig.rtgiRaysPerPixel;
-		rtgiDesc.intensity = rtgiConfig.rtgiIntensity;
-		// Monotonic serial (not the cycling ring slot) so the per-frame ray
-		// seed keeps advancing instead of repeating every 2-3 frames.
-		rtgiDesc.frameIndex = static_cast<uint32_t>(context.frameNumber);
-		rtgiDesc.normalBias = rtgiConfig.rtgiNormalBias;
-		rtgiDesc.hitBias = rtgiConfig.rtgiNormalBias;
-		rtgiDesc.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
-		// T1.3: diffuse kernel slot; extended CBV fields. The extra SRV resources
-		// (gbuffer0/arenas/lights/prev-HDR/prev-depth) are bound by later tasks; the
-		// diffuse kernel does not read them yet, so they stay unbound here.
-		rtgiDesc.kernelIndex = 0;
-		std::memcpy(rtgiDesc.prevViewProjection, glm::value_ptr(camera.prevViewProjection),
-		            sizeof(rtgiDesc.prevViewProjection));
-		rtgiDesc.instanceCount = m_renderer->getRTGIInstanceCount();
-		rtgiDesc.resolutionScale = rtgiConfig.rtgiResolutionScale;
-		// T2.1/T2.3: unified RT geometry arenas (from GPUGeometryMaterialDB) + gbuffer0 + local lights.
-		rtgiDesc.gbuffer0 = sceneView->gbufferViews[0];
-		rtgiDesc.vertexArena = m_renderer->getRTGeometryVertexArena();
-		rtgiDesc.indexArena = m_renderer->getRTGeometryIndexArena();
-		rtgiDesc.pointLights = m_renderer->getRTGIPointLightBuffer(context.frameIndex);
-		rtgiDesc.spotLights = m_renderer->getRTGISpotLightBuffer(context.frameIndex);
-		rtgiDesc.pointLightCount = m_renderer->getActivePointLightCount();
-		rtgiDesc.spotLightCount = m_renderer->getActiveSpotLightCount();
-		rtgiDesc.maxLocalLights = rtgiConfig.rtgiMaxLocalLights;
-		rtgiDesc.flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
+
+		rhi::TextureViewHandle envView = m_renderer->getIBLEnvironmentView();
+		rhi::BufferHandle instanceBuffer = m_renderer->getRTGIInstanceBuffer();
+
+		RTGIParamsCBV params{};
+		std::memcpy(params.viewProjection, glm::value_ptr(camera.viewProjection), sizeof(params.viewProjection));
+		std::memcpy(params.inverseViewProjection, glm::value_ptr(inverseViewProjection), sizeof(params.inverseViewProjection));
+		params.cameraPosition[0] = camera.cameraPosition.x;
+		params.cameraPosition[1] = camera.cameraPosition.y;
+		params.cameraPosition[2] = camera.cameraPosition.z;
+		params.cameraPosition[3] = 1.0f;
+		params.sunDirection[0] = sunDirection.x;
+		params.sunDirection[1] = sunDirection.y;
+		params.sunDirection[2] = sunDirection.z;
+		params.sunDirection[3] = 1.0f;
+		params.sunColor[0] = context.params->lightSettings.color.r;
+		params.sunColor[1] = context.params->lightSettings.color.g;
+		params.sunColor[2] = context.params->lightSettings.color.b;
+		params.sunColor[3] = 1.0f;
+		const float w = static_cast<float>(outputWidth);
+		const float h = static_cast<float>(outputHeight);
+		params.extentAndInvExtent[0] = w;
+		params.extentAndInvExtent[1] = h;
+		params.extentAndInvExtent[2] = w > 0.0f ? 1.0f / w : 0.0f;
+		params.extentAndInvExtent[3] = h > 0.0f ? 1.0f / h : 0.0f;
+		params.params0[0] = rtgiConfig.rtgiMaxDistance;
+		params.params0[1] = static_cast<float>(rtgiConfig.rtgiRaysPerPixel);
+		params.params0[2] = rtgiConfig.rtgiIntensity;
+		params.params0[3] = static_cast<float>(static_cast<uint32_t>(context.frameNumber));
+		params.params1[0] = rtgiConfig.rtgiNormalBias;
+		params.params1[1] = rtgiConfig.rtgiNormalBias;
+		params.params1[2] = rtgiConfig.rtgiEnvironmentIntensity;
+		params.params1[3] = 0.0f;
+		std::memcpy(params.prevViewProjection, glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
+		params.params2[0] = static_cast<float>(m_renderer->getRTGIInstanceCount());
+		params.params2[1] = static_cast<float>(m_renderer->getActivePointLightCount());
+		params.params2[2] = static_cast<float>(m_renderer->getActiveSpotLightCount());
+		params.params2[3] = static_cast<float>(rtgiConfig.rtgiMaxLocalLights);
+		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
-			| (rtgiConfig.rtgiSunShadow ? 8u : 0u); // localLights | emissive | sunShadow
-		// T2.6: multi-bounce feedback = previous-frame HDR + prev-depth reprojection.
-		rtgiDesc.prevHDR = sceneView->sceneColorHistoryReadView;
-		rtgiDesc.prevDepth = m_renderer->getRTGIPrevDepthView();
-		rtgiDesc.multiBounceIntensity = rtgiConfig.rtgiMultiBounceIntensity;
+			| (rtgiConfig.rtgiSunShadow ? 8u : 0u);
 		if (rtgiConfig.rtgiMultiBounce && m_renderer->isTAAHistoryValid())
 		{
-			rtgiDesc.flags |= 1u; // multiBounce
+			flags |= 1u;
 		}
-		// Reverse-Z near plane for prev-depth linearization (matches linearizeViewZ).
+		params.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
+		params.params3[1] = rtgiConfig.rtgiMultiBounceIntensity;
+		params.params3[2] = static_cast<float>(flags);
+		params.params3[3] = rtgiConfig.rtgiResolutionScale;
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
-		rtgiDesc.feedbackNearPlane =
-			std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
-		// Dispatch at the trace resolution (T1.2): the raw target may be half-res while
-		// the depth/gbuffer inputs stay full-res (sampled by normalized uv).
-		const rhi::Extent2D traceExtent = m_renderer->getRTGITraceExtent();
-		rtgiDesc.outputWidth = traceExtent.width != 0u ? traceExtent.width : extent.width;
-		rtgiDesc.outputHeight = traceExtent.height != 0u ? traceExtent.height : extent.height;
-		// White-furnace energy check: uniform white sky (L=1), sun off, unit
-		// intensity, and a near-zero ray length so every ray misses. The trace
-		// must then output E = PI on every shaded pixel (T0.1 PI convention).
+		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
+
 		if (m_renderer->isRTGIFurnaceEnabled() && !m_renderer->isRTGIFurnaceNormalMode())
 		{
-			rtgiDesc.environment = m_renderer->getRTGIFurnaceEnvironmentView();
-			rtgiDesc.sunIntensity = 0.0f;
-			rtgiDesc.environmentIntensity = 1.0f;
-			rtgiDesc.intensity = 1.0f;
-			rtgiDesc.flags = 0; // isolate the sky term; no sun/local/emissive energy
+			envView = m_renderer->getRTGIFurnaceEnvironmentView();
+			params.sunDirection[3] = 0.0f;
+			params.params1[2] = 1.0f;
+			params.params0[2] = 1.0f;
+			params.params3[2] = 0.0f;
 			if (m_renderer->isRTGIFurnaceHitMode())
 			{
-				// Let rays hit real geometry with a controlled instance albedo: white
-				// (1) must reproduce the white sky (E=PI); gray (0.5) must pull E below
-				// PI, proving hits occur and the albedo is actually applied.
-				rtgiDesc.instanceShading = m_renderer->getRTGIFurnaceWhiteInstanceBuffer();
-				rtgiDesc.maxDistance = 30.0f;
+				instanceBuffer = m_renderer->getRTGIFurnaceWhiteInstanceBuffer();
+				params.params0[0] = 30.0f;
 			}
 			else
 			{
-				// Near-zero ray length forces every ray to miss (unoccluded case).
-				rtgiDesc.maxDistance = 0.05f;
+				params.params0[0] = 0.05f;
 			}
 		}
-		// No hardware-RT path (non-Metal backend / no TLAS) leaves RTGI inert.
-		(void)m_renderer->encodeRTGI(*context.commandBuffer, *rtgiEncoder, rtgiDesc);
-		context.commandBuffer->endEncoding();
 
-		// T3.1: RT reflection dispatch (kernelIndex=1) after the diffuse trace. Skipped
-		// for the diffuse-only furnace modes so they stay isolated.
+		context.commandBuffer->beginEvent("RTGITracePass");
+		asManager.bindResidency(*context.commandBuffer);
+
+		const auto dispatchKernel = [&](PipelineHandle pipeline,
+		                                rhi::TextureViewHandle outputView,
+		                                const RTGIParamsCBV& cbv)
+		{
+			const TransientAllocator::Allocation cbvAlloc =
+				context.transientAllocator->allocate(sizeof(RTGIParamsCBV), 256u);
+			if (cbvAlloc.cpuPtr == nullptr)
+			{
+				return;
+			}
+			std::memcpy(cbvAlloc.cpuPtr, &cbv, sizeof(RTGIParamsCBV));
+			context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTGIParamsCBV));
+
+			const auto tables = m_renderer->acquireRTGITraceArgumentTables(
+				envView,
+				sceneView->gbufferViews[1],
+				sceneView->sceneDepthView,
+				instanceBuffer,
+				sceneView->gbufferViews[0],
+				m_renderer->getRTGeometryVertexArena(),
+				m_renderer->getRTGeometryIndexArena(),
+				m_renderer->getRTGIPointLightBuffer(context.frameIndex),
+				m_renderer->getRTGISpotLightBuffer(context.frameIndex),
+				sceneView->sceneColorHistoryReadView,
+				asManager.getTLAS(),
+				m_renderer->getRTGIPrevDepthView(),
+				outputView,
+				m_renderer->getLinearClampSampler(),
+				context.transientAllocator->getBufferHandle(),
+				cbvAlloc.offset,
+				sizeof(RTGIParamsCBV));
+			if (tables.srv.isNull() || tables.uav.isNull() || tables.sampler.isNull() || tables.cbv.isNull())
+			{
+				return;
+			}
+			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
+			enc->setPipeline(pipeline);
+			enc->setArgumentTable(0, tables.srv);
+			enc->setArgumentTable(1, tables.uav);
+			enc->setArgumentTable(2, tables.sampler);
+			enc->setArgumentTable(3, tables.cbv);
+			enc->dispatch(rhi::DispatchDesc{
+				.groupCountX = (outputWidth + 7u) / 8u,
+				.groupCountY = (outputHeight + 7u) / 8u,
+				.groupCountZ = 1u,
+			});
+			context.commandBuffer->endEncoding();
+		};
+
+		dispatchKernel(m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params);
+
 		if (rtgiConfig.rtgiReflectionsEnabled && !m_renderer->getRTReflectionPipelineHandle().isNull()
 			&& !m_renderer->getRTReflectionRawView().isNull()
 			&& (!m_renderer->isRTGIFurnaceEnabled() || m_renderer->isRTGIFurnaceNormalMode()))
 		{
-			rhi::Device::RTGIRayQueryTraceDesc reflDesc = rtgiDesc;
-			reflDesc.pipeline = m_renderer->getRTReflectionPipelineHandle();
-			reflDesc.output = m_renderer->getRTReflectionRawView();
-			reflDesc.kernelIndex = 1;
-			reflDesc.raysPerPixel = rtgiConfig.rtgiReflectionRaysPerPixel;
-			reflDesc.intensity = 1.0f;
-			reflDesc.reflectionRoughnessCutoff = rtgiConfig.rtgiReflectionRoughnessCutoff;
-			rhi::ComputeEncoder* reflEncoder = context.commandBuffer->beginComputePass();
-			(void)m_renderer->encodeRTGI(*context.commandBuffer, *reflEncoder, reflDesc);
-			context.commandBuffer->endEncoding();
+			RTGIParamsCBV reflParams = params;
+			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
+			reflParams.params0[2] = 1.0f;
+			reflParams.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
+			dispatchKernel(m_renderer->getRTReflectionPipelineHandle(),
+			               m_renderer->getRTReflectionRawView(),
+			               reflParams);
 		}
 
 		context.commandBuffer->barrier(rhi::StageFlags::compute,

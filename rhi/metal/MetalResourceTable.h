@@ -175,6 +175,10 @@ struct MetalPipelineBindingLayout
   uint32_t textureCount{0};
   uint32_t samplerCount{0};
   uint32_t nestedArgumentBufferIndex{kInvalidMetalBinding};
+  bool isMscRootSignature{false};
+  uint32_t mscSrvCount{0};
+  uint32_t mscUavCount{0};
+  uint32_t mscSamplerCount{0};
   ShaderStage stages{ShaderStage::none};
 
   [[nodiscard]] const MetalArgumentPlacement* findArgument(

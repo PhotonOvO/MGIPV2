@@ -4,9 +4,6 @@
 #include "MetalQueue.h"
 #include "MetalResourceTable.h"
 #include "MetalFXTemporalUpscaler.h"
-#include "MetalSceneAccelerationStructure.h"
-#include "MetalDDGIRayTracing.h"
-#include "MetalRTGIRayTracing.h"
 
 #include <array>
 #include <memory>
@@ -131,18 +128,6 @@ public:
   TextureHandle encodeTemporalUpscale(CommandBuffer& commandBuffer,
                                       const TemporalUpscaleDesc& desc) override;
 
-  bool buildSceneAccelerationStructure(
-      const std::vector<SceneBlasGeometryDesc>& meshes,
-      const std::vector<SceneInstanceDesc>& instances) override;
-  bool sceneAccelerationStructureValid() const override;
-  uint64_t sceneTlasResourceID() const override;
-  bool encodeDDGIRayQueryTrace(CommandBuffer& commandBuffer,
-                               ComputeEncoder& encoder,
-                               const DDGIRayQueryTraceDesc& desc) override;
-  bool encodeRTGIRayQueryTrace(CommandBuffer& commandBuffer,
-                               ComputeEncoder& encoder,
-                               const RTGIRayQueryTraceDesc& desc) override;
-
 private:
   enum class RetirementKind : uint8_t
   {
@@ -174,15 +159,6 @@ private:
   MTL::Device* m_device{nullptr};
   MTL4::Compiler* m_compiler{nullptr};
   MetalFXTemporalUpscaler m_temporalUpscaler{};
-  MetalSceneAccelerationStructure m_sceneAS{};
-  MetalDDGIRayTracing m_ddgiRT{};
-  std::vector<BufferHandle> m_ddgiRTGrsBuffers;
-  ArgumentLayoutHandle m_ddgiRTLayout{};
-  std::vector<ArgumentTableHandle> m_ddgiRTTables;
-  MetalRTGIRayTracing m_rtgiRT{};
-  std::vector<BufferHandle> m_rtgiRTGrsBuffers;
-  ArgumentLayoutHandle m_rtgiRTLayout{};
-  std::vector<ArgumentTableHandle> m_rtgiRTTables;
   TextureHandle m_temporalUpscaleOutputHandle{};
   MTL::ComputePipelineState* m_blitPipeline{nullptr};
   MTL::ComputePipelineState* m_indexedIndirectUInt32Pipeline{nullptr};

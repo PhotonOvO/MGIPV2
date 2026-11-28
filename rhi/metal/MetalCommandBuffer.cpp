@@ -3,6 +3,7 @@
 #include "MetalAccelerationStructureUtils.h"
 #include "MetalCommandAllocator.h"
 #include "MetalCommon.h"
+#include "MetalMscDescriptorBridge.h"
 #include "MetalQueue.h"
 
 #include "../RHIDebugCounters.h"
@@ -2553,6 +2554,18 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
       pipeline->bindingLayout.textureCount,
       pipeline->bindingLayout.samplerCount,
       "Metal4 composed argument table");
+
+    if(pipeline->bindingLayout.isMscRootSignature)
+    {
+      const uint64_t grsGpuAddress =
+        materializeMscGlobalRootSignature(*this, state, *pipeline);
+      snapshot->setAddress(grsGpuAddress, kMscGlobalRootSignatureBufferIndex);
+      state.snapshot = snapshot;
+      state.dirty = false;
+      state.dynamicDirty = false;
+      state.vertexDirty = false;
+      return snapshot;
+    }
 
     if(pipeline->bindingLayout.nestedArgumentBufferIndex != kInvalidMetalBinding)
     {

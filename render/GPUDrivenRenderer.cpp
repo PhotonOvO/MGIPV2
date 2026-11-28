@@ -7337,6 +7337,7 @@ namespace demo
 		shutdownDDGIResources();
 		if (m_renderer.hasRHIDevice())
 		{
+			m_asManager.shutdown(getRHIDevice());
 			m_geometryMaterialDB.shutdown(getRHIDevice());
 		}
 		if (m_globalSDFPass != nullptr)
@@ -10018,11 +10019,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				}
 				return out;
 			};
-			const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(), m_sceneDrawRecords,
+			const bool rtBuilt = m_asManager.rebuildScene(
+				getRHIDevice(),
+				[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
+				m_sceneDrawRecords,
 				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
 				getMeshPool().getSharedVertexBufferRHIHandle(),
-				getMeshPool().getSharedIndexBufferRHIHandle(),
-				nullptr);
+				getMeshPool().getSharedIndexBufferRHIHandle());
 			m_geometryMaterialDB.rebuild(
 				getRHIDevice(),
 				[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
@@ -10035,7 +10038,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
 			LOGI("[SceneRT] acceleration structure rebuilt=%d tlasID=%llu draws=%zu",
 			     rtBuilt ? 1 : 0,
-			     static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
+			     static_cast<unsigned long long>(m_asManager.getTlasGpuId(getRHIDevice())),
 			     m_sceneDrawRecords.size());
 		}
 
@@ -11234,12 +11237,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					}
 					return out;
 				};
-				const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(),
+				const bool rtBuilt = m_asManager.rebuildScene(
+					getRHIDevice(),
+					[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
 					m_sceneTransactionRendererStateLease->upload.drawRecords,
 					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
 					getMeshPool().getSharedVertexBufferRHIHandle(),
-					getMeshPool().getSharedIndexBufferRHIHandle(),
-					nullptr);
+					getMeshPool().getSharedIndexBufferRHIHandle());
 				m_geometryMaterialDB.rebuild(
 					getRHIDevice(),
 					[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
@@ -11251,7 +11255,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					txTextureViews);
 				m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
 				LOGI("[SceneRT] TLAS rebuilt=%d tlasID=%llu draws=%zu", rtBuilt ? 1 : 0,
-					static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
+					static_cast<unsigned long long>(m_asManager.getTlasGpuId(getRHIDevice())),
 					m_sceneTransactionRendererStateLease->upload.drawRecords.size());
 			}
 		}
@@ -12527,56 +12531,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
 	}
 
-		void GPUDrivenRenderer::uploadRTGIInstanceShading(
-		const std::vector<SceneRayTracingStructure::InstanceShading>& shading)
-	{
-		m_rtgiInstanceCount = static_cast<uint32_t>(shading.size());
-		if (shading.empty())
-		{
-			return;
-		}
-		// Single cpuToGpu buffer shared by all in-flight frames: overwriting it
-		// while a previous frame's RTGI dispatch still reads it would race. The
-		// AS build only waits on its own build queue, not the render queue, so
-		// stall the GPU here. TLAS rebuilds are rare (scene upload / transaction
-		// publish), making this acceptable.
-		if (!m_rtgiInstanceBuffer.isNull())
-		{
-			getRHIDevice().waitIdle();
-		}
-		if (m_rtgiInstanceCapacity < shading.size() || m_rtgiInstanceBuffer.isNull())
-		{
-			if (!m_rtgiInstanceBuffer.isNull())
-			{
-				getRHIDevice().destroyBuffer(m_rtgiInstanceBuffer);
-				m_rtgiInstanceBuffer = {};
-			}
-			const size_t capacity = std::max<size_t>(shading.size(), 64u);
-			m_rtgiInstanceBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
-				.size = sizeof(SceneRayTracingStructure::InstanceShading) * capacity,
-				.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
-				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
-				.allowGpuAddress = true,
-				.debugName = "RTGI.InstanceShading",
-			});
-			m_rtgiInstanceCapacity = capacity;
-		}
-		void* mapped = getRHIDevice().mapBuffer(m_rtgiInstanceBuffer);
-		if (mapped != nullptr)
-		{
-			std::memcpy(mapped, shading.data(),
-			            sizeof(SceneRayTracingStructure::InstanceShading) * shading.size());
-			getRHIDevice().unmapBuffer(m_rtgiInstanceBuffer);
-		}
-	}
-
 	rhi::BufferHandle GPUDrivenRenderer::getRTGIInstanceBuffer() const
 	{
-		if (!m_geometryMaterialDB.getInstanceShadingBuffer().isNull())
-		{
-			return m_geometryMaterialDB.getInstanceShadingBuffer();
-		}
-		return m_rtgiInstanceBuffer;
+		return m_geometryMaterialDB.getInstanceShadingBuffer();
 	}
 
 	rhi::BufferHandle GPUDrivenRenderer::getRTGeometryVertexArena() const
@@ -12600,16 +12557,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	bool GPUDrivenRenderer::isRTGIEnabled() const
 	{
 		// Fall back to the DDGI path when there is no usable RT pipeline/view or the
-		// scene TLAS has not been built (non-Metal / no-RT backend, empty scene).
+		// scene TLAS has not been built (no-RT backend, empty scene).
 		return (getDDGIConfig().rtgiEnabled || isRTGIFurnaceEnabled())
 			&& !m_rtgiPipeline.isNull() && !m_rtgiDiffuseRawView.isNull()
-			&& m_sceneRT.valid(getRHIDevice());
-	}
-
-	bool GPUDrivenRenderer::encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
-	                                   const rhi::Device::RTGIRayQueryTraceDesc& desc) const
-	{
-		return getRHIDevice().encodeRTGIRayQueryTrace(cmd, encoder, desc);
+			&& m_asManager.isValid();
 	}
 
 	bool GPUDrivenRenderer::isRTGIFurnaceEnabled() const
@@ -12655,10 +12606,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Match the real instance buffer's element count so CommittedInstanceID()
 		// indexing bounds are identical; force every albedo to the furnace value
 		// (white 1 for the energy check, gray 0.5 for the albedo-application diagnostic).
-		size_t count = std::max(m_rtgiInstanceCapacity, static_cast<size_t>(m_rtgiInstanceCount));
-		count = std::max<size_t>(count, 1u);
+		size_t count = std::max<size_t>(m_rtgiInstanceCount, 64u);
 		m_rtgiFurnaceWhiteInstanceBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
-			.size = sizeof(SceneRayTracingStructure::InstanceShading) * count,
+			.size = sizeof(RTInstanceShading) * count,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 			.allowGpuAddress = true,
@@ -12667,9 +12617,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		void* mapped = getRHIDevice().mapBuffer(m_rtgiFurnaceWhiteInstanceBuffer);
 		if (mapped != nullptr)
 		{
-			auto* shading = static_cast<SceneRayTracingStructure::InstanceShading*>(mapped);
+			auto* shading = static_cast<RTInstanceShading*>(mapped);
 			const float albedo = isRTGIFurnaceGrayAlbedo() ? 0.5f : 1.0f;
-			SceneRayTracingStructure::InstanceShading probe;
+			RTInstanceShading probe;
 			probe.baseColor = glm::vec4(albedo, albedo, albedo, 1.0f);
 			probe.material = glm::vec4(0.0f, 1.0f, 0.0f, 0.0f); // emissiveStrength 0
 			probe.emissive = glm::vec4(0.0f);
@@ -13162,37 +13112,59 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                                            sizeof(shaderio::GPUDrivenAOPushConstants), 0x6307u);
 
 #if DEMO_HAS_RTGI_KERNEL
-		// RTGI: MSC inline-RayQuery kernel. The GRS/descriptor tables are built by
-		// the Metal backend hook (encodeRTGIRayQueryTrace), so the pipeline only
-		// declares the single GRS storage-buffer argument and no root constants.
+		// RTGI & RT Reflection: MSC inline-RayQuery kernels using standard 3-slot
+		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
+		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			std::vector<rhi::ArgumentBinding> rtgiBindings;
-			rtgiBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});
-			const rhi::ArgumentLayoutHandle rtgiLayout = getRHIDevice().createArgumentLayout(
-				{.bindings = rtgiBindings, .debugName = "RTGI.GRS"});
+			const std::array<rhi::ArgumentBinding, 12> srvBindings{{
+				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{3,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{4,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{5,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{6,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{7,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{8,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{9,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{10, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
+				{11, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+			}};
+			const std::array<rhi::ArgumentBinding, 1> uavBindings{{
+				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+			}};
+			const std::array<rhi::ArgumentBinding, 1> smpBindings{{
+				{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
+			}};
+			const std::array<rhi::ArgumentBinding, 1> cbvBindings{{
+				{0, rhi::ArgumentType::uniformBuffer, rhi::ShaderStage::compute, 1},
+			}};
+			m_rtgiSrvLayout = getRHIDevice().createArgumentLayout({.bindings = srvBindings, .debugName = "RTGI.SRV"});
+			m_rtgiUavLayout = getRHIDevice().createArgumentLayout({.bindings = uavBindings, .debugName = "RTGI.UAV"});
+			m_rtgiSamplerLayout = getRHIDevice().createArgumentLayout({.bindings = smpBindings, .debugName = "RTGI.SMP"});
+			m_rtgiCbvLayout = getRHIDevice().createArgumentLayout({.bindings = cbvBindings, .debugName = "RTGI.CBV"});
+
+			const std::array<rhi::ArgumentLayoutHandle, 4> layouts{{
+				m_rtgiSrvLayout, m_rtgiUavLayout, m_rtgiSamplerLayout, m_rtgiCbvLayout
+			}};
+			const rhi::PipelineBindingSchemaStorage rtgiSchema{
+				layouts, std::span<const rhi::RootBindingDesc>{}};
+
 			const rhi::ShaderLibraryHandle rtgiLibrary = getRHIDevice().createShaderLibrary(
 				rhi::ShaderLibraryDesc{
 					.format = rhi::ShaderIRFormat::metalLibrary,
 					.data = std::as_bytes(std::span{rtgi_trace_metallib, std::size(rtgi_trace_metallib)}),
 					.debugName = "RTGI.Trace",
 				});
-			const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{rtgiLayout}};
-			const rhi::PipelineBindingSchemaStorage rtgiSchema{
-				layouts, std::span<const rhi::RootBindingDesc>{}};
 			m_rtgiPipeline = getRHIDevice().createComputePipeline(rhi::ComputePipelineDesc{
 				.shaderStage = {.stage = rhi::ShaderStage::compute, .library = rtgiLibrary,
 				                .entryPoint = "CS_TraceRTGI"},
 				.bindingSchema = rtgiSchema.view(),
 				.threadgroupSize = {8, 8, 1},
 				.specializationVariant = 0x7001u,
+				.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
 			});
-		}
-		// RT reflection (T3.1): same GRS binding model as the diffuse kernel.
-		{
-			std::vector<rhi::ArgumentBinding> rtReflBindings;
-			rtReflBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});
-			const rhi::ArgumentLayoutHandle rtReflLayout = getRHIDevice().createArgumentLayout(
-				{.bindings = rtReflBindings, .debugName = "RTReflection.GRS"});
+
 			const rhi::ShaderLibraryHandle rtReflLibrary = getRHIDevice().createShaderLibrary(
 				rhi::ShaderLibraryDesc{
 					.format = rhi::ShaderIRFormat::metalLibrary,
@@ -13200,15 +13172,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					                                std::size(rt_reflection_trace_metallib)}),
 					.debugName = "RTReflection.Trace",
 				});
-			const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{rtReflLayout}};
-			const rhi::PipelineBindingSchemaStorage rtReflSchema{
-				layouts, std::span<const rhi::RootBindingDesc>{}};
 			m_rtReflectionPipeline = getRHIDevice().createComputePipeline(rhi::ComputePipelineDesc{
 				.shaderStage = {.stage = rhi::ShaderStage::compute, .library = rtReflLibrary,
 				                .entryPoint = "CS_TraceRTReflection"},
-				.bindingSchema = rtReflSchema.view(),
+				.bindingSchema = rtgiSchema.view(),
 				.threadgroupSize = {8, 8, 1},
 				.specializationVariant = 0x7002u,
+				.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
 			});
 		}
 #endif
@@ -13225,6 +13195,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_rtgiPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtReflectionPipeline);
 		m_rtReflectionPipeline = {};
+		if (!m_rtgiSrvLayout.isNull())
+		{
+			getRHIDevice().destroyArgumentLayout(m_rtgiSrvLayout);
+			m_rtgiSrvLayout = {};
+		}
+		if (!m_rtgiUavLayout.isNull())
+		{
+			getRHIDevice().destroyArgumentLayout(m_rtgiUavLayout);
+			m_rtgiUavLayout = {};
+		}
+		if (!m_rtgiSamplerLayout.isNull())
+		{
+			getRHIDevice().destroyArgumentLayout(m_rtgiSamplerLayout);
+			m_rtgiSamplerLayout = {};
+		}
+		if (!m_rtgiCbvLayout.isNull())
+		{
+			getRHIDevice().destroyArgumentLayout(m_rtgiCbvLayout);
+			m_rtgiCbvLayout = {};
+		}
 		getRHIDevice().destroyPipeline(m_rtgiTemporalPipeline);
 		m_rtgiTemporalPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtgiSpatialPipeline);
@@ -13438,6 +13428,92 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		cache.cameraBuffer = cameraBuffer;
 		cache.cameraOffset = cameraOffset;
 		return cache.table;
+	}
+
+	GPUDrivenRenderer::RTGITraceTables GPUDrivenRenderer::acquireRTGITraceArgumentTables(
+		rhi::TextureViewHandle environmentView,
+		rhi::TextureViewHandle gbufferPackedView,
+		rhi::TextureViewHandle sceneDepthView,
+		rhi::BufferHandle instanceShadingBuffer,
+		rhi::TextureViewHandle gbuffer0View,
+		rhi::BufferHandle vertexArenaBuffer,
+		rhi::BufferHandle indexArenaBuffer,
+		rhi::BufferHandle pointLightBuffer,
+		rhi::BufferHandle spotLightBuffer,
+		rhi::TextureViewHandle prevHDRView,
+		rhi::AccelerationStructureHandle tlas,
+		rhi::TextureViewHandle prevDepthView,
+		rhi::TextureViewHandle outputView,
+		rhi::SamplerHandle linearSampler,
+		rhi::BufferHandle cbvBuffer,
+		uint64_t cbvOffset,
+		uint64_t cbvSize)
+	{
+		RTGITraceTables result{};
+		if (m_rtgiSrvLayout.isNull() || m_rtgiUavLayout.isNull() || m_rtgiSamplerLayout.isNull()
+			|| m_rtgiCbvLayout.isNull() || tlas.isNull() || outputView.isNull()
+			|| linearSampler.isNull() || cbvBuffer.isNull())
+		{
+			return result;
+		}
+		std::vector<rhi::ArgumentWrite> srvWrites;
+		srvWrites.reserve(12);
+		const auto addTex = [&](uint32_t reg, rhi::TextureViewHandle v)
+		{
+			if (!v.isNull())
+			{
+				srvWrites.push_back(rhi::ArgumentWrite{
+					.binding = reg, .type = rhi::ArgumentType::sampledTexture, .textureView = v});
+			}
+		};
+		const auto addBuf = [&](uint32_t reg, rhi::BufferHandle b)
+		{
+			if (!b.isNull())
+			{
+				srvWrites.push_back(rhi::ArgumentWrite{
+					.binding = reg, .type = rhi::ArgumentType::storageBuffer, .buffer = b});
+			}
+		};
+		addTex(0, environmentView);
+		addTex(1, gbufferPackedView);
+		addTex(2, sceneDepthView);
+		addBuf(3, instanceShadingBuffer);
+		addTex(4, gbuffer0View);
+		addBuf(5, vertexArenaBuffer);
+		addBuf(6, indexArenaBuffer);
+		addBuf(7, pointLightBuffer);
+		addBuf(8, spotLightBuffer);
+		addTex(9, prevHDRView);
+		srvWrites.push_back(rhi::ArgumentWrite{
+			.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = tlas});
+		addTex(11, prevDepthView);
+
+		const std::array<rhi::ArgumentWrite, 1> uavWrites{{
+			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
+		}};
+		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
+			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = linearSampler},
+		}};
+		const std::array<rhi::ArgumentWrite, 1> cbvWrites{{
+			rhi::ArgumentWrite{
+				.binding = 0, .type = rhi::ArgumentType::uniformBuffer,
+				.buffer = cbvBuffer, .offset = cbvOffset, .size = cbvSize
+			},
+		}};
+
+		result.srv = m_renderer.createTemporaryArgumentTable(
+			m_rtgiSrvLayout, srvWrites.data(), static_cast<uint32_t>(srvWrites.size()),
+			ArgumentSlot::shaderSpecific, "rtgi-trace-srv");
+		result.uav = m_renderer.createTemporaryArgumentTable(
+			m_rtgiUavLayout, uavWrites.data(), static_cast<uint32_t>(uavWrites.size()),
+			ArgumentSlot::shaderSpecific, "rtgi-trace-uav");
+		result.sampler = m_renderer.createTemporaryArgumentTable(
+			m_rtgiSamplerLayout, smpWrites.data(), static_cast<uint32_t>(smpWrites.size()),
+			ArgumentSlot::shaderSpecific, "rtgi-trace-smp");
+		result.cbv = m_renderer.createTemporaryArgumentTable(
+			m_rtgiCbvLayout, cbvWrites.data(), static_cast<uint32_t>(cbvWrites.size()),
+			ArgumentSlot::shaderSpecific, "rtgi-trace-cbv");
+		return result;
 	}
 
 	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireRTGITemporalTable(

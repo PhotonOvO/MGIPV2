@@ -288,6 +288,12 @@ struct GraphicsPipelineDesc
   bool                      supportsGpuGeneratedCommands{false};
 };
 
+enum class ComputeBindingABI : uint8_t
+{
+  standard = 0,          // Native backend ArgumentTable / DescriptorSet binding
+  mscRootSignature = 1,  // Metal Shader Converter GRS ABI (slot 0=SRV, 1=UAV, 2=Sampler, root 0=CBV b0); identical to standard on Vulkan/D3D12
+};
+
 struct ComputePipelineDesc
 {
   ShaderEntry               shaderStage{};
@@ -296,7 +302,8 @@ struct ComputePipelineDesc
   // D3D12 keep using the shader-declared local size and ignore this field.
   Extent3D                  threadgroupSize{1, 1, 1};
   uint32_t                  specializationVariant{0};
-  uint64_t                        pipelineFlags{0};
+  uint64_t                  pipelineFlags{0};
+  ComputeBindingABI         bindingABI{ComputeBindingABI::standard};
 };
 
 struct PipelineCompileOptions

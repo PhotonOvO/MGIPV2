@@ -85,7 +85,9 @@ private:
   rhi::ArgumentLayoutHandle m_classifyLayout{};
   rhi::ArgumentLayoutHandle m_initArgsLayout{};
   rhi::ArgumentLayoutHandle m_traceRaysLayout{};
-  rhi::ArgumentLayoutHandle m_traceRaysRTLayout{};
+  rhi::ArgumentLayoutHandle m_traceRaysRTSrvLayout{};
+  rhi::ArgumentLayoutHandle m_traceRaysRTUavLayout{};
+  rhi::ArgumentLayoutHandle m_traceRaysRTSamplerLayout{};
   rhi::ArgumentLayoutHandle m_distanceLayout{};
   rhi::ArgumentLayoutHandle m_debugViewsLayout{};
   rhi::ArgumentLayoutHandle m_irradianceLayout{};
@@ -94,6 +96,9 @@ private:
   std::vector<rhi::ArgumentTableHandle> m_classifyTables;
   std::vector<rhi::ArgumentTableHandle> m_initArgsTables;
   std::vector<rhi::ArgumentTableHandle> m_traceRaysTables;
+  std::vector<rhi::ArgumentTableHandle> m_traceRaysRTSrvTables;
+  std::vector<rhi::ArgumentTableHandle> m_traceRaysRTUavTables;
+  std::vector<rhi::ArgumentTableHandle> m_traceRaysRTSamplerTables;
   std::vector<rhi::ArgumentTableHandle> m_distanceTables;
   std::vector<rhi::ArgumentTableHandle> m_debugViewsTables;
   std::vector<rhi::ArgumentTableHandle> m_irradianceTables;

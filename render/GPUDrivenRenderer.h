@@ -6,7 +6,7 @@
 #include "HiZDepthPyramid.h"
 #include "IBLResources.h"
 #include "MeshletConverter.h"
-#include "SceneRayTracingStructure.h"
+#include "rt/AccelerationStructureManager.h"
 #include "scene/GPUGeometryMaterialDB.h"
 #include "scene/TemporalSurfaceHistory.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
@@ -876,16 +876,38 @@ namespace demo
 		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_rtReflectionResolved; }
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
-		// Instance-ordered material buffer for RTGI (indexed by CommittedInstanceID).
-		void uploadRTGIInstanceShading(
-			const std::vector<SceneRayTracingStructure::InstanceShading>& shading);
+		struct RTGITraceTables
+		{
+			rhi::ArgumentTableHandle srv{};
+			rhi::ArgumentTableHandle uav{};
+			rhi::ArgumentTableHandle sampler{};
+			rhi::ArgumentTableHandle cbv{};
+		};
+		[[nodiscard]] RTGITraceTables acquireRTGITraceArgumentTables(
+			rhi::TextureViewHandle environmentView,
+			rhi::TextureViewHandle gbufferPackedView,
+			rhi::TextureViewHandle sceneDepthView,
+			rhi::BufferHandle instanceShadingBuffer,
+			rhi::TextureViewHandle gbuffer0View,
+			rhi::BufferHandle vertexArenaBuffer,
+			rhi::BufferHandle indexArenaBuffer,
+			rhi::BufferHandle pointLightBuffer,
+			rhi::BufferHandle spotLightBuffer,
+			rhi::TextureViewHandle prevHDRView,
+			rhi::AccelerationStructureHandle tlas,
+			rhi::TextureViewHandle prevDepthView,
+			rhi::TextureViewHandle outputView,
+			rhi::SamplerHandle linearSampler,
+			rhi::BufferHandle cbvBuffer,
+			uint64_t cbvOffset,
+			uint64_t cbvSize);
+		[[nodiscard]] AccelerationStructureManager& getASManager() { return m_asManager; }
+		[[nodiscard]] const AccelerationStructureManager& getASManager() const { return m_asManager; }
 		[[nodiscard]] rhi::BufferHandle getRTGIInstanceBuffer() const;
 		[[nodiscard]] uint32_t getRTGIInstanceCount() const { return m_rtgiInstanceCount; }
 		[[nodiscard]] rhi::BufferHandle getRTGeometryVertexArena() const;
 		[[nodiscard]] rhi::BufferHandle getRTGeometryIndexArena() const;
 		[[nodiscard]] const GPUGeometryMaterialDB& getGeometryMaterialDB() const { return m_geometryMaterialDB; }
-		bool encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
-		                const rhi::Device::RTGIRayQueryTraceDesc& desc) const;
 
 		// White-furnace energy check (MGIP_RTGI_FURNACE=1). Traces against a uniform
 		// white environment with the sun off and a near-zero ray length so every ray
@@ -1877,8 +1899,8 @@ namespace demo
 		glm::vec3 m_visibilitySortCameraPosition{0.0f};
 		std::vector<shaderio::DrawUniforms> m_persistentDrawData;
 		std::vector<SceneUploadResult::SceneDrawRecord> m_sceneDrawRecords;
-		// Hardware-RT scene acceleration structure (Metal); rebuilt on scene publication.
-		SceneRayTracingStructure m_sceneRT;
+		// Backend-agnostic hardware-RT acceleration structure manager (BLAS compaction + TLAS build/refit + ResidencySet).
+		AccelerationStructureManager m_asManager;
 		// Unified GPU geometry & material database (packed RT vertex/index arenas + PBR materials).
 		GPUGeometryMaterialDB m_geometryMaterialDB;
 		std::vector<SubmittedTransformHistory> m_transformHistoryByDrawRecord;
@@ -2085,10 +2107,12 @@ namespace demo
 		rhi::ArgumentLayoutHandle m_rtgiSpatialLayout{};
 		rhi::TextureHandle m_rtgiDenoiseTemp[2]{};
 		rhi::TextureViewHandle m_rtgiDenoiseTempView[2]{};
+		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};
+		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};
+		rhi::ArgumentLayoutHandle m_rtgiSamplerLayout{};
+		rhi::ArgumentLayoutHandle m_rtgiCbvLayout{};
 		PipelineHandle m_rtgiPipeline{};
 		PipelineHandle m_rtReflectionPipeline{};
-		rhi::BufferHandle m_rtgiInstanceBuffer{};
-		size_t m_rtgiInstanceCapacity{0u};
 		uint32_t m_rtgiInstanceCount{0u};
 		// White-furnace test resources (only created when MGIP_RTGI_FURNACE=1).
 		rhi::TextureHandle m_rtgiFurnaceEnvImage{};

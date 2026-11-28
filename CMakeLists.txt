@@ -166,11 +166,9 @@ if(APPLE AND DEMO_ENABLE_METAL4)
     rhi/metal/MetalFXTemporalUpscaler.cpp
     rhi/metal/MetalFXFrameGeneration.h
     rhi/metal/MetalFXFrameGeneration.cpp
-    rhi/metal/MetalSceneAccelerationStructure.h
-    rhi/metal/MetalSceneAccelerationStructure.cpp
-    rhi/metal/MetalDDGIRayTracing.h
-    rhi/metal/MetalDDGIRayTracing.cpp
-    rhi/metal/MetalRTGIRayTracing.cpp
+    rhi/metal/MetalAccelerationStructureUtils.h
+    rhi/metal/MetalMscDescriptorBridge.h
+    rhi/metal/MetalMscDescriptorBridge.cpp
   )
 
   function(demo_configure_metal4_target target_name)
@@ -2415,8 +2413,8 @@ add_library(demo_core STATIC
   render/MeshLodBuilder.cpp
   render/MeshPool.h
   render/MeshPool.cpp
-  render/SceneRayTracingStructure.h
-  render/SceneRayTracingStructure.cpp
+  render/rt/AccelerationStructureManager.h
+  render/rt/AccelerationStructureManager.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

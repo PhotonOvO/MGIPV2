@@ -5,7 +5,6 @@
 #include "../../rhi/RHIHandles.h"
 #include "../MeshPool.h"
 #include "../RenderTypes.h"
-#include "../SceneRayTracingStructure.h"
 
 #include <glm/glm.hpp>
 
@@ -16,6 +15,20 @@
 
 namespace demo
 {
+	// Per-instance material + geometry record aligned with TLAS CommittedInstanceID().
+	// Must match RTInstance in shaders/rt_hit_shading.slang (7 x 16B = 112B).
+	struct RTInstanceShading
+	{
+		glm::vec4 baseColor{1.0f};                    // rgb albedo
+		glm::vec4 material{0.0f, 1.0f, 0.0f, 0.0f};   // x metallic, y roughness, z emissiveStrength, w alphaMode
+		glm::vec4 emissive{0.0f};                     // rgb emissiveFactor
+		glm::uvec4 geometry{0u, 0u, 48u, 0u};         // x vertexByteOffset, y indexByteOffset, z stride, w flags(bit0 valid)
+		glm::vec4 normalRow0{1.0f, 0.0f, 0.0f, 0.0f}; // inverse-transpose(world) 3x3, rows
+		glm::vec4 normalRow1{0.0f, 1.0f, 0.0f, 0.0f};
+		glm::vec4 normalRow2{0.0f, 0.0f, 1.0f, 0.0f};
+	};
+	static_assert(sizeof(RTInstanceShading) == 112u);
+
 	// GPU-side unified PBR material record shared between Raster and RT Hit Shading / Alpha-Test.
 	// 16-byte aligned (96 bytes total).
 	struct alignas(16) GPUMaterialData
@@ -90,7 +103,7 @@ namespace demo
 		{
 			return m_bindlessTextureViews;
 		}
-		[[nodiscard]] const std::vector<SceneRayTracingStructure::InstanceShading>& getCpuInstanceShading() const noexcept
+		[[nodiscard]] const std::vector<RTInstanceShading>& getCpuInstanceShading() const noexcept
 		{
 			return m_cpuInstanceShading;
 		}
@@ -111,6 +124,6 @@ namespace demo
 		uint32_t m_instanceCount{0};
 		uint32_t m_geometryValidCount{0};
 		std::vector<rhi::TextureViewHandle> m_bindlessTextureViews;
-		std::vector<SceneRayTracingStructure::InstanceShading> m_cpuInstanceShading;
+		std::vector<RTInstanceShading> m_cpuInstanceShading;
 	};
 } // namespace demo
