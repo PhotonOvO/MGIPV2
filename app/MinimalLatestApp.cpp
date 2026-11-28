@@ -188,6 +188,28 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 			options.viewer = true;
 			options.noUi = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--scene"); !value.empty())
+		{
+			options.editorStartupScene = std::filesystem::path(std::string(value));
+			options.viewer = true;
+			options.noUi = true;
+		}
+		else if(argument == "--no-proxies")
+		{
+			options.disableSceneProxies = true;
+		}
+		else if(argument == "--ibl")
+		{
+			options.enableIbl = true;
+		}
+		else if(argument == "--watch")
+		{
+			options.watchSceneFile = true;
+		}
+		else if(argument == "--no-watch")
+		{
+			options.watchSceneFile = false;
+		}
 		else if(argument == "--no-post")
 		{
 			options.noPost = true;
@@ -362,9 +384,9 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 	{
 		throw std::invalid_argument("--capture-sync-dir requires --automation");
 	}
-	if(options.noDdgi && options.mode == AutomationMode::none)
+	if(options.noDdgi && options.mode == AutomationMode::none && !options.viewer)
 	{
-		throw std::invalid_argument("--no-ddgi requires --automation");
+		throw std::invalid_argument("--no-ddgi requires --automation or --viewer");
 	}
 	if(options.ddgiSmoke && options.mode == AutomationMode::none)
 	{
@@ -470,7 +492,8 @@ void printUsage()
 	    << "            [--automation=csm-translate-stop|csm-rotate-stop]\n"
 	    << "            [--fixed-dt=SECONDS] [--warmup-frames=N]\n"
 	    << "            [--motion-frames=N] [--hold-frames=N]\n"
-	    << "            [--no-ui] [--no-post|--taa] [--ssr] [--no-ddgi|--ddgi-smoke] [--auto-exit]\n"
+	    << "            [--no-ui] [--viewer] [--scene=PATH] [--no-proxies] [--ibl] [--watch|--no-watch]\n"
+	    << "            [--no-post|--taa] [--ssr] [--no-ddgi|--ddgi-smoke] [--auto-exit]\n"
 	    << "            [--capture-sync-dir=PATH] [--capture-sync-timeout-ms=N]\n"
 	    << "            [--capture-control-frame] [--metrics-output=PATH]\n"
 	    << "            [--dump-frame=PATH]  (write the settled automation frame as a PNG)\n"

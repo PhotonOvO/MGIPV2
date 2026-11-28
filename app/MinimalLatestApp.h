@@ -41,6 +41,8 @@
 #include <glm/gtx/matrix_decompose.hpp>
 #include "../render/SceneViewResolver.h"
 #include "../scene/SceneAsset.h"
+#include "../scene/SceneAssetBuilder.h"
+#include "../scene/SceneProxyResolver.h"
 #include "../scene/SceneUploadPlanner.h"
 #include "../third_party/LegitProfiler/ImGuiProfilerRenderer.h"
 #include <mgif/scene_editor/GltfSemanticCompare.h>
@@ -106,6 +108,9 @@ public:
     // Performance viewer: hide the editor/ImGui UI (full-screen 3D only) and
     // enable MetalFX temporal upscaling at 0.5x render scale plus frame generation.
     bool viewer{false};
+    bool disableSceneProxies{false};
+    bool enableIbl{false};
+    bool watchSceneFile{true};
     bool noPost{false};
     bool noFrameGeneration{false};
     bool noDdgi{false};
@@ -316,7 +321,8 @@ public:
     m_debugOptions.enableGPUFrustumCulling = false;
     m_debugOptions.enableGPUOcclusionCulling = false;
     m_debugOptions.enableGPUMeshletOcclusionCulling = false;
-    m_debugOptions.enableIBL = false;
+    m_debugOptions.enableIBL = m_automationOptions.enableIbl ||
+                               (m_automationOptions.viewer && m_automationOptions.noDdgi);
     m_debugOptions.enableSSR = m_automationOptions.ssr;
     if(m_automationOptions.viewer)
     {
@@ -325,7 +331,7 @@ public:
       m_debugOptions.enablePostProcessing = true;
       m_debugOptions.enableTAA = false;
       m_debugOptions.upscalingMode = 3; // MetalFX temporal
-      m_debugOptions.renderScale = 0.5f;
+      m_debugOptions.renderScale = m_automationOptions.dumpFramePath.empty() ? 0.5f : 1.0f;
       m_debugOptions.frameGeneration = !m_automationOptions.noFrameGeneration;
     }
     else if(m_automationOptions.mode == AutomationMode::none && !m_automationOptions.taa
@@ -890,7 +896,14 @@ public:
     }
     if(!path.empty())
     {
-      openModelWithEditor(path);
+      if(useDirectViewerScenePath())
+      {
+        loadViewerSceneDirect(path, /*preserveCamera=*/false);
+      }
+      else
+      {
+        openModelWithEditor(path);
+      }
     }
 
     if(isAutomationEnabled())
@@ -916,13 +929,14 @@ public:
 
   ~MinimalLatestApp()
   {
+    // Drain the render worker before any renderer/scene teardown touches shared state.
+    m_renderThread.stop();
     // SceneEditorUi is constructed after the ImGui context and must be
     // destroyed before the renderer tears that context down.
     m_editorViewportRuntime.reset();
     m_editorController.reset();
+    destroyDirectViewerScene();
     resetPublishedEditorScene();
-    // Drain the render worker before any renderer teardown touches shared state.
-    m_renderThread.stop();
     m_renderer.shutdown(*m_surface);
     glfwDestroyWindow(m_window);
   }
@@ -976,7 +990,14 @@ private:
       {
         demo::profiling::ScopedCpuRange publicationRange(
             "AppPreRecord.PublishEditorProjection");
-        publishPendingEditorProjection();
+        if(useDirectViewerScenePath())
+        {
+          tickDirectViewerFileWatch();
+        }
+        else
+        {
+          publishPendingEditorProjection();
+        }
       }
 
       // Auto-load SDF after scene is fully uploaded (smoke test convenience)
@@ -2029,6 +2050,7 @@ private:
         LOGI("GPU smoke: 10 frames rendered");
       }
       onAutomationFrameRendered();
+      onViewerDumpFrameRendered();
 
       {
         demo::profiling::ScopedCpuRange imguiEndFrameRange("AppPostRecord.ImGuiEndFrame");
@@ -2370,6 +2392,20 @@ private:
   // all editable document state remains owned by EditorController.
   std::shared_ptr<const demo::SceneAsset> m_projectedSceneAsset;
 
+  // Direct pure-renderer viewer state (Blender-as-Editor workflow: bypasses
+  // built-in EditorController / GltfDocument / SceneProjection).
+  bool m_directSceneUploadActive{false};
+  demo::SceneUploadResult m_directSceneUpload{};
+  std::filesystem::path m_directViewerScenePath{};
+  std::filesystem::file_time_type m_directViewerLastWriteTime{};
+  bool m_directViewerHasWriteTime{false};
+  std::filesystem::file_time_type m_directViewerPendingWriteTime{};
+  uintmax_t m_directViewerPendingFileSize{0u};
+  bool m_directViewerReloadPending{false};
+  std::chrono::steady_clock::time_point m_directViewerLastWatchPoll{};
+  std::chrono::steady_clock::time_point m_directViewerChangeDetectedAt{};
+  bool m_viewerFrameDumpComplete{false};
+
   // Camera
   demo::Camera m_camera;
   demo::Camera m_sceneCameraNavigation;
@@ -2458,6 +2494,12 @@ private:
   bool m_runtimeProfilerDisabled{false};
 
   void openModelWithEditor(const std::string& path);
+  [[nodiscard]] bool useDirectViewerScenePath() const noexcept;
+  bool loadViewerSceneDirect(const std::string& path, bool preserveCamera);
+  void reloadDirectViewerScene();
+  void destroyDirectViewerScene() noexcept;
+  void tickDirectViewerFileWatch();
+  void onViewerDumpFrameRendered();
   void handleDroppedScene(const std::filesystem::path& path, bool merge);
   void publishPendingEditorProjection();
   void reportEditorError(std::string_view message);
@@ -4393,6 +4435,15 @@ inline void MinimalLatestApp::handlePerformanceHotkeys()
   {
     m_debugOptions.bloomThreshold = std::min(8.0f, m_debugOptions.bloomThreshold + 0.25f);
     LOGI("[PERF] bloom threshold = %.2f", m_debugOptions.bloomThreshold);
+  }
+  if(ImGui::IsKeyPressed(ImGuiKey_F9))
+  {
+    m_debugOptions.enableIBL = !m_debugOptions.enableIBL;
+    LOGI("[PERF] IBL %s", m_debugOptions.enableIBL ? "ON" : "OFF");
+  }
+  if(useDirectViewerScenePath() && ImGui::IsKeyPressed(ImGuiKey_R, false))
+  {
+    reloadDirectViewerScene();
   }
 }
 
@@ -6983,10 +7034,222 @@ inline void MinimalLatestApp::openModelWithEditor(const std::string& path)
   m_editorDocumentCameraIndex.reset();
 }
 
+inline bool MinimalLatestApp::useDirectViewerScenePath() const noexcept
+{
+  return m_automationOptions.viewer
+      && !isAutomationEnabled()
+      && !m_automationOptions.editorStartupScene.empty()
+      && !m_editorVisualEnabled
+      && !m_p6NativeEnabled
+      && !isEditorTransactionEnabled()
+#if defined(MGIF_EDITOR_LIVE_REPLAY)
+      && !m_editorLiveEnabled
+#endif
+#if defined(MGIF_EDITOR_OS_REPLAY)
+      && !m_editorOsReplayEnabled
+#endif
+      ;
+}
+
+inline void MinimalLatestApp::destroyDirectViewerScene() noexcept
+{
+  if(!m_directSceneUploadActive)
+  {
+    return;
+  }
+  waitForRenderThreadIdle();
+  m_renderer.destroyGltfResources(m_directSceneUpload);
+  m_directSceneUpload = {};
+  m_directSceneUploadActive = false;
+}
+
+inline bool MinimalLatestApp::loadViewerSceneDirect(const std::string& path, bool preserveCamera)
+{
+  if(path.empty())
+  {
+    return false;
+  }
+
+  demo::GltfLoader loader;
+  demo::GltfModel model;
+  if(!loader.load(path, model))
+  {
+    LOGE("[BLENDER_VIEWER] Failed to load scene '%s': %s",
+         path.c_str(), loader.getLastError().c_str());
+    return false;
+  }
+
+  demo::SceneAssetBuilder::BuildOptions buildOptions{};
+  buildOptions.buildMeshLod = true;
+  buildOptions.buildMeshlets = false;
+  demo::SceneAsset asset = demo::SceneAssetBuilder::build(model, buildOptions);
+
+  if(!m_automationOptions.disableSceneProxies)
+  {
+    (void)demo::SceneProxyResolver::resolve(asset);
+  }
+  else
+  {
+    LOGI("[BLENDER_PROXY] proxy resolution disabled via --no-proxies");
+  }
+
+  demo::SceneUploadPlanner planner;
+  const demo::SceneUploadPlanBuildResult planResult =
+      planner.build(demo::makeSceneAssetView(asset));
+
+  waitForRenderThreadIdle();
+  if(m_directSceneUploadActive)
+  {
+    m_renderer.destroyGltfResources(m_directSceneUpload);
+    m_directSceneUpload = {};
+    m_directSceneUploadActive = false;
+  }
+
+  demo::SceneUploadResult uploaded{};
+  m_renderer.executeUploadCommand([&](demo::rhi::CommandBuffer& cmd) {
+    uploaded = m_renderer.commitSceneUploadPlan(asset, planResult.plan, cmd);
+  });
+  m_directSceneUpload = std::move(uploaded);
+  m_directSceneUploadActive = true;
+
+  m_directViewerScenePath = std::filesystem::path(path);
+  std::error_code ec;
+  const auto writeTime = std::filesystem::last_write_time(m_directViewerScenePath, ec);
+  if(!ec)
+  {
+    m_directViewerLastWriteTime = writeTime;
+    m_directViewerHasWriteTime = true;
+  }
+  m_directViewerReloadPending = false;
+
+  const size_t meshCount = asset.meshes.size();
+  const size_t nodeCount = asset.nodes.size();
+  const size_t lightCount = asset.lights.size();
+  const size_t cameraCount = asset.cameras.size();
+  m_projectedSceneAsset = std::make_shared<const demo::SceneAsset>(std::move(asset));
+
+  if(!preserveCamera)
+  {
+    m_editorForceFreeCamera = false;
+    m_editorDocumentCameraIndex.reset();
+    resetSceneCameraNavigation();
+  }
+  refreshActiveCameraUniforms();
+
+  LOGI("[BLENDER_VIEWER] Loaded '%s' (meshes=%zu nodes=%zu lights=%zu cameras=%zu instances=%zu)",
+       path.c_str(), meshCount, nodeCount, lightCount, cameraCount,
+       planResult.plan.instances.instances.size());
+  return true;
+}
+
+inline void MinimalLatestApp::reloadDirectViewerScene()
+{
+  if(m_directViewerScenePath.empty())
+  {
+    return;
+  }
+  LOGI("[BLENDER_VIEWER] Reloading '%s'...", m_directViewerScenePath.string().c_str());
+  loadViewerSceneDirect(m_directViewerScenePath.string(), /*preserveCamera=*/true);
+}
+
+inline void MinimalLatestApp::tickDirectViewerFileWatch()
+{
+  if(!m_automationOptions.watchSceneFile || isAutomationEnabled() ||
+     !m_automationOptions.dumpFramePath.empty() || m_directViewerScenePath.empty())
+  {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if(m_directViewerLastWatchPoll.time_since_epoch().count() != 0 &&
+     (now - m_directViewerLastWatchPoll) < std::chrono::milliseconds(250))
+  {
+    return;
+  }
+  m_directViewerLastWatchPoll = now;
+
+  std::error_code ec;
+  const auto currentWriteTime = std::filesystem::last_write_time(m_directViewerScenePath, ec);
+  if(ec)
+  {
+    return;
+  }
+  const uintmax_t currentSize = std::filesystem::file_size(m_directViewerScenePath, ec);
+  if(ec || currentSize == 0u)
+  {
+    return;
+  }
+
+  if(!m_directViewerHasWriteTime)
+  {
+    m_directViewerLastWriteTime = currentWriteTime;
+    m_directViewerHasWriteTime = true;
+    return;
+  }
+
+  if(currentWriteTime != m_directViewerLastWriteTime)
+  {
+    if(!m_directViewerReloadPending ||
+       currentWriteTime != m_directViewerPendingWriteTime ||
+       currentSize != m_directViewerPendingFileSize)
+    {
+      m_directViewerReloadPending = true;
+      m_directViewerPendingWriteTime = currentWriteTime;
+      m_directViewerPendingFileSize = currentSize;
+      m_directViewerChangeDetectedAt = now;
+      return;
+    }
+    // Wait a short debounce window so Blender finishes writing the GLB file.
+    if((now - m_directViewerChangeDetectedAt) >= std::chrono::milliseconds(250))
+    {
+      LOGI("[BLENDER_VIEWER] Detected update to '%s', hot-reloading...",
+           m_directViewerScenePath.string().c_str());
+      loadViewerSceneDirect(m_directViewerScenePath.string(), /*preserveCamera=*/true);
+    }
+  }
+}
+
+inline void MinimalLatestApp::onViewerDumpFrameRendered()
+{
+  if(isAutomationEnabled() || m_viewerFrameDumpComplete ||
+     m_automationOptions.dumpFramePath.empty())
+  {
+    return;
+  }
+  const uint32_t targetFrame = m_automationOptions.warmupFrames != 60u
+      ? std::max(1u, m_automationOptions.warmupFrames)
+      : 8u;
+  if(m_gpuSmokeFrameCount < targetFrame)
+  {
+    return;
+  }
+
+  m_viewerFrameDumpComplete = true;
+  waitForRenderThreadIdle();
+  const auto rtStats = m_renderer.getGPUDrivenRuntimeStats();
+  const auto& cullStats = m_renderer.getLastGPUCullingStats();
+  LOGI("[BLENDER_VIEWER] Dump diagnostics: cam=(%.2f,%.2f,%.2f) objects=%u persistent=%d cullValid=%d vis=%u opaque=%u/%u",
+       m_cameraUniforms.cameraPosition.x, m_cameraUniforms.cameraPosition.y, m_cameraUniforms.cameraPosition.z,
+       rtStats.objectCount, rtStats.usesPersistentCullObjects ? 1 : 0,
+       m_renderer.isGPUCullingStatsValid() ? 1 : 0,
+       cullStats.visibleCount, cullStats.opaqueVisibleCount, cullStats.opaqueCount);
+  m_renderer.requestOutputTextureDump(
+      m_automationOptions.dumpFramePath.string().c_str());
+  const bool dumped = m_renderer.flushPendingOutputTextureDump();
+  LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu",
+       dumped ? "written" : "failed",
+       m_automationOptions.dumpFramePath.string().c_str(),
+       static_cast<unsigned long long>(m_gpuSmokeFrameCount));
+  if(m_automationOptions.autoExit)
+  {
+    glfwSetWindowShouldClose(m_window, true);
+  }
+}
+
 inline void MinimalLatestApp::handleDroppedScene(
     const std::filesystem::path& path, bool merge)
 {
-  if(!m_editorController || path.empty())
+  if(path.empty())
   {
     return;
   }
@@ -6998,6 +7261,15 @@ inline void MinimalLatestApp::handleDroppedScene(
   if(extension != ".gltf" && extension != ".glb")
   {
     reportEditorError("Dropped file is not a glTF or GLB scene");
+    return;
+  }
+  if(useDirectViewerScenePath())
+  {
+    loadViewerSceneDirect(path.string(), /*preserveCamera=*/false);
+    return;
+  }
+  if(!m_editorController)
+  {
     return;
   }
   const demo::editor::ui::CommandId commandId =
