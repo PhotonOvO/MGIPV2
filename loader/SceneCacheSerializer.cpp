@@ -285,7 +285,8 @@ void writeVector(std::ostream& stream, const std::vector<T>& values)
 }
 
 template <typename T>
-bool readVector(std::istream& stream, std::vector<T>& values)
+bool readVector(std::istream& stream, std::vector<T>& values,
+                uint64_t maxElements = kMaxReasonableVectorElements)
 {
   static_assert(std::is_trivially_copyable_v<T>, "readVector requires trivially copyable element types");
   uint64_t size = 0;
@@ -294,7 +295,7 @@ bool readVector(std::istream& stream, std::vector<T>& values)
     return false;
   }
 
-  if(size > kMaxReasonableVectorElements)
+  if(size > maxElements)
   {
     return false;
   }
@@ -424,8 +425,8 @@ void writeImage(std::ostream& stream, const GltfImageData& image)
 
 bool readImage(std::istream& stream, GltfImageData& image)
 {
-  return readVector(stream, image.pixels)
-         && readVector(stream, image.ktx2Data)
+  return readVector(stream, image.pixels, kMaxReasonableImagePixels)
+         && readVector(stream, image.ktx2Data, kMaxReasonableImagePixels)
          && readPod(stream, image.width)
          && readPod(stream, image.height)
          && readPod(stream, image.channels)

@@ -664,10 +664,40 @@ bool GltfLoader::load(const std::string& filepath, GltfModel& outModel) {
 }
 
 bool GltfLoader::loadCandidate(const std::string& filepath, GltfModel& outModel) {
-    const auto result = editor::GltfDocumentIO::loadCandidate(std::filesystem::path(filepath));
+    std::error_code ec;
+    std::filesystem::path sourcePath = std::filesystem::weakly_canonical(std::filesystem::path(filepath), ec);
+    if(ec || sourcePath.empty())
+    {
+        sourcePath = std::filesystem::path(filepath);
+    }
+    if(!sourcePath.empty())
+    {
+        SceneCacheSerializer cache;
+        const std::filesystem::path cachePath = cache.buildCachePath(sourcePath);
+        if(cache.isCacheValid(cachePath, sourcePath) && cache.loadCache(cachePath, outModel))
+        {
+            LOGI("[SceneCache] hit (direct): loaded %s from %s",
+                 sourcePath.filename().string().c_str(),
+                 cachePath.string().c_str());
+            return true;
+        }
+    }
+
+    const auto result = editor::GltfDocumentIO::loadCandidate(sourcePath);
     if(!result.succeeded() || result.candidate() == nullptr)
     {
         m_lastError = result.message().empty() ? "Failed to load glTF document" : result.message();
+        const auto& issues = result.validationReport().issues();
+        if(!issues.empty())
+        {
+            m_lastError += " (issues=" + std::to_string(issues.size());
+            const size_t shown = std::min<size_t>(issues.size(), 5u);
+            for(size_t i = 0; i < shown; ++i)
+            {
+                m_lastError += "; [" + issues[i].path + "] " + issues[i].message;
+            }
+            m_lastError += ")";
+        }
         return false;
     }
     return decode(*result.candidate(), outModel);
