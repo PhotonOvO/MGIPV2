@@ -2404,6 +2404,8 @@ add_library(demo_core STATIC
   scene/SceneAssetView.h
   scene/SceneAssetBuilder.h
   scene/SceneAssetBuilder.cpp
+  scene/SceneProxyResolver.h
+  scene/SceneProxyResolver.cpp
   scene/SceneAssetSerializer.h
   scene/SceneAssetSerializer.cpp
   scene/SceneLoadJob.h
