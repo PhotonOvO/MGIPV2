@@ -8554,14 +8554,7 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
     drawRTGIConfigUI(config, configChanged);
   }
 
-  int mode = config.runtimeMode == demo::DDGIRuntimeMode::flaxStyle ? 1 : 0;
-  const char* modes[] = {"Current DDGI", "FlaxGI"};
-  if(ImGui::Combo("GI Runtime", &mode, modes, IM_ARRAYSIZE(modes)))
-  {
-    config.runtimeMode = mode == 1 ? demo::DDGIRuntimeMode::flaxStyle
-                                   : demo::DDGIRuntimeMode::current;
-    configChanged = true;
-  }
+  ImGui::SeparatorText("Software Fallback GI (FlaxGI)");
 
   ImGui::SeparatorText("Execution Control");
   configChanged |= ImGui::Checkbox("Freeze GI", &config.flaxGIFreeze);

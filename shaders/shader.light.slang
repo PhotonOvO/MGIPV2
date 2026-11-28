@@ -695,69 +695,6 @@ DDGISampleVolume buildSharedDDGISampleVolume()
     return volume;
 }
 
-vec3 sampleSharedDDGIProbeIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
-{
-    DDGISampleVolume volume = buildSharedDDGISampleVolume();
-    return sampleDDGIIrradiance(volume, worldPos, N, Wo,
-                                getBindlessTexture(kDDGIIrradianceAtlasIndex),
-                                getBindlessTexture(kDDGIDepthAtlasIndex));
-}
-
-vec3 sampleSharedDDGIProbeIrradianceNoVisibility(vec3 worldPos, vec3 N, vec3 Wo)
-{
-    DDGISampleVolume volume = buildSharedDDGISampleVolume();
-    return sampleDDGIIrradianceNoVisibility(volume, worldPos, N, Wo,
-                                            getBindlessTexture(kDDGIIrradianceAtlasIndex));
-}
-
-vec3 sampleSharedDDGIProbeIrradianceDirect(vec3 worldPos, vec3 N)
-{
-#ifdef DEMO_D3D12
-    return float3(0.0, 0.0, 0.0);
-#else
-    DDGISampleVolume volume = buildSharedDDGISampleVolume();
-    const int3 maxGridCoord = volume.probeCounts - int3(1, 1, 1);
-    const int3 probeCoord = clamp(
-        int3((worldPos - volume.gridOrigin) / volume.probeSpacing + float3(0.5, 0.5, 0.5)),
-        int3(0, 0, 0), maxGridCoord);
-    float4* probePositions = (float4*)volume.probePositionAddress;
-    int probeIdx = -1;
-    float bestDistanceSquared = 3.402823466e+38;
-    for (int z = -1; z <= 1; ++z)
-    {
-        for (int y = -1; y <= 1; ++y)
-        {
-            for (int x = -1; x <= 1; ++x)
-            {
-                const int3 candidateCoord = clamp(
-                    probeCoord + int3(x, y, z), int3(0, 0, 0), maxGridCoord);
-                const int candidateIndex = ddgiGridCoordToProbeIndex(volume, candidateCoord);
-                const float4 candidateData = probePositions[candidateIndex];
-                const float3 candidateDelta = candidateData.xyz - worldPos;
-                const float candidateDistanceSquared = dot(candidateDelta, candidateDelta);
-                if (candidateData.w >= 0.5 && candidateDistanceSquared < bestDistanceSquared)
-                {
-                    bestDistanceSquared = candidateDistanceSquared;
-                    probeIdx = candidateIndex;
-                }
-            }
-        }
-    }
-    if (probeIdx < 0)
-    {
-        return float3(0.0, 0.0, 0.0);
-    }
-    const float3 dir = length(N) > 0.0001 ? normalize(N) : float3(0.0, 1.0, 0.0);
-    const float2 texCoord = ddgiTextureCoordFromDirection(
-        dir, probeIdx, volume.irradianceAtlasSize, volume.irradianceSideLength);
-    float3 probeIrradiance = getBindlessTexture(kDDGIIrradianceAtlasIndex).SampleLevel(texCoord, 0.0).rgb;
-    probeIrradiance = pow(probeIrradiance,
-                          float3(volume.ddgiGamma * 0.5, volume.ddgiGamma * 0.5, volume.ddgiGamma * 0.5));
-    probeIrradiance *= probeIrradiance;
-    return 2.0 * kDDGICommonPi * probeIrradiance;
-#endif
-}
-
 // Flax-style DDGI irradiance evaluation (FGI-061).
 // Uses the Flax-specific ProbesData, ProbesDistance, and ProbesIrradiance
 // textures bound at bindless indices 23-25. These are populated by the
@@ -776,14 +713,6 @@ vec3 evaluateFlaxDDGIIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
         getBindlessTexture(kFlaxDDGIProbesIrradianceIndex),
         worldPos, N, Wo, normalBias, viewBias,
         cascadeBlendDist);
-}
-
-// DDGI (Wave D3-1) runtime gate: both the master enable flag and a non-zero
-// blend weight are required, so the default configuration (enabled=0) keeps
-// the original ambient/IBL math bit-for-bit unchanged.
-bool ddgiSamplingEnabled()
-{
-    return lighting.light.ddgiGridDimsAndEnabled.w > 0.5 && lighting.light.ddgiParams0.x > 0.0;
 }
 
 // RTGI gate: reuses the reserved ddgiParams2.w flag. When set, the indirect
@@ -821,20 +750,11 @@ vec3 evaluateRTGIDebugView(int view, vec2 uv)
     return vec3(0.0);
 }
 
-// Samples the DDGI probe volume for world-space irradiance at the shaded
-// point. Wo follows LuxGI SampleProbe.comp: the surface-to-camera direction.
-vec3 evaluateDDGIIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
-{
-    return sampleSharedDDGIProbeIrradiance(worldPos, N, Wo);
-}
-
 // evaluateEnvironmentIBL now accepts an SSR sample (float4: rgb=radiance, a=confidence).
 // Where confidence > 0, the SSR radiance replaces the prefiltered IBL specular radiance
 // while keeping the same BRDF weight -- preventing the double-count that occurred when SSR
 // was added on top of the full IBL specular term.  Confidence == 0 falls back to IBL
 // seamlessly, providing automatic hole-filling with energy-conserving blending.
-// Wave D3-1: also takes the shaded world position so the indirect diffuse term
-// can blend toward DDGI probe irradiance when the DDGI gate is on.
 vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float metallic, float roughness, float ao, float4 ssr, float2 rtgiUv)
 {
     const uint ddgiDebugMode = flaxGIDebugMode();
@@ -847,32 +767,15 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
             {
                 return float3(0.0, 1.0, 0.0);
             }
-            if(ddgiSamplingEnabled())
-            {
-                return float3(1.0, 0.8, 0.0);
-            }
             return float3(1.0, 0.0, 0.0);
         }
 
-        if(!flaxDDGIEnabled() && !ddgiSamplingEnabled())
+        if(!flaxDDGIEnabled())
         {
             return float3(1.0, 0.0, 1.0);
         }
 
-        vec3 ddgiIrradiance;
-        if(flaxDDGIEnabled())
-        {
-            // Flax debug modes must observe Flax-owned atlases.
-            ddgiIrradiance = evaluateFlaxDDGIIrradiance(worldPos, N, V);
-        }
-        else
-        {
-            ddgiIrradiance = ddgiDebugMode == 5u
-                ? sampleSharedDDGIProbeIrradianceDirect(worldPos, N)
-                : (ddgiDebugMode == 2u
-                    ? sampleSharedDDGIProbeIrradianceNoVisibility(worldPos, N, V)
-                    : sampleSharedDDGIProbeIrradiance(worldPos, N, V));
-        }
+        const vec3 ddgiIrradiance = evaluateFlaxDDGIIrradiance(worldPos, N, V);
         if(ddgiDebugMode == 3u)
         {
             return ddgiIrradiance * baseColor / PI * debugScale;
@@ -918,16 +821,10 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
 	    {
 	        const vec3 ambientTerm = lighting.light.ambientColorAndTexelSize.rgb * baseColor * ao;
 
-	        // Flax DDGI takes priority when textures are bound (z > 0.5).
-	        // Falls back to simple DDGI when Flax textures aren't available.
+	        // FlaxDDGI software fallback indirect diffuse.
 	        if(flaxDDGIEnabled())
 	        {
 	            const vec3 ddgiDiffuse = evaluateFlaxDDGIIrradiance(worldPos, N, V) * baseColor / PI * ao;
-	            return lerp(ambientTerm, ddgiDiffuse, saturate(lighting.light.ddgiParams0.x));
-	        }
-	        if(ddgiSamplingEnabled())
-	        {
-	            const vec3 ddgiDiffuse = evaluateDDGIIrradiance(worldPos, N, V) * baseColor / PI * ao;
 	            return lerp(ambientTerm, ddgiDiffuse, saturate(lighting.light.ddgiParams0.x));
 	        }
 	        return ambientTerm;
@@ -967,16 +864,10 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
         specular = ssrRadiance * (F * envBRDF.x + envBRDF.y) * kEquirectSpecularFallbackWeight;
     }
 
-	    // DDGI indirect diffuse: Flax-style takes priority when textures are bound,
-	    // falling back to simple DDGI when available.
+	    // FlaxDDGI indirect diffuse fallback.
 	    if(flaxDDGIEnabled())
 	    {
 	        const vec3 ddgiDiffuse = kD * evaluateFlaxDDGIIrradiance(worldPos, N, V) * baseColor / PI;
-	        diffuse = lerp(diffuse, ddgiDiffuse, saturate(lighting.light.ddgiParams0.x));
-	    }
-	    else if(ddgiSamplingEnabled())
-	    {
-	        const vec3 ddgiDiffuse = kD * evaluateDDGIIrradiance(worldPos, N, V) * baseColor / PI;
 	        diffuse = lerp(diffuse, ddgiDiffuse, saturate(lighting.light.ddgiParams0.x));
 	    }
 

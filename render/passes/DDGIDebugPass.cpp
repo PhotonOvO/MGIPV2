@@ -1,7 +1,6 @@
 #include "DDGIDebugPass.h"
 #include "../EmbeddedShaderLibrary.h"
 
-#include "../DDGIProbeVolume.h"
 #include "../GPUDrivenRenderer.h"
 #include "../RenderTypes.h"
 
@@ -30,61 +29,44 @@ namespace demo
 		{
 			return;
 		}
-		const DDGIProbeVolume& probeVolume = m_renderer->getDDGIProbeVolume();
 		const FlaxDDGIResources& flaxResources = m_renderer->getFlaxDDGIResources();
 		const bool flaxReady = m_renderer->isFlaxStyleDDGIRequested()
 			&& flaxResources.isInitialized()
 			&& !flaxResources.getProbesPerCascade().empty();
-		const bool currentReady = probeVolume.isInitialized() && probeVolume.getTotalProbes() > 0u;
-		if (!flaxReady && !currentReady)
+		if (!flaxReady)
 		{
-			LOGW("DDGIDebugPass::initResources skipped: no DDGI probe resources are ready");
+			LOGW("DDGIDebugPass::initResources skipped: FlaxDDGI probe resources are not ready");
 			return;
 		}
 
 		m_device = &device;
 		m_frameCount = std::max(frameCount, 1u);
-		m_usesFlaxResources = flaxReady;
-		m_visualizedCascadeCount = flaxReady
-			? static_cast<uint32_t>(flaxResources.getProbesPerCascade().size())
-			: 1u;
+		m_usesFlaxResources = true;
+		m_visualizedCascadeCount = static_cast<uint32_t>(flaxResources.getProbesPerCascade().size());
 		m_visualizedProbeCounts.resize(m_visualizedCascadeCount);
-		if (flaxReady)
+		for (uint32_t cascadeIndex = 0; cascadeIndex < m_visualizedCascadeCount; ++cascadeIndex)
 		{
-			for (uint32_t cascadeIndex = 0; cascadeIndex < m_visualizedCascadeCount; ++cascadeIndex)
-			{
-				const glm::uvec3 counts = flaxResources.getProbesPerCascade()[cascadeIndex];
-				m_visualizedProbeCounts[cascadeIndex] = counts.x * counts.y * counts.z;
-			}
-		}
-		else
-		{
-			m_visualizedProbeCounts[0] = probeVolume.getTotalProbes();
+			const glm::uvec3 counts = flaxResources.getProbesPerCascade()[cascadeIndex];
+			m_visualizedProbeCounts[cascadeIndex] = counts.x * counts.y * counts.z;
 		}
 
-		// Sampled views over BOTH irradiance atlases (D4-1 ping-pong): index =
+		// Sampled views over BOTH irradiance atlases (ping-pong): index =
 		// frame parity, view = that parity's WRITE atlas — the one the probe
 		// update produced this frame (same selection as the lighting path).
 		for (uint32_t parity = 0; parity < 2u; ++parity)
 		{
 			rhi::TextureViewCreateDesc viewDesc{};
-			viewDesc.image = flaxReady
-				? flaxResources.getProbesIrradianceWrite(parity)
-				: probeVolume.getIrradianceAtlasWrite(parity);
+			viewDesc.image = flaxResources.getProbesIrradianceWrite(parity);
 			viewDesc.format = rhi::TextureFormat::rgba16Sfloat;
 			viewDesc.viewType = rhi::ImageViewType::e2D;
 			viewDesc.aspect = rhi::TextureAspect::color;
 			viewDesc.baseMipLevel = 0;
 			viewDesc.levelCount = 1;
-			viewDesc.debugName = flaxReady
-				? (parity == 0u ? "flax-ddgi-debug-irradiance-p0"
-				                 : "flax-ddgi-debug-irradiance-p1")
-				: (parity == 0u ? "ddgi-debug-irradiance-view-p0"
-				                 : "ddgi-debug-irradiance-view-p1");
+			viewDesc.debugName = parity == 0u ? "flax-ddgi-debug-irradiance-p0"
+			                                  : "flax-ddgi-debug-irradiance-p1";
 			m_irradianceViews[parity] = device.createTextureView(viewDesc);
 		}
 
-		if (flaxReady)
 		{
 			rhi::TextureViewCreateDesc dataViewDesc{};
 			dataViewDesc.image = flaxResources.getProbesData();
@@ -109,7 +91,7 @@ namespace demo
 			.debugName = "ddgi-debug-sampler",
 		});
 
-		const std::array<rhi::ArgumentBinding, 4> bindings{
+		const std::array<rhi::ArgumentBinding, 3> bindings{
 			{
 				rhi::ArgumentBinding{
 					.binding = 0, .type = rhi::ArgumentType::combinedImageSampler,
@@ -123,10 +105,6 @@ namespace demo
 					.binding = 2, .type = rhi::ArgumentType::sampledTexture,
 					.visibility = rhi::ShaderStage::vertex, .arrayCount = 1
 				},
-			rhi::ArgumentBinding{
-				.binding = 3, .type = rhi::ArgumentType::storageBuffer,
-				.visibility = rhi::ShaderStage::vertex, .arrayCount = 1
-			},
 			}
 		};
 		m_layout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
@@ -155,7 +133,7 @@ namespace demo
 					rhi::ArgumentTableHandle& table =
 						m_tables[uniformIndex * 2u + parity];
 					table = device.createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = m_layout, .lifetime = rhi::ArgumentTableLifetime::persistent});
-					const std::array<rhi::ArgumentWrite, 4> writes{
+					const std::array<rhi::ArgumentWrite, 3> writes{
 						{
 							rhi::ArgumentWrite{
 								.binding = 0, .type = rhi::ArgumentType::combinedImageSampler,
@@ -170,16 +148,9 @@ namespace demo
 							},
 							rhi::ArgumentWrite{
 								.binding = 2, .type = rhi::ArgumentType::sampledTexture,
-								.textureView = m_usesFlaxResources
-									? m_probeDataView : m_irradianceViews[parity],
+								.textureView = m_probeDataView,
 								.accessIntent = rhi::ArgumentAccessIntent::readWrite,
 							},
-						rhi::ArgumentWrite{
-							.binding = 3, .type = rhi::ArgumentType::storageBuffer,
-							.buffer = probeVolume.getProbePositionBuffer(),
-							.size = static_cast<uint64_t>(sizeof(glm::vec4)) *
-							        static_cast<uint64_t>(probeVolume.getTotalProbes()),
-						},
 						}
 					};
 					device.updateArgumentTable(table, writes);
@@ -311,7 +282,6 @@ namespace demo
 	                                  uint32_t cascadeIndex,
 	                                  const PassContext& context) const
 	{
-		const DDGIProbeVolume& probeVolume = m_renderer->getDDGIProbeVolume();
 		const FlaxDDGIResources& flaxResources = m_renderer->getFlaxDDGIResources();
 		const DDGIConfig& config = m_renderer->getDDGIConfig();
 
@@ -326,42 +296,30 @@ namespace demo
 			context.params->debugOptions.flaxGIProbeVisualizationScale, 0.0f);
 		uniforms.debugChromaBoost = glm::clamp(
 			context.params->debugOptions.flaxGIDebugChromaBoost, 1.0f, 2.0f);
-		if (m_usesFlaxResources)
+		const rhi::Extent2D atlasExtent = flaxResources.getIrradianceAtlasExtent();
+		const glm::uvec3 counts =
+			flaxResources.getProbesPerCascade()[cascadeIndex];
+		uniforms.probePositionAddress = 0u;
+		uniforms.irradianceAtlasWidth = atlasExtent.width;
+		uniforms.irradianceAtlasHeight = atlasExtent.height;
+		uniforms.irradianceSideLength = FlaxDDGIResources::kProbeResolutionIrradiance;
+		const uint32_t mode = 1u
+			| (context.params->debugOptions.ddgiDebugActiveProbes ? 2u : 0u);
+		uniforms.flaxProbeCountsAndMode =
+			shaderio::uvec4{counts.x, counts.y, counts.z, mode};
+		const auto& cascades = m_renderer->getFlaxDDGICascadeDescs();
+		if (cascadeIndex < cascades.size())
 		{
-			const rhi::Extent2D atlasExtent = flaxResources.getIrradianceAtlasExtent();
-			const glm::uvec3 counts =
-				flaxResources.getProbesPerCascade()[cascadeIndex];
-			uniforms.probePositionAddress = 0u;
-			uniforms.irradianceAtlasWidth = atlasExtent.width;
-			uniforms.irradianceAtlasHeight = atlasExtent.height;
-			uniforms.irradianceSideLength = FlaxDDGIResources::kProbeResolutionIrradiance;
-			const uint32_t mode = 1u
-				| (context.params->debugOptions.ddgiDebugActiveProbes ? 2u : 0u);
-			uniforms.flaxProbeCountsAndMode =
-				shaderio::uvec4{counts.x, counts.y, counts.z, mode};
-			const auto& cascades = m_renderer->getFlaxDDGICascadeDescs();
-			if (cascadeIndex < cascades.size())
-			{
-				const DDGICascadeDesc& cascade = cascades[cascadeIndex];
-				uniforms.flaxProbeOriginAndSpacing = shaderio::vec4{
-					cascade.snappedOrigin.x, cascade.snappedOrigin.y,
-					cascade.snappedOrigin.z, cascade.probeSpacing};
-				uniforms.flaxProbeScrollAndCascade = shaderio::ivec4{
-					cascade.scrollOffset.x, cascade.scrollOffset.y,
-					cascade.scrollOffset.z, static_cast<int32_t>(cascadeIndex)};
-			}
-		}
-		else
-		{
-			const rhi::Extent2D atlasExtent = probeVolume.getIrradianceAtlasExtent();
-			uniforms.probePositionAddress = probeVolume.getProbePositionAddress().value;
-			uniforms.irradianceAtlasWidth = atlasExtent.width;
-			uniforms.irradianceAtlasHeight = atlasExtent.height;
-			uniforms.irradianceSideLength = probeVolume.getDesc().irradianceTexelSize;
+			const DDGICascadeDesc& cascade = cascades[cascadeIndex];
+			uniforms.flaxProbeOriginAndSpacing = shaderio::vec4{
+				cascade.snappedOrigin.x, cascade.snappedOrigin.y,
+				cascade.snappedOrigin.z, cascade.probeSpacing};
+			uniforms.flaxProbeScrollAndCascade = shaderio::ivec4{
+				cascade.scrollOffset.x, cascade.scrollOffset.y,
+				cascade.scrollOffset.z, static_cast<int32_t>(cascadeIndex)};
 		}
 
-		// cpuToGpu memory is host-coherent on desktop; no explicit flush needed
-		// (same contract as DDGIRayTracePass's uniform upload).
+		// cpuToGpu memory is host-coherent on desktop; no explicit flush needed.
 		const uint32_t uniformIndex =
 			frameIndex * m_visualizedCascadeCount + cascadeIndex;
 		void* dst = m_device->mapBuffer(m_uniformBuffers[uniformIndex]);
@@ -374,47 +332,35 @@ namespace demo
 		{
 			return;
 		}
-		// Double gate: current DDGI path AND the ImGui visualize checkbox
-		// (both default false) — the default frame stays untouched.
 		if (!m_renderer->isDDGIProbeDataPathEnabled() || !context.params->debugOptions.ddgiDebugVisualize)
 		{
 			return;
 		}
-		const DDGIProbeVolume& probeVolume = m_renderer->getDDGIProbeVolume();
 		const FlaxDDGIResources& flaxResources = m_renderer->getFlaxDDGIResources();
 		const bool flaxReady = m_usesFlaxResources
 			&& flaxResources.isInitialized() && !m_probeDataView.isNull();
-		const bool currentReady = !m_usesFlaxResources
-			&& probeVolume.isInitialized()
-			&& probeVolume.getProbePositionAddress().isValid();
 		if (m_device == nullptr || m_pipeline.isNull()
 			|| m_irradianceViews[0].isNull() || m_irradianceViews[1].isNull()
 			|| m_visualizedCascadeCount == 0u
 			|| m_visualizedProbeCounts.size() != m_visualizedCascadeCount
-			|| (!flaxReady && !currentReady)
+			|| !flaxReady
 			|| context.params->cameraUniforms == nullptr)
 		{
 			return;
 		}
-		uint32_t parity = static_cast<uint32_t>(m_renderer->getTemporalFrameCounter() & 1u);
-		if(m_usesFlaxResources)
-		{
-			const FlaxGIOutputSelection output =
-				m_renderer->getFlaxDDGIPublishedOutputSelection();
-			if(!output.valid) return;
-			parity = output.parity;
-		}
+		const FlaxGIOutputSelection output =
+			m_renderer->getFlaxDDGIPublishedOutputSelection();
+		if (!output.valid) return;
+		const uint32_t parity = output.parity;
 		const uint32_t frameIndex = context.frameIndex;
 		if (frameIndex >= m_frameCount)
 		{
 			return;
 		}
 
-		const uint32_t availableCascadeCount = m_usesFlaxResources
-			? std::min(
-				m_visualizedCascadeCount,
-				static_cast<uint32_t>(m_renderer->getFlaxDDGICascadeDescs().size()))
-			: 1u;
+		const uint32_t availableCascadeCount = std::min(
+			m_visualizedCascadeCount,
+			static_cast<uint32_t>(m_renderer->getFlaxDDGICascadeDescs().size()));
 		if (availableCascadeCount == 0u)
 		{
 			return;

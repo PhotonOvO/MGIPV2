@@ -35,11 +35,6 @@ ConstantBuffer<DDGIProbeVisualizationUniforms> probeVisUniforms;
 [[vk::binding(2, 0)]]
 Texture2D<float4> flaxProbeData;
 
-// Probe world positions. Read through a descriptor-table binding instead of a raw
-// buffer-device-address pointer, which the DXIL backend cannot lower.
-[[vk::binding(3, 0)]]
-StructuredBuffer<float4> ddgiProbePositions;
-
 struct ProbeVisVertexOutput
 {
     float4 position : SV_Position;
@@ -206,39 +201,24 @@ ProbeVisVertexOutput vertexProbeVisMain(uint vertexId : SV_VertexID,
         return output;
     }
 
-    // Probe world position through the position-buffer BDA (same pattern as
-    // ddgi_gi_sdf_rays.slang / ddgi_sample_probe.slang).
-    float3 probeCenter;
-    if (usesFlaxProbeResources())
+    const uint3 logicalCoords = flaxProbeCoordsFromIndex(instanceId);
+    const uint physicalProbeIndex = flaxScrollingProbeIndex(logicalCoords);
+    const uint2 dataTexel = flaxProbeTexelCoords(physicalProbeIndex);
+    const float4 probeData = flaxProbeData.Load(int3(dataTexel, 0));
+    const bool inactive = probeData.w <= -1.0f;
+    output.probeState = inactive ? 0u : 1u;
+    if (probeData.w <= -1.0f && onlyActiveFlaxProbes())
     {
-        const uint3 logicalCoords = flaxProbeCoordsFromIndex(instanceId);
-        const uint physicalProbeIndex = flaxScrollingProbeIndex(logicalCoords);
-        const uint2 dataTexel = flaxProbeTexelCoords(physicalProbeIndex);
-        const float4 probeData = flaxProbeData.Load(int3(dataTexel, 0));
-        const bool inactive = probeData.w <= -1.0f;
-        output.probeState = inactive ? 0u : 1u;
-        if (probeData.w <= -1.0f && onlyActiveFlaxProbes())
-        {
-            return output;
-        }
+        return output;
+    }
 
-        const float spacing = probeVisUniforms.flaxProbeOriginAndSpacing.w;
-        const float3 gridOffset =
-            spacing * (float3(probeVisUniforms.flaxProbeCountsAndMode.xyz) - 1.0) * 0.5;
-        probeCenter = probeVisUniforms.flaxProbeOriginAndSpacing.xyz
-            + float3(logicalCoords) * spacing - gridOffset
-            + (inactive ? float3(0.0, 0.0, 0.0) : probeData.xyz * spacing);
-        output.probeIndex = physicalProbeIndex;
-    }
-    else
-    {
-        const float4 probeData = ddgiProbePositions[instanceId];
-        if (probeData.w < 0.5)
-        {
-            return output;
-        }
-        probeCenter = probeData.xyz;
-    }
+    const float spacing = probeVisUniforms.flaxProbeOriginAndSpacing.w;
+    const float3 gridOffset =
+        spacing * (float3(probeVisUniforms.flaxProbeCountsAndMode.xyz) - 1.0) * 0.5;
+    const float3 probeCenter = probeVisUniforms.flaxProbeOriginAndSpacing.xyz
+        + float3(logicalCoords) * spacing - gridOffset
+        + (inactive ? float3(0.0, 0.0, 0.0) : probeData.xyz * spacing);
+    output.probeIndex = physicalProbeIndex;
 
     const float3 dir = probeVisSphereDirection(vertexId);
     const float3 worldPos = probeCenter + dir * probeVisUniforms.probeRadius;

@@ -7199,8 +7199,6 @@ namespace demo
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
-		m_ddgiRayTracePass = std::make_unique<DDGIRayTracePass>(this);
-		m_ddgiProbeUpdatePass = std::make_unique<DDGIProbeUpdatePass>(this);
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
 		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(this);
@@ -7230,17 +7228,8 @@ namespace demo
 		}
 		m_passExecutor.addPass(*m_lightCullingPass);
 		m_passExecutor.addPass(*m_clusteredLightCullingPass);
-		// DDGI (Wave D1-2): Global SDF rebuild runs early in the frame; all its
-		// resources are pass-private and it no-ops while DDGIConfig::enabled is false.
+		// Software GI fallback: Global SDF + FlaxDDGI (no-ops when RTGI is active or GI disabled).
 		m_passExecutor.addPass(*m_globalSDFPass);
-		// DDGI (Wave D2-2): probe SDF ray trace consumes the freshly rebuilt
-		// Global SDF (write->read covered by GlobalSDFPass's trailing barrier).
-		m_passExecutor.addPass(*m_ddgiRayTracePass);
-		// DDGI (Wave D2-3): probe irradiance/depth + border updates consume the
-		// radiance scratch (write->read covered by the ray trace pass's
-		// trailing compute barrier).
-		m_passExecutor.addPass(*m_ddgiProbeUpdatePass);
-		// Flax DDGI (R2): runs only in Flax mode; no-ops otherwise.
 		m_passExecutor.addPass(*m_flaxDDGIPass);
 		m_passExecutor.addPass(*m_csmShadowPass);
 		m_passExecutor.addPass(*m_shadowAtlasPass);
@@ -7374,8 +7363,6 @@ namespace demo
 		m_forwardPass.reset();
 		m_ddgiDebugPass.reset();
 		m_flaxDDGIPass.reset();
-		m_ddgiProbeUpdatePass.reset();
-		m_ddgiRayTracePass.reset();
 		m_globalSDFPass.reset();
 		m_rtgiDenoisePass.reset();
 		m_rtgiTracePass.reset();
@@ -7478,15 +7465,6 @@ namespace demo
 
 		waitForIdle();
 
-		// Bridge path: the lighting shader currently samples the existing DDGI
-		// probe atlases for FlaxGI, so make sure that shared probe chain exists.
-		initDDGIProbeResources();
-		if (!m_ddgiProbeVolume.isInitialized())
-		{
-			LOGW("Flax DDGI initialization skipped: shared probe resources are not ready");
-			return;
-		}
-
 		const DDGIConfig& config = getDDGIConfig();
 		const uint32_t cascadeCount =
 			std::min(config.maxCascades, FlaxDDGIResources::kMaxCascades);
@@ -7508,6 +7486,10 @@ namespace demo
 			getRHIDevice(), getFrameSlotCount());
 		m_ddgiDebugPass->initResources(
 			getRHIDevice(), getFrameSlotCount());
+		if (m_ddgiMeshSDFLoaded && m_globalSDFPass != nullptr)
+		{
+			m_globalSDFPass->setMeshSDFList(&m_ddgiMeshSDFEntry, 1u);
+		}
 
 		m_flaxDDGICascades.clear();
 		m_flaxCascadeFrameCounters.assign(cascadeCount, 0u);
@@ -7730,115 +7712,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_flaxCascadesNeedUpdate = true;
 	}
 
-	void GPUDrivenRenderer::initDDGIProbeResources()
-	{
-		if (m_ddgiProbeVolume.isInitialized() || m_globalSDFPass == nullptr)
-		{
-			return;
-		}
-
-		glm::vec3 probeBoundsMin(-GlobalSDFPass::kDefaultHalfExtent);
-		glm::vec3 probeBoundsMax(GlobalSDFPass::kDefaultHalfExtent);
-		// Prefer the runtime scene AABB. Baked mesh-SDF bounds include the
-		// baker's exterior padding, which can place boundary probes outside
-		// closed rooms even when the probe grid itself is internally centered.
-		if (m_sceneView.sceneBoundsValid)
-		{
-			probeBoundsMin = m_sceneView.sceneBoundsMin;
-			probeBoundsMax = m_sceneView.sceneBoundsMax;
-		}
-		else if (m_ddgiMeshSDFLoaded)
-		{
-			probeBoundsMin = m_ddgiMeshSDFEntry.boundsMin;
-			probeBoundsMax = m_ddgiMeshSDFEntry.boundsMax;
-		}
-
-		m_ddgiProbeVolume.init(getRHIDevice(),
-		                       DDGIProbeVolume::makeDesc(getDDGIConfig(),
-		                                                 probeBoundsMin,
-		                                                 probeBoundsMax));
-		m_renderer.getDDGIConfig().gridDims = m_ddgiProbeVolume.getGridDims();
-		m_ddgiRayTracePass->initResources(getRHIDevice(), getFrameSlotCount());
-		m_ddgiProbeUpdatePass->initResources(getRHIDevice());
-
-		if (m_ddgiProbeVolume.isInitialized())
-		{
-			const auto createLightingAtlasView = [&](rhi::TextureHandle texture,
-			                                         rhi::TextureFormat format,
-			                                         const char* debugName)
-			{
-				rhi::TextureViewCreateDesc viewDesc{};
-				viewDesc.image = texture;
-				viewDesc.format = format;
-				viewDesc.viewType = rhi::ImageViewType::e2D;
-				viewDesc.aspect = rhi::TextureAspect::color;
-				viewDesc.baseMipLevel = 0;
-				viewDesc.levelCount = 1;
-				viewDesc.debugName = debugName;
-				return getRHIDevice().createTextureView(viewDesc);
-			};
-			for (uint32_t parity = 0; parity < 2u; ++parity)
-			{
-				m_ddgiIrradianceLightingViews[parity] = createLightingAtlasView(
-					m_ddgiProbeVolume.getIrradianceAtlasWrite(parity),
-					rhi::TextureFormat::rgba16Sfloat,
-					parity == 0u ? "ddgi-lighting-irradiance-p0" : "ddgi-lighting-irradiance-p1");
-				m_ddgiDepthLightingViews[parity] = createLightingAtlasView(
-					m_ddgiProbeVolume.getDepthAtlasWrite(parity),
-					rhi::TextureFormat::rg16Sfloat,
-					parity == 0u ? "ddgi-lighting-depth-p0" : "ddgi-lighting-depth-p1");
-			}
-		}
-
-		m_ddgiDebugPass->initResources(getRHIDevice(), getFrameSlotCount());
-		if (m_ddgiMeshSDFLoaded)
-		{
-			m_globalSDFPass->setMeshSDFList(&m_ddgiMeshSDFEntry, 1u);
-		}
-	}
-
 	void GPUDrivenRenderer::initDDGIResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.InitDDGI");
-		if (!isCurrentDDGIPathEnabled())
-		{
-			return;
-		}
-		initDDGIProbeResources();
+		initFlaxDDGIResources();
 	}
 
 	void GPUDrivenRenderer::shutdownDDGIResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.ShutdownDDGI");
 		shutdownFlaxDDGIResources();
-
-		if (m_ddgiDebugPass != nullptr)
-		{
-			m_ddgiDebugPass->shutdownResources();
-		}
-		if (m_ddgiProbeUpdatePass != nullptr)
-		{
-			m_ddgiProbeUpdatePass->shutdownResources();
-		}
-		if (m_ddgiRayTracePass != nullptr)
-		{
-			m_ddgiRayTracePass->shutdownResources();
-		}
-
-		for (uint32_t parity = 0; parity < 2u; ++parity)
-		{
-			if (!m_ddgiIrradianceLightingViews[parity].isNull())
-			{
-				getRHIDevice().destroyTextureView(m_ddgiIrradianceLightingViews[parity]);
-				m_ddgiIrradianceLightingViews[parity] = {};
-			}
-			if (!m_ddgiDepthLightingViews[parity].isNull())
-			{
-				getRHIDevice().destroyTextureView(m_ddgiDepthLightingViews[parity]);
-				m_ddgiDepthLightingViews[parity] = {};
-			}
-		}
-		m_ddgiProbeVolume.deinit();
 		m_renderer.getDDGIConfig().gridDims = glm::uvec3(0u);
 	}
 
@@ -7852,7 +7735,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_renderer.getDDGIConfig().enabled = enabled;
 		if (enabled)
 		{
-			initDDGIResources();
 			initFlaxDDGIResources();
 		}
 		else
@@ -7865,14 +7747,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::setEditableDDGIConfig(const DDGIConfig& config)
 	{
 		const DDGIConfig previousConfig = m_renderer.getDDGIConfig();
-		const bool wasCurrentPathEnabled =
-			previousConfig.enabled && previousConfig.runtimeMode == DDGIRuntimeMode::current;
-		const bool willCurrentPathBeEnabled =
-			config.enabled && config.runtimeMode == DDGIRuntimeMode::current;
-		const bool wasFlaxPathEnabled =
-			previousConfig.enabled && previousConfig.runtimeMode == DDGIRuntimeMode::flaxStyle;
-		const bool willFlaxPathBeEnabled =
-			config.enabled && config.runtimeMode == DDGIRuntimeMode::flaxStyle;
+		const bool wasEnabled = previousConfig.enabled;
+		const bool willBeEnabled = config.enabled;
 		const bool requiresResourceReset =
 			previousConfig.probeSpacing != config.probeSpacing ||
 			previousConfig.maxDistance != config.maxDistance ||
@@ -7889,44 +7765,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		m_renderer.getDDGIConfig() = config;
 
-		if (previousConfig.enabled && !config.enabled)
+		if (wasEnabled && !willBeEnabled)
 		{
 			waitForIdle();
 			shutdownDDGIResources();
 			return;
 		}
-
-		// Current simple DDGI transitions
-		if (wasCurrentPathEnabled && willCurrentPathBeEnabled && requiresResourceReset)
-		{
-			resetDDGIHistory();
-		}
-		else if (!wasCurrentPathEnabled && willCurrentPathBeEnabled)
-		{
-			initDDGIResources();
-		}
-		else if (wasCurrentPathEnabled && !willCurrentPathBeEnabled)
-		{
-			waitForIdle();
-			shutdownDDGIResources();
-		}
-
-		// Flax DDGI transitions
-		if (wasFlaxPathEnabled && !willFlaxPathBeEnabled)
-		{
-			waitForIdle();
-			shutdownFlaxDDGIResources();
-			if (willCurrentPathBeEnabled)
-			{
-				m_ddgiDebugPass->initResources(
-					getRHIDevice(), getFrameSlotCount());
-			}
-		}
-		else if (!wasFlaxPathEnabled && willFlaxPathBeEnabled)
+		if (!wasEnabled && willBeEnabled)
 		{
 			initFlaxDDGIResources();
 		}
-		else if (wasFlaxPathEnabled && willFlaxPathBeEnabled && requiresResourceReset)
+		else if (wasEnabled && willBeEnabled && requiresResourceReset)
 		{
 			waitForIdle();
 			shutdownDDGIResources();
@@ -7939,22 +7788,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (!isDDGIProbeDataPathEnabled())
 		{
 			m_temporalFrameCounter = 0;
-			m_ddgiUpdateOffset = 0;
 			return;
 		}
 
 		waitForIdle();
 		shutdownDDGIResources();
 		m_temporalFrameCounter = 0;
-		m_ddgiUpdateOffset = 0;
-		if (isFlaxStyleDDGIRequested())
-		{
-			initFlaxDDGIResources();
-		}
-		else
-		{
-			initDDGIResources();
-		}
+		initFlaxDDGIResources();
 		if (m_ddgiMeshSDFLoaded && m_globalSDFPass != nullptr)
 		{
 			m_globalSDFPass->setMeshSDFList(&m_ddgiMeshSDFEntry, 1u);
@@ -7966,10 +7806,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		FlaxGIDebugStatus status{};
 		const DDGIConfig& config = getDDGIConfig();
 		status.ddgiEnabled = config.enabled;
-		status.flaxRequested = config.enabled && config.runtimeMode == DDGIRuntimeMode::flaxStyle;
+		status.flaxRequested = config.enabled;
 		status.meshSDFLoaded = m_ddgiMeshSDFLoaded;
 		status.temporalFrameCounter = m_temporalFrameCounter;
-		status.updateOffset = m_ddgiUpdateOffset;
 
 		status.globalSDFPassReady = m_globalSDFPass != nullptr;
 		if (m_globalSDFPass != nullptr)
@@ -7982,18 +7821,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			status.globalSDFBoundsMax = volume.worldBoundsMax;
 			status.globalSDFResolution = volume.resolution;
 		}
-
-		status.sharedProbeVolumeReady = m_ddgiProbeVolume.isInitialized()
-			&& m_ddgiProbeVolume.getTotalProbes() > 0u;
-		status.probePositionReady = m_ddgiProbeVolume.getProbePositionAddress().isValid();
-		status.probeGridDims = m_ddgiProbeVolume.getGridDims();
-		status.totalProbes = m_ddgiProbeVolume.getTotalProbes();
-		status.raysPerProbe = status.sharedProbeVolumeReady ? m_ddgiProbeVolume.getDesc().raysPerProbe : 0u;
-		status.rayTracePassReady = m_ddgiRayTracePass != nullptr && m_ddgiRayTracePass->isReady();
-		status.probeUpdatePassReady = m_ddgiProbeUpdatePass != nullptr && m_ddgiProbeUpdatePass->isReady();
-		status.lightingAtlasViewsReady =
-			!m_ddgiIrradianceLightingViews[0].isNull() && !m_ddgiIrradianceLightingViews[1].isNull()
-			&& !m_ddgiDepthLightingViews[0].isNull() && !m_ddgiDepthLightingViews[1].isNull();
 
 		status.flaxResourcesReady = m_flaxDDGIResources.isInitialized();
 		status.flaxCascadeCount = m_flaxDDGIResources.getCascadeCount();
@@ -9157,12 +8984,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		m_taaHistoryValid = gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA
 			&& !getTAAResolvePipelineHandle().isNull();
-		// DDGI (Wave D4-2): advance the staggered-update subset in lock step
-		// with the temporal counter — same end-of-render() timing, so the CPU
-		// push-constant fill and all pass encoding within a frame observe one
-		// consistent value (mirrors the m_temporalFrameCounter contract).
-		m_ddgiUpdateOffset =
-			(m_ddgiUpdateOffset + 1u) % std::max(getDDGIConfig().updateStride, 1u);
 		++m_temporalFrameCounter;
 	}
 
@@ -10593,7 +10414,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_taaHistoryWrittenThisFrame = false;
 		m_taaHistoryWriteIndex = 0u;
 		m_temporalFrameCounter = 0;
-		m_ddgiUpdateOffset = 0;
 	}
 
 	void GPUDrivenRenderer::flushPendingMeshletUpload()
@@ -13821,79 +13641,47 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const FlaxGIOutputSnapshot flaxOutput = m_flaxDDGIPass != nullptr
 			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions)
 			: FlaxGIOutputSnapshot{};
-		const bool flaxTexturesReady = isFlaxStyleDDGIRequested() && m_flaxDDGIPass != nullptr
+		const bool flaxTexturesReady = isDDGIProbeDataPathEnabled() && m_flaxDDGIPass != nullptr
 			&& m_flaxDDGIPass->isReady() && flaxOutput.isValid()
 			&& !m_flaxDDGIPass->getProbesDataView().isNull()
 			&& !m_flaxDDGIPass->getProbesDistanceOutputView(flaxOutput.atlas.parity).isNull()
 			&& !m_flaxDDGIPass->getProbesIrradianceOutputView(flaxOutput.atlas.parity).isNull();
-		const bool probeResourcesReady = isDDGIProbeDataPathEnabled() && m_ddgiProbeVolume.isInitialized()
-			&& m_ddgiProbeVolume.getProbePositionAddress().isValid()
-			&& !m_ddgiIrradianceLightingViews[0].isNull() && !m_ddgiIrradianceLightingViews[1].isNull()
-			&& !m_ddgiDepthLightingViews[0].isNull() && !m_ddgiDepthLightingViews[1].isNull();
-		if (probeResourcesReady)
+		if (flaxTexturesReady)
 		{
-			const bool samplingReady = isCurrentDDGIPathEnabled() || flaxTexturesReady;
-			const DDGIProbeVolumeDesc& volumeDesc = m_ddgiProbeVolume.getDesc();
-			const rhi::Extent2D irradianceExtent = m_ddgiProbeVolume.getIrradianceAtlasExtent();
-			const rhi::Extent2D depthExtent = m_ddgiProbeVolume.getDepthAtlasExtent();
-			lightingUniforms.light.ddgiGridDimsAndEnabled =
-				glm::vec4(glm::vec3(m_ddgiProbeVolume.getGridDims()), samplingReady ? 1.0f : 0.0f);
-			lightingUniforms.light.ddgiOriginAndSpacing =
-				glm::vec4(volumeDesc.sceneBoundsMin, volumeDesc.probeSpacing);
 			lightingUniforms.light.ddgiParams0 =
-				glm::vec4(ddgiConfig.ddgiWeight, ddgiConfig.ddgiGamma, ddgiConfig.normalBias,
-				          static_cast<float>(volumeDesc.irradianceTexelSize));
-			lightingUniforms.light.ddgiParams1 =
-				glm::vec4(static_cast<float>(volumeDesc.depthTexelSize),
-				          static_cast<float>(irradianceExtent.width),
-				          static_cast<float>(irradianceExtent.height),
-				          static_cast<float>(depthExtent.width));
-			lightingUniforms.light.ddgiParams2 =
-				glm::vec4(static_cast<float>(depthExtent.height), flaxGIDebugMode, flaxGIDebugScale,
-				          isRTGIEnabled() ? 1.0f : 0.0f);
-			lightingUniforms.light.ddgiProbePositionAddress =
-				m_ddgiProbeVolume.getProbePositionAddress().value;
-
-			// Flax DDGI (FGI-061): populate Flax-style sampling parameters.
-			// When Flax DDGI is requested, reuse the simple DDGI probe volume data
-			// with Flax config parameters (gamma, intensity, history weight, etc.).
-			const bool flaxRequested = isFlaxStyleDDGIRequested();
-			if (flaxRequested)
+				glm::vec4(ddgiConfig.ddgiWeight, ddgiConfig.ddgiGamma, ddgiConfig.normalBias, 0.0f);
+			const uint32_t cascadeCount =
+				std::min(flaxOutput.spatial.cascadeCount, kFlaxGIMaxPublishedCascades);
+			lightingUniforms.light.ddgiFlaxEnabledAndCascades =
+				glm::vec4(1.0f,
+				          static_cast<float>(cascadeCount),
+				          1.0f,
+				          ddgiConfig.viewBias);
+			for (uint32_t c = 0; c < cascadeCount; ++c)
 			{
-				const uint32_t cascadeCount = flaxOutput.isValid()
-					? std::min(flaxOutput.spatial.cascadeCount, kFlaxGIMaxPublishedCascades)
-					: 0u;
-				lightingUniforms.light.ddgiFlaxEnabledAndCascades =
-					glm::vec4(flaxTexturesReady ? 1.0f : 0.0f,
-					          static_cast<float>(cascadeCount),
-					          flaxTexturesReady ? 1.0f : 0.0f,
-					          ddgiConfig.viewBias);
-				for (uint32_t c = 0; c < cascadeCount; ++c)
-				{
-					const FlaxGICascadeSpatialSnapshot& cascade = flaxOutput.spatial.cascades[c];
-					lightingUniforms.light.ddgiFlaxOriginAndSpacing[c] =
-						glm::vec4(cascade.origin[0], cascade.origin[1], cascade.origin[2], cascade.spacing);
-					lightingUniforms.light.ddgiFlaxBlendOrigin[c] =
-						glm::vec4(cascade.blendOrigin[0], cascade.blendOrigin[1], cascade.blendOrigin[2], 0.0f);
-					lightingUniforms.light.ddgiFlaxScrollOffsets[c] =
-						glm::ivec4(cascade.scrollOffset[0], cascade.scrollOffset[1], cascade.scrollOffset[2], 0);
-				}
-				lightingUniforms.light.ddgiFlaxCountsAndRays =
-					glm::uvec4(flaxOutput.spatial.probeCounts[0],
-					           flaxOutput.spatial.probeCounts[1],
-					           flaxOutput.spatial.probeCounts[2],
-					           ddgiConfig.raysPerProbe);
-				lightingUniforms.light.ddgiFlaxGammaWeightMaxDist =
-					glm::vec4(ddgiConfig.ddgiGamma,
-					          ddgiConfig.probeHistoryWeight,
-					          ddgiConfig.maxDistance,
-					          ddgiConfig.indirectLightingIntensity);
-				lightingUniforms.light.ddgiFlaxFallbackIrradiance =
-					glm::vec4(ddgiConfig.fallbackIrradiance.x,
-					          ddgiConfig.fallbackIrradiance.y,
-					          ddgiConfig.fallbackIrradiance.z,
-					          ddgiConfig.normalBias);
+				const FlaxGICascadeSpatialSnapshot& cascade = flaxOutput.spatial.cascades[c];
+				lightingUniforms.light.ddgiFlaxOriginAndSpacing[c] =
+					glm::vec4(cascade.origin[0], cascade.origin[1], cascade.origin[2], cascade.spacing);
+				lightingUniforms.light.ddgiFlaxBlendOrigin[c] =
+					glm::vec4(cascade.blendOrigin[0], cascade.blendOrigin[1], cascade.blendOrigin[2], 0.0f);
+				lightingUniforms.light.ddgiFlaxScrollOffsets[c] =
+					glm::ivec4(cascade.scrollOffset[0], cascade.scrollOffset[1], cascade.scrollOffset[2], 0);
 			}
+			lightingUniforms.light.ddgiFlaxCountsAndRays =
+				glm::uvec4(flaxOutput.spatial.probeCounts[0],
+				           flaxOutput.spatial.probeCounts[1],
+				           flaxOutput.spatial.probeCounts[2],
+				           ddgiConfig.raysPerProbe);
+			lightingUniforms.light.ddgiFlaxGammaWeightMaxDist =
+				glm::vec4(ddgiConfig.ddgiGamma,
+				          ddgiConfig.probeHistoryWeight,
+				          ddgiConfig.maxDistance,
+				          ddgiConfig.indirectLightingIntensity);
+			lightingUniforms.light.ddgiFlaxFallbackIrradiance =
+				glm::vec4(ddgiConfig.fallbackIrradiance.x,
+				          ddgiConfig.fallbackIrradiance.y,
+				          ddgiConfig.fallbackIrradiance.z,
+				          ddgiConfig.normalBias);
 		}
 
 const shaderio::LightCoarseCullingUniforms coarseUniforms{
@@ -13998,16 +13786,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassRTGIHistoryIndex] = viewOr(
 			m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)],
 			fallbackColor);
-		// Current DDGI follows the renderer-wide temporal parity. FlaxGI uses
-		// its own published-output state: an updating frame binds the pending
-		// write atlas, while a frozen frame remains pinned to the last complete
-		// irradiance update. Descriptor selection happens before pass encoding,
-		// so the pending selection must match the Flax pass's next write parity.
-		const uint32_t ddgiParity = static_cast<uint32_t>(m_temporalFrameCounter & 1u);
-		texViews[kGPUDrivenLightPassDDGIIrradianceIndex] =
-			viewOr(m_ddgiIrradianceLightingViews[ddgiParity], fallbackColor);
-		texViews[kGPUDrivenLightPassDDGIDepthIndex] =
-			viewOr(m_ddgiDepthLightingViews[ddgiParity], fallbackColor);
+		// Slots 21-22 remain placeholder-bound until the lighting table is decoupled;
+		// FlaxGI binds its published atlases at slots 23-25.
+		texViews[kGPUDrivenLightPassDDGIIrradianceIndex] = fallbackColor;
+		texViews[kGPUDrivenLightPassDDGIDepthIndex] = fallbackColor;
 		const rhi::TextureViewHandle flaxDataView = m_flaxDDGIPass != nullptr && flaxOutput.isValid()
 			? m_flaxDDGIPass->getProbesDataView() : rhi::TextureViewHandle{};
 		const rhi::TextureViewHandle flaxDistanceView = m_flaxDDGIPass != nullptr && flaxOutput.isValid()
@@ -14065,19 +13847,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				.sampler = m_linearClampSamplerHandle,
 			});
 		}
-		// DDGI atlases live in the General resource state (the probe update
-		// pass writes them as storage images and never transitions them), so
-		// their sampled descriptors must use the readWrite intent -> General
-		// layout. Only applies when the real atlas views are bound; the
-		// placeholder fallback keeps the default sampled-read intent.
-		if (!m_ddgiIrradianceLightingViews[ddgiParity].isNull())
-		{
-			writes[kGPUDrivenLightPassDDGIIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
-		}
-		if (!m_ddgiDepthLightingViews[ddgiParity].isNull())
-		{
-			writes[kGPUDrivenLightPassDDGIDepthIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
-		}
+		// FlaxDDGI atlases live in the General resource state (compute storage
+		// writes), so their sampled descriptors must use the readWrite intent.
 		if (!flaxDataView.isNull())
 		{
 			writes[kGPUDrivenLightPassFlaxProbesDataIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;

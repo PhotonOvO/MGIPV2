@@ -161,14 +161,8 @@ namespace demo
 	inline constexpr TextureHandle kPassSSRDenoisedHandle{0xF118u, 1u};
 	inline constexpr TextureHandle kPassSSRRawHandle{0xF119u, 1u};
 	inline constexpr TextureHandle kPassSwapchainHandle{0xF201u, 1u};
-	// DDGI milestone (Wave D0-1): pass handle registrations for the DDGI and
-	// Global SDF passes. 0xF4xx block is reserved for DDGI resources
+	// Software DDGI (FlaxDDGI + Global SDF) pass handle block (0xF4xx).
 	// (0xF3xx is taken by kTransientAllocatorBufferHandle in TransientAllocator.h).
-	inline constexpr TextureHandle kPassDDGIRayTraceHandle{0xF401u, 1u};
-	inline constexpr TextureHandle kPassDDGIProbeUpdateHandle{0xF402u, 1u};
-	inline constexpr TextureHandle kPassDDGIBorderUpdateHandle{0xF403u, 1u};
-	inline constexpr TextureHandle kPassDDGISampleProbeHandle{0xF404u, 1u};
-	inline constexpr TextureHandle kPassDDGIEndFrameHandle{0xF405u, 1u};
 	inline constexpr TextureHandle kPassDDGIDebugVisualizeHandle{0xF406u, 1u};
 	inline constexpr TextureHandle kPassGlobalSDFComposeHandle{0xF407u, 1u};
 	inline constexpr TextureHandle kPassGlobalSDFClearHandle{0xF408u, 1u};
@@ -240,11 +234,6 @@ namespace demo
 		kPassSSRDenoisedHandle,
 		kPassSSRRawHandle,
 		kPassSwapchainHandle,
-		kPassDDGIRayTraceHandle,
-		kPassDDGIProbeUpdateHandle,
-		kPassDDGIBorderUpdateHandle,
-		kPassDDGISampleProbeHandle,
-		kPassDDGIEndFrameHandle,
 		kPassDDGIDebugVisualizeHandle,
 		kPassGlobalSDFComposeHandle,
 		kPassGlobalSDFClearHandle,

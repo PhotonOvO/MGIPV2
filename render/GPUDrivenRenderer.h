@@ -1,6 +1,5 @@
 #pragma once
 
-#include "DDGIProbeVolume.h"
 #include "GPUSceneRegistry.h"
 #include "GPUDrivenLightResources.h"
 #include "GPUMeshletBuffer.h"
@@ -21,9 +20,6 @@
 #include "passes/GPUDrivenSSRPass.h"
 #include "passes/RTGITracePass.h"
 #include "passes/RTGIDenoisePass.h"
-#include "passes/DDGIRayTracePass.h"
-#include "passes/DDGIProbeUpdatePass.h"
-#include "DDGIProbeVolume.h"
 #include "FlaxDDGIResources.h"
 #include "FlaxGIDebugModel.h"
 #include "passes/GlobalSDFPass.h"
@@ -503,26 +499,17 @@ namespace demo
 		[[nodiscard]] bool loadDDGIMeshSDF(const std::filesystem::path& path, std::string& outError);
 		void setDDGIEnabled(bool enabled);
 		[[nodiscard]] bool isDDGIEnabled() const { return getDDGIConfig().enabled; }
-		[[nodiscard]] bool isCurrentDDGIPathEnabled() const
-		{
-			const DDGIConfig& config = getDDGIConfig();
-			return config.enabled && config.runtimeMode == DDGIRuntimeMode::current;
-		}
 		[[nodiscard]] bool isFlaxStyleDDGIRequested() const
 		{
-			const DDGIConfig& config = getDDGIConfig();
-			return config.enabled && config.runtimeMode == DDGIRuntimeMode::flaxStyle;
+			return getDDGIConfig().enabled;
 		}
 		[[nodiscard]] bool isDDGIProbeDataPathEnabled() const
 		{
-			// RTGI fully replaces the DDGI probe data path (ray trace / probe update /
-			// global SDF); keep DDGI only as the non-RT fallback.
+			// RTGI fully replaces the DDGI probe data path (FlaxDDGI / global SDF);
+			// keep FlaxDDGI only as the non-RT software fallback.
 			if (isRTGIEnabled())
 				return false;
-			const DDGIConfig& config = getDDGIConfig();
-			return config.enabled
-				&& (config.runtimeMode == DDGIRuntimeMode::current
-					|| config.runtimeMode == DDGIRuntimeMode::flaxStyle);
+			return getDDGIConfig().enabled;
 		}
 		[[nodiscard]] bool isGlobalSurfaceAtlasRequested() const
 		{
@@ -1376,23 +1363,12 @@ namespace demo
 
 		[[nodiscard]] uint32_t getCurrentFrameIndexHint() const { return m_renderer.getCurrentFrameIndexHint(); }
 		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_renderer.getRHIDevice(); }
-		// DDGI (Wave D1-2): config gate for the DDGI / Global SDF passes.
+		// DDGI (Wave D1-2): config gate for the FlaxDDGI / Global SDF fallback passes.
 		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_renderer.getDDGIConfig(); }
-		// DDGI (Wave D2-1): probe atlas / position-buffer resources. Only
-		// allocated when DDGIConfig::enabled is true (default false).
-		[[nodiscard]] const DDGIProbeVolume& getDDGIProbeVolume() const { return m_ddgiProbeVolume; }
-		[[nodiscard]] DDGIProbeVolume& getDDGIProbeVolume() { return m_ddgiProbeVolume; }
-		// DDGI (Wave D2-2): Global SDF volume access for the SDF ray trace pass.
+		// Global SDF volume access for FlaxDDGI SDF fallback tracing.
 		[[nodiscard]] const GlobalSDFPass* getGlobalSDFPass() const { return m_globalSDFPass.get(); }
-		// Monotonically increasing temporal frame counter. DDGI hard constraint 4:
-		// temporal ping-pong / parity / random seeding must use this counter, never
-		// the frames-in-flight ring index.
+		// Monotonically increasing temporal frame counter (never the frames-in-flight ring index).
 		[[nodiscard]] uint64_t getTemporalFrameCounter() const { return m_temporalFrameCounter; }
-		// DDGI (Wave D4-2): staggered probe-update subset index for this frame
-		// (probes with index % updateStride == this value recompute; the rest
-		// pass-through copy history). Advanced in lock step with
-		// m_temporalFrameCounter — see the increment at the end of render().
-		[[nodiscard]] uint32_t getDDGIUpdateOffset() const { return m_ddgiUpdateOffset; }
 		// ArgumentTable wrapping the per-frame lighting-scene descriptor set (set LSetScene).
 		[[nodiscard]] rhi::ArgumentTableHandle getLightingSceneArgumentTable(uint32_t frameIndex) const
 		{
@@ -1836,7 +1812,6 @@ namespace demo
 			uint32_t frameIndex, const FlaxGIOutputSnapshot& flaxOutput);
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
-		void initDDGIProbeResources();
 		void initDDGIResources();
 		void shutdownDDGIResources();
 		void initFlaxDDGIResources();
@@ -1927,15 +1902,10 @@ namespace demo
 		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
 		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
 		// DDGI (Wave D1-2): Global SDF clear/compose/mipmap compute pass.
-		// Gated on the current DDGI path (default false).
+		// Software DDGI fallback (FlaxDDGI + Global SDF).
 		std::unique_ptr<GlobalSDFPass> m_globalSDFPass;
-		// DDGI (Wave D2-1): probe grid GPU resources (atlases + position buffer).
-		// Current DDGI owns this directly; FlaxGI temporarily bridges through it
-		// until the full Flax classify/trace/update resource chain is connected.
-		DDGIProbeVolume m_ddgiProbeVolume;
 
 		// Flax DDGI (FGI-042): cascaded probe resources + state encoding.
-		// init is gated on Flax-style DDGI path.
 		FlaxDDGIResources m_flaxDDGIResources;
 		// Flax GI (FGI-030): Global Surface Atlas textures and buffers.
 		GlobalSurfaceAtlasPass m_surfaceAtlasPass;
@@ -1954,24 +1924,6 @@ namespace demo
 	[[nodiscard]] glm::vec3 computeFlaxCoverageCenter(const glm::vec3& cameraPosition) const;
 	void rebuildFlaxRadianceSources();
 	void updateFlaxCascadeScheduling(const glm::vec3& cameraPos);
-		// DDGI (Wave D2-2): GISDFRays SDF ray trace compute pass. Resources are
-		// only created for the current DDGI path (default false).
-		std::unique_ptr<DDGIRayTracePass> m_ddgiRayTracePass;
-		// DDGI (Wave D2-3): probe irradiance/depth update + border update.
-		// Resources are only created for the current DDGI path.
-		std::unique_ptr<DDGIProbeUpdatePass> m_ddgiProbeUpdatePass;
-		// DDGI (Wave D3-1/D4-1): sampled views over BOTH atlas sets for the
-		// lighting pass SampleProbe path. Index = frame parity
-		// (temporalFrameCounter & 1, monotonic counter — constraint 4), view =
-		// that parity's WRITE atlas (the one the probe update produced this
-		// frame; DDGIProbeVolume contract). updateLightingArgumentTable picks
-		// the parity view every frame BEFORE any pass encodes (TAA lesson:
-		// descriptors must point at the right view up front, c04c878). Null
-		// when DDGI is disabled; the lighting argument table then falls back
-		// to a placeholder view and the shader gate (ddgiGridDimsAndEnabled.w)
-		// keeps the path dormant.
-		std::array<rhi::TextureViewHandle, 2> m_ddgiIrradianceLightingViews{};
-		std::array<rhi::TextureViewHandle, 2> m_ddgiDepthLightingViews{};
 		GlobalSDFMeshEntry m_ddgiMeshSDFEntry{};
 		bool m_ddgiMeshSDFLoaded{false};
 		std::string m_ddgiMeshSDFPath;
@@ -2256,10 +2208,5 @@ namespace demo
 			rhi::ResourceState::General,
 		};
 		uint64_t m_temporalFrameCounter{0};
-		// DDGI (Wave D4-2): staggered-update rotation counter,
-		// (offset + 1) % DDGIConfig::updateStride each frame, incremented
-		// right next to ++m_temporalFrameCounter (monotonic timing — never
-		// derived from the frames-in-flight ring index, constraint 4).
-		uint32_t m_ddgiUpdateOffset{0};
 	};
 } // namespace demo

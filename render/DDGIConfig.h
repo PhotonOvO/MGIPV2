@@ -12,17 +12,10 @@
 
 namespace demo
 {
-	enum class DDGIRuntimeMode : uint32_t
-	{
-		current = 0,
-		flaxStyle = 1,
-	};
-
 	struct DDGIConfig
 	{
-		// --- Current-simple settings (preserved) ---
-		// Probe grid dimensions. Computed at runtime from the scene AABB with
-		// probe centers kept inside the bounds (ceil(length / spacing)).
+		// --- Shared probe settings ---
+		// Legacy grid dims field kept zeroed when Flax cascades own probe counts.
 		glm::uvec3 gridDims{0u, 0u, 0u};
 		// World-space distance between neighboring probes.
 		float probeSpacing{1.5f};
@@ -30,7 +23,7 @@ namespace demo
 		uint32_t irradianceTexelSize{8u};
 		// Octahedral depth texel resolution per probe (excluding 2px border).
 		uint32_t depthTexelSize{16u};
-		// Conservative default; callers can raise this toward the LuxGI desktop budget.
+		// Conservative default; callers can raise this toward desktop budgets.
 		uint32_t raysPerProbe{64u};
 		// Temporal blend factor: mix(newResult, history, hysteresis).
 		float hysteresis{0.98f};
@@ -43,8 +36,6 @@ namespace demo
 		// Max ray-hit distance. Must cover full cascade extent so empty-area probes
 		// can trace across the compact Sponza bounds without pulling in distant misses.
 		float maxDistance{48.0f};
-		// Staggered update stride: each frame updates 1/updateStride of the probes.
-		uint32_t updateStride{4u};
 		// Blend weight between IBL and DDGI irradiance in the lighting pass.
 		float ddgiWeight{1.0f};
 
@@ -82,8 +73,7 @@ namespace demo
 		float surfaceAtlasCoverageDistance{50.0f};
 
 		// --- Feature gates ---
-		// Default FlaxGI enabled for GPU smoke testing.
-		DDGIRuntimeMode runtimeMode{DDGIRuntimeMode::flaxStyle};
+		// FlaxGI is the sole DDGI software fallback backend.
 		bool enableGlobalSurfaceAtlas{true};
 		bool enabled{true};
 
@@ -150,15 +140,6 @@ namespace demo
 		bool globalSDFVolumeReady{false};
 		uint32_t globalSDFMeshCount{0};
 
-		bool sharedProbeVolumeReady{false};
-		bool probePositionReady{false};
-		bool rayTracePassReady{false};
-		bool probeUpdatePassReady{false};
-		bool lightingAtlasViewsReady{false};
-		glm::uvec3 probeGridDims{0u, 0u, 0u};
-		uint32_t totalProbes{0};
-		uint32_t raysPerProbe{0};
-
 		bool flaxResourcesReady{false};
 		uint32_t flaxCascadeCount{0};
 		bool flaxOutputReady{false};
@@ -173,7 +154,6 @@ namespace demo
 		uint32_t surfaceAtlasTiles{0};
 
 		uint64_t temporalFrameCounter{0};
-		uint32_t updateOffset{0};
 		glm::vec3 globalSDFBoundsMin{0.0f};
 		glm::vec3 globalSDFBoundsMax{0.0f};
 		uint32_t globalSDFResolution{0};

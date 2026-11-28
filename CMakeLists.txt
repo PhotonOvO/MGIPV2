@@ -2277,8 +2277,6 @@ add_library(demo_core STATIC
   render/GPUDrivenLightResources.cpp
   render/GPUSceneRegistry.h
   render/GPUSceneRegistry.cpp
-  render/DDGIProbeVolume.h
-  render/DDGIProbeVolume.cpp
   render/HiZDepthPyramid.h
   render/HiZDepthPyramid.cpp
   render/MeshletConverter.h
@@ -2305,10 +2303,6 @@ add_library(demo_core STATIC
   render/passes/GPUDrivenAOPass.cpp
   render/passes/GlobalSDFPass.h
   render/passes/GlobalSDFPass.cpp
-  render/passes/DDGIRayTracePass.h
-  render/passes/DDGIRayTracePass.cpp
-  render/passes/DDGIProbeUpdatePass.h
-  render/passes/DDGIProbeUpdatePass.cpp
   render/passes/FlaxDDGIPass.h
   render/passes/FlaxDDGIPass.cpp
   render/passes/DDGIDebugPass.h
