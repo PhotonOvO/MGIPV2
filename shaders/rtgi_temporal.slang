@@ -1,8 +1,8 @@
-// rtgi_temporal.slang — temporal accumulation for the RTGI diffuse / RT reflection
-// targets (T4.1). Reprojects the current pixel into the previous frame, bilinearly
-// samples the history with per-tap depth validation (disocclusion rejection), then
-// blends raw/history by 1/historyLen and clamps to the 3x3 raw neighborhood to kill
-// ghosting. Writes history[write] with alpha = history length.
+// rtgi_temporal.slang — temporal accumulation for RTGI diffuse / RT reflection.
+// Reprojects the current pixel using the pre-lighting Velocity buffer (motion vectors),
+// bilinearly samples history with per-tap depth + normal disocclusion rejection
+// (PrevDepth + PrevNormal from TemporalSurfaceHistory), blends by 1/historyLen,
+// and clamps to the 3x3 raw neighborhood to suppress ghosting.
 #include "shader_io.h"
 
 [[vk::binding(0, 0)]]
@@ -19,6 +19,10 @@ Texture2D<float> temporalPrevDepth;
 ConstantBuffer<CameraUniforms> camera;
 [[vk::binding(6, 0)]]
 RWTexture2D<float4> temporalOutput;
+[[vk::binding(7, 0)]]
+Texture2D<float2> temporalVelocity;
+[[vk::binding(8, 0)]]
+Texture2D<float2> temporalPrevNormal;
 
 [[vk::push_constant]]
 ConstantBuffer<GPUDrivenAOPushConstants> temporalPush;
@@ -32,13 +36,16 @@ float2 temporalFbUvToNdc(float2 uv)
     return ndc;
 }
 
-float2 temporalNdcToFbUv(float2 ndc)
+float3 temporalDecodeNormalOct(float2 encoded)
 {
-    float2 uv = ndc * 0.5 + 0.5;
-#if DEMO_FRAMEBUFFER_Y_FLIP
-    uv.y = 1.0 - uv.y;
-#endif
-    return uv;
+    float2 f = encoded * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if(n.z < 0.0)
+    {
+        float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return normalize(n);
 }
 
 float3 temporalReconstructWorld(float2 uv, float depth)
@@ -74,59 +81,67 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float2 uv = (float2(coord) + 0.5) / float2(size);
     const float maxFrames = max(temporalPush.params0.z, 1.0);
 
+    uint fullW = size.x;
+    uint fullH = size.y;
+    temporalDepth.GetDimensions(fullW, fullH);
+    const int2 fullSize = int2(max(fullW, 1u), max(fullH, 1u));
+    const int2 fullCoord = clamp(int2(uv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
+
     const float4 raw = temporalRaw.Load(int3(coord, 0));
-    const float depth = temporalDepth.Load(int3(coord, 0));
+    const float depth = temporalDepth.Load(int3(fullCoord, 0));
     if(depth <= 0.0001)
     {
         temporalOutput[dispatchThreadId.xy] = float4(raw.rgb, 0.0);
         return;
     }
 
+    const float3 currNormal = temporalDecodeNormalOct(temporalNormal.Load(int3(fullCoord, 0)).rg);
+    const float2 velocity = temporalVelocity.Load(int3(fullCoord, 0));
+    const float2 prevUv = uv - velocity;
+
     const float3 worldPos = temporalReconstructWorld(uv, depth);
-    const float4 prevClip = mul(camera.prevViewProjection, float4(worldPos, 1.0));
+    const float4 prevClip = mul(camera.prevUnjitteredViewProjection, float4(worldPos, 1.0));
+    const float expectedPrevViewZ = prevClip.w > 1.0e-4 ? prevClip.w : temporalLinearize(depth);
 
     float3 historyColor = float3(0, 0, 0);
     float historyLen = 0.0;
-    if(prevClip.w > 0.0)
+    if(prevClip.w > 0.0 && all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
     {
-        const float2 prevUv = temporalNdcToFbUv(prevClip.xy / prevClip.w);
-        if(all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
+        // Bilinear 4-tap history fetch with per-tap depth + normal disocclusion rejection.
+        const float2 prevPixel = prevUv * float2(size) - 0.5;
+        const int2 base = int2(floor(prevPixel));
+        const float2 frac = prevPixel - float2(base);
+        float3 acc = float3(0, 0, 0);
+        float wsum = 0.0;
+        float lenAcc = 0.0;
+        [unroll]
+        for(int j = 0; j <= 1; ++j)
         {
-            // Bilinear 4-tap history fetch with per-tap depth validation.
-            const float2 prevPixel = prevUv * float2(size) - 0.5;
-            const int2 base = int2(floor(prevPixel));
-            const float2 frac = prevPixel - float2(base);
-            const float currentViewZ = temporalLinearize(depth);
-            float3 acc = float3(0, 0, 0);
-            float wsum = 0.0;
-            float lenAcc = 0.0;
             [unroll]
-            for(int j = 0; j <= 1; ++j)
+            for(int i = 0; i <= 1; ++i)
             {
-                [unroll]
-                for(int i = 0; i <= 1; ++i)
+                const int2 tap = clamp(base + int2(i, j), int2(0, 0), int2(size) - int2(1, 1));
+                const float bw = (i == 0 ? (1.0 - frac.x) : frac.x) * (j == 0 ? (1.0 - frac.y) : frac.y);
+                const float2 tapUv = (float2(tap) + 0.5) / float2(size);
+                const int2 tapFull = clamp(int2(tapUv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
+                const float prevDepth = temporalPrevDepth.Load(int3(tapFull, 0));
+                const float prevViewZ = temporalLinearize(prevDepth);
+                const float relErr = abs(prevViewZ - expectedPrevViewZ) / max(expectedPrevViewZ, 1.0e-4);
+                const float3 prevN = temporalDecodeNormalOct(temporalPrevNormal.Load(int3(tapFull, 0)));
+                const float normalAgree = dot(currNormal, prevN);
+                if(prevDepth > 0.0001 && relErr < 0.03 && normalAgree > 0.90)
                 {
-                    const int2 tap = clamp(base + int2(i, j), int2(0, 0), int2(size) - int2(1, 1));
-                    const float bw = (i == 0 ? (1.0 - frac.x) : frac.x) * (j == 0 ? (1.0 - frac.y) : frac.y);
-                    const float2 tapUv = (float2(tap) + 0.5) / float2(size);
-                    const float prevDepth = temporalPrevDepth.Load(int3(tap, 0));
-                    const float prevViewZ = temporalLinearize(prevDepth);
-                    // Reprojected current depth vs the stored prev surface depth.
-                    const float relErr = abs(prevViewZ - currentViewZ) / max(currentViewZ, 1.0e-4);
-                    if(prevDepth > 0.0001 && relErr < 0.02)
-                    {
-                        const float4 h = temporalHistory.Load(int3(tap, 0));
-                        acc += h.rgb * bw;
-                        lenAcc += h.a * bw;
-                        wsum += bw;
-                    }
+                    const float4 h = temporalHistory.Load(int3(tap, 0));
+                    acc += h.rgb * bw;
+                    lenAcc += h.a * bw;
+                    wsum += bw;
                 }
             }
-            if(wsum > 0.0)
-            {
-                historyColor = acc / wsum;
-                historyLen = lenAcc / wsum;
-            }
+        }
+        if(wsum > 0.0)
+        {
+            historyColor = acc / wsum;
+            historyLen = lenAcc / wsum;
         }
     }
 

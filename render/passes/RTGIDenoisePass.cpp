@@ -20,10 +20,12 @@ namespace demo
 		// The raw targets are renderer-private storage outputs of RTGITracePass (no pass
 		// handle); depth/normals are sampled inputs. The trailing barrier in the trace
 		// pass plus the local barriers here cover the write->read hazards.
-		static const std::array<PassResourceDependency, 2> dependencies = {
+		static const std::array<PassResourceDependency, 3> dependencies = {
 			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
 			                                rhi::ResourceState::ShaderRead),
 			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
+			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::compute,
 			                                rhi::ResourceState::ShaderRead),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
@@ -55,7 +57,10 @@ namespace demo
 		{
 			const rhi::ArgumentTableHandle table = m_renderer->acquireRTGITemporalTable(
 				rawView, historyRead, sceneView->sceneDepthView, sceneView->gbufferViews[1],
-				m_renderer->getRTGIPrevDepthView(), historyWrite, cameraBuffer, cameraOffset);
+				m_renderer->getTemporalSurfaceHistory().getPrevDepthView(),
+				sceneView->velocityView,
+				m_renderer->getTemporalSurfaceHistory().getPrevNormalView(),
+				historyWrite, cameraBuffer, cameraOffset);
 			if (!table.isNull())
 			{
 				const shaderio::GPUDrivenAOPushConstants push{
@@ -156,24 +161,6 @@ namespace demo
 			              m_renderer->getRTReflectionResolvedView(), m_renderer->getRTReflectionRawImage(),
 			              m_renderer->getRTReflectionHistoryImage(writeIdx),
 			              m_renderer->getRTReflectionResolvedImage());
-		}
-
-		// Snapshot current depth into prev-depth for NEXT frame's temporal reprojection.
-		// Runs after the temporal pass has read the old prev-depth.
-		if (!m_renderer->getRTGIPrevDepthPipelineHandle().isNull()
-			&& !m_renderer->getRTGIPrevDepthTable(context.frameIndex).isNull())
-		{
-			const rhi::Extent2D extent = sceneView->sceneDepthExtent;
-			const shaderio::GPUDrivenAOPushConstants push{
-				.params0 = glm::vec4(static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 0.0f),
-				.params1 = glm::vec4(0.0f),
-			};
-			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
-			enc->setPipeline(m_renderer->getRTGIPrevDepthPipelineHandle());
-			enc->setArgumentTable(0, m_renderer->getRTGIPrevDepthTable(context.frameIndex));
-			enc->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
-			enc->dispatch(rhi::DispatchDesc{(extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u});
-			context.commandBuffer->endEncoding();
 		}
 
 		context.commandBuffer->barrier(rhi::StageFlags::compute,

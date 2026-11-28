@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "SceneRayTracingStructure.h"
+#include "scene/TemporalSurfaceHistory.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
 #include "passes/GPUDrivenCullingPass.h"
 #include "passes/GPUDrivenDepthPrepass.h"
@@ -19,6 +20,7 @@
 #include "passes/GPUDrivenSSRPass.h"
 #include "passes/RTGITracePass.h"
 #include "passes/RTGIDenoisePass.h"
+#include "passes/SurfaceHistoryCapturePass.h"
 #include "FlaxDDGIResources.h"
 #include "FlaxGIDebugModel.h"
 #include "passes/GlobalSDFPass.h"
@@ -849,8 +851,12 @@ namespace demo
 		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
 		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_rtReflectionPipeline; }
 		[[nodiscard]] rhi::TextureViewHandle getRTReflectionRawView() const { return m_rtReflectionRawView; }
-		[[nodiscard]] PipelineHandle getRTGIPrevDepthPipelineHandle() const { return m_rtgiPrevDepthPipeline; }
-		[[nodiscard]] rhi::TextureViewHandle getRTGIPrevDepthView() const { return m_rtgiPrevDepthView; }
+		[[nodiscard]] TemporalSurfaceHistory& getTemporalSurfaceHistory() { return m_temporalSurfaceHistory; }
+		[[nodiscard]] const TemporalSurfaceHistory& getTemporalSurfaceHistory() const { return m_temporalSurfaceHistory; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIPrevDepthView() const
+		{
+			return m_temporalSurfaceHistory.getPrevDepthView();
+		}
 		// Batch-6 denoise (T4.1/T4.2): temporal + a-trous spatial write the resolved targets.
 		[[nodiscard]] PipelineHandle getRTGITemporalPipelineHandle() const { return m_rtgiTemporalPipeline; }
 		[[nodiscard]] PipelineHandle getRTGISpatialPipelineHandle() const { return m_rtgiSpatialPipeline; }
@@ -867,9 +873,6 @@ namespace demo
 		[[nodiscard]] rhi::TextureHandle getRTReflectionHistoryImage(uint32_t i) const { return m_rtReflectionHistory[i]; }
 		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseResolvedImage() const { return m_rtgiDiffuseResolved; }
 		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_rtReflectionResolved; }
-		[[nodiscard]] rhi::ArgumentTableHandle getRTGIPrevDepthTable(uint32_t frameIndex) const
-			{ return frameIndex < m_rtgiPrevDepthTables.size() ? m_rtgiPrevDepthTables[frameIndex]
-			                                                   : rhi::ArgumentTableHandle{}; }
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
 		// Instance-ordered material buffer for RTGI (indexed by CommittedInstanceID).
@@ -934,7 +937,8 @@ namespace demo
 		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGITemporalTable(
 			rhi::TextureViewHandle rawView, rhi::TextureViewHandle historyRead,
 			rhi::TextureViewHandle depthView, rhi::TextureViewHandle normalView,
-			rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle historyWrite,
+			rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle velocityView,
+			rhi::TextureViewHandle prevNormalView, rhi::TextureViewHandle historyWrite,
 			rhi::BufferHandle cameraBuffer, uint32_t cameraOffset);
 		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGISpatialTable(
 			rhi::TextureViewHandle inputView, rhi::TextureViewHandle depthView,
@@ -1892,6 +1896,7 @@ namespace demo
 		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
 		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
 		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
+		std::unique_ptr<SurfaceHistoryCapturePass> m_surfaceHistoryCapturePass;
 		// DDGI (Wave D1-2): Global SDF clear/compose/mipmap compute pass.
 		// Software DDGI fallback (FlaxDDGI + Global SDF).
 		std::unique_ptr<GlobalSDFPass> m_globalSDFPass;
@@ -2065,11 +2070,9 @@ namespace demo
 		rhi::TextureViewHandle m_rtReflectionResolvedView{};
 		float m_rtgiAppliedResolutionScale{0.0f};
 		rhi::Extent2D m_rtgiTraceExtent{};
-		// T2.6 prev-depth feedback target (full-res r32) + copy pipeline / per-frame sets.
-		rhi::TextureHandle m_rtgiPrevDepth{};
-		rhi::TextureViewHandle m_rtgiPrevDepthView{};
-		PipelineHandle m_rtgiPrevDepthPipeline{};
-		std::vector<rhi::ArgumentTableHandle> m_rtgiPrevDepthTables;
+		// Unified previous-frame surface history (PrevDepth + PrevNormal) shared by
+		// all spatiotemporal denoisers and multi-bounce reprojection.
+		TemporalSurfaceHistory m_temporalSurfaceHistory;
 		PipelineHandle m_rtgiTemporalPipeline{};
 		PipelineHandle m_rtgiSpatialPipeline{};
 		rhi::ArgumentLayoutHandle m_rtgiTemporalLayout{};

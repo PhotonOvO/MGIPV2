@@ -2323,6 +2323,8 @@ add_library(demo_core STATIC
   render/passes/RTGITracePass.cpp
   render/passes/RTGIDenoisePass.h
   render/passes/RTGIDenoisePass.cpp
+  render/passes/SurfaceHistoryCapturePass.h
+  render/passes/SurfaceHistoryCapturePass.cpp
   render/passes/GPUDrivenShadowAtlasPass.h
   render/passes/GPUDrivenShadowAtlasPass.cpp
   render/passes/GPUDrivenSkyboxPass.h
@@ -2415,6 +2417,8 @@ add_library(demo_core STATIC
   render/MeshPool.cpp
   render/SceneRayTracingStructure.h
   render/SceneRayTracingStructure.cpp
+  render/scene/TemporalSurfaceHistory.h
+  render/scene/TemporalSurfaceHistory.cpp
   render/Camera.h
   render/Camera.cpp
   render/SceneViewResolver.h

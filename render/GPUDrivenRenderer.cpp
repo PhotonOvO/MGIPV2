@@ -26,7 +26,6 @@
 #include "_autogen/shader.transparent_visibility_patch.slang.h"
 #include "_autogen/shader.visibility_sort_keygen.slang.h"
 #include "_autogen/ssr_denoise.slang.h"
-#include "_autogen/rtgi_prev_depth.slang.h"
 #include "_autogen/rtgi_temporal.slang.h"
 #include "_autogen/rtgi_spatial.slang.h"
 #include "_autogen/ssr_trace.slang.h"
@@ -7196,6 +7195,7 @@ namespace demo
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
+		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(this);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
@@ -7245,6 +7245,7 @@ namespace demo
 		m_passExecutor.addPass(*m_lightPass);
 		m_passExecutor.addPass(*m_skyboxPass);
 		m_passExecutor.addPass(*m_forwardPass);
+		m_passExecutor.addPass(*m_surfaceHistoryCapturePass);
 #if !defined(__ANDROID__)
 		m_passExecutor.addPass(*m_editorOccurrencePass);
 #endif
@@ -7364,6 +7365,7 @@ namespace demo
 		m_ddgiDebugPass.reset();
 		m_flaxDDGIPass.reset();
 		m_globalSDFPass.reset();
+		m_surfaceHistoryCapturePass.reset();
 		m_rtgiDenoisePass.reset();
 		m_rtgiTracePass.reset();
 		m_ssrPass.reset();
@@ -12141,7 +12143,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_aoArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_aoDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_ssrDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
-		m_rtgiPrevDepthTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_aoArgumentTables[i] = m_renderer.createPersistentArgumentTable(m_aoArgumentLayout, "gpu-driven-ao");
@@ -12149,13 +12150,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_aoArgumentLayout, "gpu-driven-ao-denoise");
 			m_ssrDenoiseArgumentTables[i] = m_renderer.createPersistentArgumentTable(
 				m_aoArgumentLayout, "gpu-driven-ssr-denoise");
-			m_rtgiPrevDepthTables[i] = m_renderer.createPersistentArgumentTable(
-				m_aoArgumentLayout, "rtgi-prev-depth");
 		}
+		m_temporalSurfaceHistory.init(getRHIDevice(), frameCount);
 
-		// Batch-6 denoise layouts: temporal (raw/history/depth/normal/prevDepth sampled,
-		// camera UBO, history storage out) and spatial (input/depth/normal sampled, out storage).
-		const std::array<ArgumentLayoutEntry, 7> rtgiTemporalEntries{
+		// Temporal denoise layout: raw/history/depth/normal/prevDepth sampled,
+		// camera UBO, history storage out, velocity sampled, prevNormal sampled.
+		const std::array<ArgumentLayoutEntry, 9> rtgiTemporalEntries{
 			{
 				{0, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 				{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
@@ -12164,6 +12164,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{4, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 				{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
 				{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
+				{7, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{8, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			}
 		};
 		m_rtgiTemporalLayout = m_renderer.createArgumentLayout(
@@ -12212,10 +12214,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		// Owned ArgumentTables + layouts are freed by RenderDevice::destroyArgumentTablesAndLayouts at device
 		// shutdown; just drop our handle references here.
+		m_temporalSurfaceHistory.shutdown();
 		m_aoArgumentTables.clear();
 		m_aoDenoiseArgumentTables.clear();
 		m_ssrDenoiseArgumentTables.clear();
-		m_rtgiPrevDepthTables.clear();
 		m_aoArgumentLayout = {};
 		m_phase7HalfExtent = {};
 		m_shadowAtlasAllocatedTiles = 0u;
@@ -12327,7 +12329,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 			destroyTarget(m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView);
 			destroyTarget(m_rtReflectionResolved, m_rtReflectionResolvedView);
-			destroyTarget(m_rtgiPrevDepth, m_rtgiPrevDepthView);
 			for (uint32_t i = 0; i < 2u; ++i)
 			{
 				destroyTarget(m_rtgiDenoiseTemp[i], m_rtgiDenoiseTempView[i]);
@@ -12358,11 +12359,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, rtgiUsage,
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
 			                    &kSSRClearBlack);
-			// T2.6 prev-depth feedback target (full-res r32, sampled by the RT kernels).
-			createImageResource(rhi::TextureFormat::r32Sfloat, sceneExtent,
-			                    rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
-			                    | rhi::TextureUsageFlags::transferDst,
-			                    rhi::TextureAspect::color, m_rtgiPrevDepth, m_rtgiPrevDepthView, &kSSRClearBlack);
 			// A-trous ping-pong scratch (trace resolution), shared by diffuse + reflection.
 			for (uint32_t i = 0; i < 2u; ++i)
 			{
@@ -12405,6 +12401,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
 		                    rhi::TextureAspect::color, m_ssrDenoisedImage, m_ssrDenoisedView, &kSSRClearBlack);
 		createRtgiTargets();
+		m_temporalSurfaceHistory.resize(sceneExtent, [&](std::function<void(rhi::CommandBuffer&)> fn)
+		{
+			executeUploadCommand(std::move(fn));
+		});
 		createImageResource(rhi::TextureFormat::d32Sfloat, m_shadowAtlasExtent,
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
@@ -13013,11 +13013,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                                                   "kernelSSRDenoise",
 		                                                   m_aoArgumentLayout,
 		                                                   sizeof(shaderio::GPUDrivenSSRPushConstants), 0x6304u);
-		// T2.6 prev-depth copy (reuses the AO layout / push constants).
-		m_rtgiPrevDepthPipeline = createComputePipeline(rtgi_prev_depth_slang, std::size(rtgi_prev_depth_slang),
-		                                              "kernelRTGIPrevDepth",
-		                                              m_aoArgumentLayout,
-		                                              sizeof(shaderio::GPUDrivenAOPushConstants), 0x6305u);
 		m_rtgiTemporalPipeline = createComputePipeline(rtgi_temporal_slang, std::size(rtgi_temporal_slang),
 		                                             "kernelRTGITemporal",
 		                                             m_rtgiTemporalLayout,
@@ -13091,8 +13086,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_rtgiPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtReflectionPipeline);
 		m_rtReflectionPipeline = {};
-		getRHIDevice().destroyPipeline(m_rtgiPrevDepthPipeline);
-		m_rtgiPrevDepthPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtgiTemporalPipeline);
 		m_rtgiTemporalPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtgiSpatialPipeline);
@@ -13190,26 +13183,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                               static_cast<uint32_t>(ssrDenoiseWrites.size()));
 		}
 
-		// T2.6 prev-depth copy set: scene depth sampled, prev-depth storage out.
-		if (frameIndex < m_rtgiPrevDepthTables.size() && !m_rtgiPrevDepthView.isNull()
-			&& !sceneView.sceneDepthView.isNull())
-		{
-			const std::array<rhi::ArgumentWrite, 3> prevDepthWrites{
-				{
-					rhi::ArgumentWrite{
-						.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
-					},
-					rhi::ArgumentWrite{
-						.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
-					},
-					rhi::ArgumentWrite{
-						.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = m_rtgiPrevDepthView
-					},
-				}
-			};
-			m_renderer.updateArgumentTable(m_rtgiPrevDepthTables[frameIndex], prevDepthWrites.data(),
-			                               static_cast<uint32_t>(prevDepthWrites.size()));
-		}
+		m_temporalSurfaceHistory.updateDescriptors(
+			frameIndex, sceneView.sceneDepthView, sceneView.gbufferViews[1]);
 	}
 
 	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireSSRTempArgumentTable(
@@ -13329,15 +13304,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireRTGITemporalTable(
 		rhi::TextureViewHandle rawView, rhi::TextureViewHandle historyRead,
 		rhi::TextureViewHandle depthView, rhi::TextureViewHandle normalView,
-		rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle historyWrite,
+		rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle velocityView,
+		rhi::TextureViewHandle prevNormalView, rhi::TextureViewHandle historyWrite,
 		rhi::BufferHandle cameraBuffer, uint32_t cameraOffset)
 	{
 		if (m_rtgiTemporalLayout.isNull() || rawView.isNull() || historyRead.isNull()
-			|| historyWrite.isNull() || cameraBuffer.isNull())
+			|| historyWrite.isNull() || cameraBuffer.isNull()
+			|| prevDepthView.isNull() || velocityView.isNull() || prevNormalView.isNull())
 		{
 			return rhi::ArgumentTableHandle{};
 		}
-		const std::array<rhi::ArgumentWrite, 7> writes{
+		const std::array<rhi::ArgumentWrite, 9> writes{
 			{
 				rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = rawView,
 				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
@@ -13350,6 +13327,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				rhi::ArgumentWrite{.binding = 5, .type = rhi::ArgumentType::uniformBuffer, .buffer = cameraBuffer,
 				                   .offset = cameraOffset, .size = sizeof(shaderio::CameraUniforms)},
 				rhi::ArgumentWrite{.binding = 6, .type = rhi::ArgumentType::storageTexture, .textureView = historyWrite},
+				rhi::ArgumentWrite{.binding = 7, .type = rhi::ArgumentType::sampledTexture, .textureView = velocityView},
+				rhi::ArgumentWrite{.binding = 8, .type = rhi::ArgumentType::sampledTexture, .textureView = prevNormalView,
+				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
 			}
 		};
 		return m_renderer.createTemporaryArgumentTable(m_rtgiTemporalLayout, writes.data(),
