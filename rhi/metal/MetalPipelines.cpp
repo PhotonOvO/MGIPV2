@@ -265,9 +265,15 @@ MTL::Function* makeMetalFunction(
 
 }  // namespace
 
+// MSC inline-RayQuery kernels read the global root signature (top_level_global_ab)
+// from a fixed buffer index (kIRArgumentBufferBindPoint in metal_irconverter_runtime),
+// not from the compacted Slang binding order. Reserve that slot for the GRS.
+static constexpr uint32_t kMscGrsArgumentBufferIndex = 2;
+
 MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
   const PipelineBindingSchemaDesc& schema, const VertexInputLayoutDesc& vertexInput,
-  const MetalResourceTable& resources, bool useNestedResourceArgumentBuffer)
+  const MetalResourceTable& resources, bool useNestedResourceArgumentBuffer,
+  bool mscGrsBinding)
 {
   const PipelineBindingSchemaValidationResult validation =
     validatePipelineBindingSchema(schema);
@@ -304,8 +310,17 @@ MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
       {
       case ArgumentType::uniformBuffer:
       case ArgumentType::storageBuffer:
-        placement.bufferIndex = result.bufferCount;
-        result.bufferCount += binding.arrayCount;
+        if(mscGrsBinding)
+        {
+          placement.bufferIndex = kMscGrsArgumentBufferIndex;
+          result.bufferCount = std::max(result.bufferCount,
+                                        kMscGrsArgumentBufferIndex + binding.arrayCount);
+        }
+        else
+        {
+          placement.bufferIndex = result.bufferCount;
+          result.bufferCount += binding.arrayCount;
+        }
         break;
       case ArgumentType::sampledTexture:
       case ArgumentType::storageTexture:
@@ -558,8 +573,26 @@ MetalPipelineRecord compileMetalComputePipeline(
   MetalPipelineRecord result;
   result.kind = MetalPipelineKind::compute;
   result.debugName = std::string(desc.shaderStage.entryPoint);
+  // MSC-compiled inline-RayQuery kernels bind the GRS as a storage buffer at the
+  // fixed index kMscGrsArgumentBufferIndex. Detect that exact binding rather than the
+  // IR format: regular Slang compute shaders are also embedded as metallib, and forcing
+  // their uniform buffers to the GRS index would misalign the push-constant buffer
+  // (the temporal/spatial denoise kernels read push from the wrong index -> black GI).
+  bool mscGrsBinding = false;
+  for(const PipelineArgumentSlotDesc& slot : desc.bindingSchema.argumentSlots)
+  {
+    const MetalArgumentLayoutRecord* layout = resources.tryGetArgumentLayout(slot.layout);
+    if(layout == nullptr)
+      continue;
+    for(const ArgumentBinding& binding : layout->bindings)
+    {
+      if(binding.binding == kMscGrsArgumentBufferIndex &&
+         binding.type == ArgumentType::storageBuffer)
+        mscGrsBinding = true;
+    }
+  }
   result.bindingLayout = buildMetalPipelineBindingLayout(
-    desc.bindingSchema, {}, resources);
+    desc.bindingSchema, {}, resources, false, mscGrsBinding);
   result.specializationVariant = desc.specializationVariant;
   result.computeThreadsPerThreadgroup = desc.threadgroupSize;
 

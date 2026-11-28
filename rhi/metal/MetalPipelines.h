@@ -16,7 +16,8 @@ namespace demo::rhi::metal {
 
 [[nodiscard]] MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
   const PipelineBindingSchemaDesc& schema, const VertexInputLayoutDesc& vertexInput,
-  const MetalResourceTable& resources, bool useNestedResourceArgumentBuffer = false);
+  const MetalResourceTable& resources, bool useNestedResourceArgumentBuffer = false,
+  bool mscGrsBinding = false);
 
 [[nodiscard]] MetalPipelineRecord compileMetalGraphicsPipeline(
   MTL::Device& device, MTL4::Compiler& compiler, const GraphicsPipelineDesc& desc,
