@@ -916,11 +916,17 @@ namespace demo
 		{
 			const rhi::TextureFormat depthFormat = findPortableDepthFormat(*m_device.device);
 			const rhi::TextureFormat emissiveFormat = findPortableGBufferEmissiveFormat(*m_device.device);
+			const rhi::TextureFormat gbufferNormalFormat =
+#if defined(__ANDROID__)
+				rhi::TextureFormat::rgba8Unorm;
+#else
+				rhi::TextureFormat::rgba16Sfloat;
+#endif
 			SceneResources::CreateInfo sceneResourcesInit{
 				.size = m_swapchainDependent.windowSize,
 				.color = {
 					rhi::TextureFormat::rgba8Unorm, // GBuffer0: BaseColor.rgb + roughness
-					rhi::TextureFormat::rgba8Unorm, // GBuffer1: oct normal.xy + metallic + AO
+					gbufferNormalFormat, // GBuffer1: oct normal.xy (16-bit on desktop) + metallic + AO
 					emissiveFormat, // GBuffer2: emissive.rgb (alpha is unused)
 				},
 				.depth = depthFormat,

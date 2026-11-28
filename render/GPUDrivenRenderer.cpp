@@ -7231,6 +7231,10 @@ namespace demo
 		m_passExecutor.addPass(*m_csmShadowPass);
 		m_passExecutor.addPass(*m_shadowAtlasPass);
 		m_passExecutor.addPass(*m_gbufferPass);
+		// VelocityPass runs right after GBufferPass so all RT/screen-space temporal
+		// denoisers (Stochastic Direct Light, RTAO, RT Reflection, RTGI) can consume
+		// current-frame motion vectors before DeferredLightingComposite.
+		m_passExecutor.addPass(*m_velocityPass);
 		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
 		// the freshly written irradiance; it no-ops when RTGI is disabled.
 		m_passExecutor.addPass(*m_rtgiTracePass);
@@ -7249,7 +7253,6 @@ namespace demo
 		// before post-processing; no-ops unless both DDGIConfig::enabled and
 		// the ImGui visualize toggle are on.
 		m_passExecutor.addPass(*m_ddgiDebugPass);
-		m_passExecutor.addPass(*m_velocityPass);
 		m_passExecutor.addPass(*m_taaResolvePass);
 		m_passExecutor.addPass(*m_bloomPrefilterPass);
 		m_passExecutor.addPass(*m_bloomDownsamplePass);
