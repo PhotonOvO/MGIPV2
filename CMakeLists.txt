@@ -1535,7 +1535,8 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_reflection_trace.slang"
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_hit_shading.slang")
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_hit_shading.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_common.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -1672,7 +1673,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RTGI_KERNEL_HEADER
       AVAILABLE_VAR DEMO_RTGI_KERNEL_AVAILABLE
-      SRV 16
+      SRV 528
       UAV 4
       SMP 5)
     if(DEMO_RTGI_KERNEL_AVAILABLE)
@@ -1687,7 +1688,7 @@ if(USE_SLANG)
       ENTRY CS_TraceRTReflection
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RT_REFLECTION_KERNEL_HEADER
-      SRV 16
+      SRV 528
       UAV 4
       SMP 5)
     list(APPEND GENERATED_SHADER_METAL_HEADERS

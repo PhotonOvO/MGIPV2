@@ -896,6 +896,8 @@ namespace demo
 			rhi::TextureViewHandle prevHDRView,
 			rhi::AccelerationStructureHandle tlas,
 			rhi::TextureViewHandle prevDepthView,
+			rhi::BufferHandle materialBuffer,
+			std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 			rhi::TextureViewHandle outputView,
 			rhi::SamplerHandle linearSampler,
 			rhi::BufferHandle cbvBuffer,

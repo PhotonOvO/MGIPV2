@@ -46,19 +46,12 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         const float u1 = rtgiRadicalInverse(rayIndex * 2654435761u + pixelHash);
         const float3 rayDir = rtgiCosineHemisphere(float2(u0, u1), normal);
 
-        RayDesc ray;
-        ray.Origin = radianceOffset;
-        ray.Direction = rayDir;
-        ray.TMin = 0.0f;
-        ray.TMax = maxDistance;
-        RayQuery<RAY_FLAG_NONE> query;
-        query.TraceRayInline(sceneAS, RAY_FLAG_NONE, 0xFF, ray);
-        query.Proceed();
+        const RTHitResult hitRes = rtTraceClosestHitRay(radianceOffset, rayDir, 0.0f, maxDistance);
 
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        if (hitRes.hit)
         {
-            const float3 hitPosition = radianceOffset + rayDir * query.CommittedRayT();
-            const RTHit hit = fetchHit(query, rayDir);
+            const float3 hitPosition = radianceOffset + rayDir * hitRes.rayT;
+            const RTHit hit = fetchHit(hitRes, rayDir, 1.0f);
             accumulated += shadeHit(hit, hitPosition, rayDir, pixelHash + rayIndex * 2654435761u);
         }
         else

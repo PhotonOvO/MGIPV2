@@ -128,7 +128,11 @@ namespace demo
 		params.params3[3] = rtgiConfig.rtgiResolutionScale;
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
+		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();
+		const auto bindlessTexViews = geomMatDB.getBindlessTextureViews();
 		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
+		params.params4[1] = (!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f;
+		params.params4[2] = static_cast<float>(bindlessTexViews.size());
 
 		if (m_renderer->isRTGIFurnaceEnabled() && !m_renderer->isRTGIFurnaceNormalMode())
 		{
@@ -137,6 +141,7 @@ namespace demo
 			params.params1[2] = 1.0f;
 			params.params0[2] = 1.0f;
 			params.params3[2] = 0.0f;
+			params.params4[1] = 0.0f; // disable texture sampling so furnace albedo override is exact
 			if (m_renderer->isRTGIFurnaceHitMode())
 			{
 				instanceBuffer = m_renderer->getRTGIFurnaceWhiteInstanceBuffer();
@@ -177,6 +182,8 @@ namespace demo
 				sceneView->sceneColorHistoryReadView,
 				asManager.getTLAS(),
 				m_renderer->getRTGIPrevDepthView(),
+				geomMatDB.getMaterialBuffer(),
+				bindlessTexViews,
 				outputView,
 				m_renderer->getLinearClampSampler(),
 				context.transientAllocator->getBufferHandle(),

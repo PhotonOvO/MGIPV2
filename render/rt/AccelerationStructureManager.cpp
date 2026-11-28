@@ -385,7 +385,7 @@ namespace demo
 			dst.mask |= 0xFCu;
 			dst.flags = src.opaque
 				? (rhi::RTInstanceFlags::forceOpaque | rhi::RTInstanceFlags::triangleCullDisable)
-				: rhi::RTInstanceFlags::triangleCullDisable;
+				: (rhi::RTInstanceFlags::forceNonOpaque | rhi::RTInstanceFlags::triangleCullDisable);
 			dst.blas = m_blases[src.blasIndex];
 		}
 

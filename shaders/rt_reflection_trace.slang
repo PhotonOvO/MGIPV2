@@ -88,21 +88,14 @@ void CS_TraceRTReflection(uint3 dispatchThreadId : SV_DispatchThreadID)
         const float3 H = normalize(b1 * Hlocal.x + b2 * Hlocal.y + N * Hlocal.z);
         const float3 rayDir = 2.0f * dot(V, H) * H - V;
 
-        RayDesc ray;
-        ray.Origin = origin;
-        ray.Direction = rayDir;
-        ray.TMin = 0.0f;
-        ray.TMax = maxDistance;
-        RayQuery<RAY_FLAG_NONE> query;
-        query.TraceRayInline(sceneAS, RAY_FLAG_NONE, 0xFF, ray);
-        query.Proceed();
+        const RTHitResult hitRes = rtTraceClosestHitRay(origin, rayDir, 0.0f, maxDistance);
 
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        if (hitRes.hit)
         {
-            const float3 hitPosition = origin + rayDir * query.CommittedRayT();
-            const RTHit hit = fetchHit(query, rayDir);
+            const float3 hitPosition = origin + rayDir * hitRes.rayT;
+            const RTHit hit = fetchHit(hitRes, rayDir, perceptualRoughness);
             accumulated += shadeHit(hit, hitPosition, rayDir, pixelHash + rayIndex * 2654435761u);
-            distanceSum += query.CommittedRayT();
+            distanceSum += hitRes.rayT;
         }
         else
         {

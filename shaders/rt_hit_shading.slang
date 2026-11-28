@@ -1,43 +1,32 @@
-// rt_hit_shading.slang — shared hit-point shading for the RTGI diffuse and RT
-// reflection kernels (T2.1). Both kernels #include this module so the resource
-// layout (T1.3), the instance table and the hit shading stay identical.
+// rt_hit_shading.slang — shared textured hit-point shading + Alpha-Test RayQuery
+// helpers for RTGI diffuse and RT specular reflection kernels.
 //
 // Compiled Slang -> HLSL (cs_6_5) -> DXC -> MSC inline RayQuery. Root signature:
-//   SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0.
+//   SRV t0..t527 (t0..t15 core + t16..t527 bindless material textures),
+//   UAV u0..u3, sampler s0..s4, CBV b0.
 #ifndef RT_HIT_SHADING_SLANG
 #define RT_HIT_SHADING_SLANG
 
-#include "shader_io.h"
+#include "rt_common.slang"
 
-// --- Shared resource layout (T1.3) -------------------------------------------
-[[vk::binding(0, 0)]] Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
-[[vk::binding(1, 0)]] Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
-[[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
-[[vk::binding(3, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
+// --- Shared resource layout --------------------------------------------------
+[[vk::binding(0, 0)]]  Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
+[[vk::binding(1, 0)]]  Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
+[[vk::binding(2, 0)]]  Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
+[[vk::binding(3, 0)]]  RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
+[[vk::binding(4, 0)]]  StructuredBuffer<RTInstance> instanceShading DEMO_REGISTER(t3);
+[[vk::binding(5, 0)]]  Texture2D<float4> gbuffer0         DEMO_REGISTER(t4); // baseColor + roughness
+[[vk::binding(6, 0)]]  ByteAddressBuffer vertexArena      DEMO_REGISTER(t5);
+[[vk::binding(7, 0)]]  ByteAddressBuffer indexArena       DEMO_REGISTER(t6);
+[[vk::binding(8, 0)]]  StructuredBuffer<LightData> rtPointLightBuffer DEMO_REGISTER(t7);
+[[vk::binding(9, 0)]]  StructuredBuffer<LightData> rtSpotLightBuffer  DEMO_REGISTER(t8);
+[[vk::binding(10, 0)]] Texture2D<float4> prevHDRTex       DEMO_REGISTER(t9); // multi-bounce feedback
+[[vk::binding(11, 0)]] Texture2D<float>  prevDepthTex     DEMO_REGISTER(t11);
+[[vk::binding(12, 0)]] StructuredBuffer<RTMaterialData> rtMaterials DEMO_REGISTER(t12);
+[[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
-// Per-instance material + geometry, indexed by CommittedInstanceID(). Built on the
-// CPU in the exact TLAS instance order. Must match SceneRayTracingStructure::InstanceShading.
-struct RTInstance
-{
-    float4 baseColor;   // rgb albedo
-    float4 material;    // x metallic, y roughness, z emissiveStrength, w alphaMode
-    float4 emissive;    // rgb emissiveFactor
-    uint4  geometry;    // x vertexByteOffset, y indexByteOffset, z stride, w flags(bit0 valid)
-    float4 normalRow0;  // inverse-transpose(world) 3x3, rows
-    float4 normalRow1;
-    float4 normalRow2;
-};
-[[vk::binding(4, 0)]] StructuredBuffer<RTInstance> instanceShading DEMO_REGISTER(t3);
-[[vk::binding(5, 0)]] Texture2D<float4> gbuffer0       DEMO_REGISTER(t4); // baseColor + roughness
-[[vk::binding(6, 0)]] ByteAddressBuffer vertexArena    DEMO_REGISTER(t5);
-[[vk::binding(7, 0)]] ByteAddressBuffer indexArena     DEMO_REGISTER(t6);
-[[vk::binding(8, 0)]] StructuredBuffer<LightData> rtPointLightBuffer DEMO_REGISTER(t7);
-[[vk::binding(9, 0)]] StructuredBuffer<LightData> rtSpotLightBuffer  DEMO_REGISTER(t8);
-[[vk::binding(10, 0)]] Texture2D<float4> prevHDRTex    DEMO_REGISTER(t9); // multi-bounce feedback (T2.6)
-[[vk::binding(11, 0)]] Texture2D<float> prevDepthTex   DEMO_REGISTER(t11);
-
-[[vk::binding(12, 0)]] SamplerState linearSampler      DEMO_REGISTER(s0);
-[[vk::binding(13, 0)]] RWTexture2D<float4> rtgiOut     DEMO_REGISTER(u0);
+[[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
+[[vk::binding(0, 1)]] RWTexture2D<float4> rtgiOut         DEMO_REGISTER(u0);
 
 struct RTGIParams
 {
@@ -52,7 +41,7 @@ struct RTGIParams
     float4x4 prevViewProjection;
     float4 params2;            // x = instanceCount, y = pointLightCount, z = spotLightCount, w = maxLocalLights
     float4 params3;            // x = reflectionRoughnessCutoff, y = multiBounceIntensity, z = flags, w = resolutionScale
-    float4 params4;            // x = near plane (reverse-Z depth linearization for T2.6 feedback)
+    float4 params4;            // x = near plane, y = texturedHitShadingEnabled (1=on, 0=furnace override), z = bindlessTexCount
 };
 [[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
 
@@ -63,7 +52,7 @@ static const uint kRTGIFlagEmissive    = 4u;
 static const uint kRTGIFlagSunShadow   = 8u;
 
 static const float kRTGITwoPi = 6.28318530718f;
-static const float kRTGIPi = 3.14159265359f;
+static const float kRTGIPi    = 3.14159265359f;
 
 // --- Screen-space / environment helpers -------------------------------------
 float2 rtgiFramebufferUvToNdc(float2 uv)
@@ -119,7 +108,6 @@ float3 rtgiReconstructWorldPosition(float2 uv, float depth)
     return worldPos.xyz / worldPos.w;
 }
 
-// Robust orthonormal basis (Duff et al. 2017).
 void rtgiBranchlessONB(float3 n, out float3 b1, out float3 b2)
 {
     float sign = n.z >= 0.0 ? 1.0 : -1.0;
@@ -129,7 +117,6 @@ void rtgiBranchlessONB(float3 n, out float3 b1, out float3 b2)
     b2 = float3(b, sign + n.y * n.y * a, -n.y);
 }
 
-// PCG-ish integer hash so each pixel/frame gets a decorrelated offset.
 uint rtgiHash(uint value)
 {
     value = value * 747796405u + 2891336453u;
@@ -157,7 +144,114 @@ float3 rtgiCosineHemisphere(float2 u, float3 n)
     return normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + n * cosTheta);
 }
 
-// --- Hit fetch (T2.1) --------------------------------------------------------
+// --- Inline RayQuery Alpha-Test candidate evaluation -------------------------
+bool rtAcceptAlphaTestCandidate(uint instanceId, uint primIndex, float2 bary)
+{
+    const uint texCount = uint(rtgiParams.params4.z);
+    if (rtgiParams.params4.y < 0.5f || texCount == 0u)
+        return true;
+
+    uint instCount = 0u, instStride = 0u;
+    instanceShading.GetDimensions(instCount, instStride);
+    if (instanceId >= instCount)
+        return true;
+
+    const RTMaterialData mat = rtMaterials[instanceId];
+    const uint alphaMode = uint(mat.alphaAndWorkflow.y + 0.5f);
+    if (alphaMode == 0u)
+        return true;
+    if (alphaMode == 2u)
+        return false; // transparent blend geometry does not block opaque/shadow rays
+
+    float alpha = mat.baseColorFactor.a;
+    const int baseTex = mat.textureIndices0.x;
+    if (baseTex >= 0 && uint(baseTex) < texCount && uint(baseTex) < kRTBindlessMaterialTextureCapacity)
+    {
+        const RTInstance inst = instanceShading[instanceId];
+        const float2 uv = rtInterpolateUV(inst, primIndex, bary, vertexArena, indexArena);
+        alpha *= rtBindlessTextures[NonUniformResourceIndex(uint(baseTex))]
+                     .SampleLevel(linearSampler, uv, 1.0f).a;
+    }
+    return alpha >= mat.alphaAndWorkflow.x;
+}
+
+// Visibility ray (shadow / AO) with while(Proceed()) Alpha-Test support.
+bool rtTraceVisibilityRay(float3 origin, float3 dir, float tMin, float tMax)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+    q.TraceRayInline(sceneAS,
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (rtAcceptAlphaTestCandidate(q.CandidateInstanceID(),
+                                           q.CandidatePrimitiveIndex(),
+                                           q.CandidateTriangleBarycentrics()))
+            {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    return q.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+// Plain POD closest-hit result so RayQuery objects stay strictly local (required by MSC DXIL lowering).
+struct RTHitResult
+{
+    bool   hit;
+    float  rayT;
+    uint   instanceId;
+    uint   primIndex;
+    float2 bary;
+};
+
+// Closest-hit ray with while(Proceed()) Alpha-Test support.
+RTHitResult rtTraceClosestHitRay(float3 origin, float3 dir, float tMin, float tMax)
+{
+    RTHitResult res;
+    res.hit = false;
+    res.rayT = tMax;
+    res.instanceId = 0u;
+    res.primIndex = 0u;
+    res.bary = float2(0.0f, 0.0f);
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(sceneAS, RAY_FLAG_NONE, 0xFF, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (rtAcceptAlphaTestCandidate(q.CandidateInstanceID(),
+                                           q.CandidatePrimitiveIndex(),
+                                           q.CandidateTriangleBarycentrics()))
+            {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        res.hit = true;
+        res.rayT = q.CommittedRayT();
+        res.instanceId = q.CommittedInstanceID();
+        res.primIndex = q.CommittedPrimitiveIndex();
+        res.bary = q.CommittedTriangleBarycentrics();
+    }
+    return res;
+}
+
+// --- Hit fetch (interpolated normal + UV + Bindless PBR texture sampling) ----
 struct RTHit
 {
     float3 albedo;
@@ -168,11 +262,7 @@ struct RTHit
     float emissiveStrength;
 };
 
-// Reads the instance material and, when the mesh is backed by the shared arena,
-// interpolates the vertex normal via the committed primitive + barycentrics and
-// transforms it by the instance normal matrix. Falls back to the facing ray
-// normal otherwise (own-buffer meshes cannot be read through t5/t6).
-RTHit fetchHit(RayQuery<RAY_FLAG_NONE> q, float3 rayDir)
+RTHit fetchHit(RTHitResult hitRes, float3 rayDir, float rayConeRoughness)
 {
     RTHit hit;
     hit.albedo = float3(0.6f, 0.6f, 0.6f);
@@ -182,10 +272,9 @@ RTHit fetchHit(RayQuery<RAY_FLAG_NONE> q, float3 rayDir)
     hit.emissive = float3(0, 0, 0);
     hit.emissiveStrength = 0.0f;
 
-    uint instanceCount = 0;
-    uint instanceStride = 0;
+    uint instanceCount = 0u, instanceStride = 0u;
     instanceShading.GetDimensions(instanceCount, instanceStride);
-    const uint instanceId = q.CommittedInstanceID();
+    const uint instanceId = hitRes.instanceId;
     if (instanceId >= instanceCount)
         return hit;
 
@@ -198,99 +287,145 @@ RTHit fetchHit(RayQuery<RAY_FLAG_NONE> q, float3 rayDir)
     hit.emissiveStrength = inst.material.z;
     hit.emissive = inst.emissive.rgb;
 
-    if ((inst.geometry.w & 1u) != 0u)
+    float2 uv = float2(0.0f, 0.0f);
+    rtInterpolateNormalAndUV(inst, hitRes.primIndex, hitRes.bary, rayDir,
+                             vertexArena, indexArena, hit.normal, uv);
+
+    // Textured Hit Shading (disabled during white-furnace albedo override checks).
+    const uint texCount = uint(rtgiParams.params4.z);
+    if (rtgiParams.params4.y > 0.5f && texCount > 0u)
     {
-        const uint prim = q.CommittedPrimitiveIndex();
-        const uint indexBase = inst.geometry.y + prim * 12u;
-        const uint i0 = indexArena.Load(indexBase);
-        const uint i1 = indexArena.Load(indexBase + 4u);
-        const uint i2 = indexArena.Load(indexBase + 8u);
-        const uint stride = inst.geometry.z;
-        const uint vbase = inst.geometry.x;
-        const float3 n0 = asfloat(vertexArena.Load3(vbase + i0 * stride + 12u));
-        const float3 n1 = asfloat(vertexArena.Load3(vbase + i1 * stride + 12u));
-        const float3 n2 = asfloat(vertexArena.Load3(vbase + i2 * stride + 12u));
-        const float2 bary = q.CommittedTriangleBarycentrics();
-        const float3 nLocal = n0 * (1.0f - bary.x - bary.y) + n1 * bary.x + n2 * bary.y;
-        float3 nWorld = float3(
-            dot(inst.normalRow0.xyz, nLocal),
-            dot(inst.normalRow1.xyz, nLocal),
-            dot(inst.normalRow2.xyz, nLocal));
-        if (dot(nWorld, nWorld) > 1e-12f)
+        const RTMaterialData mat = rtMaterials[instanceId];
+        const float mip = rtComputeRayConeMip(hitRes.rayT, rayConeRoughness);
+
+        const int baseTex = mat.textureIndices0.x;
+        if (baseTex >= 0 && uint(baseTex) < texCount && uint(baseTex) < kRTBindlessMaterialTextureCapacity)
         {
-            nWorld = normalize(nWorld);
-            if (dot(nWorld, -rayDir) < 0.0f)
-                nWorld = -nWorld; // double-sided
-            hit.normal = nWorld;
+            const float3 texRgb = rtBindlessTextures[NonUniformResourceIndex(uint(baseTex))]
+                                      .SampleLevel(linearSampler, uv, mip).rgb;
+            hit.albedo = texRgb * mat.baseColorFactor.rgb;
+        }
+        else
+        {
+            hit.albedo = mat.baseColorFactor.rgb;
+        }
+
+        const int mrTex = mat.textureIndices0.z;
+        if (mrTex >= 0 && uint(mrTex) < texCount && uint(mrTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            const float4 mr = rtBindlessTextures[NonUniformResourceIndex(uint(mrTex))]
+                                  .SampleLevel(linearSampler, uv, mip);
+            const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
+            if (workflow == 1u)
+            {
+                hit.metallic = 0.0f;
+                hit.roughness = saturate(1.0f - mr.a * mat.pbrFactors.y);
+            }
+            else
+            {
+                hit.metallic = saturate(mr.b * mat.pbrFactors.x);
+                hit.roughness = saturate(mr.g * mat.pbrFactors.y);
+            }
+        }
+
+        const int emTex = mat.textureIndices1.x;
+        if (emTex >= 0 && uint(emTex) < texCount && uint(emTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            hit.emissive = rtBindlessTextures[NonUniformResourceIndex(uint(emTex))]
+                               .SampleLevel(linearSampler, uv, mip).rgb * mat.emissiveFactor.rgb;
         }
     }
+
     return hit;
 }
 
-// --- Local lights (T2.3) -----------------------------------------------------
-// Uniformly samples K of the point+spot lights, weights by count/K, and shadows
-// each with a ray to the light. Attenuation matches shader.light.slang's
-// evaluateLocalLight (windowed inverse-square + spot cone).
-float3 shadeLocalLights(float3 hitPos, float3 N, float3 albedo, uint seed)
+// --- RIS Local light shading on secondary hits (1 visibility ray instead of K) ---
+float3 evaluateUnshadowedLocalLight(LightData light, float3 hitPos, float3 N, float3 albedo,
+                                    out float3 outL, out float outDist)
+{
+    const float3 toLight = light.positionOrDirection - hitPos;
+    outDist = length(toLight);
+    if (outDist <= 0.0001f || outDist >= light.range)
+    {
+        outL = float3(0, 1, 0);
+        return float3(0, 0, 0);
+    }
+    outL = toLight / outDist;
+    const float NdotL = saturate(dot(N, outL));
+    if (NdotL <= 0.0f)
+        return float3(0, 0, 0);
+
+    const float invDistSq = 1.0f / max(outDist * outDist, 0.01f);
+    const float dr = outDist / max(light.range, 0.0001f);
+    const float rangeAtt = pow(saturate(1.0f - pow(dr, 4.0f)), 2.0f);
+    float spotAtt = 1.0f;
+    if (light.lightType == LLightTypeSpot)
+    {
+        const float3 sd = normalize(light.spotDirection);
+        const float spotCos = dot(sd, -outL);
+        spotAtt = smoothstep(cos(light.spotOuterAngle), cos(light.spotInnerAngle), spotCos);
+    }
+    const float3 radiance = light.color * light.intensity * invDistSq * rangeAtt * spotAtt;
+    return albedo * (1.0f / kRTGIPi) * radiance * NdotL;
+}
+
+float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
 {
     const uint pointCount = uint(rtgiParams.params2.y);
     const uint spotCount = uint(rtgiParams.params2.z);
     const uint totalCount = pointCount + spotCount;
     if (totalCount == 0u)
         return float3(0, 0, 0);
-    const uint K = min(max(uint(rtgiParams.params2.w), 1u), totalCount);
-    const float hitBias = max(rtgiParams.params1.y, 0.0f);
-    float3 sum = float3(0, 0, 0);
-    for (uint s = 0; s < K; ++s)
+
+    // Draw M <= 8 candidates, pick 1 via weighted reservoir (RIS), trace 1 visibility ray.
+    const uint M = min(max(uint(rtgiParams.params2.w), 4u), min(totalCount, 8u));
+    float wSum = 0.0f;
+    float selectedTarget = 0.0f;
+    float3 selectedContrib = float3(0, 0, 0);
+    float3 selectedL = float3(0, 1, 0);
+    float selectedDist = 0.0f;
+
+    uint rng = seed;
+    for (uint s = 0u; s < M; ++s)
     {
-        const uint idx = rtgiHash(seed + s * 2654435761u) % totalCount;
-        LightData light;
-        if (idx < pointCount)
-            light = rtPointLightBuffer[idx];
-        else
-            light = rtSpotLightBuffer[idx - pointCount];
+        rng = rtgiHash(rng + s * 2654435761u);
+        const uint idx = rng % totalCount;
+        const LightData light = (idx < pointCount)
+            ? rtPointLightBuffer[idx]
+            : rtSpotLightBuffer[idx - pointCount];
 
-        const float3 toLight = light.positionOrDirection - hitPos;
-        const float dist = length(toLight);
-        if (dist <= 0.0001f || dist >= light.range)
-            continue;
-        const float3 L = toLight / dist;
-        const float NdotL = saturate(dot(N, L));
-        if (NdotL <= 0.0f)
+        float3 L;
+        float dist;
+        const float3 contrib = evaluateUnshadowedLocalLight(light, hitPos, N, albedo, L, dist);
+        const float targetPdf = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
+        if (targetPdf <= 1e-6f)
             continue;
 
-        RayDesc sr;
-        sr.Origin = hitPos + N * hitBias;
-        sr.Direction = L;
-        sr.TMin = 0.0f;
-        sr.TMax = dist;
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> sq;
-        sq.TraceRayInline(sceneAS,
-            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, sr);
-        sq.Proceed();
-        if (sq.CommittedStatus() != COMMITTED_NOTHING)
-            continue;
-
-        const float invDistSq = 1.0f / max(dist * dist, 0.01f);
-        const float dr = dist / max(light.range, 0.0001f);
-        const float rangeAtt = pow(saturate(1.0f - pow(dr, 4.0f)), 2.0f);
-        float spotAtt = 1.0f;
-        if (light.lightType == LLightTypeSpot)
+        // Uniform proposal pdf = 1 / totalCount -> weight = targetPdf * totalCount.
+        const float w = targetPdf * float(totalCount);
+        wSum += w;
+        const float u = rtgiRadicalInverse(rtgiHash(rng ^ 0x9E3779B9u));
+        if (u * wSum < w)
         {
-            const float3 sd = normalize(light.spotDirection);
-            const float spotCos = dot(sd, -L);
-            spotAtt = smoothstep(cos(light.spotOuterAngle), cos(light.spotInnerAngle), spotCos);
+            selectedTarget = targetPdf;
+            selectedContrib = contrib;
+            selectedL = L;
+            selectedDist = dist;
         }
-        const float3 radiance = light.color * light.intensity * invDistSq * rangeAtt * spotAtt;
-        sum += albedo * (1.0f / kRTGIPi) * radiance * NdotL;
     }
-    return sum * (float(totalCount) / float(K));
+
+    if (selectedTarget <= 1e-6f || wSum <= 0.0f)
+        return float3(0, 0, 0);
+
+    const float hitBias = max(rtgiParams.params1.y, 0.0f);
+    if (!rtTraceVisibilityRay(hitPos + N * hitBias, selectedL, 0.0f, selectedDist))
+        return float3(0, 0, 0);
+
+    const float risWeight = (wSum / float(M)) / selectedTarget;
+    return selectedContrib * risWeight;
 }
 
-// --- Hit shading (T2.2 / T2.3 / T2.4 / T2.5) ---------------------------------
-// Returns the outgoing radiance at the hit point: shadowed sun + sampled local
-// lights + emissive + single-bounce sky indirect. The caller accumulates this as
-// the ray's radiance contribution (the cosine estimator applies the PI factor).
+// --- Hit shading (direct shadowed sun + RIS local light + emissive + bounce) -
 float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
 {
     const float3 N = hit.normal;
@@ -299,10 +434,7 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
     const float hitBias = max(rtgiParams.params1.y, 0.0f);
     float3 Lo = float3(0, 0, 0);
 
-    // T2.6 multi-bounce: if the hit point reprojects into the previous frame and
-    // its linear depth matches the stored prev-depth, the previous-frame HDR is the
-    // full outgoing radiance at that point (direct + earlier bounces). Use it INSTEAD
-    // of analytic shading to avoid double-counting; fall through when invalid.
+    // Multi-bounce feedback from previous-frame HDR when hit reprojects validly.
     if ((flags & kRTGIFlagMultiBounce) != 0u)
     {
         const float4 prevClip = mul(rtgiParams.prevViewProjection, float4(hitPos, 1.0f));
@@ -323,11 +455,9 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
         }
     }
 
-    // T2.4 emissive
     if ((flags & kRTGIFlagEmissive) != 0u)
         Lo += hit.emissive * hit.emissiveStrength;
 
-    // T2.2 sun with a shadow ray
     const float3 sunDir = normalize(rtgiParams.sunDirection.xyz);
     const float sunNdotL = saturate(dot(N, sunDir));
     if (sunNdotL > 0.0f && rtgiParams.sunDirection.w > 0.0f)
@@ -335,28 +465,17 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
         float shadow = 1.0f;
         if ((flags & kRTGIFlagSunShadow) != 0u)
         {
-            RayDesc sr;
-            sr.Origin = hitPos + N * hitBias;
-            sr.Direction = sunDir;
-            sr.TMin = 0.0f;
-            sr.TMax = 1e4f;
-            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> sq;
-            sq.TraceRayInline(sceneAS,
-                RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, sr);
-            sq.Proceed();
-            if (sq.CommittedStatus() != COMMITTED_NOTHING)
+            if (!rtTraceVisibilityRay(hitPos + N * hitBias, sunDir, 0.0f, 1e4f))
                 shadow = 0.0f;
         }
         Lo += albedo * (1.0f / kRTGIPi) * rtgiParams.sunColor.rgb
               * (rtgiParams.sunDirection.w * sunNdotL * shadow);
     }
 
-    // T2.3 local lights
     if ((flags & kRTGIFlagLocalLights) != 0u)
-        Lo += shadeLocalLights(hitPos, N, albedo, seed);
+        Lo += shadeLocalLightsRIS(hitPos, N, albedo, seed);
 
-    // T2.5 single-bounce sky indirect (uniform-sky irradiance approximation:
-    // albedo/PI * PI * skyRadiance(N)). T2.6 feedback replaces this when valid.
+    // Single-bounce sky indirect fallback (exact albedo * E_sky / PI * PI).
     Lo += albedo * rtgiSampleEnvironment(N);
 
     return Lo;

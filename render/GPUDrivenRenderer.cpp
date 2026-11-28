@@ -11188,11 +11188,27 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				std::vector<rhi::TextureViewHandle> txTextureViews;
 				if (m_sceneTransactionRendererStateLease->deviceResources != nullptr)
 				{
+					// Index txTextureViews in exact upload->textures[i] order so it matches
+					// RenderDevice::getMaterialTextureIndices() (baseIndex = 0 on tx path).
 					const auto& txTextures = m_sceneTransactionRendererStateLease->deviceResources->textures;
-					txTextureViews.reserve(txTextures.size());
+					std::unordered_map<uint64_t, rhi::TextureViewHandle> viewByHandle;
+					viewByHandle.reserve(txTextures.size());
 					for (const auto& entry : txTextures)
 					{
-						txTextureViews.push_back(entry.record.cold.ownedTextureView);
+						const uint64_t key = (static_cast<uint64_t>(entry.handle.generation) << 32u)
+							| static_cast<uint64_t>(entry.handle.index);
+						viewByHandle.emplace(key, entry.record.cold.ownedTextureView);
+					}
+					txTextureViews.resize(uploadRef->textures.size());
+					for (size_t i = 0; i < uploadRef->textures.size(); ++i)
+					{
+						const TextureHandle h = uploadRef->textures[i];
+						const uint64_t key = (static_cast<uint64_t>(h.generation) << 32u)
+							| static_cast<uint64_t>(h.index);
+						if (const auto it = viewByHandle.find(key); it != viewByHandle.end())
+						{
+							txTextureViews[i] = it->second;
+						}
 					}
 				}
 				auto resolveTxMaterial = [this, uploadRef](const SceneUploadResult::SceneDrawRecord& rec,
@@ -13116,7 +13132,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
 		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			const std::array<rhi::ArgumentBinding, 12> srvBindings{{
+			const std::array<rhi::ArgumentBinding, 14> srvBindings{{
 				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -13129,6 +13145,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{9,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{10, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 				{11, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+				{12, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
+				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
 			const std::array<rhi::ArgumentBinding, 1> uavBindings{{
 				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
@@ -13443,6 +13462,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::TextureViewHandle prevHDRView,
 		rhi::AccelerationStructureHandle tlas,
 		rhi::TextureViewHandle prevDepthView,
+		rhi::BufferHandle materialBuffer,
+		std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 		rhi::TextureViewHandle outputView,
 		rhi::SamplerHandle linearSampler,
 		rhi::BufferHandle cbvBuffer,
@@ -13457,7 +13478,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return result;
 		}
 		std::vector<rhi::ArgumentWrite> srvWrites;
-		srvWrites.reserve(12);
+		srvWrites.reserve(13u + bindlessMaterialTextures.size());
 		const auto addTex = [&](uint32_t reg, rhi::TextureViewHandle v)
 		{
 			if (!v.isNull())
@@ -13487,6 +13508,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		srvWrites.push_back(rhi::ArgumentWrite{
 			.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = tlas});
 		addTex(11, prevDepthView);
+		addBuf(12, materialBuffer);
+		const uint32_t texLimit = static_cast<uint32_t>(std::min<size_t>(
+			bindlessMaterialTextures.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures));
+		for (uint32_t i = 0; i < texLimit; ++i)
+		{
+			if (!bindlessMaterialTextures[i].isNull())
+			{
+				srvWrites.push_back(rhi::ArgumentWrite{
+					.binding = 16u,
+					.arrayElement = i,
+					.type = rhi::ArgumentType::sampledTexture,
+					.textureView = bindlessMaterialTextures[i],
+				});
+			}
+		}
 
 		const std::array<rhi::ArgumentWrite, 1> uavWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
