@@ -6768,10 +6768,18 @@ namespace demo
 			estimatedTextureUploadBytes = sliceEnd;
 			preparedTextureUploads.push_back(std::move(prepared));
 		}
+		uint64_t estimatedMeshStagingBytes = 0;
 		for (const MeshUploadPlan& meshPlan : plan.meshes)
 		{
+			const uint64_t derivedIndexBytes =
+				meshPlan.meshIndex < asset.meshLodPayloads.size()
+					? static_cast<uint64_t>(asset.meshLodPayloads[meshPlan.meshIndex].indexData.size()) * sizeof(uint32_t)
+					: 0u;
+			const uint64_t totalMeshIndexBytes = meshPlan.indexByteSize + derivedIndexBytes;
 			estimatedVertexUploadBytes += meshPlan.vertexByteSize;
-			estimatedIndexUploadBytes += meshPlan.indexByteSize;
+			estimatedIndexUploadBytes += totalMeshIndexBytes;
+			estimatedMeshStagingBytes += (meshPlan.vertexByteSize + 15u) & ~uint64_t{15u};
+			estimatedMeshStagingBytes += (totalMeshIndexBytes + 15u) & ~uint64_t{15u};
 		}
 
 		struct PendingTextureUploadState
@@ -6784,8 +6792,7 @@ namespace demo
 		textureBatchUpload.init(*m_device.device, static_cast<uint64_t>(estimatedTextureUploadBytes));
 		std::vector<PendingTextureUploadState> textureUploadStates;
 		BatchUploadContext meshBatchUpload;
-		meshBatchUpload.init(*m_device.device,
-		                     static_cast<uint64_t>(estimatedVertexUploadBytes + estimatedIndexUploadBytes));
+		meshBatchUpload.init(*m_device.device, estimatedMeshStagingBytes);
 		m_meshPool.reserve(estimatedVertexUploadBytes, estimatedIndexUploadBytes, cmd);
 
 		for (PreparedSceneTextureUpload& prepared : preparedTextureUploads)
