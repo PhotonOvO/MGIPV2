@@ -45,11 +45,11 @@ bool SceneRayTracingStructure::rebuild(
       meshToBlas.emplace(rec.meshHandle.index, blasIndex);
       rhi::Device::SceneBlasGeometryDesc b;
       b.vertexBuffer = vb;
-      b.vertexBufferOffset = ownVertex ? 0 : mesh->vertexBufferOffset;
+      b.vertexBufferOffset = mesh->vertexBufferOffset;
       b.vertexStride = mesh->vertexStride;
       b.vertexCount = mesh->vertexCount;
       b.indexBuffer = ib;
-      b.indexBufferOffset = ownIndex ? 0 : mesh->indexBufferOffset;
+      b.indexBufferOffset = mesh->indexBufferOffset;
       b.indexCount = mesh->indexCount;
       meshes.push_back(b);
     }

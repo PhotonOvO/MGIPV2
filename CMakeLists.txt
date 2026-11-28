@@ -2417,6 +2417,8 @@ add_library(demo_core STATIC
   render/MeshPool.cpp
   render/SceneRayTracingStructure.h
   render/SceneRayTracingStructure.cpp
+  render/scene/GPUGeometryMaterialDB.h
+  render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
   render/scene/TemporalSurfaceHistory.cpp
   render/Camera.h

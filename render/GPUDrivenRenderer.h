@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "SceneRayTracingStructure.h"
+#include "scene/GPUGeometryMaterialDB.h"
 #include "scene/TemporalSurfaceHistory.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
 #include "passes/GPUDrivenCullingPass.h"
@@ -880,6 +881,9 @@ namespace demo
 			const std::vector<SceneRayTracingStructure::InstanceShading>& shading);
 		[[nodiscard]] rhi::BufferHandle getRTGIInstanceBuffer() const;
 		[[nodiscard]] uint32_t getRTGIInstanceCount() const { return m_rtgiInstanceCount; }
+		[[nodiscard]] rhi::BufferHandle getRTGeometryVertexArena() const;
+		[[nodiscard]] rhi::BufferHandle getRTGeometryIndexArena() const;
+		[[nodiscard]] const GPUGeometryMaterialDB& getGeometryMaterialDB() const { return m_geometryMaterialDB; }
 		bool encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
 		                const rhi::Device::RTGIRayQueryTraceDesc& desc) const;
 
@@ -1875,6 +1879,8 @@ namespace demo
 		std::vector<SceneUploadResult::SceneDrawRecord> m_sceneDrawRecords;
 		// Hardware-RT scene acceleration structure (Metal); rebuilt on scene publication.
 		SceneRayTracingStructure m_sceneRT;
+		// Unified GPU geometry & material database (packed RT vertex/index arenas + PBR materials).
+		GPUGeometryMaterialDB m_geometryMaterialDB;
 		std::vector<SubmittedTransformHistory> m_transformHistoryByDrawRecord;
 		std::vector<PersistentDrawIdentity> m_drawIdentityByDrawIndex;
 		std::vector<std::vector<uint32_t>> m_drawIndicesByDrawRecord;

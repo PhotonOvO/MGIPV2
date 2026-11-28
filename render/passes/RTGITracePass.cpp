@@ -100,10 +100,10 @@ namespace demo
 		            sizeof(rtgiDesc.prevViewProjection));
 		rtgiDesc.instanceCount = m_renderer->getRTGIInstanceCount();
 		rtgiDesc.resolutionScale = rtgiConfig.rtgiResolutionScale;
-		// T2.1/T2.3: geometry arenas + gbuffer0 + local lights for hit shading.
+		// T2.1/T2.3: unified RT geometry arenas (from GPUGeometryMaterialDB) + gbuffer0 + local lights.
 		rtgiDesc.gbuffer0 = sceneView->gbufferViews[0];
-		rtgiDesc.vertexArena = m_renderer->getMeshPool().getSharedVertexBufferRHIHandle();
-		rtgiDesc.indexArena = m_renderer->getMeshPool().getSharedIndexBufferRHIHandle();
+		rtgiDesc.vertexArena = m_renderer->getRTGeometryVertexArena();
+		rtgiDesc.indexArena = m_renderer->getRTGeometryIndexArena();
 		rtgiDesc.pointLights = m_renderer->getRTGIPointLightBuffer(context.frameIndex);
 		rtgiDesc.spotLights = m_renderer->getRTGISpotLightBuffer(context.frameIndex);
 		rtgiDesc.pointLightCount = m_renderer->getActivePointLightCount();

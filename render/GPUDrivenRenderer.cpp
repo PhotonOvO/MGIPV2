@@ -4423,6 +4423,7 @@ namespace demo
 				const rhi::BufferHandle vertex = resources->device->createBuffer(rhi::BufferDesc{
 					.size = mesh.vertexByteSize,
 					.usage = rhi::BufferUsageFlags::vertex |
+					         rhi::BufferUsageFlags::transferSrc |
 					         rhi::BufferUsageFlags::transferDst |
 					         rhi::BufferUsageFlags::shaderDeviceAddress,
 					.memoryUsage = rhi::MemoryUsage::gpuOnly,
@@ -4433,6 +4434,7 @@ namespace demo
 				const rhi::BufferHandle index = resources->device->createBuffer(rhi::BufferDesc{
 					.size = mesh.indexByteSize,
 					.usage = rhi::BufferUsageFlags::index |
+					         rhi::BufferUsageFlags::transferSrc |
 					         rhi::BufferUsageFlags::transferDst,
 					.memoryUsage = rhi::MemoryUsage::gpuOnly,
 					.debugName = "SceneTransaction.meshIndex",
@@ -7333,6 +7335,10 @@ namespace demo
 		shutdownPhase7Resources();
 		clearDDGIMeshSDF();
 		shutdownDDGIResources();
+		if (m_renderer.hasRHIDevice())
+		{
+			m_geometryMaterialDB.shutdown(getRHIDevice());
+		}
 		if (m_globalSDFPass != nullptr)
 		{
 			m_globalSDFPass->shutdownResources();
@@ -9967,16 +9973,66 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_transformHistoryByDrawRecord.push_back(makeSubmittedTransformHistory(drawRecord.worldTransform));
 		}
 
-		// Hardware-RT scene acceleration structure (Metal only; no-op on other backends).
+		// Hardware-RT scene acceleration structure + unified GPU geometry/material DB.
 		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
 		{
-			std::vector<SceneRayTracingStructure::InstanceShading> rtgiShading;
+			auto resolveMaterial = [this](const SceneUploadResult::SceneDrawRecord& rec,
+			                              const MeshRecord& mesh) -> GPUGeometryMaterialDB::MaterialResolve
+			{
+				GPUGeometryMaterialDB::MaterialResolve out{};
+				if (!rec.materialHandle.isNull())
+				{
+					const RenderDevice::MaterialTextureIndices mat =
+						m_renderer.getMaterialTextureIndices(rec.materialHandle, m_activeUploadResult);
+					out.baseColorFactor = m_renderer.getMaterialBaseColorFactor(rec.materialHandle);
+					out.emissiveFactor = glm::vec4(mat.emissiveFactor, 0.0f);
+					out.metallicFactor = mat.metallicFactor;
+					out.roughnessFactor = mat.roughnessFactor;
+					out.normalScale = mat.normalScale;
+					out.occlusionStrength = mat.occlusionStrength;
+					out.alphaCutoff = mat.alphaCutoff;
+					out.alphaMode = mat.alphaMode;
+					out.materialWorkflow = mesh.materialWorkflow;
+					out.baseColorTextureIndex = mat.baseColor;
+					out.normalTextureIndex = mat.normal;
+					out.metallicRoughnessTextureIndex = mat.metallicRoughness;
+					out.occlusionTextureIndex = mat.occlusion;
+					out.emissiveTextureIndex = mat.emissive;
+				}
+				else
+				{
+					out.baseColorFactor = mesh.baseColorFactor;
+					out.emissiveFactor = mesh.emissiveFactor;
+					out.metallicFactor = mesh.metallicFactor;
+					out.roughnessFactor = mesh.roughnessFactor;
+					out.normalScale = mesh.normalScale;
+					out.occlusionStrength = mesh.occlusionStrength;
+					out.alphaCutoff = mesh.alphaCutoff;
+					out.alphaMode = mesh.alphaMode;
+					out.materialWorkflow = mesh.materialWorkflow;
+					out.baseColorTextureIndex = mesh.baseColorTextureIndex;
+					out.normalTextureIndex = mesh.normalTextureIndex;
+					out.metallicRoughnessTextureIndex = mesh.metallicRoughnessTextureIndex;
+					out.occlusionTextureIndex = mesh.occlusionTextureIndex;
+					out.emissiveTextureIndex = mesh.emissiveTextureIndex;
+				}
+				return out;
+			};
 			const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(), m_sceneDrawRecords,
 				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
 				getMeshPool().getSharedVertexBufferRHIHandle(),
 				getMeshPool().getSharedIndexBufferRHIHandle(),
-				&rtgiShading);
-			uploadRTGIInstanceShading(rtgiShading);
+				nullptr);
+			m_geometryMaterialDB.rebuild(
+				getRHIDevice(),
+				[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
+				m_sceneDrawRecords,
+				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
+				resolveMaterial,
+				getMeshPool().getSharedVertexBufferRHIHandle(),
+				getMeshPool().getSharedIndexBufferRHIHandle(),
+				{});
+			m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
 			LOGI("[SceneRT] acceleration structure rebuilt=%d tlasID=%llu draws=%zu",
 			     rtBuilt ? 1 : 0,
 			     static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
@@ -11121,18 +11177,79 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				++m_sceneTopologyVersion;
 			}
 			m_sceneTransactionRendererStateLease = std::move(publishedState);
-			// Hardware-RT scene acceleration structure (Metal only; no-op elsewhere).
+			// Hardware-RT scene acceleration structure + unified GPU geometry/material DB.
 			if (m_sceneTransactionRendererStateLease != nullptr &&
 				getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
 			{
-				std::vector<SceneRayTracingStructure::InstanceShading> rtgiShading;
+				const SceneUploadResult* uploadRef = &m_sceneTransactionRendererStateLease->upload;
+				std::vector<rhi::TextureViewHandle> txTextureViews;
+				if (m_sceneTransactionRendererStateLease->deviceResources != nullptr)
+				{
+					const auto& txTextures = m_sceneTransactionRendererStateLease->deviceResources->textures;
+					txTextureViews.reserve(txTextures.size());
+					for (const auto& entry : txTextures)
+					{
+						txTextureViews.push_back(entry.record.cold.ownedTextureView);
+					}
+				}
+				auto resolveTxMaterial = [this, uploadRef](const SceneUploadResult::SceneDrawRecord& rec,
+				                                           const MeshRecord& mesh) -> GPUGeometryMaterialDB::MaterialResolve
+				{
+					GPUGeometryMaterialDB::MaterialResolve out{};
+					if (!rec.materialHandle.isNull())
+					{
+						const RenderDevice::MaterialTextureIndices mat =
+							m_renderer.getMaterialTextureIndices(rec.materialHandle, uploadRef);
+						out.baseColorFactor = m_renderer.getMaterialBaseColorFactor(rec.materialHandle);
+						out.emissiveFactor = glm::vec4(mat.emissiveFactor, 0.0f);
+						out.metallicFactor = mat.metallicFactor;
+						out.roughnessFactor = mat.roughnessFactor;
+						out.normalScale = mat.normalScale;
+						out.occlusionStrength = mat.occlusionStrength;
+						out.alphaCutoff = mat.alphaCutoff;
+						out.alphaMode = mat.alphaMode;
+						out.materialWorkflow = mesh.materialWorkflow;
+						out.baseColorTextureIndex = mat.baseColor;
+						out.normalTextureIndex = mat.normal;
+						out.metallicRoughnessTextureIndex = mat.metallicRoughness;
+						out.occlusionTextureIndex = mat.occlusion;
+						out.emissiveTextureIndex = mat.emissive;
+					}
+					else
+					{
+						out.baseColorFactor = mesh.baseColorFactor;
+						out.emissiveFactor = mesh.emissiveFactor;
+						out.metallicFactor = mesh.metallicFactor;
+						out.roughnessFactor = mesh.roughnessFactor;
+						out.normalScale = mesh.normalScale;
+						out.occlusionStrength = mesh.occlusionStrength;
+						out.alphaCutoff = mesh.alphaCutoff;
+						out.alphaMode = mesh.alphaMode;
+						out.materialWorkflow = mesh.materialWorkflow;
+						out.baseColorTextureIndex = mesh.baseColorTextureIndex;
+						out.normalTextureIndex = mesh.normalTextureIndex;
+						out.metallicRoughnessTextureIndex = mesh.metallicRoughnessTextureIndex;
+						out.occlusionTextureIndex = mesh.occlusionTextureIndex;
+						out.emissiveTextureIndex = mesh.emissiveTextureIndex;
+					}
+					return out;
+				};
 				const bool rtBuilt = m_sceneRT.rebuild(getRHIDevice(),
 					m_sceneTransactionRendererStateLease->upload.drawRecords,
 					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
 					getMeshPool().getSharedVertexBufferRHIHandle(),
 					getMeshPool().getSharedIndexBufferRHIHandle(),
-					&rtgiShading);
-				uploadRTGIInstanceShading(rtgiShading);
+					nullptr);
+				m_geometryMaterialDB.rebuild(
+					getRHIDevice(),
+					[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
+					m_sceneTransactionRendererStateLease->upload.drawRecords,
+					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
+					resolveTxMaterial,
+					getMeshPool().getSharedVertexBufferRHIHandle(),
+					getMeshPool().getSharedIndexBufferRHIHandle(),
+					txTextureViews);
+				m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
 				LOGI("[SceneRT] TLAS rebuilt=%d tlasID=%llu draws=%zu", rtBuilt ? 1 : 0,
 					static_cast<unsigned long long>(m_sceneRT.tlasResourceID(getRHIDevice())),
 					m_sceneTransactionRendererStateLease->upload.drawRecords.size());
@@ -12455,7 +12572,29 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	rhi::BufferHandle GPUDrivenRenderer::getRTGIInstanceBuffer() const
 	{
+		if (!m_geometryMaterialDB.getInstanceShadingBuffer().isNull())
+		{
+			return m_geometryMaterialDB.getInstanceShadingBuffer();
+		}
 		return m_rtgiInstanceBuffer;
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::getRTGeometryVertexArena() const
+	{
+		if (!m_geometryMaterialDB.getVertexArena().isNull())
+		{
+			return m_geometryMaterialDB.getVertexArena();
+		}
+		return getMeshPool().getSharedVertexBufferRHIHandle();
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::getRTGeometryIndexArena() const
+	{
+		if (!m_geometryMaterialDB.getIndexArena().isNull())
+		{
+			return m_geometryMaterialDB.getIndexArena();
+		}
+		return getMeshPool().getSharedIndexBufferRHIHandle();
 	}
 
 	bool GPUDrivenRenderer::isRTGIEnabled() const
