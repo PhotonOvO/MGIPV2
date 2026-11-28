@@ -13627,6 +13627,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& !m_flaxDDGIPass->getProbesIrradianceOutputView(flaxOutput.atlas.parity).isNull();
 		if (flaxTexturesReady)
 		{
+			lightingUniforms.light.ddgiGridDimsAndEnabled = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
 			lightingUniforms.light.ddgiParams0 =
 				glm::vec4(ddgiConfig.ddgiWeight, ddgiConfig.ddgiGamma, ddgiConfig.normalBias, 0.0f);
 			const uint32_t cascadeCount =

@@ -92,6 +92,7 @@ public:
     none,
     csmTranslateStop,
     csmRotateStop,
+    rtSponzaCloister,
   };
 
   struct AutomationOptions
@@ -109,6 +110,8 @@ public:
     bool noPost{false};
     bool noFrameGeneration{false};
     bool noDdgi{false};
+    bool rtgi{false};
+    bool noIbl{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
     bool ddgiHardwareRTMatch{false};
@@ -129,6 +132,10 @@ public:
     // When set, the automation settled frame is written here as an 8-bit PNG so a rendering
     // change can be compared pixel-for-pixel against a recorded baseline.
     std::filesystem::path dumpFramePath{};
+    // Optional camera pose overrides for automation/indirect-lighting inspection.
+    std::optional<glm::vec3> cameraPosOverride{};
+    std::optional<float> cameraYawOverride{};
+    std::optional<float> cameraPitchOverride{};
     // Normal production-editor startup controls. Automation paths retain
     // their fixture selection; these options make Demo a direct editor entry.
     bool editorEmptyStart{false};
@@ -342,9 +349,14 @@ public:
       m_debugOptions.frameGeneration = true;
     }
 
-    // MGIP_RTGI=1 enables the pure ray-traced GI path from the command line so it
+    if(m_automationOptions.noIbl)
+    {
+      m_debugOptions.enableIBL = false;
+    }
+
+    // --rtgi or MGIP_RTGI=1 enables the ray-traced GI path from the command line so it
     // can be exercised without opening the Settings panel.
-    if(std::getenv("MGIP_RTGI") != nullptr)
+    if(m_automationOptions.rtgi || std::getenv("MGIP_RTGI") != nullptr)
     {
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
       rtgiConfig.rtgiEnabled = true;
@@ -4501,6 +4513,7 @@ inline const char* MinimalLatestApp::automationModeName() const
   {
     case AutomationMode::csmTranslateStop: return "csm-translate-stop";
     case AutomationMode::csmRotateStop: return "csm-rotate-stop";
+    case AutomationMode::rtSponzaCloister: return "rt-sponza-cloister";
     default: return "none";
   }
 }
@@ -4537,7 +4550,28 @@ inline MinimalLatestApp::AutomationPose MinimalLatestApp::automationPoseForFrame
          m_automationOptions.editorOsReplay.caseId))
     return {glm::vec3(0.0f, 0.0f, 4.0f), -90.0f, 0.0f};
 #endif
-  const AutomationPose start{};
+  AutomationPose start{};
+  if(m_automationOptions.mode == AutomationMode::rtSponzaCloister)
+  {
+    // Sponza 2nd-floor unlit cloister (-Z corridor shaded from direct sun),
+    // looking down the vaulted corridor (shaded right wall + ceiling + far wall)
+    // with arches opening onto the lit atrium and colored curtains on the left.
+    start.position = glm::vec3(8.0f, 6.2f, -5.2f);
+    start.yawDegrees = 168.0f;
+    start.pitchDegrees = -5.0f;
+  }
+  if(m_automationOptions.cameraPosOverride.has_value())
+  {
+    start.position = *m_automationOptions.cameraPosOverride;
+  }
+  if(m_automationOptions.cameraYawOverride.has_value())
+  {
+    start.yawDegrees = *m_automationOptions.cameraYawOverride;
+  }
+  if(m_automationOptions.cameraPitchOverride.has_value())
+  {
+    start.pitchDegrees = *m_automationOptions.cameraPitchOverride;
+  }
   AutomationPose finish = start;
   if(m_p6NativeEnabled)
   {

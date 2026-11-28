@@ -665,8 +665,7 @@ bool flaxDDGIEnabled()
 {
     return lighting.light.ddgiFlaxEnabledAndCascades.x > 0.5
         && lighting.light.ddgiFlaxEnabledAndCascades.y > 0.0
-        && lighting.light.ddgiFlaxEnabledAndCascades.z > 0.5 // shared probe textures bound
-        && lighting.light.ddgiGridDimsAndEnabled.w > 0.5;
+        && lighting.light.ddgiFlaxEnabledAndCascades.z > 0.5;
 }
 
 uint flaxGIDebugMode()

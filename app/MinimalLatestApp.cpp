@@ -161,6 +161,7 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			if(value == "csm-translate-stop") options.mode = AutomationMode::csmTranslateStop;
 			else if(value == "csm-rotate-stop") options.mode = AutomationMode::csmRotateStop;
+			else if(value == "rt-sponza-cloister") options.mode = AutomationMode::rtSponzaCloister;
 			else throw std::invalid_argument("Unknown --automation mode: " + std::string(value));
 		}
 		else if(const std::string_view value = optionValue(argument, "--fixed-dt"); !value.empty())
@@ -282,6 +283,31 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		else if(const std::string_view value = optionValue(argument, "--dump-frame"); !value.empty())
 		{
 			options.dumpFramePath = std::filesystem::path(std::string(value));
+		}
+		else if(argument == "--rtgi")
+		{
+			options.rtgi = true;
+		}
+		else if(argument == "--no-ibl")
+		{
+			options.noIbl = true;
+		}
+		else if(const std::string_view value = optionValue(argument, "--camera-pos"); !value.empty())
+		{
+			float x = 0.0f, y = 0.0f, z = 0.0f;
+			if(std::sscanf(std::string(value).c_str(), "%f,%f,%f", &x, &y, &z) != 3)
+			{
+				throw std::invalid_argument("--camera-pos expects x,y,z");
+			}
+			options.cameraPosOverride = glm::vec3(x, y, z);
+		}
+		else if(const std::string_view value = optionValue(argument, "--camera-yaw"); !value.empty())
+		{
+			options.cameraYawOverride = std::strtof(std::string(value).c_str(), nullptr);
+		}
+		else if(const std::string_view value = optionValue(argument, "--camera-pitch"); !value.empty())
+		{
+			options.cameraPitchOverride = std::strtof(std::string(value).c_str(), nullptr);
 		}
 		else if(const std::string_view value = optionValue(argument, "--editor-visual-case"); !value.empty())
 		{
