@@ -19,6 +19,8 @@
 #include "passes/GPUDrivenClusteredLightCullingPass.h"
 #include "passes/GPUDrivenAOPass.h"
 #include "passes/GPUDrivenSSRPass.h"
+#include "passes/RTGITracePass.h"
+#include "passes/RTGIDenoisePass.h"
 #include "passes/DDGIRayTracePass.h"
 #include "passes/DDGIProbeUpdatePass.h"
 #include "DDGIProbeVolume.h"
@@ -513,6 +515,10 @@ namespace demo
 		}
 		[[nodiscard]] bool isDDGIProbeDataPathEnabled() const
 		{
+			// RTGI fully replaces the DDGI probe data path (ray trace / probe update /
+			// global SDF); keep DDGI only as the non-RT fallback.
+			if (isRTGIEnabled())
+				return false;
 			const DDGIConfig& config = getDDGIConfig();
 			return config.enabled
 				&& (config.runtimeMode == DDGIRuntimeMode::current
@@ -520,6 +526,8 @@ namespace demo
 		}
 		[[nodiscard]] bool isGlobalSurfaceAtlasRequested() const
 		{
+			if (isRTGIEnabled())
+				return false;
 			const DDGIConfig& config = getDDGIConfig();
 			return config.enabled && config.enableGlobalSurfaceAtlas;
 		}
@@ -857,17 +865,57 @@ namespace demo
 		[[nodiscard]] rhi::TextureHandle getAODenoisedImageHandle() const { return m_aoDenoisedImage; }
 
 		// --- Pure ray-traced GI (RTGI) ---
-		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_rtgiView; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_rtgiDiffuseRawView; }
+		[[nodiscard]] rhi::Extent2D getRTGITraceExtent() const { return m_rtgiTraceExtent; }
 		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
+		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_rtReflectionPipeline; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionRawView() const { return m_rtReflectionRawView; }
+		[[nodiscard]] PipelineHandle getRTGIPrevDepthPipelineHandle() const { return m_rtgiPrevDepthPipeline; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIPrevDepthView() const { return m_rtgiPrevDepthView; }
+		// Batch-6 denoise (T4.1/T4.2): temporal + a-trous spatial write the resolved targets.
+		[[nodiscard]] PipelineHandle getRTGITemporalPipelineHandle() const { return m_rtgiTemporalPipeline; }
+		[[nodiscard]] PipelineHandle getRTGISpatialPipelineHandle() const { return m_rtgiSpatialPipeline; }
+		[[nodiscard]] rhi::ArgumentLayoutHandle getRTGITemporalLayout() const { return m_rtgiTemporalLayout; }
+		[[nodiscard]] rhi::ArgumentLayoutHandle getRTGISpatialLayout() const { return m_rtgiSpatialLayout; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_rtgiDiffuseHistoryView[i]; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionHistoryView(uint32_t i) const { return m_rtReflectionHistoryView[i]; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIDenoiseTempView(uint32_t i) const { return m_rtgiDenoiseTempView[i]; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIDiffuseResolvedView() const { return m_rtgiDiffuseResolvedView; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionResolvedView() const { return m_rtReflectionResolvedView; }
+		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseRawImage() const { return m_rtgiDiffuseRaw; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionRawImage() const { return m_rtReflectionRaw; }
+		[[nodiscard]] rhi::TextureHandle getRTGIHistoryImage(uint32_t i) const { return m_rtgiDiffuseHistory[i]; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionHistoryImage(uint32_t i) const { return m_rtReflectionHistory[i]; }
+		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseResolvedImage() const { return m_rtgiDiffuseResolved; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_rtReflectionResolved; }
+		[[nodiscard]] rhi::ArgumentTableHandle getRTGIPrevDepthTable(uint32_t frameIndex) const
+			{ return frameIndex < m_rtgiPrevDepthTables.size() ? m_rtgiPrevDepthTables[frameIndex]
+			                                                   : rhi::ArgumentTableHandle{}; }
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
-		[[nodiscard]] rhi::BufferHandle getRTGIDrawDataBuffer(uint32_t frameIndex) const;
 		// Instance-ordered material buffer for RTGI (indexed by CommittedInstanceID).
 		void uploadRTGIInstanceShading(
 			const std::vector<SceneRayTracingStructure::InstanceShading>& shading);
 		[[nodiscard]] rhi::BufferHandle getRTGIInstanceBuffer() const;
+		[[nodiscard]] uint32_t getRTGIInstanceCount() const { return m_rtgiInstanceCount; }
 		bool encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
 		                const rhi::Device::RTGIRayQueryTraceDesc& desc) const;
+
+		// White-furnace energy check (MGIP_RTGI_FURNACE=1). Traces against a uniform
+		// white environment with the sun off and a near-zero ray length so every ray
+		// misses; the irradiance estimator must then return E = PI * L on every shaded
+		// pixel. Verifies the T0.1 cosine-sampling PI convention end to end on the GPU.
+		[[nodiscard]] bool isRTGIFurnaceEnabled() const;
+		// "hit" variant: rays hit real geometry whose instance albedo is forced to
+		// white, so a white hit must return the same radiance as the white sky (E=PI).
+		[[nodiscard]] bool isRTGIFurnaceHitMode() const;
+		// "hitgray" diagnostic: hit geometry with albedo forced to 0.5 (E must drop below PI).
+		[[nodiscard]] bool isRTGIFurnaceGrayAlbedo() const;
+		// "normal" diagnostic: real env/sun/instance buffer, no furnace overrides.
+		[[nodiscard]] bool isRTGIFurnaceNormalMode() const;
+		[[nodiscard]] rhi::TextureViewHandle getRTGIFurnaceEnvironmentView();
+		[[nodiscard]] rhi::BufferHandle getRTGIFurnaceWhiteInstanceBuffer();
+		void maybeRecordRTGIFurnaceReadback(rhi::CommandBuffer& cmd, uint64_t frameNumber);
 
 		[[nodiscard]] PipelineHandle getAOTracePipelineHandle() const { return m_gtaoPipelineHandle; }
 		[[nodiscard]] PipelineHandle getAODenoisePipelineHandle() const { return m_aoDenoisePipelineHandle; }
@@ -902,6 +950,16 @@ namespace demo
 		// frames allocate nothing. Safe to hold for the slot's lifetime; the device owns the table.
 		[[nodiscard]] rhi::ArgumentTableHandle
 		acquireSSRTempArgumentTable(rhi::BufferHandle cameraBuffer, uint32_t cameraOffset);
+
+		// Batch-6 denoise per-frame temporary argument tables (frame-lifetime handles).
+		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGITemporalTable(
+			rhi::TextureViewHandle rawView, rhi::TextureViewHandle historyRead,
+			rhi::TextureViewHandle depthView, rhi::TextureViewHandle normalView,
+			rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle historyWrite,
+			rhi::BufferHandle cameraBuffer, uint32_t cameraOffset);
+		[[nodiscard]] rhi::ArgumentTableHandle acquireRTGISpatialTable(
+			rhi::TextureViewHandle inputView, rhi::TextureViewHandle depthView,
+			rhi::TextureViewHandle normalView, rhi::TextureViewHandle outputView);
 
 		// Opaque snapshot of the per-frame bitonic visibility-sort resources, so the
 		// visibility-sort pass can record without reaching into renderer internals.
@@ -1142,6 +1200,11 @@ namespace demo
 		void recordForwardVisibilityPatch(bool patched, uint32_t transparentCapacity, uint32_t totalPersistentCapacity);
 		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_lightResources.getActivePointLightCount(); }
 		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_lightResources.getActiveSpotLightCount(); }
+		// RTGI hit-shading light buffers (T2.3).
+		[[nodiscard]] rhi::BufferHandle getRTGIPointLightBuffer(uint32_t frameIndex) const
+			{ return m_lightResources.getPointLightBuffer(frameIndex); }
+		[[nodiscard]] rhi::BufferHandle getRTGISpotLightBuffer(uint32_t frameIndex) const
+			{ return m_lightResources.getSpotLightBuffer(frameIndex); }
 		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_renderer.getSceneExtent(); }
 		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_renderer.getDisplayExtent(); }
 		void setSceneRenderScale(float scale) { m_renderer.setSceneRenderScale(scale); }
@@ -1861,6 +1924,8 @@ namespace demo
 		std::unique_ptr<GPUDrivenSkyboxPass> m_skyboxPass;
 		std::unique_ptr<GPUDrivenAOPass> m_aoPass;
 		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
+		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
+		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
 		// DDGI (Wave D1-2): Global SDF clear/compose/mipmap compute pass.
 		// Gated on the current DDGI path (default false).
 		std::unique_ptr<GlobalSDFPass> m_globalSDFPass;
@@ -2043,13 +2108,48 @@ namespace demo
 		// Phase-7 compute targets: RHI-owned textures + their sampled/storage views.
 		rhi::TextureHandle m_aoRawImage{};
 		rhi::TextureViewHandle m_aoRawView{};
-		// RTGI screen-space irradiance target (render resolution, rgba16f).
-		rhi::TextureHandle m_rtgiImage{};
-		rhi::TextureViewHandle m_rtgiView{};
+		// RTGI / RT-reflection targets (T1.2). Raw + temporal history run at the trace
+		// resolution (rtgiResolutionScale); the resolved outputs are always full res.
+		rhi::TextureHandle m_rtgiDiffuseRaw{};
+		rhi::TextureViewHandle m_rtgiDiffuseRawView{};
+		rhi::TextureHandle m_rtReflectionRaw{};
+		rhi::TextureViewHandle m_rtReflectionRawView{};
+		rhi::TextureHandle m_rtgiDiffuseHistory[2]{};
+		rhi::TextureViewHandle m_rtgiDiffuseHistoryView[2]{};
+		rhi::TextureHandle m_rtReflectionHistory[2]{};
+		rhi::TextureViewHandle m_rtReflectionHistoryView[2]{};
+		rhi::TextureHandle m_rtgiDiffuseResolved{};
+		rhi::TextureViewHandle m_rtgiDiffuseResolvedView{};
+		rhi::TextureHandle m_rtReflectionResolved{};
+		rhi::TextureViewHandle m_rtReflectionResolvedView{};
+		float m_rtgiAppliedResolutionScale{0.0f};
+		rhi::Extent2D m_rtgiTraceExtent{};
+		// T2.6 prev-depth feedback target (full-res r32) + copy pipeline / per-frame sets.
+		rhi::TextureHandle m_rtgiPrevDepth{};
+		rhi::TextureViewHandle m_rtgiPrevDepthView{};
+		PipelineHandle m_rtgiPrevDepthPipeline{};
+		std::vector<rhi::ArgumentTableHandle> m_rtgiPrevDepthTables;
+		PipelineHandle m_rtgiTemporalPipeline{};
+		PipelineHandle m_rtgiSpatialPipeline{};
+		rhi::ArgumentLayoutHandle m_rtgiTemporalLayout{};
+		rhi::ArgumentLayoutHandle m_rtgiSpatialLayout{};
+		rhi::TextureHandle m_rtgiDenoiseTemp[2]{};
+		rhi::TextureViewHandle m_rtgiDenoiseTempView[2]{};
 		PipelineHandle m_rtgiPipeline{};
+		PipelineHandle m_rtReflectionPipeline{};
 		rhi::BufferHandle m_rtgiInstanceBuffer{};
 		size_t m_rtgiInstanceCapacity{0u};
 		uint32_t m_rtgiInstanceCount{0u};
+		// White-furnace test resources (only created when MGIP_RTGI_FURNACE=1).
+		rhi::TextureHandle m_rtgiFurnaceEnvImage{};
+		rhi::TextureViewHandle m_rtgiFurnaceEnvView{};
+		rhi::BufferHandle m_rtgiFurnaceWhiteInstanceBuffer{};
+		rhi::BufferHandle m_rtgiFurnaceReadbackBuffer{};
+		rhi::BufferHandle m_rtgiFurnaceReflReadbackBuffer{};
+		rhi::BufferHandle m_rtgiFurnaceColorBuffer{};
+		uint64_t m_rtgiFurnacePendingFrame{0u};
+		uint32_t m_rtgiFurnaceAttempts{0u};
+		bool m_rtgiFurnaceDone{false};
 		rhi::TextureHandle m_aoDenoisedImage{};
 		rhi::TextureViewHandle m_aoDenoisedView{};
 		rhi::TextureHandle m_ssrRawImage{};

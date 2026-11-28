@@ -27,10 +27,16 @@ public:
   // handles + per-mesh offsets. Returns false on non-RT backends / empty geometry.
   // Per-instance material, in the exact order instances are appended to the TLAS.
   // RTGI indexes this with CommittedInstanceID(), so it must never be reordered.
+  // Must match RTInstance in shaders/rt_hit_shading.slang (7 x 16B = 112B).
   struct InstanceShading
   {
-    glm::vec4 baseColor{1.0f};
-    glm::vec4 material{0.0f, 1.0f, 0.0f, 0.0f}; // x = metallic, y = roughness
+    glm::vec4 baseColor{1.0f};                 // rgb albedo
+    glm::vec4 material{0.0f, 1.0f, 0.0f, 0.0f}; // x metallic, y roughness, z emissiveStrength, w alphaMode
+    glm::vec4 emissive{0.0f};                  // rgb emissiveFactor
+    glm::uvec4 geometry{0u, 0u, 48u, 0u};      // x vertexByteOffset, y indexByteOffset, z stride, w flags(bit0 valid)
+    glm::vec4 normalRow0{1.0f, 0.0f, 0.0f, 0.0f}; // inverse-transpose(world) 3x3, rows
+    glm::vec4 normalRow1{0.0f, 1.0f, 0.0f, 0.0f};
+    glm::vec4 normalRow2{0.0f, 0.0f, 1.0f, 0.0f};
   };
   bool rebuild(rhi::Device& device,
                const std::vector<SceneUploadResult::SceneDrawRecord>& drawRecords,

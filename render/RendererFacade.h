@@ -152,6 +152,11 @@ namespace demo
 		{
 			return gpuDriven().getRHIDevice().supportsTemporalUpscaling();
 		}
+		// Hardware RTGI kernel is compiled and created, so the RT GI mode is selectable.
+		[[nodiscard]] bool isRTGIAvailable() const
+		{
+			return !gpuDriven().getRTGIPipelineHandle().isNull();
+		}
 
 	private:
 		GPUDrivenRenderer& gpuDriven() { return m_gpuDrivenRenderer; }

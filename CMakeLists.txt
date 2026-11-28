@@ -1535,7 +1535,9 @@ file(GLOB SHADER_SLANG_FILES CONFIGURE_DEPENDS
 # Slang->HLSL->DXC->MSC (tools/rt_demo/ddgi_compile.c), not Slang->Metal.
 list(REMOVE_ITEM SHADER_SLANG_FILES
   "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang"
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang")
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_reflection_trace.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_hit_shading.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -1672,14 +1674,51 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RTGI_KERNEL_HEADER
       AVAILABLE_VAR DEMO_RTGI_KERNEL_AVAILABLE
-      SRV 11
-      UAV 2
+      SRV 16
+      UAV 4
       SMP 5)
     if(DEMO_RTGI_KERNEL_AVAILABLE)
       add_compile_definitions(DEMO_HAS_RTGI_KERNEL=1)
     endif()
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_RTGI_KERNEL_HEADER}")
+    # RT specular reflection: shares the RTGI root signature / hit-shading module.
+    compile_slang_metal_rt_kernel(
+      NAME rt_reflection_trace
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_reflection_trace.slang"
+      ENTRY CS_TraceRTReflection
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_RT_REFLECTION_KERNEL_HEADER
+      SRV 16
+      UAV 4
+      SMP 5)
+    list(APPEND GENERATED_SHADER_METAL_HEADERS
+      "${DEMO_RT_REFLECTION_KERNEL_HEADER}")
+    # Flax DDGI hardware-RT probe trace: same MSC root-signature shape as RTGI
+    # (SRV t0..t10 with t10=TLAS, UAV u0..u1, sampler s0..s4, CBV b0). The
+    # "sdfmatch" variant is the SDF-marching twin of the same kernel, used to
+    # cross-check the TLAS trace against the Global SDF (flaxGIHardwareRTMatchSDF).
+    compile_slang_metal_rt_kernel(
+      NAME ddgi_flax_trace_rays_rt
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang"
+      ENTRY CS_TraceRays
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_FLAX_RT_TRACE_KERNEL_HEADER
+      SRV 11
+      UAV 2
+      SMP 5)
+    compile_slang_metal_rt_kernel(
+      NAME ddgi_flax_trace_rays_sdfmatch
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays.slang"
+      ENTRY CS_TraceRays
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_FLAX_RT_SDFMATCH_KERNEL_HEADER
+      SRV 11
+      UAV 2
+      SMP 5)
+    list(APPEND GENERATED_SHADER_METAL_HEADERS
+      "${DEMO_FLAX_RT_TRACE_KERNEL_HEADER}"
+      "${DEMO_FLAX_RT_SDFMATCH_KERNEL_HEADER}")
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_METAL4_BUILTIN_SHADER_HEADER}")
     add_custom_target(demo_metal_shader_libraries
@@ -1688,6 +1727,15 @@ if(USE_SLANG)
     set(GENERATED_SHADER_METAL_HEADERS "")
     set(DEMO_METAL4_VALIDATION_SHADER_HEADER "")
     set(DEMO_METAL_ICB_VARIANT_CATALOG "")
+    # FlaxDDGIPass.cpp includes the two MSC kernel headers under USE_SLANG on
+    # every platform. Non-Metal backends never dispatch them (the RT path is
+    # Metal-only and null-pipeline gated), so emit empty stubs to keep the
+    # translation unit compilable.
+    file(MAKE_DIRECTORY "${SHADER_OUTPUT_DIR}")
+    file(WRITE "${SHADER_OUTPUT_DIR}/ddgi_flax_trace_rays_rt.metallib.h"
+      "static const unsigned char ddgi_flax_trace_rays_rt_metallib[] = {0u};\n")
+    file(WRITE "${SHADER_OUTPUT_DIR}/ddgi_flax_trace_rays_sdfmatch.metallib.h"
+      "static const unsigned char ddgi_flax_trace_rays_sdfmatch_metallib[] = {0u};\n")
   endif()
   # Reflection metadata will be extracted from SPIR-V at build time or runtime
   # For v1, we establish the contract structure; actual extraction is a follow-on task
@@ -2277,6 +2325,10 @@ add_library(demo_core STATIC
   render/GlobalSurfaceAtlasData.h
   render/passes/GPUDrivenSSRPass.h
   render/passes/GPUDrivenSSRPass.cpp
+  render/passes/RTGITracePass.h
+  render/passes/RTGITracePass.cpp
+  render/passes/RTGIDenoisePass.h
+  render/passes/RTGIDenoisePass.cpp
   render/passes/GPUDrivenShadowAtlasPass.h
   render/passes/GPUDrivenShadowAtlasPass.cpp
   render/passes/GPUDrivenSkyboxPass.h

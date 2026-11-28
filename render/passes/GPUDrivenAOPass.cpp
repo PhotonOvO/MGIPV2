@@ -34,6 +34,9 @@ namespace demo
 		// [1] enableAO=false is a legitimate off-switch; silent return.
 		if (!context.params->debugOptions.enableAO)
 			return;
+		// RTGI rays already account for occlusion; skip the AO pass entirely.
+		if (m_renderer->isRTGIEnabled())
+			return;
 
 		const PipelineHandle aoTracePipeline = m_renderer->getAOTracePipelineHandle();
 		const PipelineHandle aoDenoisePipeline = m_renderer->getAODenoisePipelineHandle();

@@ -351,6 +351,45 @@ public:
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
+    // MGIP_RTGI_SCALE=<0.5|1.0> overrides the RTGI trace resolution scale (T1.2)
+    // so the half/full-res target resize can be exercised without the Settings UI.
+    if(const char* rtgiScaleEnv = std::getenv("MGIP_RTGI_SCALE"); rtgiScaleEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiResolutionScale = std::strtof(rtgiScaleEnv, nullptr);
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
+    // MGIP_RTGI_REFL_CUTOFF=<0..1> overrides the reflection roughness cutoff (T3.1)
+    // so the trace path can be exercised on rough scenes without the Settings UI.
+    if(const char* reflCutoffEnv = std::getenv("MGIP_RTGI_REFL_CUTOFF"); reflCutoffEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiReflectionRoughnessCutoff = std::strtof(reflCutoffEnv, nullptr);
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
+    // MGIP_RTGI_DENOISE=0 disables the batch-6 temporal+spatial denoise (raw bypass),
+    // for A/B comparison of the noise/ghosting the denoise removes.
+    if(const char* denoiseEnv = std::getenv("MGIP_RTGI_DENOISE"); denoiseEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      const bool on = std::strtof(denoiseEnv, nullptr) != 0.0f;
+      rtgiConfig.rtgiTemporalEnabled = on;
+      rtgiConfig.rtgiSpatialEnabled = on;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
+    // MGIP_RTGI_DEBUG=<0..6> selects the RTGI debug view (T6.3) for automation:
+    // 0 off, 1 diffuse raw, 2 diffuse resolved, 3 reflection raw, 4 reflection
+    // resolved, 5 history length, 6 hit distance.
+    if(const char* rtgiDebugEnv = std::getenv("MGIP_RTGI_DEBUG"); rtgiDebugEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiDebugView = static_cast<int32_t>(std::strtol(rtgiDebugEnv, nullptr, 10));
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
     if(m_automationOptions.ddgiHardwareRT || m_automationOptions.ddgiHardwareRTMatch || m_automationOptions.ddgiNoTemporal)
     {
       demo::DDGIConfig ddgiConfig = m_renderer.getDDGIConfig();
@@ -1251,35 +1290,41 @@ private:
         ImGui::Separator();
         ImGui::Text("Global Illumination");
         {
-          // RTGI and probe GI are two independent sources for the indirect diffuse
-          // term. RTGI is its own master switch (probe-free, hardware ray tracing);
-          // probe GI (DDGI / FlaxGI) keeps its own Enable GI gate. When both are on,
-          // RTGI wins and the probes are ignored by the lighting pass.
+          // T6.1: single GI mode selector. RTGI (hardware RT) fully replaces probe
+          // GI (DDGI / FlaxGI); the probe path remains the non-RT fallback. The RTGI
+          // parameter block is shared via drawRTGIConfigUI (defined once).
           demo::DDGIConfig giConfig = m_renderer.getDDGIConfig();
           bool giChanged = false;
+          const bool rtAvailable = m_renderer.isRTGIAvailable();
 
-          giChanged |= ImGui::Checkbox("Enable RTGI (ray-traced GI)", &giConfig.rtgiEnabled);
-          if(giConfig.rtgiEnabled)
+          const int giMode = giConfig.rtgiEnabled ? 1 : 0;
+          if(ImGui::RadioButton("DDGI (probe GI)", giMode == 0))
           {
-            int rtgiRays = static_cast<int>(giConfig.rtgiRaysPerPixel);
-            if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
-            {
-              giConfig.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
-              giChanged = true;
-            }
-            giChanged |= ImGui::SliderFloat("RTGI Intensity", &giConfig.rtgiIntensity, 0.1f, 4.0f, "%.2f");
-            giChanged |= ImGui::SliderFloat("RTGI Max Distance", &giConfig.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
-            giChanged |= ImGui::SliderFloat("RTGI Env Intensity", &giConfig.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
-            ImGui::TextDisabled(giConfig.enabled
-                ? "RTGI overrides probe GI irradiance while enabled."
-                : "RTGI provides the indirect diffuse term on its own.");
+            giConfig.rtgiEnabled = false;
+            giChanged = true;
+          }
+          ImGui::SameLine();
+          if(!rtAvailable) ImGui::BeginDisabled();
+          if(ImGui::RadioButton("RTGI (hardware RT)", giMode == 1))
+          {
+            giConfig.rtgiEnabled = true;
+            giChanged = true;
+          }
+          if(!rtAvailable)
+          {
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextDisabled("(RT kernel unavailable)");
           }
 
-          ImGui::Spacing();
-          ImGui::Text("Probe GI (DDGI / FlaxGI)");
-          giChanged |= ImGui::Checkbox("Enable GI", &giConfig.enabled);
-          ImGui::SameLine();
-          ImGui::TextDisabled(giConfig.rtgiEnabled ? "(overridden by RTGI)" : "");
+          if(giConfig.rtgiEnabled)
+          {
+            drawRTGIConfigUI(giConfig, giChanged);
+          }
+          else
+          {
+            giChanged |= ImGui::Checkbox("Enable GI", &giConfig.enabled);
+          }
           if(giChanged)
           {
             m_pendingDDGIConfig.defer(giConfig);
@@ -2422,6 +2467,7 @@ private:
       const demo::editor::ui::CameraRequest& request);
   void resetPublishedEditorScene() noexcept;
   void drawFlaxDebugUI();
+  void drawRTGIConfigUI(demo::DDGIConfig& config, bool& changed);
   void drawFlaxDebugViewportOverlay(const ImVec2& viewportMin, const ImVec2& viewportMax);
   void updateCameraInput();
   void updateEditorViewportRuntime(const ImVec2& viewportMin,
@@ -8401,6 +8447,89 @@ inline void MinimalLatestApp::finishEditorViewportRuntimeFrame()
   m_editorViewportRuntime->endFrame();
 }
 
+// Single shared RTGI parameter block (T6.1/T6.2/T6.3). Both the GI panel and any
+// other surface call this so the RTGI controls are defined exactly once.
+inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& changed)
+{
+  int scaleIdx = config.rtgiResolutionScale < 0.75f ? 1 : 0;
+  const char* scales[] = {"Full (1.0)", "Half (0.5)"};
+  if(ImGui::Combo("RTGI Resolution", &scaleIdx, scales, IM_ARRAYSIZE(scales)))
+  {
+    config.rtgiResolutionScale = scaleIdx == 1 ? 0.5f : 1.0f;
+    changed = true;
+  }
+  int rtgiRays = static_cast<int>(config.rtgiRaysPerPixel);
+  if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
+  {
+    config.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
+    changed = true;
+  }
+  changed |= ImGui::SliderFloat("RTGI Intensity", &config.rtgiIntensity, 0.1f, 4.0f, "%.2f");
+  changed |= ImGui::SliderFloat("RTGI Max Distance", &config.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
+  changed |= ImGui::SliderFloat("RTGI Env Intensity", &config.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
+
+  ImGui::SeparatorText("RT Reflections");
+  changed |= ImGui::Checkbox("Enable RT Reflections", &config.rtgiReflectionsEnabled);
+  if(config.rtgiReflectionsEnabled)
+  {
+    int reflRays = static_cast<int>(config.rtgiReflectionRaysPerPixel);
+    if(ImGui::SliderInt("Reflection Rays / Pixel", &reflRays, 1, 16))
+    {
+      config.rtgiReflectionRaysPerPixel = static_cast<uint32_t>(std::max(reflRays, 1));
+      changed = true;
+    }
+    changed |= ImGui::SliderFloat("Reflection Roughness Cutoff", &config.rtgiReflectionRoughnessCutoff, 0.0f, 1.0f, "%.2f");
+  }
+
+  ImGui::SeparatorText("Hit Shading");
+  changed |= ImGui::Checkbox("Multi-bounce (prev-frame feedback)", &config.rtgiMultiBounce);
+  if(config.rtgiMultiBounce)
+    changed |= ImGui::SliderFloat("Multi-bounce Intensity", &config.rtgiMultiBounceIntensity, 0.0f, 1.0f, "%.2f");
+  changed |= ImGui::Checkbox("Sun Shadow", &config.rtgiSunShadow);
+  changed |= ImGui::Checkbox("Local Lights", &config.rtgiLocalLights);
+  if(config.rtgiLocalLights)
+  {
+    int maxLights = static_cast<int>(config.rtgiMaxLocalLights);
+    if(ImGui::SliderInt("Max Local Lights", &maxLights, 0, 16))
+    {
+      config.rtgiMaxLocalLights = static_cast<uint32_t>(std::max(maxLights, 0));
+      changed = true;
+    }
+  }
+  changed |= ImGui::Checkbox("Emissive", &config.rtgiEmissive);
+
+  ImGui::SeparatorText("Denoise");
+  changed |= ImGui::Checkbox("Temporal Accumulation", &config.rtgiTemporalEnabled);
+  if(config.rtgiTemporalEnabled)
+  {
+    int maxFrames = static_cast<int>(config.rtgiHistoryMaxFrames);
+    if(ImGui::SliderInt("History Max Frames", &maxFrames, 1, 64))
+    {
+      config.rtgiHistoryMaxFrames = static_cast<uint32_t>(std::max(maxFrames, 1));
+      changed = true;
+    }
+  }
+  changed |= ImGui::Checkbox("Spatial Filter", &config.rtgiSpatialEnabled);
+  if(config.rtgiSpatialEnabled)
+  {
+    int iters = static_cast<int>(config.rtgiSpatialIterations);
+    if(ImGui::SliderInt("Spatial Iterations", &iters, 0, 5))
+    {
+      config.rtgiSpatialIterations = static_cast<uint32_t>(std::max(iters, 0));
+      changed = true;
+    }
+  }
+
+  const char* debugViews[] = {"Off", "Diffuse raw", "Diffuse resolved", "Reflection raw",
+                              "Reflection resolved", "History length", "Hit distance"};
+  int debugView = config.rtgiDebugView;
+  if(ImGui::Combo("RTGI Debug View", &debugView, debugViews, IM_ARRAYSIZE(debugViews)))
+  {
+    config.rtgiDebugView = debugView;
+    changed = true;
+  }
+}
+
 inline void MinimalLatestApp::drawFlaxDebugUI()
 {
   if(!ImGui::Begin("FlaxDebugUI"))
@@ -8421,17 +8550,8 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
   configChanged |= ImGui::Checkbox("Enable RTGI (hardware RT)", &config.rtgiEnabled);
   if(config.rtgiEnabled)
   {
-    int rtgiRays = static_cast<int>(config.rtgiRaysPerPixel);
-    if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
-    {
-      config.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
-      configChanged = true;
-    }
-    configChanged |= ImGui::SliderFloat("RTGI Intensity", &config.rtgiIntensity, 0.1f, 4.0f, "%.2f");
-    configChanged |= ImGui::SliderFloat("RTGI Max Distance", &config.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
-    configChanged |= ImGui::SliderFloat("RTGI Env Intensity", &config.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
-    ImGui::TextDisabled(config.enabled ? "RTGI replaces probe GI while enabled." :
-                                         "Enable GI to composite RTGI irradiance.");
+    // Shared RTGI parameter block (same implementation as the GI panel, T6.1).
+    drawRTGIConfigUI(config, configChanged);
   }
 
   int mode = config.runtimeMode == demo::DDGIRuntimeMode::flaxStyle ? 1 : 0;

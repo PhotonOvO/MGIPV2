@@ -1,0 +1,365 @@
+// rt_hit_shading.slang — shared hit-point shading for the RTGI diffuse and RT
+// reflection kernels (T2.1). Both kernels #include this module so the resource
+// layout (T1.3), the instance table and the hit shading stay identical.
+//
+// Compiled Slang -> HLSL (cs_6_5) -> DXC -> MSC inline RayQuery. Root signature:
+//   SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0.
+#ifndef RT_HIT_SHADING_SLANG
+#define RT_HIT_SHADING_SLANG
+
+#include "shader_io.h"
+
+// --- Shared resource layout (T1.3) -------------------------------------------
+[[vk::binding(0, 0)]] Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
+[[vk::binding(1, 0)]] Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
+[[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
+[[vk::binding(3, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
+
+// Per-instance material + geometry, indexed by CommittedInstanceID(). Built on the
+// CPU in the exact TLAS instance order. Must match SceneRayTracingStructure::InstanceShading.
+struct RTInstance
+{
+    float4 baseColor;   // rgb albedo
+    float4 material;    // x metallic, y roughness, z emissiveStrength, w alphaMode
+    float4 emissive;    // rgb emissiveFactor
+    uint4  geometry;    // x vertexByteOffset, y indexByteOffset, z stride, w flags(bit0 valid)
+    float4 normalRow0;  // inverse-transpose(world) 3x3, rows
+    float4 normalRow1;
+    float4 normalRow2;
+};
+[[vk::binding(4, 0)]] StructuredBuffer<RTInstance> instanceShading DEMO_REGISTER(t3);
+[[vk::binding(5, 0)]] Texture2D<float4> gbuffer0       DEMO_REGISTER(t4); // baseColor + roughness
+[[vk::binding(6, 0)]] ByteAddressBuffer vertexArena    DEMO_REGISTER(t5);
+[[vk::binding(7, 0)]] ByteAddressBuffer indexArena     DEMO_REGISTER(t6);
+[[vk::binding(8, 0)]] StructuredBuffer<LightData> rtPointLightBuffer DEMO_REGISTER(t7);
+[[vk::binding(9, 0)]] StructuredBuffer<LightData> rtSpotLightBuffer  DEMO_REGISTER(t8);
+[[vk::binding(10, 0)]] Texture2D<float4> prevHDRTex    DEMO_REGISTER(t9); // multi-bounce feedback (T2.6)
+[[vk::binding(11, 0)]] Texture2D<float> prevDepthTex   DEMO_REGISTER(t11);
+
+[[vk::binding(12, 0)]] SamplerState linearSampler      DEMO_REGISTER(s0);
+[[vk::binding(13, 0)]] RWTexture2D<float4> rtgiOut     DEMO_REGISTER(u0);
+
+struct RTGIParams
+{
+    float4x4 viewProjection;
+    float4x4 inverseViewProjection;
+    float4 cameraPosition;     // xyz = camera world position
+    float4 sunDirection;       // xyz = normalized direction TO the sun, w = sun intensity
+    float4 sunColor;           // rgb = sun radiance
+    float4 extentAndInvExtent; // xy = pixel extent, zw = 1/extent
+    float4 params0;            // x = maxDistance, y = raysPerPixel, z = intensity, w = frameIndex
+    float4 params1;            // x = normalBias, y = hitBias, z = environmentIntensity, w = emitOnly
+    float4x4 prevViewProjection;
+    float4 params2;            // x = instanceCount, y = pointLightCount, z = spotLightCount, w = maxLocalLights
+    float4 params3;            // x = reflectionRoughnessCutoff, y = multiBounceIntensity, z = flags, w = resolutionScale
+    float4 params4;            // x = near plane (reverse-Z depth linearization for T2.6 feedback)
+};
+[[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
+
+// params3.z flags
+static const uint kRTGIFlagMultiBounce = 1u;
+static const uint kRTGIFlagLocalLights = 2u;
+static const uint kRTGIFlagEmissive    = 4u;
+static const uint kRTGIFlagSunShadow   = 8u;
+
+static const float kRTGITwoPi = 6.28318530718f;
+static const float kRTGIPi = 3.14159265359f;
+
+// --- Screen-space / environment helpers -------------------------------------
+float2 rtgiFramebufferUvToNdc(float2 uv)
+{
+    float2 ndc = uv * 2.0 - 1.0;
+#if DEMO_FRAMEBUFFER_Y_FLIP
+    ndc.y = -ndc.y;
+#endif
+    return ndc;
+}
+
+float2 rtgiNdcToFramebufferUv(float2 ndc)
+{
+    float2 uv = ndc * 0.5 + 0.5;
+#if DEMO_FRAMEBUFFER_Y_FLIP
+    uv.y = 1.0 - uv.y;
+#endif
+    return uv;
+}
+
+float2 rtgiDirectionToEquirectUV(float3 direction)
+{
+    float3 d = normalize(direction);
+    float u = atan2(d.z, d.x) / kRTGITwoPi + 0.5f;
+    float v = asin(clamp(d.y, -1.0f, 1.0f)) / kRTGIPi + 0.5f;
+    return float2(u, 1.0f - v);
+}
+
+float3 rtgiSampleEnvironment(float3 direction)
+{
+    float3 radiance = max(
+        environmentTex.SampleLevel(linearSampler, rtgiDirectionToEquirectUV(direction), 0.0f).rgb,
+        float3(0, 0, 0));
+    return radiance * max(rtgiParams.params1.z, 0.0f);
+}
+
+float3 rtgiDecodeNormalOct(float2 encoded)
+{
+    float2 f = encoded * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0)
+    {
+        float2 signNotZero = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signNotZero;
+    }
+    return normalize(n);
+}
+
+float3 rtgiReconstructWorldPosition(float2 uv, float depth)
+{
+    float4 clipPos = float4(rtgiFramebufferUvToNdc(uv), depth, 1.0);
+    float4 worldPos = mul(rtgiParams.inverseViewProjection, clipPos);
+    return worldPos.xyz / worldPos.w;
+}
+
+// Robust orthonormal basis (Duff et al. 2017).
+void rtgiBranchlessONB(float3 n, out float3 b1, out float3 b2)
+{
+    float sign = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (sign + n.z);
+    float b = n.x * n.y * a;
+    b1 = float3(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    b2 = float3(b, sign + n.y * n.y * a, -n.y);
+}
+
+// PCG-ish integer hash so each pixel/frame gets a decorrelated offset.
+uint rtgiHash(uint value)
+{
+    value = value * 747796405u + 2891336453u;
+    value = ((value >> ((value >> 28u) + 4u)) ^ value) * 277803737u;
+    return (value >> 22u) ^ value;
+}
+
+float rtgiRadicalInverse(uint bits)
+{
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10f;
+}
+
+float3 rtgiCosineHemisphere(float2 u, float3 n)
+{
+    float phi = kRTGITwoPi * u.x;
+    float cosTheta = sqrt(saturate(1.0f - u.y));
+    float sinTheta = sqrt(saturate(u.y));
+    float3 b1, b2;
+    rtgiBranchlessONB(n, b1, b2);
+    return normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + n * cosTheta);
+}
+
+// --- Hit fetch (T2.1) --------------------------------------------------------
+struct RTHit
+{
+    float3 albedo;
+    float3 normal;
+    float metallic;
+    float roughness;
+    float3 emissive;
+    float emissiveStrength;
+};
+
+// Reads the instance material and, when the mesh is backed by the shared arena,
+// interpolates the vertex normal via the committed primitive + barycentrics and
+// transforms it by the instance normal matrix. Falls back to the facing ray
+// normal otherwise (own-buffer meshes cannot be read through t5/t6).
+RTHit fetchHit(RayQuery<RAY_FLAG_NONE> q, float3 rayDir)
+{
+    RTHit hit;
+    hit.albedo = float3(0.6f, 0.6f, 0.6f);
+    hit.normal = -rayDir;
+    hit.metallic = 0.0f;
+    hit.roughness = 1.0f;
+    hit.emissive = float3(0, 0, 0);
+    hit.emissiveStrength = 0.0f;
+
+    uint instanceCount = 0;
+    uint instanceStride = 0;
+    instanceShading.GetDimensions(instanceCount, instanceStride);
+    const uint instanceId = q.CommittedInstanceID();
+    if (instanceId >= instanceCount)
+        return hit;
+
+    const RTInstance inst = instanceShading[instanceId];
+    const float3 instanceAlbedo = inst.baseColor.rgb;
+    if (max(instanceAlbedo.r, max(instanceAlbedo.g, instanceAlbedo.b)) >= 0.01f)
+        hit.albedo = instanceAlbedo;
+    hit.metallic = inst.material.x;
+    hit.roughness = inst.material.y;
+    hit.emissiveStrength = inst.material.z;
+    hit.emissive = inst.emissive.rgb;
+
+    if ((inst.geometry.w & 1u) != 0u)
+    {
+        const uint prim = q.CommittedPrimitiveIndex();
+        const uint indexBase = inst.geometry.y + prim * 12u;
+        const uint i0 = indexArena.Load(indexBase);
+        const uint i1 = indexArena.Load(indexBase + 4u);
+        const uint i2 = indexArena.Load(indexBase + 8u);
+        const uint stride = inst.geometry.z;
+        const uint vbase = inst.geometry.x;
+        const float3 n0 = asfloat(vertexArena.Load3(vbase + i0 * stride + 12u));
+        const float3 n1 = asfloat(vertexArena.Load3(vbase + i1 * stride + 12u));
+        const float3 n2 = asfloat(vertexArena.Load3(vbase + i2 * stride + 12u));
+        const float2 bary = q.CommittedTriangleBarycentrics();
+        const float3 nLocal = n0 * (1.0f - bary.x - bary.y) + n1 * bary.x + n2 * bary.y;
+        float3 nWorld = float3(
+            dot(inst.normalRow0.xyz, nLocal),
+            dot(inst.normalRow1.xyz, nLocal),
+            dot(inst.normalRow2.xyz, nLocal));
+        if (dot(nWorld, nWorld) > 1e-12f)
+        {
+            nWorld = normalize(nWorld);
+            if (dot(nWorld, -rayDir) < 0.0f)
+                nWorld = -nWorld; // double-sided
+            hit.normal = nWorld;
+        }
+    }
+    return hit;
+}
+
+// --- Local lights (T2.3) -----------------------------------------------------
+// Uniformly samples K of the point+spot lights, weights by count/K, and shadows
+// each with a ray to the light. Attenuation matches shader.light.slang's
+// evaluateLocalLight (windowed inverse-square + spot cone).
+float3 shadeLocalLights(float3 hitPos, float3 N, float3 albedo, uint seed)
+{
+    const uint pointCount = uint(rtgiParams.params2.y);
+    const uint spotCount = uint(rtgiParams.params2.z);
+    const uint totalCount = pointCount + spotCount;
+    if (totalCount == 0u)
+        return float3(0, 0, 0);
+    const uint K = min(max(uint(rtgiParams.params2.w), 1u), totalCount);
+    const float hitBias = max(rtgiParams.params1.y, 0.0f);
+    float3 sum = float3(0, 0, 0);
+    for (uint s = 0; s < K; ++s)
+    {
+        const uint idx = rtgiHash(seed + s * 2654435761u) % totalCount;
+        LightData light;
+        if (idx < pointCount)
+            light = rtPointLightBuffer[idx];
+        else
+            light = rtSpotLightBuffer[idx - pointCount];
+
+        const float3 toLight = light.positionOrDirection - hitPos;
+        const float dist = length(toLight);
+        if (dist <= 0.0001f || dist >= light.range)
+            continue;
+        const float3 L = toLight / dist;
+        const float NdotL = saturate(dot(N, L));
+        if (NdotL <= 0.0f)
+            continue;
+
+        RayDesc sr;
+        sr.Origin = hitPos + N * hitBias;
+        sr.Direction = L;
+        sr.TMin = 0.0f;
+        sr.TMax = dist;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> sq;
+        sq.TraceRayInline(sceneAS,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, sr);
+        sq.Proceed();
+        if (sq.CommittedStatus() != COMMITTED_NOTHING)
+            continue;
+
+        const float invDistSq = 1.0f / max(dist * dist, 0.01f);
+        const float dr = dist / max(light.range, 0.0001f);
+        const float rangeAtt = pow(saturate(1.0f - pow(dr, 4.0f)), 2.0f);
+        float spotAtt = 1.0f;
+        if (light.lightType == LLightTypeSpot)
+        {
+            const float3 sd = normalize(light.spotDirection);
+            const float spotCos = dot(sd, -L);
+            spotAtt = smoothstep(cos(light.spotOuterAngle), cos(light.spotInnerAngle), spotCos);
+        }
+        const float3 radiance = light.color * light.intensity * invDistSq * rangeAtt * spotAtt;
+        sum += albedo * (1.0f / kRTGIPi) * radiance * NdotL;
+    }
+    return sum * (float(totalCount) / float(K));
+}
+
+// --- Hit shading (T2.2 / T2.3 / T2.4 / T2.5) ---------------------------------
+// Returns the outgoing radiance at the hit point: shadowed sun + sampled local
+// lights + emissive + single-bounce sky indirect. The caller accumulates this as
+// the ray's radiance contribution (the cosine estimator applies the PI factor).
+float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
+{
+    const float3 N = hit.normal;
+    const float3 albedo = max(hit.albedo, float3(0, 0, 0));
+    const uint flags = uint(rtgiParams.params3.z);
+    const float hitBias = max(rtgiParams.params1.y, 0.0f);
+    float3 Lo = float3(0, 0, 0);
+
+    // T2.6 multi-bounce: if the hit point reprojects into the previous frame and
+    // its linear depth matches the stored prev-depth, the previous-frame HDR is the
+    // full outgoing radiance at that point (direct + earlier bounces). Use it INSTEAD
+    // of analytic shading to avoid double-counting; fall through when invalid.
+    if ((flags & kRTGIFlagMultiBounce) != 0u)
+    {
+        const float4 prevClip = mul(rtgiParams.prevViewProjection, float4(hitPos, 1.0f));
+        if (prevClip.w > 0.0f)
+        {
+            const float2 prevUv = rtgiNdcToFramebufferUv(prevClip.xy / prevClip.w);
+            if (all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
+            {
+                const float prevDepth = prevDepthTex.SampleLevel(linearSampler, prevUv, 0.0f).r;
+                const float prevLinear = rtgiParams.params4.x / max(prevDepth, 1e-7f);
+                if (abs(prevLinear - prevClip.w) < 0.05f * prevClip.w)
+                {
+                    float3 feedback = prevHDRTex.SampleLevel(linearSampler, prevUv, 0.0f).rgb;
+                    feedback = clamp(feedback, float3(0, 0, 0), float3(64, 64, 64));
+                    return feedback * max(rtgiParams.params3.y, 0.0f);
+                }
+            }
+        }
+    }
+
+    // T2.4 emissive
+    if ((flags & kRTGIFlagEmissive) != 0u)
+        Lo += hit.emissive * hit.emissiveStrength;
+
+    // T2.2 sun with a shadow ray
+    const float3 sunDir = normalize(rtgiParams.sunDirection.xyz);
+    const float sunNdotL = saturate(dot(N, sunDir));
+    if (sunNdotL > 0.0f && rtgiParams.sunDirection.w > 0.0f)
+    {
+        float shadow = 1.0f;
+        if ((flags & kRTGIFlagSunShadow) != 0u)
+        {
+            RayDesc sr;
+            sr.Origin = hitPos + N * hitBias;
+            sr.Direction = sunDir;
+            sr.TMin = 0.0f;
+            sr.TMax = 1e4f;
+            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> sq;
+            sq.TraceRayInline(sceneAS,
+                RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, sr);
+            sq.Proceed();
+            if (sq.CommittedStatus() != COMMITTED_NOTHING)
+                shadow = 0.0f;
+        }
+        Lo += albedo * (1.0f / kRTGIPi) * rtgiParams.sunColor.rgb
+              * (rtgiParams.sunDirection.w * sunNdotL * shadow);
+    }
+
+    // T2.3 local lights
+    if ((flags & kRTGIFlagLocalLights) != 0u)
+        Lo += shadeLocalLights(hitPos, N, albedo, seed);
+
+    // T2.5 single-bounce sky indirect (uniform-sky irradiance approximation:
+    // albedo/PI * PI * skyRadiance(N)). T2.6 feedback replaces this when valid.
+    Lo += albedo * rtgiSampleEnvironment(N);
+
+    return Lo;
+}
+
+#endif // RT_HIT_SHADING_SLANG

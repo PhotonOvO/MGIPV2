@@ -1634,7 +1634,11 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
   auto* metalCmd = dynamic_cast<MetalCommandBuffer*>(&commandBuffer);
   if(metalCmd == nullptr)
     return false;
-  if(!m_rtgiRT.ensureCapacity(m_device, desc.slotIndex + 1))
+  // Diffuse + reflection kernels share the per-slot GRS pool; each gets its own
+  // set so a same-frame second dispatch cannot clobber the first's params (T1.3).
+  constexpr uint32_t kKernelCount = 2;
+  const uint32_t setIndex = desc.slotIndex * kKernelCount + desc.kernelIndex;
+  if(!m_rtgiRT.ensureCapacity(m_device, setIndex + 1))
     return false;
   if(m_rtgiRTLayout.isNull())
   {
@@ -1642,7 +1646,7 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
     bindings.push_back({2, ArgumentType::storageBuffer, ShaderStage::compute, 1});
     m_rtgiRTLayout = createArgumentLayout({.bindings = bindings, .debugName = "RTGI.RT.GRS"});
   }
-  while(m_rtgiRTGrsBuffers.size() <= desc.slotIndex)
+  while(m_rtgiRTGrsBuffers.size() <= setIndex)
   {
     const uint32_t slot = static_cast<uint32_t>(m_rtgiRTGrsBuffers.size());
     MetalBufferRecord rec;
@@ -1678,8 +1682,17 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
   binding.depthID = texId(desc.sceneDepth);
   binding.instanceShading = buffer(desc.instanceShading);
   binding.instanceShadingSize = binding.instanceShading ? binding.instanceShading->length() : 0;
-  binding.drawData = buffer(desc.drawData);
-  binding.drawDataSize = binding.drawData ? binding.drawData->length() : 0;
+  binding.gbuffer0ID = texId(desc.gbuffer0);
+  binding.vertexArena = buffer(desc.vertexArena);
+  binding.vertexArenaSize = binding.vertexArena ? binding.vertexArena->length() : 0;
+  binding.indexArena = buffer(desc.indexArena);
+  binding.indexArenaSize = binding.indexArena ? binding.indexArena->length() : 0;
+  binding.pointLights = buffer(desc.pointLights);
+  binding.pointLightsSize = binding.pointLights ? binding.pointLights->length() : 0;
+  binding.spotLights = buffer(desc.spotLights);
+  binding.spotLightsSize = binding.spotLights ? binding.spotLights->length() : 0;
+  binding.prevHDRID = texId(desc.prevHDR);
+  binding.prevDepthID = texId(desc.prevDepth);
   binding.outputID = texId(desc.output);
   binding.linearSampler = sampler(desc.linearSampler);
 
@@ -1712,9 +1725,36 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
   params.params1[1] = desc.hitBias;
   params.params1[2] = desc.environmentIntensity;
   params.params1[3] = 0.0f;
+  std::memcpy(params.prevViewProjection, desc.prevViewProjection, sizeof(params.prevViewProjection));
+  params.params2[0] = static_cast<float>(desc.instanceCount);
+  params.params2[1] = static_cast<float>(desc.pointLightCount);
+  params.params2[2] = static_cast<float>(desc.spotLightCount);
+  params.params2[3] = static_cast<float>(desc.maxLocalLights);
+  params.params3[0] = desc.reflectionRoughnessCutoff;
+  params.params3[1] = desc.multiBounceIntensity;
+  params.params3[2] = static_cast<float>(desc.flags);
+  params.params3[3] = desc.resolutionScale;
+  params.params4[0] = desc.feedbackNearPlane;
+  params.params4[1] = 0.0f;
+  params.params4[2] = 0.0f;
+  params.params4[3] = 0.0f;
 
-  m_rtgiRT.update(desc.slotIndex, binding, m_sceneAS.tlas());
+  m_rtgiRT.update(setIndex, binding, m_sceneAS.tlas());
 
+  // The instance-shading buffer is read through a raw gpuAddress in the GRS SRV
+  // table, not through a tracked argument-table binding, so it must be made
+  // resident explicitly or the dispatch intermittently faults on a non-resident
+  // read and leaves the irradiance target cleared.
+  if(binding.instanceShading != nullptr)
+    metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(binding.instanceShading));
+  // The arena / light buffers are likewise read via raw GRS gpuAddresses (T1.3).
+  const auto trackBuf = [&](MTL::Buffer* b) {
+    if(b != nullptr)
+      metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(b)); };
+  trackBuf(binding.vertexArena);
+  trackBuf(binding.indexArena);
+  trackBuf(binding.pointLights);
+  trackBuf(binding.spotLights);
   metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.tlas()));
   for(uint32_t i = 0; i < m_sceneAS.blasCount(); ++i)
     metalCmd->trackNativeAllocation(reinterpret_cast<const MTL::Allocation*>(m_sceneAS.blas(i)));
@@ -1726,7 +1766,7 @@ bool MetalDevice::encodeRTGIRayQueryTrace(
     metalCmd->trackNativeAllocation(allocation);
 
   encoder.setPipeline(desc.pipeline);
-  encoder.setArgumentTable(0, m_rtgiRTTables[desc.slotIndex]);
+  encoder.setArgumentTable(0, m_rtgiRTTables[setIndex]);
   encoder.dispatch(DispatchDesc{
     .groupCountX = (desc.outputWidth + 7u) / 8u,
     .groupCountY = (desc.outputHeight + 7u) / 8u,

@@ -19,6 +19,7 @@
 #include "_autogen/gtao.slang.h"
 #if DEMO_HAS_RTGI_KERNEL
 #include "_autogen/rtgi_trace.metallib.h"
+#include "_autogen/rt_reflection_trace.metallib.h"
 #endif
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_culling.slang.h"
@@ -26,6 +27,9 @@
 #include "_autogen/shader.transparent_visibility_patch.slang.h"
 #include "_autogen/shader.visibility_sort_keygen.slang.h"
 #include "_autogen/ssr_denoise.slang.h"
+#include "_autogen/rtgi_prev_depth.slang.h"
+#include "_autogen/rtgi_temporal.slang.h"
+#include "_autogen/rtgi_spatial.slang.h"
 #include "_autogen/ssr_trace.slang.h"
 #if !defined(__ANDROID__)
 #ifdef USE_SLANG
@@ -41,9 +45,13 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -88,7 +96,7 @@ namespace demo
 		constexpr float kGPUDrivenHiZNearRejectEpsilon = 1.0e-4f;
 		constexpr float kGPUDrivenHiZLargeObjectFootprintThreshold = 192.0f;
 		constexpr float kGPUDrivenHiZFastCameraFallbackDistance = 8.0f;
-		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 24u;
+		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 28u;
 		constexpr uint32_t kGPUDrivenLightPassDepthTextureIndex = kPackedGBufferTargetCount;
 		constexpr uint32_t kGPUDrivenLightPassSceneColorHdrIndex = kPackedGBufferTargetCount + 1u;
 		constexpr uint32_t kGPUDrivenLightPassBloomHalfIndex = kPackedGBufferTargetCount + 2u;
@@ -115,6 +123,11 @@ namespace demo
 		constexpr uint32_t kGPUDrivenLightPassFlaxProbesDistanceIndex = kPackedGBufferTargetCount + 21u;
 		constexpr uint32_t kGPUDrivenLightPassFlaxProbesIrradianceIndex = kPackedGBufferTargetCount + 22u;
 		constexpr uint32_t kGPUDrivenLightPassRTGIIrradianceIndex = kPackedGBufferTargetCount + 23u;
+		constexpr uint32_t kGPUDrivenLightPassRTReflectionIndex = kPackedGBufferTargetCount + 24u;
+		// T6.3 RTGI debug views: raw diffuse / raw reflection / temporal history.
+		constexpr uint32_t kGPUDrivenLightPassRTGIDiffuseRawIndex = kPackedGBufferTargetCount + 25u;
+		constexpr uint32_t kGPUDrivenLightPassRTReflectionRawIndex = kPackedGBufferTargetCount + 26u;
+		constexpr uint32_t kGPUDrivenLightPassRTGIHistoryIndex = kPackedGBufferTargetCount + 27u;
 		static_assert(kGPUDrivenLightPassTextureCount == shaderio::LLightingTextureCapacity,
 		              "Metal lighting texture array must match the RHI lighting table");
 		constexpr rhi::TextureFormat kGPUDrivenAOFormat          = rhi::TextureFormat::r16Sfloat;
@@ -7183,6 +7196,8 @@ namespace demo
 		m_skyboxPass = std::make_unique<GPUDrivenSkyboxPass>(this);
 		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
+		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
+		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
 		m_ddgiRayTracePass = std::make_unique<DDGIRayTracePass>(this);
 		m_ddgiProbeUpdatePass = std::make_unique<DDGIProbeUpdatePass>(this);
@@ -7230,6 +7245,11 @@ namespace demo
 		m_passExecutor.addPass(*m_csmShadowPass);
 		m_passExecutor.addPass(*m_shadowAtlasPass);
 		m_passExecutor.addPass(*m_gbufferPass);
+		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
+		// the freshly written irradiance; it no-ops when RTGI is disabled.
+		m_passExecutor.addPass(*m_rtgiTracePass);
+		// Batch-6 denoise writes the resolved targets the lighting pass samples.
+		m_passExecutor.addPass(*m_rtgiDenoisePass);
 		m_passExecutor.addPass(*m_aoPass);
 		m_passExecutor.addPass(*m_ssrPass);
 		m_passExecutor.addPass(*m_lightPass);
@@ -7357,6 +7377,8 @@ namespace demo
 		m_ddgiProbeUpdatePass.reset();
 		m_ddgiRayTracePass.reset();
 		m_globalSDFPass.reset();
+		m_rtgiDenoisePass.reset();
+		m_rtgiTracePass.reset();
 		m_ssrPass.reset();
 		m_aoPass.reset();
 		m_skyboxPass.reset();
@@ -7451,6 +7473,8 @@ namespace demo
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.InitFlaxDDGI");
 		if (!isFlaxStyleDDGIRequested()) return;
+		// RTGI replaces the Flax probe chain (and its surface atlas); skip init.
+		if (isRTGIEnabled()) return;
 
 		waitForIdle();
 
@@ -9325,7 +9349,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		refreshSceneView();
 
 		// Register scene objects in Global Surface Atlas (FGI-070)
-		if (isFlaxStyleDDGIRequested() && getDDGIConfig().enableGlobalSurfaceAtlas)
+		if (isFlaxStyleDDGIRequested() && getDDGIConfig().enableGlobalSurfaceAtlas && !isRTGIEnabled())
 		{
 			rebuildSurfaceAtlasObjects();
 		}
@@ -12298,6 +12322,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_aoArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_aoDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_ssrDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
+		m_rtgiPrevDepthTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_aoArgumentTables[i] = m_renderer.createPersistentArgumentTable(m_aoArgumentLayout, "gpu-driven-ao");
@@ -12305,7 +12330,37 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_aoArgumentLayout, "gpu-driven-ao-denoise");
 			m_ssrDenoiseArgumentTables[i] = m_renderer.createPersistentArgumentTable(
 				m_aoArgumentLayout, "gpu-driven-ssr-denoise");
+			m_rtgiPrevDepthTables[i] = m_renderer.createPersistentArgumentTable(
+				m_aoArgumentLayout, "rtgi-prev-depth");
 		}
+
+		// Batch-6 denoise layouts: temporal (raw/history/depth/normal/prevDepth sampled,
+		// camera UBO, history storage out) and spatial (input/depth/normal sampled, out storage).
+		const std::array<ArgumentLayoutEntry, 7> rtgiTemporalEntries{
+			{
+				{0, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{3, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{4, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
+				{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
+			}
+		};
+		m_rtgiTemporalLayout = m_renderer.createArgumentLayout(
+			ArgumentLayoutDesc{.entries = rtgiTemporalEntries.data(),
+			                   .entryCount = static_cast<uint32_t>(rtgiTemporalEntries.size())});
+		const std::array<ArgumentLayoutEntry, 4> rtgiSpatialEntries{
+			{
+				{0, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+				{3, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
+			}
+		};
+		m_rtgiSpatialLayout = m_renderer.createArgumentLayout(
+			ArgumentLayoutDesc{.entries = rtgiSpatialEntries.data(),
+			                   .entryCount = static_cast<uint32_t>(rtgiSpatialEntries.size())});
 
 		resizePhase7Resources();
 	}
@@ -12324,12 +12379,24 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		destroyTarget(m_ssrRawImage, m_ssrRawView);
 		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
 		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
+		destroyTarget(m_rtgiDiffuseRaw, m_rtgiDiffuseRawView);
+		destroyTarget(m_rtReflectionRaw, m_rtReflectionRawView);
+		for (uint32_t i = 0; i < 2u; ++i)
+		{
+			destroyTarget(m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i]);
+			destroyTarget(m_rtReflectionHistory[i], m_rtReflectionHistoryView[i]);
+		}
+		destroyTarget(m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView);
+		destroyTarget(m_rtReflectionResolved, m_rtReflectionResolvedView);
+		m_rtgiAppliedResolutionScale = 0.0f;
+		m_rtgiTraceExtent = {};
 
 		// Owned ArgumentTables + layouts are freed by RenderDevice::destroyArgumentTablesAndLayouts at device
 		// shutdown; just drop our handle references here.
 		m_aoArgumentTables.clear();
 		m_aoDenoiseArgumentTables.clear();
 		m_ssrDenoiseArgumentTables.clear();
+		m_rtgiPrevDepthTables.clear();
 		m_aoArgumentLayout = {};
 		m_phase7HalfExtent = {};
 		m_shadowAtlasAllocatedTiles = 0u;
@@ -12346,30 +12413,30 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			std::max(1u, (sceneExtent.width + 1u) / 2u),
 			std::max(1u, (sceneExtent.height + 1u) / 2u)
 		};
-		if (m_phase7HalfExtent.width == halfExtent.width && m_phase7HalfExtent.height == halfExtent.height
-			&& !m_aoRawImage.isNull() && !m_aoDenoisedImage.isNull() && !m_ssrRawImage.isNull()
-			&& !m_ssrDenoisedImage.isNull() && !m_shadowAtlasImage.isNull() && !m_rtgiImage.isNull())
+		// RTGI trace resolution (T1.2): raw/history targets scale with rtgiResolutionScale;
+		// resolved outputs stay full resolution. A scale change must rebuild the targets.
+		const float rtgiScale = std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f);
+		const rhi::Extent2D rtgiExtent{
+			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.width) * rtgiScale)),
+			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.height) * rtgiScale))
+		};
+		const bool extentUnchanged =
+			m_phase7HalfExtent.width == halfExtent.width && m_phase7HalfExtent.height == halfExtent.height;
+		const bool scaleUnchanged = (m_rtgiAppliedResolutionScale == rtgiScale);
+		const bool targetsPresent = !m_aoRawImage.isNull() && !m_aoDenoisedImage.isNull()
+			&& !m_ssrRawImage.isNull() && !m_ssrDenoisedImage.isNull()
+			&& !m_shadowAtlasImage.isNull() && !m_rtgiDiffuseRaw.isNull();
+		if (extentUnchanged && scaleUnchanged && targetsPresent)
 		{
 			return;
 		}
-			const auto destroyTarget = [&](rhi::TextureHandle& image, rhi::TextureViewHandle& view)
+		const auto destroyTarget = [&](rhi::TextureHandle& image, rhi::TextureViewHandle& view)
 		{
 			if (!view.isNull()) getRHIDevice().destroyTextureView(view);
 			if (!image.isNull()) getRHIDevice().destroyTexture(image);
 			view = {};
 			image = {};
 		};
-		destroyTarget(m_aoRawImage, m_aoRawView);
-		destroyTarget(m_aoDenoisedImage, m_aoDenoisedView);
-		destroyTarget(m_ssrRawImage, m_ssrRawView);
-		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
-		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
-		if (!m_rtgiView.isNull()) getRHIDevice().destroyTextureView(m_rtgiView);
-		if (!m_rtgiImage.isNull()) getRHIDevice().destroyTexture(m_rtgiImage);
-		m_rtgiView = {};
-		m_rtgiImage = {};
-		m_phase7HalfExtent = halfExtent;
-
 		const auto createImageResource = [&](rhi::TextureFormat format, rhi::Extent2D extent,
 		                                     rhi::TextureUsageFlags usage, rhi::TextureAspect aspect,
 		                                     rhi::TextureHandle& outImage, rhi::TextureViewHandle& outView,
@@ -12427,6 +12494,89 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			| rhi::TextureUsageFlags::transferDst;
 		constexpr rhi::ClearColorValue kAOClearWhite{1.0f, 1.0f, 1.0f, 1.0f};
 		constexpr rhi::ClearColorValue kSSRClearBlack{0.0f, 0.0f, 0.0f, 0.0f};
+		// a=-1 marks "not traced" so the lighting pass falls back to prefiltered IBL
+		// when reflections are disabled or the pixel was never written (T5.1).
+		constexpr rhi::ClearColorValue kRTReflectionNoTrace{0.0f, 0.0f, 0.0f, -1.0f};
+		const auto destroyRtgiTargets = [&]()
+		{
+			destroyTarget(m_rtgiDiffuseRaw, m_rtgiDiffuseRawView);
+			destroyTarget(m_rtReflectionRaw, m_rtReflectionRawView);
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				destroyTarget(m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i]);
+				destroyTarget(m_rtReflectionHistory[i], m_rtReflectionHistoryView[i]);
+			}
+			destroyTarget(m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView);
+			destroyTarget(m_rtReflectionResolved, m_rtReflectionResolvedView);
+			destroyTarget(m_rtgiPrevDepth, m_rtgiPrevDepthView);
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				destroyTarget(m_rtgiDenoiseTemp[i], m_rtgiDenoiseTempView[i]);
+			}
+		};
+		const auto createRtgiTargets = [&]()
+		{
+			// transferSrc additionally lets the denoise bypass blit raw -> resolved (T4.3).
+			const rhi::TextureUsageFlags rtgiUsage =
+				kStorageColorUsage | rhi::TextureUsageFlags::transferSrc;
+			// RTGI diffuse + RT reflection raw/history at trace resolution; resolved at full res.
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
+			                    rhi::TextureAspect::color, m_rtgiDiffuseRaw, m_rtgiDiffuseRawView, &kSSRClearBlack);
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
+			                    rhi::TextureAspect::color, m_rtReflectionRaw, m_rtReflectionRawView, &kRTReflectionNoTrace);
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
+				                    rhi::TextureAspect::color, m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i],
+				                    &kSSRClearBlack);
+				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
+				                    rhi::TextureAspect::color, m_rtReflectionHistory[i], m_rtReflectionHistoryView[i],
+				                    &kSSRClearBlack);
+			}
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, rtgiUsage,
+			                    rhi::TextureAspect::color, m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView,
+			                    &kSSRClearBlack);
+			createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, rtgiUsage,
+			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
+			                    &kSSRClearBlack);
+			// T2.6 prev-depth feedback target (full-res r32, sampled by the RT kernels).
+			createImageResource(rhi::TextureFormat::r32Sfloat, sceneExtent,
+			                    rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
+			                    | rhi::TextureUsageFlags::transferDst,
+			                    rhi::TextureAspect::color, m_rtgiPrevDepth, m_rtgiPrevDepthView, &kSSRClearBlack);
+			// A-trous ping-pong scratch (trace resolution), shared by diffuse + reflection.
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
+				                    rhi::TextureAspect::color, m_rtgiDenoiseTemp[i], m_rtgiDenoiseTempView[i],
+				                    &kSSRClearBlack);
+			}
+		};
+
+		// Scale-only change (T1.2): rebuild just the RTGI targets. AO/SSR/shadow keep
+		// their extent, so recreating them here would invalidate barriers already
+		// recorded for the current frame.
+		if (extentUnchanged && !scaleUnchanged && targetsPresent)
+		{
+			// In-flight frames may still sample the old targets; drain before freeing.
+			getRHIDevice().waitIdle();
+			destroyRtgiTargets();
+			createRtgiTargets();
+			m_rtgiAppliedResolutionScale = rtgiScale;
+			m_rtgiTraceExtent = rtgiExtent;
+			return;
+		}
+
+		// Full rebuild: extent changed or first allocation.
+		destroyTarget(m_aoRawImage, m_aoRawView);
+		destroyTarget(m_aoDenoisedImage, m_aoDenoisedView);
+		destroyTarget(m_ssrRawImage, m_ssrRawView);
+		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
+		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
+		destroyRtgiTargets();
+		m_phase7HalfExtent = halfExtent;
+		m_rtgiAppliedResolutionScale = rtgiScale;
+		m_rtgiTraceExtent = rtgiExtent;
 		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
 		                    rhi::TextureAspect::color, m_aoRawImage, m_aoRawView, &kAOClearWhite);
 		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
@@ -12435,8 +12585,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                    rhi::TextureAspect::color, m_ssrRawImage, m_ssrRawView, &kSSRClearBlack);
 		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
 		                    rhi::TextureAspect::color, m_ssrDenoisedImage, m_ssrDenoisedView, &kSSRClearBlack);
-		createImageResource(rhi::TextureFormat::rgba16Sfloat, sceneExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, m_rtgiImage, m_rtgiView, &kSSRClearBlack);
+		createRtgiTargets();
 		createImageResource(rhi::TextureFormat::d32Sfloat, m_shadowAtlasExtent,
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
@@ -12449,6 +12598,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (shading.empty())
 		{
 			return;
+		}
+		// Single cpuToGpu buffer shared by all in-flight frames: overwriting it
+		// while a previous frame's RTGI dispatch still reads it would race. The
+		// AS build only waits on its own build queue, not the render queue, so
+		// stall the GPU here. TLAS rebuilds are rare (scene upload / transaction
+		// publish), making this acceptable.
+		if (!m_rtgiInstanceBuffer.isNull())
+		{
+			getRHIDevice().waitIdle();
 		}
 		if (m_rtgiInstanceCapacity < shading.size() || m_rtgiInstanceBuffer.isNull())
 		{
@@ -12483,18 +12641,418 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	bool GPUDrivenRenderer::isRTGIEnabled() const
 	{
-		return getDDGIConfig().rtgiEnabled && !m_rtgiPipeline.isNull() && !m_rtgiView.isNull();
-	}
-
-	rhi::BufferHandle GPUDrivenRenderer::getRTGIDrawDataBuffer(uint32_t frameIndex) const
-	{
-		return m_renderer.getGBufferMdiDrawDataBufferRHIHandle(frameIndex);
+		// Fall back to the DDGI path when there is no usable RT pipeline/view or the
+		// scene TLAS has not been built (non-Metal / no-RT backend, empty scene).
+		return (getDDGIConfig().rtgiEnabled || isRTGIFurnaceEnabled())
+			&& !m_rtgiPipeline.isNull() && !m_rtgiDiffuseRawView.isNull()
+			&& m_sceneRT.valid(getRHIDevice());
 	}
 
 	bool GPUDrivenRenderer::encodeRTGI(rhi::CommandBuffer& cmd, rhi::ComputeEncoder& encoder,
 	                                   const rhi::Device::RTGIRayQueryTraceDesc& desc) const
 	{
 		return getRHIDevice().encodeRTGIRayQueryTrace(cmd, encoder, desc);
+	}
+
+	bool GPUDrivenRenderer::isRTGIFurnaceEnabled() const
+	{
+		static const bool enabled = std::getenv("MGIP_RTGI_FURNACE") != nullptr;
+		return enabled;
+	}
+
+	bool GPUDrivenRenderer::isRTGIFurnaceHitMode() const
+	{
+		static const bool hit = [] {
+			const char* value = std::getenv("MGIP_RTGI_FURNACE");
+			return value != nullptr
+				&& (std::strcmp(value, "hit") == 0 || std::strcmp(value, "hitgray") == 0);
+		}();
+		return hit;
+	}
+
+	bool GPUDrivenRenderer::isRTGIFurnaceGrayAlbedo() const
+	{
+		static const bool gray = [] {
+			const char* value = std::getenv("MGIP_RTGI_FURNACE");
+			return value != nullptr && std::strcmp(value, "hitgray") == 0;
+		}();
+		return gray;
+	}
+
+	bool GPUDrivenRenderer::isRTGIFurnaceNormalMode() const
+	{
+		static const bool normal = [] {
+			const char* value = std::getenv("MGIP_RTGI_FURNACE");
+			return value != nullptr && std::strcmp(value, "normal") == 0;
+		}();
+		return normal;
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::getRTGIFurnaceWhiteInstanceBuffer()
+	{
+		if (!m_rtgiFurnaceWhiteInstanceBuffer.isNull())
+		{
+			return m_rtgiFurnaceWhiteInstanceBuffer;
+		}
+		// Match the real instance buffer's element count so CommittedInstanceID()
+		// indexing bounds are identical; force every albedo to the furnace value
+		// (white 1 for the energy check, gray 0.5 for the albedo-application diagnostic).
+		size_t count = std::max(m_rtgiInstanceCapacity, static_cast<size_t>(m_rtgiInstanceCount));
+		count = std::max<size_t>(count, 1u);
+		m_rtgiFurnaceWhiteInstanceBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
+			.size = sizeof(SceneRayTracingStructure::InstanceShading) * count,
+			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
+			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
+			.allowGpuAddress = true,
+			.debugName = "RTGI.FurnaceWhiteInstances",
+		});
+		void* mapped = getRHIDevice().mapBuffer(m_rtgiFurnaceWhiteInstanceBuffer);
+		if (mapped != nullptr)
+		{
+			auto* shading = static_cast<SceneRayTracingStructure::InstanceShading*>(mapped);
+			const float albedo = isRTGIFurnaceGrayAlbedo() ? 0.5f : 1.0f;
+			SceneRayTracingStructure::InstanceShading probe;
+			probe.baseColor = glm::vec4(albedo, albedo, albedo, 1.0f);
+			probe.material = glm::vec4(0.0f, 1.0f, 0.0f, 0.0f); // emissiveStrength 0
+			probe.emissive = glm::vec4(0.0f);
+			probe.geometry = glm::uvec4(0u, 0u, 48u, 0u); // flags 0 -> ray-normal fallback
+			for (size_t i = 0; i < count; ++i)
+			{
+				shading[i] = probe;
+			}
+			getRHIDevice().unmapBuffer(m_rtgiFurnaceWhiteInstanceBuffer);
+		}
+		return m_rtgiFurnaceWhiteInstanceBuffer;
+	}
+
+	rhi::TextureViewHandle GPUDrivenRenderer::getRTGIFurnaceEnvironmentView()
+	{
+		if (!m_rtgiFurnaceEnvView.isNull())
+		{
+			return m_rtgiFurnaceEnvView;
+		}
+		// Uniform white equirect environment (radiance = 1 in every direction). The
+		// furnace is direction-independent, so a tiny clear-to-white texture suffices
+		// and no staging upload is needed.
+		m_rtgiFurnaceEnvImage = getRHIDevice().createTexture(rhi::TextureDesc{
+			.dimension = rhi::TextureDimension::e2D,
+			.format = rhi::TextureFormat::rgba16Sfloat,
+			.usage = rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::transferDst,
+			.extent = {16u, 8u, 1},
+			.mipLevels = 1,
+			.arrayLayers = 1,
+			.debugName = "RTGI.FurnaceEnv",
+		});
+		m_rtgiFurnaceEnvView = getRHIDevice().createTextureView(rhi::TextureViewCreateDesc{
+			.image = m_rtgiFurnaceEnvImage,
+			.format = rhi::TextureFormat::rgba16Sfloat,
+			.viewType = rhi::ImageViewType::e2D,
+			.aspect = rhi::TextureAspect::color,
+			.levelCount = 1,
+			.layerCount = 1,
+		});
+		executeUploadCommand([&](rhi::CommandBuffer& cmdBuffer)
+		{
+			const rhi::TextureSubresourceRange range{
+				.aspect = rhi::TextureAspect::color,
+				.baseMipLevel = 0,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+			const rhi::TextureBarrier toClear{
+				.texture = m_rtgiFurnaceEnvImage,
+				.before = rhi::ResourceState::Undefined,
+				.after = rhi::ResourceState::General,
+				.range = range,
+			};
+			cmdBuffer.resourceBarrier(std::span{&toClear, 1}, {});
+			cmdBuffer.clearColorTexture(m_rtgiFurnaceEnvImage, range,
+			                            rhi::ClearColorValue{1.0f, 1.0f, 1.0f, 1.0f});
+			const rhi::TextureBarrier toRead{
+				.texture = m_rtgiFurnaceEnvImage,
+				.before = rhi::ResourceState::General,
+				.after = rhi::ResourceState::ShaderRead,
+				.range = range,
+			};
+			cmdBuffer.resourceBarrier(std::span{&toRead, 1}, {});
+		});
+		return m_rtgiFurnaceEnvView;
+	}
+
+	void GPUDrivenRenderer::maybeRecordRTGIFurnaceReadback(rhi::CommandBuffer& cmd, uint64_t frameNumber)
+	{
+		if (!isRTGIFurnaceEnabled() || m_rtgiFurnaceDone || m_rtgiDiffuseRaw.isNull())
+		{
+			return;
+		}
+		const rhi::Extent2D extent = m_rtgiTraceExtent;
+		if (extent.width == 0u || extent.height == 0u)
+		{
+			return;
+		}
+		// Record the copy once the automation camera has settled, then read it back
+		// two frames later after a GPU idle (same contract as the DDGI trace probe).
+		constexpr uint64_t kFurnaceReadbackFrame = 20u;
+		if (m_rtgiFurnacePendingFrame == 0u)
+		{
+			if (frameNumber < kFurnaceReadbackFrame)
+			{
+				return;
+			}
+			if (m_rtgiFurnaceReadbackBuffer.isNull())
+			{
+				m_rtgiFurnaceReadbackBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
+					.size = uint64_t(extent.width) * extent.height * 8u,
+					.usage = rhi::BufferUsageFlags::transferDst,
+					.memoryUsage = rhi::MemoryUsage::gpuToCpu,
+					.debugName = "RTGI.FurnaceReadback",
+				});
+			}
+			if (m_rtgiFurnaceReadbackBuffer.isNull())
+			{
+				return;
+			}
+			cmd.barrier(rhi::StageFlags::compute, rhi::StageFlags::transfer,
+			            rhi::HazardFlags::textureWrites);
+			rhi::ComputeEncoder* copy = cmd.beginComputePass();
+			rhi::BufferTextureCopyDesc copyDesc{};
+			copyDesc.buffer = m_rtgiFurnaceReadbackBuffer;
+			copyDesc.texture = m_rtgiDiffuseRaw;
+			copyDesc.width = extent.width;
+			copyDesc.height = extent.height;
+			copy->copyTextureToBuffer(copyDesc);
+			// In normal mode also read back the reflection target to confirm the
+			// reflection kernel actually traces (a >= 0) rather than all-fallback.
+			if (isRTGIFurnaceNormalMode() && !m_rtReflectionRaw.isNull())
+			{
+				if (m_rtgiFurnaceReflReadbackBuffer.isNull())
+				{
+					m_rtgiFurnaceReflReadbackBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
+						.size = uint64_t(extent.width) * extent.height * 8u,
+						.usage = rhi::BufferUsageFlags::transferDst,
+						.memoryUsage = rhi::MemoryUsage::gpuToCpu,
+						.debugName = "RTGI.FurnaceReflReadback",
+					});
+				}
+				if (!m_rtgiFurnaceReflReadbackBuffer.isNull())
+				{
+					rhi::BufferTextureCopyDesc reflCopy{};
+					reflCopy.buffer = m_rtgiFurnaceReflReadbackBuffer;
+					reflCopy.texture = m_rtReflectionRaw;
+					reflCopy.width = extent.width;
+					reflCopy.height = extent.height;
+					copy->copyTextureToBuffer(reflCopy);
+				}
+			}
+			// Snapshot the lit scene color (last completed light-pass output) so the
+			// actual GI result can be inspected visually, not just via statistics.
+			if (!m_sceneView.sceneColorHdrImage.isNull())
+			{
+				const rhi::Extent2D sceneExt = m_sceneView.sceneDepthExtent;
+				if (m_rtgiFurnaceColorBuffer.isNull())
+				{
+					m_rtgiFurnaceColorBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
+						.size = uint64_t(sceneExt.width) * sceneExt.height * 8u,
+						.usage = rhi::BufferUsageFlags::transferDst,
+						.memoryUsage = rhi::MemoryUsage::gpuToCpu,
+						.debugName = "RTGI.FurnaceColor",
+					});
+				}
+				if (!m_rtgiFurnaceColorBuffer.isNull())
+				{
+					rhi::BufferTextureCopyDesc colorCopy{};
+					colorCopy.buffer = m_rtgiFurnaceColorBuffer;
+					colorCopy.texture = m_sceneView.sceneColorHdrImage;
+					colorCopy.width = sceneExt.width;
+					colorCopy.height = sceneExt.height;
+					copy->copyTextureToBuffer(colorCopy);
+				}
+			}
+			cmd.endEncoding();
+			m_rtgiFurnacePendingFrame = frameNumber;
+			LOGI("[RTGI-furnace] irradiance readback recorded at frame %llu (%ux%u)",
+			     static_cast<unsigned long long>(frameNumber), extent.width, extent.height);
+			return;
+		}
+		if (frameNumber < m_rtgiFurnacePendingFrame + 3u)
+		{
+			return;
+		}
+		getRHIDevice().waitIdle();
+		const auto* data = static_cast<const uint16_t*>(getRHIDevice().mapBuffer(m_rtgiFurnaceReadbackBuffer));
+		if (data == nullptr)
+		{
+			m_rtgiFurnaceDone = true;
+			return;
+		}
+		const auto decodeHalf = [](uint16_t h) -> float {
+			const uint32_t sign = (h >> 15) & 0x1u;
+			const uint32_t exp = (h >> 10) & 0x1fu;
+			const uint32_t mant = h & 0x3ffu;
+			float value;
+			if (exp == 0u) value = std::ldexp(static_cast<float>(mant), -24);
+			else if (exp == 31u) value = mant != 0u ? NAN : INFINITY;
+			else value = std::ldexp(static_cast<float>(mant + 1024u), static_cast<int>(exp) - 25);
+			return sign != 0u ? -value : value;
+		};
+		// White furnace: uniform white sky (L=1), sun off, near-zero ray length so
+		// every ray misses. The cosine-weighted estimator must then give E = PI*L = PI
+		// on every shaded pixel (a=1). A missing/extra PI factor shows up as max E ~ 1
+		// or ~ PI^2 instead of PI.
+		const double kExpectedE = 3.14159265358979323846;
+		const uint64_t texelCount = uint64_t(extent.width) * extent.height;
+		uint64_t surfaceCount = 0u, nearPiCount = 0u, allZeroCount = 0u;
+		double maxE = 0.0, sumE = 0.0, maxAlpha = 0.0;
+		for (uint64_t i = 0; i < texelCount; ++i)
+		{
+			const float a = decodeHalf(data[i * 4u + 3u]);
+			maxAlpha = std::max(maxAlpha, static_cast<double>(a));
+			if (data[i * 4u + 0u] == 0u && data[i * 4u + 1u] == 0u
+				&& data[i * 4u + 2u] == 0u && data[i * 4u + 3u] == 0u)
+			{
+				++allZeroCount;
+			}
+			if (!(a > 0.5f))
+			{
+				continue; // sky / unshaded pixel
+			}
+			const float r = decodeHalf(data[i * 4u + 0u]);
+			const float g = decodeHalf(data[i * 4u + 1u]);
+			const float b = decodeHalf(data[i * 4u + 2u]);
+			const double e = std::max({static_cast<double>(r), static_cast<double>(g), static_cast<double>(b)});
+			if (!std::isfinite(e))
+			{
+				continue;
+			}
+			++surfaceCount;
+			sumE += e;
+			maxE = std::max(maxE, e);
+			if (std::abs(e - kExpectedE) <= 0.02 * kExpectedE)
+			{
+				++nearPiCount;
+			}
+		}
+		const double meanE = surfaceCount != 0u ? sumE / static_cast<double>(surfaceCount) : 0.0;
+		// An all-zero read can mean the copy's command buffer had not been
+		// submitted/executed yet (render-thread overlap). Re-record and retry a few
+		// times before concluding the dispatch itself produced nothing.
+		if (surfaceCount == 0u && m_rtgiFurnaceAttempts < 2u)
+		{
+			++m_rtgiFurnaceAttempts;
+			getRHIDevice().unmapBuffer(m_rtgiFurnaceReadbackBuffer);
+			m_rtgiFurnacePendingFrame = 0u;
+			LOGI("[RTGI-furnace] empty readback, retry %u at next frame", m_rtgiFurnaceAttempts);
+			return;
+		}
+		LOGI("[RTGI-furnace] diag texels=%llu allZero=%llu maxAlpha=%.3f first=(%.3f,%.3f,%.3f,%.3f)",
+		     static_cast<unsigned long long>(texelCount), static_cast<unsigned long long>(allZeroCount),
+		     maxAlpha,
+		     decodeHalf(data[0]), decodeHalf(data[1]), decodeHalf(data[2]), decodeHalf(data[3]));
+		const char* furnaceMode = isRTGIFurnaceNormalMode() ? "normal"
+			: (isRTGIFurnaceGrayAlbedo() ? "hitgray"
+				: (isRTGIFurnaceHitMode() ? "hit" : "miss"));
+		// White furnace (miss / white-occluder hit): every shaded pixel must sit at
+		// E=PI, so require both max and mean within tolerance. hitreal is a diagnostic:
+		// real albedos < 1 must pull the mean below PI, proving rays hit and albedo is
+		// applied (otherwise the white hit test could pass trivially via all-miss).
+		const char* verdict;
+		if (isRTGIFurnaceNormalMode())
+		{
+			verdict = surfaceCount != 0u ? "DIAG(normal)" : "DIAG-EMPTY";
+		}
+		else if (isRTGIFurnaceGrayAlbedo())
+		{
+			verdict = (surfaceCount != 0u && meanE < 0.98 * kExpectedE)
+				? "DIAG-OK(albedo<1 applied)" : "DIAG-UNEXPECTED";
+		}
+		else
+		{
+			const bool pass = surfaceCount != 0u
+				&& std::abs(maxE - kExpectedE) <= 0.02 * kExpectedE
+				&& std::abs(meanE - kExpectedE) <= 0.02 * kExpectedE;
+			verdict = pass ? "PASS" : "FAIL";
+		}
+		LOGI("[RTGI-furnace] mode=%s surface=%llu maxE=%.5f meanE=%.5f nearPI=%.2f%% expected=%.5f => %s",
+		     furnaceMode,
+		     static_cast<unsigned long long>(surfaceCount), maxE, meanE,
+		     surfaceCount != 0u ? 100.0 * static_cast<double>(nearPiCount) / static_cast<double>(surfaceCount) : 0.0,
+		     kExpectedE, verdict);
+		getRHIDevice().unmapBuffer(m_rtgiFurnaceReadbackBuffer);
+		// Reflection sanity (normal mode): fraction of pixels actually traced (a >= 0)
+		// vs fallback (a < 0), and mean traced radiance.
+		if (isRTGIFurnaceNormalMode() && !m_rtgiFurnaceReflReadbackBuffer.isNull())
+		{
+			const auto* rdata = static_cast<const uint16_t*>(
+				getRHIDevice().mapBuffer(m_rtgiFurnaceReflReadbackBuffer));
+			if (rdata != nullptr)
+			{
+				uint64_t traced = 0u, fallback = 0u;
+				double reflSum = 0.0;
+				for (uint64_t i = 0; i < texelCount; ++i)
+				{
+					const float ra = decodeHalf(rdata[i * 4u + 3u]);
+					if (ra < 0.0f)
+					{
+						++fallback;
+						continue;
+					}
+					++traced;
+					const float rr = decodeHalf(rdata[i * 4u + 0u]);
+					const float rg = decodeHalf(rdata[i * 4u + 1u]);
+					const float rb = decodeHalf(rdata[i * 4u + 2u]);
+					reflSum += std::max({static_cast<double>(rr), static_cast<double>(rg),
+					                     static_cast<double>(rb)});
+				}
+				LOGI("[RTGI-furnace] reflection traced=%llu fallback=%llu meanTracedRadiance=%.4f",
+				     static_cast<unsigned long long>(traced), static_cast<unsigned long long>(fallback),
+				     traced != 0u ? reflSum / static_cast<double>(traced) : 0.0);
+				getRHIDevice().unmapBuffer(m_rtgiFurnaceReflReadbackBuffer);
+			}
+		}
+		// Write the lit scene color to a BMP (tonemapped) for visual inspection.
+		if (!m_rtgiFurnaceColorBuffer.isNull())
+		{
+			const auto* cdata = static_cast<const uint16_t*>(getRHIDevice().mapBuffer(m_rtgiFurnaceColorBuffer));
+			const rhi::Extent2D sceneExt = m_sceneView.sceneDepthExtent;
+			if (cdata != nullptr && sceneExt.width > 0u && sceneExt.height > 0u)
+			{
+				const uint32_t w = sceneExt.width, h = sceneExt.height;
+				const uint32_t rowBytes = w * 3u;
+				const uint32_t pad = (4u - (rowBytes % 4u)) % 4u;
+				const uint32_t imgSize = (rowBytes + pad) * h;
+				const uint32_t fileSize = 54u + imgSize;
+				std::vector<uint8_t> bmp(fileSize, 0);
+				auto put32 = [&](size_t off, uint32_t v) {
+					bmp[off] = v & 0xFF; bmp[off + 1] = (v >> 8) & 0xFF;
+					bmp[off + 2] = (v >> 16) & 0xFF; bmp[off + 3] = (v >> 24) & 0xFF; };
+				auto put16 = [&](size_t off, uint16_t v) { bmp[off] = v & 0xFF; bmp[off + 1] = (v >> 8) & 0xFF; };
+				bmp[0] = 'B'; bmp[1] = 'M';
+				put32(2, fileSize); put32(10, 54);
+				put32(14, 40); put32(18, w); put32(22, h); put16(26, 1); put16(28, 24); put32(34, imgSize);
+				auto tm = [](float c) { c = std::max(c, 0.0f); c = c / (1.0f + c); return std::pow(c, 1.0f / 2.2f); };
+				for (uint32_t y = 0; y < h; ++y)
+				{
+					const uint32_t srcY = h - 1u - y; // BMP is bottom-up
+					uint8_t* row = bmp.data() + 54u + y * (rowBytes + pad);
+					for (uint32_t x = 0; x < w; ++x)
+					{
+						const uint64_t idx = (uint64_t(srcY) * w + x) * 4u;
+						row[x * 3 + 0] = uint8_t(std::min(255.0f, tm(decodeHalf(cdata[idx + 2])) * 255.0f));
+						row[x * 3 + 1] = uint8_t(std::min(255.0f, tm(decodeHalf(cdata[idx + 1])) * 255.0f));
+						row[x * 3 + 2] = uint8_t(std::min(255.0f, tm(decodeHalf(cdata[idx + 0])) * 255.0f));
+					}
+				}
+				if (FILE* f = std::fopen("/tmp/rtgi_scene.bmp", "wb"))
+				{
+					std::fwrite(bmp.data(), 1, bmp.size(), f);
+					std::fclose(f);
+					LOGI("[RTGI-furnace] wrote /tmp/rtgi_scene.bmp (%ux%u)", w, h);
+				}
+				getRHIDevice().unmapBuffer(m_rtgiFurnaceColorBuffer);
+			}
+		}
+		m_rtgiFurnaceDone = true;
 	}
 
 	void GPUDrivenRenderer::bindPhase7PassResources()
@@ -12636,6 +13194,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                                                   "kernelSSRDenoise",
 		                                                   m_aoArgumentLayout,
 		                                                   sizeof(shaderio::GPUDrivenSSRPushConstants), 0x6304u);
+		// T2.6 prev-depth copy (reuses the AO layout / push constants).
+		m_rtgiPrevDepthPipeline = createComputePipeline(rtgi_prev_depth_slang, std::size(rtgi_prev_depth_slang),
+		                                              "kernelRTGIPrevDepth",
+		                                              m_aoArgumentLayout,
+		                                              sizeof(shaderio::GPUDrivenAOPushConstants), 0x6305u);
+		m_rtgiTemporalPipeline = createComputePipeline(rtgi_temporal_slang, std::size(rtgi_temporal_slang),
+		                                             "kernelRTGITemporal",
+		                                             m_rtgiTemporalLayout,
+		                                             sizeof(shaderio::GPUDrivenAOPushConstants), 0x6306u);
+		m_rtgiSpatialPipeline = createComputePipeline(rtgi_spatial_slang, std::size(rtgi_spatial_slang),
+		                                            "kernelRTGISpatial",
+		                                            m_rtgiSpatialLayout,
+		                                            sizeof(shaderio::GPUDrivenAOPushConstants), 0x6307u);
 
 #if DEMO_HAS_RTGI_KERNEL
 		// RTGI: MSC inline-RayQuery kernel. The GRS/descriptor tables are built by
@@ -12663,6 +13234,30 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.specializationVariant = 0x7001u,
 			});
 		}
+		// RT reflection (T3.1): same GRS binding model as the diffuse kernel.
+		{
+			std::vector<rhi::ArgumentBinding> rtReflBindings;
+			rtReflBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});
+			const rhi::ArgumentLayoutHandle rtReflLayout = getRHIDevice().createArgumentLayout(
+				{.bindings = rtReflBindings, .debugName = "RTReflection.GRS"});
+			const rhi::ShaderLibraryHandle rtReflLibrary = getRHIDevice().createShaderLibrary(
+				rhi::ShaderLibraryDesc{
+					.format = rhi::ShaderIRFormat::metalLibrary,
+					.data = std::as_bytes(std::span{rt_reflection_trace_metallib,
+					                                std::size(rt_reflection_trace_metallib)}),
+					.debugName = "RTReflection.Trace",
+				});
+			const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{rtReflLayout}};
+			const rhi::PipelineBindingSchemaStorage rtReflSchema{
+				layouts, std::span<const rhi::RootBindingDesc>{}};
+			m_rtReflectionPipeline = getRHIDevice().createComputePipeline(rhi::ComputePipelineDesc{
+				.shaderStage = {.stage = rhi::ShaderStage::compute, .library = rtReflLibrary,
+				                .entryPoint = "CS_TraceRTReflection"},
+				.bindingSchema = rtReflSchema.view(),
+				.threadgroupSize = {8, 8, 1},
+				.specializationVariant = 0x7002u,
+			});
+		}
 #endif
 #endif
 	}
@@ -12675,10 +13270,31 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		getRHIDevice().destroyPipeline(m_ssrDenoisePipelineHandle);
 		getRHIDevice().destroyPipeline(m_rtgiPipeline);
 		m_rtgiPipeline = {};
+		getRHIDevice().destroyPipeline(m_rtReflectionPipeline);
+		m_rtReflectionPipeline = {};
+		getRHIDevice().destroyPipeline(m_rtgiPrevDepthPipeline);
+		m_rtgiPrevDepthPipeline = {};
+		getRHIDevice().destroyPipeline(m_rtgiTemporalPipeline);
+		m_rtgiTemporalPipeline = {};
+		getRHIDevice().destroyPipeline(m_rtgiSpatialPipeline);
+		m_rtgiSpatialPipeline = {};
 		m_gtaoPipelineHandle = {};
 		m_aoDenoisePipelineHandle = {};
 		m_ssrTracePipelineHandle = {};
 		m_ssrDenoisePipelineHandle = {};
+		if (!m_rtgiFurnaceEnvView.isNull()) getRHIDevice().destroyTextureView(m_rtgiFurnaceEnvView);
+		if (!m_rtgiFurnaceEnvImage.isNull()) getRHIDevice().destroyTexture(m_rtgiFurnaceEnvImage);
+		if (!m_rtgiFurnaceWhiteInstanceBuffer.isNull()) getRHIDevice().destroyBuffer(m_rtgiFurnaceWhiteInstanceBuffer);
+		if (!m_rtgiFurnaceReadbackBuffer.isNull()) getRHIDevice().destroyBuffer(m_rtgiFurnaceReadbackBuffer);
+		if (!m_rtgiFurnaceReflReadbackBuffer.isNull()) getRHIDevice().destroyBuffer(m_rtgiFurnaceReflReadbackBuffer);
+		m_rtgiFurnaceReflReadbackBuffer = {};
+		m_rtgiFurnaceEnvView = {};
+		m_rtgiFurnaceEnvImage = {};
+		m_rtgiFurnaceWhiteInstanceBuffer = {};
+		m_rtgiFurnaceReadbackBuffer = {};
+		m_rtgiFurnacePendingFrame = 0u;
+		m_rtgiFurnaceAttempts = 0u;
+		m_rtgiFurnaceDone = false;
 	}
 
 	void GPUDrivenRenderer::updatePhase7Descriptors(uint32_t frameIndex)
@@ -12753,6 +13369,27 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			};
 			m_renderer.updateArgumentTable(m_ssrDenoiseArgumentTables[frameIndex], ssrDenoiseWrites.data(),
 			                               static_cast<uint32_t>(ssrDenoiseWrites.size()));
+		}
+
+		// T2.6 prev-depth copy set: scene depth sampled, prev-depth storage out.
+		if (frameIndex < m_rtgiPrevDepthTables.size() && !m_rtgiPrevDepthView.isNull()
+			&& !sceneView.sceneDepthView.isNull())
+		{
+			const std::array<rhi::ArgumentWrite, 3> prevDepthWrites{
+				{
+					rhi::ArgumentWrite{
+						.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+					},
+					rhi::ArgumentWrite{
+						.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+					},
+					rhi::ArgumentWrite{
+						.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = m_rtgiPrevDepthView
+					},
+				}
+			};
+			m_renderer.updateArgumentTable(m_rtgiPrevDepthTables[frameIndex], prevDepthWrites.data(),
+			                               static_cast<uint32_t>(prevDepthWrites.size()));
 		}
 	}
 
@@ -12870,6 +13507,59 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		return cache.table;
 	}
 
+	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireRTGITemporalTable(
+		rhi::TextureViewHandle rawView, rhi::TextureViewHandle historyRead,
+		rhi::TextureViewHandle depthView, rhi::TextureViewHandle normalView,
+		rhi::TextureViewHandle prevDepthView, rhi::TextureViewHandle historyWrite,
+		rhi::BufferHandle cameraBuffer, uint32_t cameraOffset)
+	{
+		if (m_rtgiTemporalLayout.isNull() || rawView.isNull() || historyRead.isNull()
+			|| historyWrite.isNull() || cameraBuffer.isNull())
+		{
+			return rhi::ArgumentTableHandle{};
+		}
+		const std::array<rhi::ArgumentWrite, 7> writes{
+			{
+				rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = rawView,
+				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+				rhi::ArgumentWrite{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = historyRead,
+				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+				rhi::ArgumentWrite{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = depthView},
+				rhi::ArgumentWrite{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = normalView},
+				rhi::ArgumentWrite{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = prevDepthView,
+				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+				rhi::ArgumentWrite{.binding = 5, .type = rhi::ArgumentType::uniformBuffer, .buffer = cameraBuffer,
+				                   .offset = cameraOffset, .size = sizeof(shaderio::CameraUniforms)},
+				rhi::ArgumentWrite{.binding = 6, .type = rhi::ArgumentType::storageTexture, .textureView = historyWrite},
+			}
+		};
+		return m_renderer.createTemporaryArgumentTable(m_rtgiTemporalLayout, writes.data(),
+		                                               static_cast<uint32_t>(writes.size()),
+		                                               ArgumentSlot::shaderSpecific, "rtgi-temporal-temp");
+	}
+
+	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireRTGISpatialTable(
+		rhi::TextureViewHandle inputView, rhi::TextureViewHandle depthView,
+		rhi::TextureViewHandle normalView, rhi::TextureViewHandle outputView)
+	{
+		if (m_rtgiSpatialLayout.isNull() || inputView.isNull() || outputView.isNull())
+		{
+			return rhi::ArgumentTableHandle{};
+		}
+		const std::array<rhi::ArgumentWrite, 4> writes{
+			{
+				rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = inputView,
+				                   .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+				rhi::ArgumentWrite{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = depthView},
+				rhi::ArgumentWrite{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = normalView},
+				rhi::ArgumentWrite{.binding = 3, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
+			}
+		};
+		return m_renderer.createTemporaryArgumentTable(m_rtgiSpatialLayout, writes.data(),
+		                                               static_cast<uint32_t>(writes.size()),
+		                                               ArgumentSlot::shaderSpecific, "rtgi-spatial-temp");
+	}
+
 	void GPUDrivenRenderer::rebuildFlaxRadianceSources()
 	{
 		constexpr size_t maxSources = static_cast<size_t>(shaderio::LFlaxDDGIMaxRadianceSources);
@@ -12957,6 +13647,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::updateGPUDrivenLights(const RenderParams& params, uint32_t frameIndex)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.UpdateLights");
+		// A resolution-scale change rebuilds the RTGI targets (T1.2). Do it before the
+		// lighting bindless table is written below so it binds the freshly created views.
+		if (m_rtgiAppliedResolutionScale != std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f))
+		{
+			resizePhase7Resources();
+		}
 		m_gpuDrivenPointLights.clear();
 		m_gpuDrivenSpotLights.clear();
 		if (params.debugOptions.enablePointLights)
@@ -13098,7 +13794,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                  ? 1.0f : 0.0f,
 			          params.debugOptions.enableSSR && !m_ssrRawView.isNull() && !m_ssrTracePipelineHandle.isNull()
 			              && !m_ssrDenoisePipelineHandle.isNull() ? 1.0f : 0.0f, // SSR: same guard as AO
-			          0.0f,
+			          isRTGIEnabled() ? static_cast<float>(getDDGIConfig().rtgiDebugView) : 0.0f,
 			          0.0f);
 		// DDGI sampling (Wave D3-1): only flag the path on when every GPU-side
 		// dependency exists (volume, position BDA, lighting atlas views). The
@@ -13293,7 +13989,15 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassIBLEnvironmentIndex] = viewOr(m_iblEnvironmentView, fallbackColor);
 		texViews[kGPUDrivenLightPassAOIndex] = viewOr(m_aoDenoisedView, fallbackDepth);
 		texViews[kGPUDrivenLightPassSSRIndex] = viewOr(m_ssrDenoisedView, fallbackColor);
-		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_rtgiView, fallbackColor);
+		// T5.1: lighting samples the batch-6 denoised resolved targets.
+		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_rtgiDiffuseResolvedView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTReflectionIndex] = viewOr(m_rtReflectionResolvedView, fallbackColor);
+		// T6.3 debug views: raw diffuse / raw reflection / latest temporal history.
+		texViews[kGPUDrivenLightPassRTGIDiffuseRawIndex] = viewOr(m_rtgiDiffuseRawView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTReflectionRawIndex] = viewOr(m_rtReflectionRawView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTGIHistoryIndex] = viewOr(
+			m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)],
+			fallbackColor);
 		// Current DDGI follows the renderer-wide temporal parity. FlaxGI uses
 		// its own published-output state: an updating frame binds the pending
 		// write atlas, while a frozen frame remains pinned to the last complete
@@ -13386,9 +14090,25 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		{
 			writes[kGPUDrivenLightPassFlaxProbesIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtgiView.isNull())
+		if (!m_rtgiDiffuseResolvedView.isNull())
 		{
 			writes[kGPUDrivenLightPassRTGIIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
+		}
+		if (!m_rtReflectionResolvedView.isNull())
+		{
+			writes[kGPUDrivenLightPassRTReflectionIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
+		}
+		if (!m_rtgiDiffuseRawView.isNull())
+		{
+			writes[kGPUDrivenLightPassRTGIDiffuseRawIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
+		}
+		if (!m_rtReflectionRawView.isNull())
+		{
+			writes[kGPUDrivenLightPassRTReflectionRawIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
+		}
+		if (!m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)].isNull())
+		{
+			writes[kGPUDrivenLightPassRTGIHistoryIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
 		writes.push_back(rhi::ArgumentWrite{
 			.binding = shaderio::LBindShadowMap, .type = rhi::ArgumentType::combinedImageSampler,

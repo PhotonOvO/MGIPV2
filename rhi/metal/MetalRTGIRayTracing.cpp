@@ -18,8 +18,8 @@ namespace demo::rhi::metal
 {
 namespace
 {
-constexpr uint32_t kSrvCount = 11;    // t0..t10
-constexpr uint32_t kUavCount = 2;     // u0..u1
+constexpr uint32_t kSrvCount = 16;    // t0..t15 (T1.3)
+constexpr uint32_t kUavCount = 4;     // u0..u3 (T1.3)
 constexpr uint32_t kSamplerCount = 5; // s0..s4
 constexpr uint32_t kGrsSlots = 4;     // srv, uav, sampler, cbv
 
@@ -125,8 +125,20 @@ void MetalRTGIRayTracing::update(uint32_t slot, const Binding& b, MTL::Accelerat
   if(b.instanceShading != nullptr)
     IRDescriptorTableSetBuffer(&srv[3], b.instanceShading->gpuAddress(),
                               structuredMetadata(b.instanceShadingSize));
-  if(b.drawData != nullptr)
-    IRDescriptorTableSetBuffer(&srv[3], b.drawData->gpuAddress(), structuredMetadata(b.drawDataSize));
+  setTex(srv[4], b.gbuffer0ID);
+  if(b.vertexArena != nullptr)
+    IRDescriptorTableSetBuffer(&srv[5], b.vertexArena->gpuAddress(),
+                              structuredMetadata(b.vertexArenaSize));
+  if(b.indexArena != nullptr)
+    IRDescriptorTableSetBuffer(&srv[6], b.indexArena->gpuAddress(),
+                              structuredMetadata(b.indexArenaSize));
+  if(b.pointLights != nullptr)
+    IRDescriptorTableSetBuffer(&srv[7], b.pointLights->gpuAddress(),
+                              structuredMetadata(b.pointLightsSize));
+  if(b.spotLights != nullptr)
+    IRDescriptorTableSetBuffer(&srv[8], b.spotLights->gpuAddress(),
+                              structuredMetadata(b.spotLightsSize));
+  setTex(srv[9], b.prevHDRID);
 
   uint8_t* headerBytes = static_cast<uint8_t*>(set.asHeader->contents());
   uint32_t contributions[1] = {0u};
@@ -137,6 +149,7 @@ void MetalRTGIRayTracing::update(uint32_t slot, const Binding& b, MTL::Accelerat
     set.asHeader->gpuAddress() + sizeof(IRRaytracingAccelerationStructureGPUHeader),
     contributions, 1);
   IRDescriptorTableSetAccelerationStructure(&srv[10], set.asHeader->gpuAddress());
+  setTex(srv[11], b.prevDepthID);
 
   setTex(uav[0], b.outputID);
   if(b.linearSampler != nullptr)

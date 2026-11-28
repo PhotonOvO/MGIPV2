@@ -20,6 +20,10 @@ namespace demo
 	{
 		TransientAllocator* transientAllocator{nullptr};
 		uint32_t frameIndex{0};
+		// Monotonically increasing frame serial (never wraps within a session).
+		// frameIndex is the in-flight ring slot and cycles; use frameNumber for
+		// per-frame decorrelation (e.g. RTGI ray seeds).
+		uint64_t frameNumber{0};
 		uint32_t passIndex{0};
 		// Optional per-pass rendering parameters. This enables passes to access
 		// high-level render state without needing direct access to RenderDevice.

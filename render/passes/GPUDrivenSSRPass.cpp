@@ -57,7 +57,9 @@ namespace demo
 
 		const rhi::BufferHandle cameraBuffer = context.transientAllocator->getBufferHandle();
 		const uint32_t cameraOffset = context.cameraAlloc.offset;
-		if (!context.params->debugOptions.enableSSR || m_renderer->getSSRTracePipelineHandle().isNull()
+		// RTGI replaces SSR specular with traced reflections (T3.2).
+		if (!context.params->debugOptions.enableSSR || m_renderer->isRTGIEnabled()
+			|| m_renderer->getSSRTracePipelineHandle().isNull()
 			|| m_renderer->getSSRRawImageHandle().isNull() || cameraBuffer.isNull())
 		{
 			return;

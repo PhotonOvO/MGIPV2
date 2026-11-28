@@ -1262,6 +1262,10 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   if (!m_renderer->isFlaxStyleDDGIRequested())
     return;
 
+  // RTGI fully replaces Flax DDGI; skip the pass when hardware RTGI is active.
+  if (m_renderer->isRTGIEnabled())
+    return;
+
   const DDGIConfig& ddgiConfig = m_renderer->getDDGIConfig();
   const DebugPassOptions defaultDebugOptions{};
   const DebugPassOptions& debugOptions = context.params != nullptr

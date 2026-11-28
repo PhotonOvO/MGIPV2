@@ -1,139 +1,15 @@
-// rtgi_trace.slang — pure ray-traced global illumination (inline RayQuery).
+// rtgi_trace.slang — RTGI indirect-diffuse trace (inline RayQuery).
 //
-// Unlike the DDGI/Flax probe pipeline this GI term is not probe based: for every
-// shaded pixel it traces cosine-weighted hemisphere rays against the scene TLAS
-// and accumulates one-bounce radiance (hit albedo * environment + sun). The result
-// is a screen-space irradiance texture that shader.light.slang consumes instead of
-// the probe irradiance when RTGI is enabled.
+// For every shaded pixel it traces cosine-weighted hemisphere rays against the
+// scene TLAS. Misses contribute environment radiance; hits are shaded by the
+// shared rt_hit_shading module (shadowed sun + local lights + emissive + sky
+// indirect). The cosine-weighted estimator is multiplied by PI so the output is
+// true irradiance E; shader.light.slang consumes E * baseColor / PI.
 //
-// Compiled Slang -> HLSL (cs_6_5) -> DXC -> MSC inline RayQuery kernel, matching
-// the root signature used by tools/rt_kernel_compile.c:
-//   SRV t0..t10, UAV u0..u1, sampler s0..s4, CBV b0.
+// Compiled Slang -> HLSL (cs_6_5) -> DXC -> MSC inline RayQuery kernel. Root
+// signature: SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0 (see rt_hit_shading).
 
-#include "shader_io.h"
-
-[[vk::binding(0, 0)]] Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
-[[vk::binding(1, 0)]] Texture2D<float4> gbufferPacked    DEMO_REGISTER(t1); // oct normal, metallic, ao
-[[vk::binding(2, 0)]] Texture2D<float>  sceneDepth       DEMO_REGISTER(t2); // reverse-Z depth
-[[vk::binding(4, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
-// Per-instance material, indexed by CommittedInstanceID(). Built on the CPU in the
-// exact TLAS instance order, so no screen-space re-projection is needed.
-struct RTGIInstance
-{
-    float4 baseColor; // rgb = albedo, a unused
-    float4 material;  // x = metallic, y = roughness
-};
-[[vk::binding(7, 0)]] StructuredBuffer<RTGIInstance> instanceShading DEMO_REGISTER(t3);
-
-[[vk::binding(5, 0)]] SamplerState linearSampler         DEMO_REGISTER(s0);
-[[vk::binding(6, 0)]] RWTexture2D<float4> rtgiOut        DEMO_REGISTER(u0);
-
-struct RTGIParams
-{
-    float4x4 viewProjection;
-    float4x4 inverseViewProjection;
-    float4 cameraPosition;     // xyz = camera world position
-    float4 sunDirection;       // xyz = normalized direction TO the sun, w = sun intensity
-    float4 sunColor;           // rgb = sun radiance
-    float4 extentAndInvExtent; // xy = pixel extent, zw = 1/extent
-    float4 params0;            // x = maxDistance, y = raysPerPixel, z = intensity, w = frameIndex
-    float4 params1;            // x = normalBias, y = hitBias, z = environmentIntensity, w = emitOnly
-};
-[[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
-
-static const float kRTGITwoPi = 6.28318530718f;
-static const float kRTGIPi = 3.14159265359f;
-
-float2 rtgiFramebufferUvToNdc(float2 uv)
-{
-    float2 ndc = uv * 2.0 - 1.0;
-#if DEMO_FRAMEBUFFER_Y_FLIP
-    ndc.y = -ndc.y;
-#endif
-    return ndc;
-}
-
-float2 rtgiNdcToFramebufferUv(float2 ndc)
-{
-    float2 uv = ndc * 0.5 + 0.5;
-#if DEMO_FRAMEBUFFER_Y_FLIP
-    uv.y = 1.0 - uv.y;
-#endif
-    return uv;
-}
-
-float2 rtgiDirectionToEquirectUV(float3 direction)
-{
-    float3 d = normalize(direction);
-    float u = atan2(d.z, d.x) / kRTGITwoPi + 0.5f;
-    float v = asin(clamp(d.y, -1.0f, 1.0f)) / kRTGIPi + 0.5f;
-    return float2(u, 1.0f - v);
-}
-
-float3 rtgiSampleEnvironment(float3 direction)
-{
-    float3 radiance = max(
-        environmentTex.SampleLevel(linearSampler, rtgiDirectionToEquirectUV(direction), 0.0f).rgb,
-        float3(0, 0, 0));
-    return radiance * max(rtgiParams.params1.z, 0.0f);
-}
-
-float3 rtgiDecodeNormalOct(float2 encoded)
-{
-    float2 f = encoded * 2.0 - 1.0;
-    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-    if (n.z < 0.0)
-    {
-        float2 signNotZero = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-        n.xy = (1.0 - abs(n.yx)) * signNotZero;
-    }
-    return normalize(n);
-}
-
-float3 rtgiReconstructWorldPosition(float2 uv, float depth)
-{
-    float4 clipPos = float4(rtgiFramebufferUvToNdc(uv), depth, 1.0);
-    float4 worldPos = mul(rtgiParams.inverseViewProjection, clipPos);
-    return worldPos.xyz / worldPos.w;
-}
-
-// Robust orthonormal basis (Duff et al. 2017).
-void rtgiBranchlessONB(float3 n, out float3 b1, out float3 b2)
-{
-    float sign = n.z >= 0.0 ? 1.0 : -1.0;
-    float a = -1.0 / (sign + n.z);
-    float b = n.x * n.y * a;
-    b1 = float3(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
-    b2 = float3(b, sign + n.y * n.y * a, -n.y);
-}
-
-// PCG-ish integer hash so each pixel/frame gets a decorrelated hemisphere offset.
-uint rtgiHash(uint value)
-{
-    value = value * 747796405u + 2891336453u;
-    value = ((value >> ((value >> 28u) + 4u)) ^ value) * 277803737u;
-    return (value >> 22u) ^ value;
-}
-
-float rtgiRadicalInverse(uint bits)
-{
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10f;
-}
-
-float3 rtgiCosineHemisphere(float2 u, float3 n)
-{
-    float phi = kRTGITwoPi * u.x;
-    float cosTheta = sqrt(saturate(1.0f - u.y));
-    float sinTheta = sqrt(saturate(u.y));
-    float3 b1, b2;
-    rtgiBranchlessONB(n, b1, b2);
-    return normalize(b1 * (cos(phi) * sinTheta) + b2 * (sin(phi) * sinTheta) + n * cosTheta);
-}
+#include "rt_hit_shading.slang"
 
 [numthreads(8, 8, 1)]
 void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -181,25 +57,9 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            // TLAS shading: the instance id indexes the CPU-built material buffer
-            // directly, so off-screen geometry is shaded correctly too.
-            const uint instanceId = query.CommittedInstanceID();
             const float3 hitPosition = radianceOffset + rayDir * query.CommittedRayT();
-            const RTGIInstance instance = instanceShading[instanceId];
-            float3 hitAlbedo = instance.baseColor.rgb;
-            if (max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b)) < 0.01f)
-                hitAlbedo = float3(0.6f, 0.6f, 0.6f);
-            // Inline RayQuery exposes no geometric normal; the incoming ray is the
-            // stand-in outgoing direction until vertex-based triangle normals land.
-            const float3 hitNormal = -rayDir;
-
-            // One bounce: sky irradiance arrives along the hit normal, direct sun is
-            // cosine weighted. The light pass applies the diffuse /PI and the view
-            // material's base colour.
-            const float3 skyIrradiance = rtgiSampleEnvironment(hitNormal);
-            const float sunNdotL = saturate(dot(hitNormal, normalize(rtgiParams.sunDirection.xyz)));
-            const float3 sunRadiance = rtgiParams.sunColor.rgb * (rtgiParams.sunDirection.w * sunNdotL);
-            accumulated += max(hitAlbedo, float3(0, 0, 0)) * (skyIrradiance + sunRadiance);
+            const RTHit hit = fetchHit(query, rayDir);
+            accumulated += shadeHit(hit, hitPosition, rayDir, pixelHash + rayIndex * 2654435761u);
         }
         else
         {
@@ -207,7 +67,9 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
-    float3 irradiance = accumulated * (1.0f / float(raysPerPixel));
+    // Cosine-weighted sampling pdf = cos/PI, so the irradiance estimator is
+    // E = PI * mean(Lo). Misses contribute environment radiance directly.
+    float3 irradiance = accumulated * (kRTGIPi / float(raysPerPixel));
     // Guard against NaN/inf from degenerate directions; the tone mapper would turn
     // those into pure black and hide the whole indirect term.
     if (!all(isfinite(irradiance)))

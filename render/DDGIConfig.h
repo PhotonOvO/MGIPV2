@@ -101,6 +101,35 @@ namespace demo
 		float rtgiMaxDistance{30.0f};
 		float rtgiNormalBias{0.02f};
 		float rtgiEnvironmentIntensity{1.0f};
+		// Trace resolution scale (T1.2): 1.0 = full res, 0.5 = half res. Raw/history
+		// targets are sized by this; resolved outputs stay full resolution.
+		float rtgiResolutionScale{1.0f};
+		// RT reflections (T3.1): replace SSR/IBL specular with traced GGX reflections.
+		bool rtgiReflectionsEnabled{true};
+		uint32_t rtgiReflectionRaysPerPixel{4u};
+		float rtgiReflectionRoughnessCutoff{0.6f};
+		// Multi-bounce (T2.6): reuse the previous-frame screen HDR as incident radiance
+		// at reprojected hit points instead of analytic single-bounce shading.
+		// Default OFF: the raw screen-space reprojection ghosts under camera motion and
+		// feeds back into the temporal upscaler. It needs the batch-6 temporal denoise
+		// (disocclusion rejection + clamped history) before it is safe to enable.
+		bool rtgiMultiBounce{false};
+		float rtgiMultiBounceIntensity{1.0f};
+		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
+		// the full-res *Resolved targets the lighting pass samples. Without this the raw
+		// low-ray GI is noisy and ghosts under the temporal upscaler.
+		bool rtgiTemporalEnabled{true};
+		uint32_t rtgiHistoryMaxFrames{32u};
+		bool rtgiSpatialEnabled{true};
+		uint32_t rtgiSpatialIterations{3u};
+		// Hit-shading terms (T2.2/T2.3/T2.4), each gated by a flag bit in the trace CBV.
+		bool rtgiSunShadow{true};
+		bool rtgiLocalLights{true};
+		uint32_t rtgiMaxLocalLights{4u};
+		bool rtgiEmissive{true};
+		// Debug view (T6.3): 0=off, 1=diffuse raw, 2=diffuse resolved, 3=reflection raw,
+		// 4=reflection resolved, 5=history length, 6=hit distance.
+		int32_t rtgiDebugView{0};
 
 		// --- Hardware ray tracing (inline RayQuery vs scene TLAS) ---
 		// When true, the Flax probe primary trace uses the MSC-compiled inline

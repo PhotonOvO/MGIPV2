@@ -258,10 +258,17 @@ namespace demo::rhi
 			TextureViewHandle gbufferPacked{};    // t1 (oct normal, metallic, ao)
 			BufferHandle instanceShading{};       // t3 (instance-ordered RTGIInstance array)
 			TextureViewHandle sceneDepth{};       // t2
-			BufferHandle drawData{};              // t3 (StructuredBuffer<DrawUniforms>)
+			TextureViewHandle gbuffer0{};         // t4 (baseColor + roughness)
+			BufferHandle vertexArena{};           // t5 (shared vertex ByteAddressBuffer)
+			BufferHandle indexArena{};            // t6 (shared index ByteAddressBuffer)
+			BufferHandle pointLights{};           // t7 (StructuredBuffer point lights)
+			BufferHandle spotLights{};            // t8 (StructuredBuffer spot lights)
+			TextureViewHandle prevHDR{};          // t9 (previous-frame HDR feedback)
+			TextureViewHandle prevDepth{};        // t11 (previous-frame depth)
 			TextureViewHandle output{};           // u0 (RWTexture2D irradiance)
 			SamplerHandle linearSampler{};        // s0
 			uint32_t slotIndex{0};                // per-in-flight GRS / descriptor set
+			uint32_t kernelIndex{0};              // 0 = diffuse, 1 = reflection (T1.3)
 			// b0 CBV (matches RTGIParams in shaders/rtgi_trace.slang).
 			float viewProjection[16]{};
 			float inverseViewProjection[16]{};
@@ -278,6 +285,17 @@ namespace demo::rhi
 			float environmentIntensity{1.0f};
 			uint32_t outputWidth{0};
 			uint32_t outputHeight{0};
+			// Extended CBV (T1.3): appended float4-aligned blocks after params1.
+			float prevViewProjection[16]{};
+			uint32_t instanceCount{0};
+			uint32_t pointLightCount{0};
+			uint32_t spotLightCount{0};
+			uint32_t maxLocalLights{4};
+			float reflectionRoughnessCutoff{0.6f};
+			float multiBounceIntensity{1.0f};
+			uint32_t flags{0};                    // bit0 multiBounce, bit1 localLights, bit2 emissive, bit3 sunShadow
+			float resolutionScale{1.0f};
+			float feedbackNearPlane{0.1f};        // reverse-Z near for prev-depth linearization (T2.6)
 		};
 		virtual bool encodeRTGIRayQueryTrace(
 			CommandBuffer&, ComputeEncoder&, const RTGIRayQueryTraceDesc&) { return false; }

@@ -7,8 +7,6 @@
 #include "../../shaders/shader_io.h"
 
 #include <array>
-#include <cstring>
-#include <glm/gtc/type_ptr.hpp>
 
 namespace demo
 {
@@ -88,56 +86,6 @@ namespace demo
 			.colorTargets = std::span{&colorTarget, 1},
 			.depthTarget = nullptr,
 		};
-		// Pure RT GI: trace hemisphere rays against the scene TLAS before the
-		// deferred lighting pass reads the resulting screen-space irradiance.
-		if (m_renderer->isRTGIEnabled() && context.params != nullptr &&
-			context.params->cameraUniforms != nullptr)
-		{
-			rhi::ComputeEncoder* rtgiEncoder = context.commandBuffer->beginComputePass();
-			rhi::Device::RTGIRayQueryTraceDesc rtgiDesc{};
-			rtgiDesc.pipeline = m_renderer->getRTGIPipelineHandle();
-			rtgiDesc.environment = m_renderer->getIBLEnvironmentView();
-			rtgiDesc.gbufferPacked = sceneView->gbufferViews[1];
-			rtgiDesc.instanceShading = m_renderer->getRTGIInstanceBuffer();
-			rtgiDesc.sceneDepth = sceneView->sceneDepthView;
-			rtgiDesc.drawData = m_renderer->getRTGIDrawDataBuffer(context.frameIndex);
-			rtgiDesc.output = m_renderer->getRTGIView();
-			rtgiDesc.linearSampler = m_renderer->getLinearClampSampler();
-			rtgiDesc.slotIndex = context.frameIndex;
-			const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
-			const glm::mat4 inverseViewProjection = glm::inverse(camera.viewProjection);
-			std::memcpy(rtgiDesc.viewProjection, glm::value_ptr(camera.viewProjection),
-			            sizeof(rtgiDesc.viewProjection));
-			std::memcpy(rtgiDesc.inverseViewProjection, glm::value_ptr(inverseViewProjection),
-			            sizeof(rtgiDesc.inverseViewProjection));
-			rtgiDesc.cameraPosition[0] = camera.cameraPosition.x;
-			rtgiDesc.cameraPosition[1] = camera.cameraPosition.y;
-			rtgiDesc.cameraPosition[2] = camera.cameraPosition.z;
-			const glm::vec3 sunDirection = glm::normalize(-context.params->lightSettings.direction);
-			rtgiDesc.sunDirection[0] = sunDirection.x;
-			rtgiDesc.sunDirection[1] = sunDirection.y;
-			rtgiDesc.sunDirection[2] = sunDirection.z;
-			rtgiDesc.sunIntensity = 1.0f;
-			rtgiDesc.sunColor[0] = context.params->lightSettings.color.r;
-			rtgiDesc.sunColor[1] = context.params->lightSettings.color.g;
-			rtgiDesc.sunColor[2] = context.params->lightSettings.color.b;
-			const demo::DDGIConfig& rtgiConfig = m_renderer->getDDGIConfig();
-			rtgiDesc.maxDistance = rtgiConfig.rtgiMaxDistance;
-			rtgiDesc.raysPerPixel = rtgiConfig.rtgiRaysPerPixel;
-			rtgiDesc.intensity = rtgiConfig.rtgiIntensity;
-			rtgiDesc.frameIndex = static_cast<uint32_t>(context.frameIndex);
-			rtgiDesc.normalBias = rtgiConfig.rtgiNormalBias;
-			rtgiDesc.hitBias = rtgiConfig.rtgiNormalBias;
-			rtgiDesc.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
-			rtgiDesc.outputWidth = extent.width;
-			rtgiDesc.outputHeight = extent.height;
-			// No hardware-RT path (non-Metal backend / no TLAS) leaves RTGI inert.
-			(void)m_renderer->encodeRTGI(*context.commandBuffer, *rtgiEncoder, rtgiDesc);
-			context.commandBuffer->endEncoding();
-			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::fragmentShader,
-			                               rhi::HazardFlags::textureWrites);
-		}
-
 		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(passDesc);
 		enc->setViewport(rhi::Viewport{
 			0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f

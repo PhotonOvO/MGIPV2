@@ -148,7 +148,7 @@ STATIC_CONST int LBindIBLPrefiltered = 10;
 STATIC_CONST int LBindIBLBrdfLut = 11;
 STATIC_CONST int LBindShadowMap = 13;
 STATIC_CONST int LMetalMaterialTextureCapacity = 128;
-STATIC_CONST int LLightingTextureCapacity = 27;
+STATIC_CONST int LLightingTextureCapacity = 31;
 #ifdef DEMO_METAL
 STATIC_CONST int LMaterialTextureCapacity = LMetalMaterialTextureCapacity;
 #else

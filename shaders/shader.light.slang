@@ -101,6 +101,12 @@ STATIC_CONST int kFlaxDDGIProbesDistanceIndex      = 24;
 STATIC_CONST int kFlaxDDGIProbesIrradianceIndex    = 25;
 // Pure RT GI: screen-space irradiance produced by the inline-RayQuery RTGI kernel.
 STATIC_CONST int kRTGIIrradianceIndex              = 26;
+// RT specular reflection radiance (T3.1); a < 0 marks "not traced" (rough/sky).
+STATIC_CONST int kRTReflectionIndex                = 27;
+// T6.3 RTGI debug views: raw diffuse / raw reflection / temporal history.
+STATIC_CONST int kRTGIDiffuseRawDebugIndex         = 28;
+STATIC_CONST int kRTReflectionRawDebugIndex        = 29;
+STATIC_CONST int kRTGIDiffuseHistoryDebugIndex     = 30;
 STATIC_CONST float PI                   = 3.14159265359;
 STATIC_CONST float TWO_PI               = 6.28318530718;
 STATIC_CONST float kEquirectSpecularFallbackWeight = 1.0;
@@ -793,6 +799,28 @@ vec3 sampleRTGIIrradiance(vec2 uv)
     return max(getBindlessTexture(kRTGIIrradianceIndex).SampleLevel(uv, 0.0).rgb, float3(0.0, 0.0, 0.0));
 }
 
+// T6.3: RTGI debug views. 1=diffuse raw, 2=diffuse resolved, 3=reflection raw,
+// 4=reflection resolved, 5=history length, 6=hit distance. Scalar fields are
+// normalized to a 0..1 grayscale for display.
+vec3 evaluateRTGIDebugView(int view, vec2 uv)
+{
+    if(view == 1) return getBindlessTexture(kRTGIDiffuseRawDebugIndex).SampleLevel(uv, 0.0).rgb;
+    if(view == 2) return getBindlessTexture(kRTGIIrradianceIndex).SampleLevel(uv, 0.0).rgb;
+    if(view == 3) return getBindlessTexture(kRTReflectionRawDebugIndex).SampleLevel(uv, 0.0).rgb;
+    if(view == 4) return getBindlessTexture(kRTReflectionIndex).SampleLevel(uv, 0.0).rgb;
+    if(view == 5)
+    {
+        float h = getBindlessTexture(kRTGIDiffuseHistoryDebugIndex).SampleLevel(uv, 0.0).a;
+        return vec3(saturate(h / 32.0));
+    }
+    if(view == 6)
+    {
+        float d = getBindlessTexture(kRTGIDiffuseRawDebugIndex).SampleLevel(uv, 0.0).a;
+        return vec3(saturate(d / 30.0));
+    }
+    return vec3(0.0);
+}
+
 // Samples the DDGI probe volume for world-space irradiance at the shaded
 // point. Wo follows LuxGI SampleProbe.comp: the surface-to-camera direction.
 vec3 evaluateDDGIIrradiance(vec3 worldPos, vec3 N, vec3 Wo)
@@ -858,19 +886,30 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
         const float NdotVrtgi = max(dot(N, V), 0.001);
         const vec3 Frtgi = Fresnel_Schlick_Roughness(NdotVrtgi, F0rtgi, roughness);
         const vec3 kDrtgi = (1.0 - Frtgi) * (1.0 - metallic);
-        vec3 rtgiDiffuse = kDrtgi * sampleRTGIIrradiance(rtgiUv) * baseColor / PI * ao;
-        // Keep a small IBL specular term so rough metals do not go black.
-        vec3 rtgiSpecular = vec3(0.0, 0.0, 0.0);
-        if(lighting.light.iblParams.x > 0.5 && lighting.light.iblParams.w > 0.5)
+        // The traced rays already account for occlusion, so GTAO must not be
+        // applied again. The `ao` parameter is materialAO * GTAO when phase7 is
+        // on; re-read only the baked material AO from gbuffer1.a here.
+        const float rtgiMaterialAO = saturate(
+            getBindlessTexture(kGBufferPackedNormalMaterialIndex).SampleLevel(rtgiUv, 0.0).a);
+        vec3 rtgiDiffuse = kDrtgi * sampleRTGIIrradiance(rtgiUv) * baseColor / PI * rtgiMaterialAO;
+        // T5.1: traced RT reflection replaces SSR/IBL specular. a < 0 marks a pixel
+        // that was not traced (above roughness cutoff, sky, or reflections disabled
+        // -> target cleared to a=-1), so fall back to prefiltered IBL there. The
+        // reflection target stores incident radiance only; apply the split-sum weight.
+        const vec4 Rrt = getBindlessTexture(kRTReflectionIndex).SampleLevel(rtgiUv, 0.0);
+        vec3 Lspec;
+        if(Rrt.a < 0.0)
         {
             const float maxMipRtgi = max(lighting.light.iblParams.z, 0.0);
             const vec3 Rrtgi = reflect(-V, N);
-            const vec3 prefilteredRtgi = sampleEquirectEnvironment(Rrtgi, roughness * maxMipRtgi);
-            const vec3 ssrRadianceRtgi = lerp(prefilteredRtgi, ssr.rgb, saturate(ssr.a));
-            rtgiSpecular = ssrRadianceRtgi * (Frtgi * approximateEnvironmentBRDF(NdotVrtgi, roughness).x
-                + approximateEnvironmentBRDF(NdotVrtgi, roughness).y)
-                * max(lighting.light.iblParams.y, 0.0) * kEquirectSpecularFallbackWeight;
+            Lspec = sampleEquirectEnvironment(Rrtgi, roughness * maxMipRtgi);
         }
+        else
+        {
+            Lspec = Rrt.rgb;
+        }
+        const vec2 envBRDFrtgi = approximateEnvironmentBRDF(NdotVrtgi, roughness);
+        const vec3 rtgiSpecular = Lspec * (Frtgi * envBRDFrtgi.x + envBRDFrtgi.y);
         return rtgiDiffuse + rtgiSpecular;
     }
 
@@ -990,6 +1029,11 @@ float linearizeViewZ(float ndcDepth)
 // or no hit was found, allowing evaluateEnvironmentIBL to fall back cleanly to pure IBL.
 float4 evaluateSSR(float2 uv, vec3 N, vec3 V, vec3 baseColor, float metallic, float roughness)
 {
+    // RTGI replaces SSR with traced reflections (T3.2).
+    if(rtgiEnabled())
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     if(lighting.light.phase7Info.y <= 0.5 || roughness > 0.72)
     {
         return float4(0.0, 0.0, 0.0, 0.0);
@@ -1177,6 +1221,13 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
     if(lightCoarseCulling.debugInfo.x > 0.5)
     {
         return float4(computeCoarseCullHeatmap(input.uv, baseColorSample.rgb, depthSample > 0.0001), 1.0);
+    }
+
+    // T6.3: RTGI debug view bypasses lighting and displays the selected target.
+    const int rtgiDebugView = int(max(lighting.light.phase7Info.z, 0.0) + 0.5);
+    if(rtgiDebugView > 0 && rtgiEnabled())
+    {
+        return float4(evaluateRTGIDebugView(rtgiDebugView, input.uv), 1.0);
     }
 
     if(depthSample <= 0.0001)

@@ -3701,8 +3701,8 @@ namespace demo
 		frameUserData.transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 
 		demo::PassContext context{
-			&frameUserData.transientAllocator, currentFrameIndex, 0, &params, &m_perPass.drawStream, params.gltfModel,
-			getCurrentMaterialArgumentTable(), cameraAlloc, true, &cmdBuffer
+			&frameUserData.transientAllocator, currentFrameIndex, m_perFrame.frameCounter, 0, &params,
+			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, &cmdBuffer
 		};
 		context.executor = &passExecutor;
 		resetPassGpuProfileQueries(*context.commandBuffer, currentFrameIndex);

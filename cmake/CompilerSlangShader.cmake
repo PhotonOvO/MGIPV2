@@ -850,6 +850,7 @@ function(compile_slang_metal_rt_kernel)
       -I"${_project_root}" -I"${_project_root}/shaders"
       ${K_EXTRA_FLAGS} -o "${_hlsl}" "${K_SHADER_FILE}"
     MAIN_DEPENDENCY "${K_SHADER_FILE}"
+    DEPENDS "${_project_root}/shaders/rt_hit_shading.slang"
     COMMENT "RT kernel Slang->HLSL: ${K_NAME} ${K_ENTRY}"
     VERBATIM)
   add_custom_command(
