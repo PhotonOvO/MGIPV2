@@ -111,6 +111,9 @@ public:
     bool noFrameGeneration{false};
     bool noDdgi{false};
     bool rtgi{false};
+    bool rtDirect{false};
+    bool noRtDirect{false};
+    bool rtao{false};
     bool noIbl{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
@@ -354,12 +357,27 @@ public:
       m_debugOptions.enableIBL = false;
     }
 
-    // --rtgi or MGIP_RTGI=1 enables the ray-traced GI path from the command line so it
-    // can be exercised without opening the Settings panel.
-    if(m_automationOptions.rtgi || std::getenv("MGIP_RTGI") != nullptr)
+    // --rtgi / --rt-direct / --rtao enable PC Hybrid RT features from CLI.
+    if(m_automationOptions.rtgi || m_automationOptions.rtDirect || m_automationOptions.rtao
+       || std::getenv("MGIP_RTGI") != nullptr)
     {
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
-      rtgiConfig.rtgiEnabled = true;
+      if(m_automationOptions.rtgi || std::getenv("MGIP_RTGI") != nullptr)
+      {
+        rtgiConfig.rtgiEnabled = true;
+        if(!m_automationOptions.noRtDirect)
+        {
+          rtgiConfig.hybridRTDirectLightingEnabled = true;
+        }
+      }
+      if(m_automationOptions.rtDirect)
+      {
+        rtgiConfig.hybridRTDirectLightingEnabled = true;
+      }
+      if(m_automationOptions.rtao)
+      {
+        rtgiConfig.rtaoEnabled = true;
+      }
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 

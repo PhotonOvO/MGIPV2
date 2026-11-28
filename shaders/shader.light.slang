@@ -107,6 +107,9 @@ STATIC_CONST int kRTReflectionIndex                = 27;
 STATIC_CONST int kRTGIDiffuseRawDebugIndex         = 28;
 STATIC_CONST int kRTReflectionRawDebugIndex        = 29;
 STATIC_CONST int kRTGIDiffuseHistoryDebugIndex     = 30;
+// Phase 3C: 2.B Stochastic RT Direct Lighting (demodulated diffuse + GGX specular).
+STATIC_CONST int kRTDirectDiffuseIndex             = 31;
+STATIC_CONST int kRTDirectSpecularIndex            = 32;
 STATIC_CONST float PI                   = 3.14159265359;
 STATIC_CONST float TWO_PI               = 6.28318530718;
 STATIC_CONST float kEquirectSpecularFallbackWeight = 1.0;
@@ -1091,13 +1094,30 @@ float4 fragmentMain(VSOutput input) : SV_Target
     // double-count that results from adding SSR on top of full IBL specular.
     float4 ssr = evaluateSSR(input.uv, N, V, baseColor, metallic, roughness);
     vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr, input.uv);
-    DirectionalLightEvaluation directional =
-        evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
-    vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);
+    vec3 directColor = vec3(0.0, 0.0, 0.0);
+    float shadowSignal = 1.0;
+    if(lighting.light.phase7Info.w > 0.5)
+    {
+        const float4 rtDiffSample = getBindlessTexture(kRTDirectDiffuseIndex).SampleLevel(input.uv, 0.0);
+        const float3 rtSpecSample = getBindlessTexture(kRTDirectSpecularIndex).SampleLevel(input.uv, 0.0).rgb;
+        const float3 F0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metallic);
+        const float3 kD = (1.0 - F0) * (1.0 - metallic);
+        directColor = kD * baseColor * max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0))
+                    + max(rtSpecSample, float3(0.0, 0.0, 0.0));
+        shadowSignal = saturate(rtDiffSample.a);
+    }
+    else
+    {
+        DirectionalLightEvaluation directional =
+            evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
+        vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);
+        directColor = directional.color + pointLights;
+        shadowSignal = directional.shadowSignal;
+    }
     vec3 emissiveAreaLights = evaluateFlaxEmissiveAreaLights(N, V, worldPos, baseColor, metallic, roughness);
 
-    vec3 color = ambient + directional.color + pointLights + emissiveAreaLights + emissiveSample.rgb;
-    return float4(toneMapACES(color), directional.shadowSignal);
+    vec3 color = ambient + directColor + emissiveAreaLights + emissiveSample.rgb;
+    return float4(toneMapACES(color), shadowSignal);
 }
 
 [shader("fragment")]
@@ -1141,13 +1161,30 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
     // Evaluate SSR first so its confidence can drive IBL specular blending.
     float4 ssr = evaluateSSR(input.uv, N, V, baseColor, metallic, roughness);
     vec3 ambient = evaluateEnvironmentIBL(worldPos, N, V, baseColor, metallic, roughness, ao, ssr, input.uv);
-    DirectionalLightEvaluation directional =
-        evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
-    vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);
+    vec3 directColor = vec3(0.0, 0.0, 0.0);
+    float shadowSignal = 1.0;
+    if(lighting.light.phase7Info.w > 0.5)
+    {
+        const float4 rtDiffSample = getBindlessTexture(kRTDirectDiffuseIndex).SampleLevel(input.uv, 0.0);
+        const float3 rtSpecSample = getBindlessTexture(kRTDirectSpecularIndex).SampleLevel(input.uv, 0.0).rgb;
+        const float3 F0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metallic);
+        const float3 kD = (1.0 - F0) * (1.0 - metallic);
+        directColor = kD * baseColor * max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0))
+                    + max(rtSpecSample, float3(0.0, 0.0, 0.0));
+        shadowSignal = saturate(rtDiffSample.a);
+    }
+    else
+    {
+        DirectionalLightEvaluation directional =
+            evaluateDirectionalLight(N, V, worldPos, baseColor, metallic, roughness);
+        vec3 pointLights = evaluatePointLights(input.uv, N, V, worldPos, baseColor, metallic, roughness);
+        directColor = directional.color + pointLights;
+        shadowSignal = directional.shadowSignal;
+    }
     vec3 emissiveAreaLights = evaluateFlaxEmissiveAreaLights(N, V, worldPos, baseColor, metallic, roughness);
 
     const vec3 hdrColor =
-        max(ambient + directional.color + pointLights + emissiveAreaLights + emissiveSample.rgb, 0.0);
+        max(ambient + directColor + emissiveAreaLights + emissiveSample.rgb, 0.0);
 
     // Quantize in log2 space so each step is *relative* (2^(1/32) ~ 2.2%).
     // A linear floor() snapped every channel independently, which turned a dim
@@ -1163,7 +1200,7 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
         floor(log2(quantizableHdrColor) * hdrStabilityLevels + 0.375) /
         hdrStabilityLevels);
 
-    return float4(stableHdrColor, directional.shadowSignal);
+    return float4(stableHdrColor, shadowSignal);
 }
 
 [shader("fragment")]

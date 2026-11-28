@@ -121,6 +121,14 @@ namespace demo
 		// 4=reflection resolved, 5=history length, 6=hit distance.
 		int32_t rtgiDebugView{0};
 
+		// Phase 3C: PC Hybrid RT Direct Lighting (2.B) + RTAO.
+		bool hybridRTDirectLightingEnabled{false};
+		float rtSunAngularRadius{0.012f};
+		uint32_t rtDirectShadowRaysPerPixel{1u};
+		bool rtaoEnabled{false};
+		float rtaoRadius{2.5f};
+		uint32_t rtaoRaysPerPixel{2u};
+
 		// --- Hardware ray tracing (inline RayQuery vs scene TLAS) ---
 		// When true, the Flax probe primary trace uses the MSC-compiled inline
 		// RayQuery kernel against the scene TLAS instead of Global-SDF marching.

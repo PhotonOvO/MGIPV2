@@ -92,7 +92,7 @@ namespace demo
 		constexpr float kGPUDrivenHiZNearRejectEpsilon = 1.0e-4f;
 		constexpr float kGPUDrivenHiZLargeObjectFootprintThreshold = 192.0f;
 		constexpr float kGPUDrivenHiZFastCameraFallbackDistance = 8.0f;
-		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 28u;
+		constexpr uint32_t kGPUDrivenLightPassTextureCount = kPackedGBufferTargetCount + 30u;
 		constexpr uint32_t kGPUDrivenLightPassDepthTextureIndex = kPackedGBufferTargetCount;
 		constexpr uint32_t kGPUDrivenLightPassSceneColorHdrIndex = kPackedGBufferTargetCount + 1u;
 		constexpr uint32_t kGPUDrivenLightPassBloomHalfIndex = kPackedGBufferTargetCount + 2u;
@@ -124,6 +124,9 @@ namespace demo
 		constexpr uint32_t kGPUDrivenLightPassRTGIDiffuseRawIndex = kPackedGBufferTargetCount + 25u;
 		constexpr uint32_t kGPUDrivenLightPassRTReflectionRawIndex = kPackedGBufferTargetCount + 26u;
 		constexpr uint32_t kGPUDrivenLightPassRTGIHistoryIndex = kPackedGBufferTargetCount + 27u;
+		// Phase 3C: 2.B Stochastic RT Direct Lighting (demodulated diffuse + GGX specular).
+		constexpr uint32_t kGPUDrivenLightPassRTDirectDiffuseIndex = kPackedGBufferTargetCount + 28u;
+		constexpr uint32_t kGPUDrivenLightPassRTDirectSpecularIndex = kPackedGBufferTargetCount + 29u;
 		static_assert(kGPUDrivenLightPassTextureCount == shaderio::LLightingTextureCapacity,
 		              "Metal lighting texture array must match the RHI lighting table");
 		constexpr rhi::TextureFormat kGPUDrivenAOFormat          = rhi::TextureFormat::r16Sfloat;
@@ -7195,6 +7198,8 @@ namespace demo
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
+		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
+		m_rtaoPass = std::make_unique<RTAOPass>(this);
 		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(this);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
@@ -7235,6 +7240,9 @@ namespace demo
 		// denoisers (Stochastic Direct Light, RTAO, RT Reflection, RTGI) can consume
 		// current-frame motion vectors before DeferredLightingComposite.
 		m_passExecutor.addPass(*m_velocityPass);
+		// Phase 3C: 2.B Stochastic RT Direct Lighting + RTAO (both no-op unless active).
+		m_passExecutor.addPass(*m_stochasticDirectLightPass);
+		m_passExecutor.addPass(*m_rtaoPass);
 		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
 		// the freshly written irradiance; it no-ops when RTGI is disabled.
 		m_passExecutor.addPass(*m_rtgiTracePass);
@@ -12288,6 +12296,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		m_temporalSurfaceHistory.init(getRHIDevice(), frameCount);
 		m_signalReconstruction.initialize(m_renderer);
+		m_stochasticDirectLightFeature.initialize(m_renderer);
 
 		resizePhase7Resources();
 	}
@@ -12322,6 +12331,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// shutdown; just drop our handle references here.
 		m_temporalSurfaceHistory.shutdown();
 		m_signalReconstruction.shutdown(m_renderer);
+		m_stochasticDirectLightFeature.shutdown(m_renderer);
 		m_aoArgumentTables.clear();
 		m_aoDenoiseArgumentTables.clear();
 		m_ssrDenoiseArgumentTables.clear();
@@ -12463,6 +12473,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
 			                    &kSSRClearBlack);
 			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent);
+			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent);
 		};
 
 		// Scale-only change (T1.2): rebuild just the RTGI targets. AO/SSR/shadow keep
@@ -13725,17 +13736,20 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		lightingUniforms.light.iblDebugInfo =
 			glm::vec4(static_cast<float>(params.debugOptions.iblDebugMode),
 			          m_iblResources.isSplitSumReady() ? 1.0f : 0.0f, 0.0f, 0.0f);
-		// phase7Info.x: must mirror GPUDrivenAOPass::execute's early-exit conditions;
-		// if the GTAO pipelines aren't ready the pass never runs, so the AO texture
-		// is unwritten -- multiplying by it would extinguish diffuse lighting.
+		// phase7Info.x: AO active (RTAO if active, else GTAO if RTGI is off & pipelines ready).
+		// phase7Info.y: SSR active (suppressed when RTGI reflections replace SSR).
+		// phase7Info.z: RTGI debug view selector.
+		// phase7Info.w: 2.B Stochastic RT Direct Lighting active (bypasses CSM + point-light loop).
+		const bool gtaoActive = !isRTGIEnabled() && !isRTAOActive()
+			&& params.debugOptions.enableAO && !m_aoDenoisedView.isNull()
+			&& !m_gtaoPipelineHandle.isNull() && !m_aoDenoisePipelineHandle.isNull();
+		const bool aoActive = isRTAOActive() || gtaoActive;
 		lightingUniforms.light.phase7Info =
-			glm::vec4(params.debugOptions.enableAO && !m_aoDenoisedView.isNull()
-			              && !m_gtaoPipelineHandle.isNull() && !m_aoDenoisePipelineHandle.isNull()
-			                  ? 1.0f : 0.0f,
+			glm::vec4(aoActive ? 1.0f : 0.0f,
 			          params.debugOptions.enableSSR && !m_ssrRawView.isNull() && !m_ssrTracePipelineHandle.isNull()
 			              && !m_ssrDenoisePipelineHandle.isNull() ? 1.0f : 0.0f, // SSR: same guard as AO
 			          isRTGIEnabled() ? static_cast<float>(getDDGIConfig().rtgiDebugView) : 0.0f,
-			          0.0f);
+			          isHybridRTDirectLightingActive() ? 1.0f : 0.0f);
 		// DDGI sampling (Wave D3-1): only flag the path on when every GPU-side
 		// dependency exists (volume, position BDA, lighting atlas views). The
 		// zero-initialized fields otherwise keep the shader on the original
@@ -13896,7 +13910,9 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassHistoryReadIndex] = viewOr(sceneView.sceneColorHistoryReadView, fallbackColor);
 		texViews[kGPUDrivenLightPassHistoryWriteIndex] = viewOr(sceneView.sceneColorHistoryWriteView, fallbackColor);
 		texViews[kGPUDrivenLightPassIBLEnvironmentIndex] = viewOr(m_iblEnvironmentView, fallbackColor);
-		texViews[kGPUDrivenLightPassAOIndex] = viewOr(m_aoDenoisedView, fallbackDepth);
+		texViews[kGPUDrivenLightPassAOIndex] = isRTAOActive()
+			? viewOr(m_stochasticDirectLightFeature.getRTAOResolvedView(), fallbackDepth)
+			: viewOr(m_aoDenoisedView, fallbackDepth);
 		texViews[kGPUDrivenLightPassSSRIndex] = viewOr(m_ssrDenoisedView, fallbackColor);
 		// T5.1: lighting samples the batch-6 denoised resolved targets.
 		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_rtgiDiffuseResolvedView, fallbackColor);
@@ -13907,6 +13923,11 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassRTGIHistoryIndex] = viewOr(
 			m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)],
 			fallbackColor);
+		// Phase 3C: 2.B Stochastic RT Direct Lighting resolved targets.
+		texViews[kGPUDrivenLightPassRTDirectDiffuseIndex] = viewOr(
+			m_stochasticDirectLightFeature.getDirectDiffuseResolvedView(), fallbackColor);
+		texViews[kGPUDrivenLightPassRTDirectSpecularIndex] = viewOr(
+			m_stochasticDirectLightFeature.getDirectSpecularResolvedView(), fallbackColor);
 		// Slots 21-22 remain placeholder-bound until the lighting table is decoupled;
 		// FlaxGI binds its published atlases at slots 23-25.
 		texViews[kGPUDrivenLightPassDDGIIrradianceIndex] = fallbackColor;

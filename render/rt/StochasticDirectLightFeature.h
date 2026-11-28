@@ -1,0 +1,98 @@
+#pragma once
+
+#include "../Pass.h"
+#include "../RenderDevice.h"
+#include "../../rhi/RHIHandles.h"
+
+#include <cstdint>
+
+namespace demo
+{
+	class GPUDrivenRenderer;
+
+	// Self-contained PC Hybrid RT Direct Lighting (2.B) + RTAO feature module.
+	// Owns its MSC RayQuery pipelines, argument layouts, and per-signal raw /
+	// temporal history / resolved targets, delegating denoising to the shared
+	// SignalReconstruction service.
+	class StochasticDirectLightFeature final
+	{
+	public:
+		bool initialize(RenderDevice& renderDevice);
+		void ensureExtent(RenderDevice& renderDevice, rhi::Extent2D extent);
+		void shutdown(RenderDevice& renderDevice);
+
+		void executeDirectLight(GPUDrivenRenderer& renderer, const PassContext& context) const;
+		void executeRTAO(GPUDrivenRenderer& renderer, const PassContext& context) const;
+
+		[[nodiscard]] bool isDirectLightReady() const { return !m_directPipeline.isNull(); }
+		[[nodiscard]] bool isRTAOReady() const { return !m_rtaoPipeline.isNull(); }
+
+		[[nodiscard]] rhi::TextureViewHandle getDirectDiffuseResolvedView() const { return m_directDiffuseResolvedView; }
+		[[nodiscard]] rhi::TextureViewHandle getDirectSpecularResolvedView() const { return m_directSpecularResolvedView; }
+		[[nodiscard]] rhi::TextureViewHandle getRTAOResolvedView() const { return m_rtaoResolvedView; }
+
+	private:
+		void destroyTargets(RenderDevice& renderDevice);
+
+		rhi::ArgumentLayoutHandle m_srvLayout{};
+		rhi::ArgumentLayoutHandle m_directUavLayout{};
+		rhi::ArgumentLayoutHandle m_rtaoUavLayout{};
+		rhi::ArgumentLayoutHandle m_samplerLayout{};
+		rhi::ArgumentLayoutHandle m_cbvLayout{};
+
+		rhi::ShaderLibraryHandle m_directShaderLib{};
+		rhi::ShaderLibraryHandle m_rtaoShaderLib{};
+		PipelineHandle m_directPipeline{};
+		PipelineHandle m_rtaoPipeline{};
+
+		rhi::Extent2D m_extent{};
+
+		// Direct Diffuse targets (demodulated irradiance)
+		rhi::TextureHandle m_directDiffuseRaw{};
+		rhi::TextureViewHandle m_directDiffuseRawView{};
+		rhi::TextureHandle m_directDiffuseHistory[2]{};
+		rhi::TextureViewHandle m_directDiffuseHistoryView[2]{};
+		rhi::TextureHandle m_directDiffuseResolved{};
+		rhi::TextureViewHandle m_directDiffuseResolvedView{};
+
+		// Direct Specular targets (GGX specular radiance)
+		rhi::TextureHandle m_directSpecularRaw{};
+		rhi::TextureViewHandle m_directSpecularRawView{};
+		rhi::TextureHandle m_directSpecularHistory[2]{};
+		rhi::TextureViewHandle m_directSpecularHistoryView[2]{};
+		rhi::TextureHandle m_directSpecularResolved{};
+		rhi::TextureViewHandle m_directSpecularResolvedView{};
+
+		// RTAO targets (scalar visibility replicated in rgb)
+		rhi::TextureHandle m_rtaoRaw{};
+		rhi::TextureViewHandle m_rtaoRawView{};
+		rhi::TextureHandle m_rtaoHistory[2]{};
+		rhi::TextureViewHandle m_rtaoHistoryView[2]{};
+		rhi::TextureHandle m_rtaoResolved{};
+		rhi::TextureViewHandle m_rtaoResolvedView{};
+	};
+
+	class StochasticDirectLightPass final : public ComputePassNode
+	{
+	public:
+		explicit StochasticDirectLightPass(GPUDrivenRenderer* renderer) : m_renderer(renderer) {}
+		[[nodiscard]] const char* getName() const override { return "StochasticDirectLightPass"; }
+		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		void execute(const PassContext& context) const override;
+
+	private:
+		GPUDrivenRenderer* m_renderer{nullptr};
+	};
+
+	class RTAOPass final : public ComputePassNode
+	{
+	public:
+		explicit RTAOPass(GPUDrivenRenderer* renderer) : m_renderer(renderer) {}
+		[[nodiscard]] const char* getName() const override { return "RTAOPass"; }
+		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		void execute(const PassContext& context) const override;
+
+	private:
+		GPUDrivenRenderer* m_renderer{nullptr};
+	};
+} // namespace demo

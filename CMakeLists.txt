@@ -1535,6 +1535,8 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   "${CMAKE_CURRENT_LIST_DIR}/shaders/ddgi_flax_trace_rays_rt.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rtgi_trace.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_reflection_trace.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_direct_light.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rtao_trace.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_hit_shading.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_common.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
@@ -1691,8 +1693,36 @@ if(USE_SLANG)
       SRV 528
       UAV 4
       SMP 5)
+    compile_slang_metal_rt_kernel(
+      NAME rt_direct_light
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_direct_light.slang"
+      ENTRY CS_StochasticDirectLight
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_RT_DIRECT_LIGHT_KERNEL_HEADER
+      AVAILABLE_VAR DEMO_RT_DIRECT_LIGHT_KERNEL_AVAILABLE
+      SRV 528
+      UAV 4
+      SMP 5)
+    if(DEMO_RT_DIRECT_LIGHT_KERNEL_AVAILABLE)
+      add_compile_definitions(DEMO_HAS_RT_DIRECT_LIGHT_KERNEL=1)
+    endif()
+    compile_slang_metal_rt_kernel(
+      NAME rtao_trace
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/rtao_trace.slang"
+      ENTRY CS_TraceRTAO
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_RTAO_KERNEL_HEADER
+      AVAILABLE_VAR DEMO_RTAO_KERNEL_AVAILABLE
+      SRV 528
+      UAV 4
+      SMP 5)
+    if(DEMO_RTAO_KERNEL_AVAILABLE)
+      add_compile_definitions(DEMO_HAS_RTAO_KERNEL=1)
+    endif()
     list(APPEND GENERATED_SHADER_METAL_HEADERS
-      "${DEMO_RT_REFLECTION_KERNEL_HEADER}")
+      "${DEMO_RT_REFLECTION_KERNEL_HEADER}"
+      "${DEMO_RT_DIRECT_LIGHT_KERNEL_HEADER}"
+      "${DEMO_RTAO_KERNEL_HEADER}")
     # Flax DDGI hardware-RT probe trace: same MSC root-signature shape as RTGI
     # (SRV t0..t10 with t10=TLAS, UAV u0..u1, sampler s0..s4, CBV b0). The
     # "sdfmatch" variant is the SDF-marching twin of the same kernel, used to
@@ -2417,6 +2447,7 @@ add_library(demo_core STATIC
   render/rt/AccelerationStructureManager.h
   render/rt/AccelerationStructureManager.cpp
   render/rt/SignalReconstruction.cpp
+  render/rt/StochasticDirectLightFeature.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

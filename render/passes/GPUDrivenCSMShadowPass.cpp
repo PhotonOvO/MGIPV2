@@ -70,6 +70,11 @@ namespace demo
 		{
 			return;
 		}
+		// Phase 3C: skip CSM shadow-map rasterization when Stochastic RT Direct Lighting is active.
+		if (m_renderer->isHybridRTDirectLightingActive())
+		{
+			return;
+		}
 
 		CSMShadowResources& csm = m_renderer->getCSMShadowResources();
 		const uint32_t cascadeCount = csm.getCascadeCount();

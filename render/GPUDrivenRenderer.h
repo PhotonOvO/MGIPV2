@@ -8,6 +8,7 @@
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
 #include "rt/SignalReconstruction.h"
+#include "rt/StochasticDirectLightFeature.h"
 #include "scene/GPUGeometryMaterialDB.h"
 #include "scene/TemporalSurfaceHistory.h"
 #include "passes/GPUDrivenCSMShadowPass.h"
@@ -861,6 +862,28 @@ namespace demo
 		}
 		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_signalReconstruction; }
 		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_signalReconstruction; }
+		[[nodiscard]] const StochasticDirectLightFeature& getStochasticDirectLightFeature() const
+		{
+			return m_stochasticDirectLightFeature;
+		}
+		[[nodiscard]] StochasticDirectLightFeature& getStochasticDirectLightFeature()
+		{
+			return m_stochasticDirectLightFeature;
+		}
+		[[nodiscard]] bool isHybridRTDirectLightingActive() const
+		{
+			return getDDGIConfig().hybridRTDirectLightingEnabled
+				&& m_stochasticDirectLightFeature.isDirectLightReady()
+				&& m_asManager.isValid()
+				&& !isRTGIFurnaceEnabled();
+		}
+		[[nodiscard]] bool isRTAOActive() const
+		{
+			return getDDGIConfig().rtaoEnabled
+				&& !isRTGIEnabled()
+				&& m_stochasticDirectLightFeature.isRTAOReady()
+				&& m_asManager.isValid();
+		}
 		[[nodiscard]] RenderDevice& getRenderDevice() { return m_renderer; }
 		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_rtgiDiffuseHistoryView[i]; }
 		[[nodiscard]] rhi::TextureViewHandle getRTReflectionHistoryView(uint32_t i) const { return m_rtReflectionHistoryView[i]; }
@@ -1913,6 +1936,8 @@ namespace demo
 		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
 		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
 		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
+		std::unique_ptr<StochasticDirectLightPass> m_stochasticDirectLightPass;
+		std::unique_ptr<RTAOPass> m_rtaoPass;
 		std::unique_ptr<SurfaceHistoryCapturePass> m_surfaceHistoryCapturePass;
 		// DDGI (Wave D1-2): Global SDF clear/compose/mipmap compute pass.
 		// Software DDGI fallback (FlaxDDGI + Global SDF).
@@ -2091,6 +2116,7 @@ namespace demo
 		// all spatiotemporal denoisers and multi-bounce reprojection.
 		TemporalSurfaceHistory m_temporalSurfaceHistory;
 		SignalReconstruction m_signalReconstruction{};
+		StochasticDirectLightFeature m_stochasticDirectLightFeature{};
 		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};
 		rhi::ArgumentLayoutHandle m_rtgiSamplerLayout{};

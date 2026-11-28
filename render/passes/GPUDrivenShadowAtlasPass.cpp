@@ -35,6 +35,12 @@ namespace demo
 			return;
 		}
 
+		// Phase 3C: skip Shadow Atlas rasterization when Stochastic RT Direct Lighting is active.
+		if (m_renderer->isHybridRTDirectLightingActive())
+		{
+			m_renderer->setShadowAtlasAllocatedTiles(0u);
+			return;
+		}
 		m_renderer->setShadowAtlasAllocatedTiles(0u);
 		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		if (context.params == nullptr || context.transientAllocator == nullptr || context.commandBuffer == nullptr

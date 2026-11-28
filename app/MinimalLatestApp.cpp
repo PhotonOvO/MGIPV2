@@ -288,6 +288,18 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.rtgi = true;
 		}
+		else if(argument == "--rt-direct")
+		{
+			options.rtDirect = true;
+		}
+		else if(argument == "--no-rt-direct")
+		{
+			options.noRtDirect = true;
+		}
+		else if(argument == "--rtao")
+		{
+			options.rtao = true;
+		}
 		else if(argument == "--no-ibl")
 		{
 			options.noIbl = true;

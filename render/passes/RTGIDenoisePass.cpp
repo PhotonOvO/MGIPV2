@@ -65,8 +65,10 @@ namespace demo
 		base.maxHistoryFrames = cfg.rtgiHistoryMaxFrames;
 		base.spatialIterations = cfg.rtgiSpatialIterations;
 
-		// 1. Diffuse RTGI (no variance clamp so white-furnace integration remains exact).
+		// 1. Diffuse RTGI (disable variance clamp only during white-furnace checks
+		// so furnace integration stays exact; normal runs clamp fireflies cleanly).
 		{
+			const bool furnaceActive = m_renderer->isRTGIFurnaceEnabled();
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::DiffuseGI;
 			req.rawView = m_renderer->getRTGIView();
@@ -76,7 +78,8 @@ namespace demo
 			req.historyWriteImage = m_renderer->getRTGIHistoryImage(writeIdx);
 			req.resolvedView = m_renderer->getRTGIDiffuseResolvedView();
 			req.resolvedImage = m_renderer->getRTGIDiffuseResolvedImage();
-			req.varianceClampSigma = 0.0f;
+			req.varianceClampSigma = furnaceActive ? 0.0f : 2.0f;
+			req.luminanceEdgeScale = furnaceActive ? 5.0f : 1.5f;
 			req.roughnessEdgeWeight = 0.0f;
 			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
 		}
