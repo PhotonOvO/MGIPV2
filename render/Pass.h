@@ -147,12 +147,6 @@ namespace demo
 	inline constexpr TextureHandle kPassSceneColorHistoryReadHandle{0xF10Du, 1u};
 	inline constexpr TextureHandle kPassSceneColorHistoryWriteHandle{0xF10Eu, 1u};
 	inline constexpr TextureHandle kPassGPUDrivenShadowAtlasHandle{0xF10Fu, 1u};
-	// Phase-7 screen-space compute outputs. They are storage-written by their own passes and
-	// sampled by the lighting pass, so they must be declared as pass resources to get the
-	// General -> ShaderRead transition the texture array binding requires.
-	inline constexpr TextureHandle kPassSSRRawHandle{0xF112u, 1u};
-	inline constexpr TextureHandle kPassAODenoisedHandle{0xF110u, 1u};
-	inline constexpr TextureHandle kPassSSRDenoisedHandle{0xF111u, 1u};
 	inline constexpr TextureHandle kPassBloomEighthHandle{0xF110u, 1u};
 	inline constexpr TextureHandle kPassBloomSixteenthHandle{0xF111u, 1u};
 	inline constexpr TextureHandle kPassBloomThirtySecondHandle{0xF112u, 1u};
@@ -160,6 +154,12 @@ namespace demo
 	inline constexpr TextureHandle kPassBloomUpsampleEighthHandle{0xF114u, 1u};
 	inline constexpr TextureHandle kPassBloomUpsampleQuarterHandle{0xF115u, 1u};
 	inline constexpr TextureHandle kPassBloomOutputHandle{0xF116u, 1u};
+	// Phase-7 screen-space compute outputs. They are storage-written by their own passes and
+	// sampled by the lighting pass, so they must be declared as pass resources to get the
+	// General -> ShaderRead transition the texture array binding requires.
+	inline constexpr TextureHandle kPassAODenoisedHandle{0xF117u, 1u};
+	inline constexpr TextureHandle kPassSSRDenoisedHandle{0xF118u, 1u};
+	inline constexpr TextureHandle kPassSSRRawHandle{0xF119u, 1u};
 	inline constexpr TextureHandle kPassSwapchainHandle{0xF201u, 1u};
 	// DDGI milestone (Wave D0-1): pass handle registrations for the DDGI and
 	// Global SDF passes. 0xF4xx block is reserved for DDGI resources
@@ -173,6 +173,83 @@ namespace demo
 	inline constexpr TextureHandle kPassGlobalSDFComposeHandle{0xF407u, 1u};
 	inline constexpr TextureHandle kPassGlobalSDFClearHandle{0xF408u, 1u};
 	inline constexpr TextureHandle kPassGlobalSDFMipmapHandle{0xF409u, 1u};
+
+	namespace detail
+	{
+		template <typename HandleT, size_t N>
+		consteval bool arePassHandlesUnique(const HandleT (&handles)[N])
+		{
+			for (size_t i = 0; i < N; ++i)
+			{
+				for (size_t j = i + 1; j < N; ++j)
+				{
+					if (handles[i].index == handles[j].index && handles[i].generation == handles[j].generation)
+					{
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+	} // namespace detail
+
+	static_assert(detail::arePassHandlesUnique<BufferHandle>({
+		kPassVertexBufferHandle,
+		kPassPointLightBufferHandle,
+		kPassSpotLightBufferHandle,
+		kPassPointLightCoarseBoundsHandle,
+		kPassSpotLightCoarseBoundsHandle,
+		kPassLightCoarseCullingUniformHandle,
+		kPassGPUCullObjectBufferHandle,
+		kPassGPUCullIndirectBufferHandle,
+		kPassGPUCullStatsBufferHandle,
+		kPassGPUCullUniformBufferHandle,
+		kPassGPUCullResultBufferHandle,
+		kPassGPUDrivenSortKeyBufferHandle,
+		kPassGPUDrivenSortValueBufferHandle,
+		kPassClusterLightCountsHandle,
+		kPassClusterLightIndicesHandle,
+		kPassClusterLightStatsHandle,
+		kPassClusteredLightUniformHandle,
+	}), "Pass buffer handles must be unique");
+
+	static_assert(detail::arePassHandlesUnique<TextureHandle>({
+		kPassGBuffer0Handle,
+		kPassGBuffer1Handle,
+		kPassGBuffer2Handle,
+		kPassSceneDepthHandle,
+		kPassShadowHandle,
+		kPassOutputHandle,
+		kPassCSMShadowHandle,
+		kPassDepthPyramidHandle,
+		kPassSceneColorHdrHandle,
+		kPassBloomHalfHandle,
+		kPassBloomQuarterHandle,
+		kPassVelocityHandle,
+		kPassSceneColorHistoryReadHandle,
+		kPassSceneColorHistoryWriteHandle,
+		kPassGPUDrivenShadowAtlasHandle,
+		kPassBloomEighthHandle,
+		kPassBloomSixteenthHandle,
+		kPassBloomThirtySecondHandle,
+		kPassBloomUpsampleSixteenthHandle,
+		kPassBloomUpsampleEighthHandle,
+		kPassBloomUpsampleQuarterHandle,
+		kPassBloomOutputHandle,
+		kPassAODenoisedHandle,
+		kPassSSRDenoisedHandle,
+		kPassSSRRawHandle,
+		kPassSwapchainHandle,
+		kPassDDGIRayTraceHandle,
+		kPassDDGIProbeUpdateHandle,
+		kPassDDGIBorderUpdateHandle,
+		kPassDDGISampleProbeHandle,
+		kPassDDGIEndFrameHandle,
+		kPassDDGIDebugVisualizeHandle,
+		kPassGlobalSDFComposeHandle,
+		kPassGlobalSDFClearHandle,
+		kPassGlobalSDFMipmapHandle,
+	}), "Pass texture handles must be unique");
 
 	class PassNode
 	{

@@ -573,22 +573,22 @@ MetalPipelineRecord compileMetalComputePipeline(
   MetalPipelineRecord result;
   result.kind = MetalPipelineKind::compute;
   result.debugName = std::string(desc.shaderStage.entryPoint);
-  // MSC-compiled inline-RayQuery kernels bind the GRS as a storage buffer at the
-  // fixed index kMscGrsArgumentBufferIndex. Detect that exact binding rather than the
-  // IR format: regular Slang compute shaders are also embedded as metallib, and forcing
-  // their uniform buffers to the GRS index would misalign the push-constant buffer
-  // (the temporal/spatial denoise kernels read push from the wrong index -> black GI).
+  // MSC-compiled inline-RayQuery kernels bind only the GRS as a single storage
+  // buffer at the fixed index kMscGrsArgumentBufferIndex with no root bindings.
+  // Require an exact single-binding match so regular multi-buffer compute
+  // shaders (e.g. gpuCullingMain, clustered_light_cull) that also happen to
+  // declare a storage buffer at binding 2 keep their compacted Metal slots.
   bool mscGrsBinding = false;
-  for(const PipelineArgumentSlotDesc& slot : desc.bindingSchema.argumentSlots)
+  if(desc.bindingSchema.argumentSlots.size() == 1 &&
+     desc.bindingSchema.rootBindings.empty())
   {
-    const MetalArgumentLayoutRecord* layout = resources.tryGetArgumentLayout(slot.layout);
-    if(layout == nullptr)
-      continue;
-    for(const ArgumentBinding& binding : layout->bindings)
+    const MetalArgumentLayoutRecord* layout =
+      resources.tryGetArgumentLayout(desc.bindingSchema.argumentSlots[0].layout);
+    if(layout != nullptr && layout->bindings.size() == 1 &&
+       layout->bindings[0].binding == kMscGrsArgumentBufferIndex &&
+       layout->bindings[0].type == ArgumentType::storageBuffer)
     {
-      if(binding.binding == kMscGrsArgumentBufferIndex &&
-         binding.type == ArgumentType::storageBuffer)
-        mscGrsBinding = true;
+      mscGrsBinding = true;
     }
   }
   result.bindingLayout = buildMetalPipelineBindingLayout(
