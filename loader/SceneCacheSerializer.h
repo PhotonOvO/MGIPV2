@@ -11,8 +11,9 @@ class SceneCacheSerializer
 {
 public:
   // Bumped for source identity, visibility, variants, animation metadata,
-  // and typed texture/sampler/image identity records.
-  static constexpr uint32_t kCurrentVersion = 14;
+  // and typed texture/sampler/image identity records. v15 adds the
+  // camera/light document-index maps so a cached model is projection-complete.
+  static constexpr uint32_t kCurrentVersion = 16;
 
   [[nodiscard]] static std::filesystem::path buildCachePath(const std::filesystem::path& sourcePath);
 

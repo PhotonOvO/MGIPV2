@@ -1,8 +1,10 @@
 #include "SceneRuntimePublisher.h"
 
+#include "../../common/logger.h"
 #include <mgif/scene_editor/SceneChangeCanonicalizer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -823,7 +825,7 @@ RendererSceneGeneration::RendererSceneGeneration(
     std::vector<SceneJournalResource> resources,
     std::vector<rhi::SubmissionToken> lastUseSubmissionTokens,
     SceneCanonicalIdentity canonicalIdentity, SceneDigest canonicalDigest,
-    std::vector<std::uint8_t> canonicalBytes,
+    ImmutableByteBuffer canonicalBytes,
     RendererTargetFence canonicalBaseFence)
     : m_generation(generation), m_descriptorGeneration(descriptorGeneration),
       m_fence(std::move(fence)), m_mapping(std::move(mapping)),

@@ -1,5 +1,7 @@
 #include "GltfLoader.h"
+#include "SceneCacheSerializer.h"
 #include "../common/ProfilerMarkers.h"
+#include "../common/logger.h"
 
 #include <mgif/scene_editor/GltfDocument.h>
 #include <mgif/scene_editor/GltfDocumentIO.h>
@@ -673,7 +675,37 @@ bool GltfLoader::loadCandidate(const std::string& filepath, GltfModel& outModel)
 
 bool GltfLoader::decode(const editor::GltfDocument& document, GltfModel& outModel)
 {
-    return decodeModel(document.authorityModel(), document.sourcePath(), &document, outModel);
+    // Scene cache: a clean (unmodified) document whose on-disk source is unchanged
+    // can be served from the binary cache, skipping glTF decode. The first load
+    // decodes and writes the cache; every later load of the same source reads it.
+    const std::filesystem::path& sourcePath = document.sourcePath();
+    if(!document.dirty() && !sourcePath.empty())
+    {
+        SceneCacheSerializer cache;
+        const std::filesystem::path cachePath = cache.buildCachePath(sourcePath);
+        if(cache.isCacheValid(cachePath, sourcePath) && cache.loadCache(cachePath, outModel))
+        {
+            LOGI("[SceneCache] hit: loaded %s from %s", sourcePath.filename().string().c_str(),
+                 cachePath.string().c_str());
+            return true;
+        }
+        if(!decodeModel(document.authorityModel(), sourcePath, &document, outModel))
+        {
+            return false;
+        }
+        if(cache.saveCache(cachePath, outModel, sourcePath))
+        {
+            LOGI("[SceneCache] miss: decoded %s and wrote cache %s",
+                 sourcePath.filename().string().c_str(), cachePath.string().c_str());
+        }
+        else
+        {
+            LOGW("[SceneCache] decoded %s but failed to write cache: %s",
+                 sourcePath.filename().string().c_str(), cache.getLastError().c_str());
+        }
+        return true;
+    }
+    return decodeModel(document.authorityModel(), sourcePath, &document, outModel);
 }
 
 bool GltfLoader::decodeModel(const tinygltf::Model& model,
@@ -694,12 +726,12 @@ bool GltfLoader::decodeModel(const tinygltf::Model& model,
         outModel.dependencies.reserve(document->dependencies().size());
         for(const editor::GltfDependency& dependency : document->dependencies())
         {
-            outModel.dependencies.push_back(GltfDependencyData{
-                .relativePath = dependency.resolvedPath.empty()
-                    ? dependency.uri
-                    : dependency.resolvedPath.lexically_relative(sourcePath.parent_path()).generic_string(),
-                .fileSize = dependency.byteSize,
-            });
+            // Record full identity (size + mtime + path hash) so the scene cache can
+            // validate dependency freshness; a size-only record never validates.
+            const std::filesystem::path relativePath = dependency.resolvedPath.empty()
+                ? std::filesystem::path(dependency.uri)
+                : dependency.resolvedPath.lexically_relative(sourcePath.parent_path());
+            addExternalDependency(sourcePath.parent_path(), relativePath, outModel);
         }
     }
     if(!hasReasonableModelShape(model))

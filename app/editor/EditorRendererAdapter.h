@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -62,7 +63,7 @@ private:
   struct PendingPublication final {
     SceneProjectionResult projection;
     ProjectionRefresh refresh{ProjectionRefresh::none};
-    std::optional<SceneCanonicalizationResult> canonical;
+    std::shared_ptr<const SceneCanonicalizationResult> canonical;
   };
 
   struct MappingState final {

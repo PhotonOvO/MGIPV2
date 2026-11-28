@@ -41,7 +41,7 @@ public:
   struct ProjectionPublication final {
     const SceneProjectionResult *projection{nullptr};
     ProjectionRefresh refresh{ProjectionRefresh::none};
-    const SceneCanonicalizationResult *canonical{nullptr};
+    std::shared_ptr<const SceneCanonicalizationResult> canonical;
   };
 
   struct Callbacks final {

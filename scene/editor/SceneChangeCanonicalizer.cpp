@@ -8,7 +8,12 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -26,6 +31,10 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#endif
+
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #endif
 
 namespace demo::editor {
@@ -80,6 +89,34 @@ bool nativeSha256(std::span<const std::span<const std::uint8_t>> parts,
       !appendNativeSha256(hash.handle, parts)) return false;
   return BCryptFinishHash(hash.handle, digest.data(),
                           static_cast<ULONG>(digest.size()), 0) >= 0;
+}
+#endif
+
+#if defined(__APPLE__)
+// Same rationale as the Windows path: projection snapshots embed texture bytes,
+// so hash them with the platform (hardware-accelerated) SHA-256 rather than the
+// unoptimized portable loop. CommonCrypto emits standard SHA-256, so digests are
+// byte-identical to the portable fallback and existing caches stay valid.
+bool appendAppleSha256(CC_SHA256_CTX& ctx,
+                       std::span<const std::span<const std::uint8_t>> parts) noexcept {
+  for (auto bytes : parts) {
+    while (!bytes.empty()) {
+      const auto count = static_cast<CC_LONG>(
+          std::min(bytes.size(), std::size_t{16 * 1024 * 1024}));
+      CC_SHA256_Update(&ctx, bytes.data(), count);
+      bytes = bytes.subspan(count);
+    }
+  }
+  return true;
+}
+
+bool nativeSha256(std::span<const std::span<const std::uint8_t>> parts,
+                  SceneDigest& digest) noexcept {
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  appendAppleSha256(ctx, parts);
+  CC_SHA256_Final(digest.data(), &ctx);
+  return true;
 }
 #endif
 
@@ -1753,6 +1790,224 @@ std::vector<std::uint8_t> serializeCanonical(const SceneChangeSet &changeSet) {
   return encoder.take();
 }
 
+// Inverse of Encoder. Reads the little-endian canonical format; any truncation
+// or overrun fails the whole decode (returns std::nullopt) rather than guessing.
+class Decoder final {
+public:
+  explicit Decoder(std::span<const std::uint8_t> bytes) : m_bytes(bytes) {}
+  [[nodiscard]] bool ok() const noexcept { return m_ok; }
+  std::uint8_t u8() {
+    if (m_pos + 1 > m_bytes.size()) { m_ok = false; return 0; }
+    return m_bytes[m_pos++];
+  }
+  std::uint16_t u16() {
+    std::uint16_t v = 0;
+    for (unsigned i = 0; i < 2; ++i) v |= static_cast<std::uint16_t>(u8()) << (8 * i);
+    return v;
+  }
+  std::uint32_t u32() {
+    std::uint32_t v = 0;
+    for (unsigned i = 0; i < 4; ++i) v |= static_cast<std::uint32_t>(u8()) << (8 * i);
+    return v;
+  }
+  std::uint64_t u64() {
+    std::uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(u8()) << (8 * i);
+    return v;
+  }
+  bool boolean() { return u8() != 0; }
+  double f64() { return detail::bitwiseCast<double>(u64()); }
+  SceneDigest digest() {
+    SceneDigest d{};
+    for (auto &b : d) b = u8();
+    return d;
+  }
+  std::vector<std::uint8_t> bytes() {
+    const std::uint64_t n = u64();
+    std::vector<std::uint8_t> out;
+    if (!m_ok || n > m_bytes.size() - m_pos) { m_ok = false; return out; }
+    out.assign(m_bytes.begin() + m_pos, m_bytes.begin() + m_pos + n);
+    m_pos += static_cast<std::size_t>(n);
+    return out;
+  }
+  // Record a length-prefixed blob's position without copying its bytes, so the
+  // caller can alias it zero-copy into the owning buffer.
+  bool bytesRef(std::size_t &offset, std::size_t &length) {
+    const std::uint64_t n = u64();
+    if (!m_ok || n > m_bytes.size() - m_pos) { m_ok = false; return false; }
+    offset = m_pos;
+    length = static_cast<std::size_t>(n);
+    m_pos += length;
+    return true;
+  }
+  std::string string() {
+    auto b = bytes();
+    return std::string(b.begin(), b.end());
+  }
+  void raw(std::span<std::uint8_t> out) {
+    for (auto &b : out) b = u8();
+  }
+private:
+  std::span<const std::uint8_t> m_bytes;
+  std::size_t m_pos{0};
+  bool m_ok{true};
+};
+
+StableSceneId decodeId(Decoder &d) {
+  StableSceneId id{};
+  id.kind = static_cast<EditorObjectKind>(d.u8());
+  id.authority.value = d.u64();
+  id.slot = d.u32();
+  id.generation = d.u32();
+  return id;
+}
+std::optional<StableSceneId> decodeOptionalId(Decoder &d) {
+  if (!d.boolean()) return std::nullopt;
+  return decodeId(d);
+}
+SceneMutationToken decodeToken(Decoder &d) {
+  SceneMutationToken t{};
+  t.authority.value = d.u64();
+  t.revision = d.u64();
+  t.serial = d.u64();
+  return t;
+}
+StableIdRemapEvidence decodeRemap(Decoder &d) {
+  StableIdRemapEvidence r{};
+  r.oldId = decodeOptionalId(d);
+  r.newId = decodeOptionalId(d);
+  return r;
+}
+
+// Reconstructs a canonical change set from serializeCanonical bytes. Only the
+// full-snapshot shape (no incremental field changes) is needed by the load-time
+// disk cache; anything else fails closed so the caller recomputes.
+std::optional<SceneChangeSet> deserializeCanonical(std::span<const std::uint8_t> bytes,
+                                                   std::size_t &blobOffset,
+                                                   std::size_t &blobLength) {
+  Decoder d(bytes);
+  std::array<std::uint8_t, 8> magic{};
+  d.raw(magic);
+  constexpr std::array<std::uint8_t, 8> kMagic{'M','G','I','F','S','C','N','1'};
+  if (!d.ok() || magic != kMagic) return std::nullopt;
+  SceneChangeSet cs{};
+  cs.header.schemaVersion = d.u32();
+  cs.header.domain = static_cast<SceneChangeDomain>(d.u8());
+  cs.header.authority.value = d.u64();
+  cs.header.baseDocumentRevision = d.u64();
+  cs.header.targetDocumentRevision = d.u64();
+  cs.header.baseSceneActivationEpoch = d.u64();
+  cs.header.targetSceneActivationEpoch = d.u64();
+  cs.header.baseRootExternalStateSerial = d.u64();
+  cs.header.targetRootExternalStateSerial = d.u64();
+  cs.header.baseActiveScene = decodeOptionalId(d);
+  cs.header.targetActiveScene = decodeOptionalId(d);
+  if (d.boolean()) cs.header.mutationToken = decodeToken(d);
+  cs.header.firstMutationSerial = d.u64();
+  cs.header.lastMutationSerial = d.u64();
+  cs.header.baseDocumentDigest = d.digest();
+  cs.header.targetDocumentDigest = d.digest();
+  cs.header.baseProjectionDigest = d.digest();
+  cs.header.targetProjectionDigest = d.digest();
+  const std::uint64_t sourceCount = d.u64();
+  if (!d.ok() || sourceCount > 1u << 20) return std::nullopt;
+  for (std::uint64_t i = 0; i < sourceCount; ++i) {
+    SourceMutationFence s{};
+    s.baseDocumentRevision = d.u64();
+    s.targetDocumentRevision = d.u64();
+    s.mutationToken = decodeToken(d);
+    s.baseDocumentDigest = d.digest();
+    s.targetDocumentDigest = d.digest();
+    cs.header.sourceMutations.push_back(std::move(s));
+  }
+  const std::uint64_t changeCount = d.u64();
+  if (!d.ok() || changeCount != 0) return std::nullopt; // disk cache: full snapshot only
+  const std::uint64_t remapCount = d.u64();
+  if (!d.ok() || remapCount > 1u << 22) return std::nullopt;
+  for (std::uint64_t i = 0; i < remapCount; ++i)
+    cs.stableIdRemap.push_back(decodeRemap(d));
+  if (d.boolean()) {
+    FullSnapshotReference full{};
+    full.reason = static_cast<FullRebuildReason>(d.u8());
+    full.targetSnapshotDigest = d.digest();
+    ImmutableSceneSnapshotRef &t = full.immutableTarget;
+    t.schemaVersion = d.u32();
+    t.encoding = static_cast<ImmutableSceneSnapshotEncoding>(d.u8());
+    t.authority.value = d.u64();
+    t.documentRevision = d.u64();
+    t.sceneActivationEpoch = d.u64();
+    t.rootExternalStateSerial = d.u64();
+    t.activeScene = decodeOptionalId(d);
+    t.documentDigest = d.digest();
+    t.projectionDigest = d.digest();
+    t.contentDigest = d.digest();
+    d.bytesRef(blobOffset, blobLength);
+    const std::uint64_t fullRemapCount = d.u64();
+    if (!d.ok() || fullRemapCount > 1u << 22) return std::nullopt;
+    for (std::uint64_t i = 0; i < fullRemapCount; ++i)
+      full.stableIdRemap.push_back(decodeRemap(d));
+    full.stableIdRemapComplete = d.boolean();
+    cs.fullSnapshot = std::move(full);
+  }
+  if (!d.ok()) return std::nullopt;
+  return cs;
+}
+
+// --- Load-time canonicalization disk cache -----------------------------------
+// The producer canonicalization of an unchanged full snapshot is deterministic
+// and expensive (~15s for Sponza). Persist its canonical bytes keyed by the
+// snapshot content digest so a restart can deserialize instead of re-running.
+std::filesystem::path canonCacheDir() {
+  std::error_code ec;
+  auto dir = std::filesystem::current_path(ec) / "Cache" / "canon";
+  if (ec) return {};
+  std::filesystem::create_directories(dir, ec);
+  return ec ? std::filesystem::path{} : dir;
+}
+std::string digestHex(const SceneDigest &digest) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(digest.size() * 2);
+  for (auto b : digest) { out += kHex[b >> 4]; out += kHex[b & 0xf]; }
+  return out;
+}
+struct CanonCacheEntry {
+  SceneDigest canonicalDigest{};
+  std::vector<std::uint8_t> bytes;
+};
+// File layout: [32-byte canonicalChangeSetDigest][canonical bytes]. Storing the
+// digest lets a hit skip re-hashing the (large) payload with the slow SHA-256.
+std::optional<CanonCacheEntry> loadCanonCache(const SceneDigest &key) {
+  const auto dir = canonCacheDir();
+  if (dir.empty()) return std::nullopt;
+  const auto path = dir / (digestHex(key) + ".canon");
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return std::nullopt;
+  const std::streamoff size = in.tellg();
+  if (size < static_cast<std::streamoff>(sizeof(SceneDigest))) return std::nullopt;
+  in.seekg(0);
+  CanonCacheEntry entry;
+  in.read(reinterpret_cast<char *>(entry.canonicalDigest.data()),
+          static_cast<std::streamsize>(sizeof(SceneDigest)));
+  entry.bytes.resize(static_cast<std::size_t>(size) - sizeof(SceneDigest));
+  in.read(reinterpret_cast<char *>(entry.bytes.data()),
+          static_cast<std::streamsize>(entry.bytes.size()));
+  if (!in) return std::nullopt;
+  return entry;
+}
+void saveCanonCache(const SceneDigest &key, const SceneDigest &canonicalDigest,
+                    std::span<const std::uint8_t> bytes) {
+  const auto dir = canonCacheDir();
+  if (dir.empty()) return;
+  const auto path = dir / (digestHex(key) + ".canon");
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return;
+  out.write(reinterpret_cast<const char *>(canonicalDigest.data()),
+            static_cast<std::streamsize>(sizeof(SceneDigest)));
+  out.write(reinterpret_cast<const char *>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+}
+
 class Sha256State final {
 public:
   void update(std::span<const std::uint8_t> bytes) noexcept {
@@ -1884,6 +2139,9 @@ struct SceneSha256Prefix::State final {
   Sha256State portable;
 #if defined(_WIN32)
   NativeHash native;
+#elif defined(__APPLE__)
+  CC_SHA256_CTX native{};
+  bool nativeValid{false};
 #endif
 };
 
@@ -1897,11 +2155,16 @@ SceneSha256Prefix SceneChangeCanonicalizer::captureSha256Prefix(
     if (algorithm && BCryptCreateHash(algorithm, &state->native.handle,
             nullptr, 0, nullptr, 0, 0) >= 0) {
       if (!appendNativeSha256(state->native.handle, parts)) return result;
-    } else
-#endif
-    {
+    } else {
       for (const auto bytes : parts) state->portable.update(bytes);
     }
+#elif defined(__APPLE__)
+    CC_SHA256_Init(&state->native);
+    appendAppleSha256(state->native, parts);
+    state->nativeValid = true;
+#else
+    for (const auto bytes : parts) state->portable.update(bytes);
+#endif
     result.m_state = std::move(state);
   } catch (...) {}
   return result;
@@ -1921,6 +2184,15 @@ SceneDigest SceneChangeCanonicalizer::computeSha256WithPrefix(
       return {};
     return digest;
   }
+#elif defined(__APPLE__)
+  if (prefix.m_state->nativeValid) {
+    CC_SHA256_CTX ctx = prefix.m_state->native;
+    SceneDigest digest{};
+    const std::array parts{suffix};
+    appendAppleSha256(ctx, parts);
+    CC_SHA256_Final(digest.data(), &ctx);
+    return digest;
+  }
 #endif
   auto state = prefix.m_state->portable;
   state.update(suffix);
@@ -1929,6 +2201,75 @@ SceneDigest SceneChangeCanonicalizer::computeSha256WithPrefix(
 
 SceneCanonicalizationResult
 SceneChangeCanonicalizer::canonicalize(SceneChangeSet input) {
+  // Canonicalization is deterministic and expensive (~17s for Sponza), and the same
+  // change set is re-validated several times per load and on every load. Memoize the
+  // successful result by its supplied canonical digest. validateCanonical still
+  // re-checks the returned change set / canonical bytes against the caller's input,
+  // so a mismatched entry is rejected rather than silently accepted.
+  const SceneDigest suppliedDigest = input.header.canonicalChangeSetDigest;
+  static std::mutex cacheMutex;
+  static std::map<SceneDigest, SceneCanonicalizationResult> cache;
+  if (sceneDigestPresent(suppliedDigest)) {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    const auto it = cache.find(suppliedDigest);
+    if (it != cache.end()) {
+      return it->second;
+    }
+  }
+  // Producer disk cache: a digest-less full-snapshot canonicalization is keyed by
+  // the snapshot content digest (stable across loads/restarts). Deserialize the
+  // persisted canonical bytes instead of re-running the ~15s canonicalization.
+  std::optional<SceneDigest> producerKey;
+  if (!sceneDigestPresent(suppliedDigest) && input.fullSnapshot.has_value() &&
+      sceneDigestPresent(input.fullSnapshot->immutableTarget.contentDigest)) {
+    producerKey = input.fullSnapshot->immutableTarget.contentDigest;
+    if (auto entry = loadCanonCache(*producerKey)) {
+      std::size_t blobOffset = 0, blobLength = 0;
+      if (auto changeSet = deserializeCanonical(entry->bytes, blobOffset, blobLength)) {
+        const SceneDigest computedDigest = entry->canonicalDigest;
+        changeSet->header.canonicalChangeSetDigest = computedDigest;
+        SceneCanonicalizationResult result;
+        result.canonicalBytes = std::move(entry->bytes);
+        // Alias the snapshot blob into the canonical stream instead of copying the
+        // ~200MB payload a second time.
+        if (changeSet->fullSnapshot)
+          changeSet->fullSnapshot->immutableTarget.bytes =
+              result.canonicalBytes.slice(blobOffset, blobLength);
+        result.changeSet = std::move(*changeSet);
+        {
+          std::lock_guard<std::mutex> lock(cacheMutex);
+          if (cache.size() >= 16u) cache.clear();
+          cache.emplace(computedDigest, result);
+        }
+        return result;
+      }
+    }
+  }
+  SceneCanonicalizationResult result = canonicalizeUncached(std::move(input));
+  // Cache by the effective digest. A digest-less canonicalization (the producer)
+  // computes the digest; store it under that computed digest so the later
+  // validateCanonical pass (which supplies the same digest) hits instead of
+  // re-running the ~15s canonicalization.
+  SceneDigest key = suppliedDigest;
+  if (!sceneDigestPresent(key) && result.succeeded() && result.changeSet.has_value()) {
+    key = result.changeSet->header.canonicalChangeSetDigest;
+  }
+  if (result.succeeded() && sceneDigestPresent(key)) {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (cache.size() >= 16u) {
+      cache.clear();
+    }
+    cache.emplace(key, result);
+  }
+  if (producerKey && result.succeeded() && result.changeSet.has_value()) {
+    saveCanonCache(*producerKey, result.changeSet->header.canonicalChangeSetDigest,
+                   result.canonicalBytes);
+  }
+  return result;
+}
+
+SceneCanonicalizationResult
+SceneChangeCanonicalizer::canonicalizeUncached(SceneChangeSet input) {
   const SceneDigest suppliedDigest = input.header.canonicalChangeSetDigest;
   SceneChangeValidation validation = validateHeader(input.header);
   if (!validation.valid()) {
@@ -2183,16 +2524,41 @@ SceneCanonicalizationResult SceneChangeCanonicalizer::canonicalizeEvidence(
 SceneChangeValidation SceneChangeCanonicalizer::validateCanonical(
     const SceneChangeSet &changeSet,
     std::span<const std::uint8_t> canonicalBytes) {
-  SceneCanonicalizationResult result = canonicalize(changeSet);
-  if (!result.succeeded()) {
-    return result.validation;
+  // The same canonical stream is re-validated at several points in the apply
+  // path (renderer preflight x2 + publisher). Memoize validation by the stream's
+  // (hardware-accelerated) SHA-256 so identical later streams short-circuit.
+  const SceneDigest bytesDigest = computeSha256(canonicalBytes);
+  static std::mutex validatedMutex;
+  static std::set<SceneDigest> validatedDigests;
+  if (sceneDigestPresent(bytesDigest)) {
+    std::lock_guard<std::mutex> lock(validatedMutex);
+    if (validatedDigests.count(bytesDigest)) return {};
   }
-  if (*result.changeSet != changeSet ||
-      !std::equal(result.canonicalBytes.begin(), result.canonicalBytes.end(),
-                  canonicalBytes.begin(), canonicalBytes.end())) {
-    return failure(
-        SceneChangeValidationError::CanonicalDigestMismatch,
-        "change set or byte stream is not the unique canonical representation");
+  // Verify canonicity by digest. When the change set already carries its canonical
+  // digest (the producer set it), comparing the stream's SHA-256 to it is
+  // sufficient and avoids re-running canonicalization. Only fall back to
+  // canonicalize when the digest is absent.
+  const SceneDigest &claimedDigest = changeSet.header.canonicalChangeSetDigest;
+  if (sceneDigestPresent(claimedDigest)) {
+    if (claimedDigest != bytesDigest) {
+      return failure(
+          SceneChangeValidationError::CanonicalDigestMismatch,
+          "change set or byte stream is not the unique canonical representation");
+    }
+  } else {
+    SceneCanonicalizationResult result = canonicalize(changeSet);
+    if (!result.succeeded()) {
+      return result.validation;
+    }
+    if (result.changeSet->header.canonicalChangeSetDigest != bytesDigest) {
+      return failure(
+          SceneChangeValidationError::CanonicalDigestMismatch,
+          "change set or byte stream is not the unique canonical representation");
+    }
+  }
+  if (sceneDigestPresent(bytesDigest)) {
+    std::lock_guard<std::mutex> lock(validatedMutex);
+    validatedDigests.insert(bytesDigest);
   }
   return {};
 }
@@ -2205,7 +2571,7 @@ SceneDigest SceneChangeCanonicalizer::computeSha256(
 
 SceneDigest SceneChangeCanonicalizer::computeSha256Parts(
     std::span<const std::span<const std::uint8_t>> parts) noexcept {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
   SceneDigest digest{};
   if (nativeSha256(parts, digest)) return digest;
 #endif

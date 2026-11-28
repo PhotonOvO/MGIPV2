@@ -61,7 +61,7 @@ struct SceneChangeValidation final {
 struct SceneCanonicalizationResult final {
   SceneChangeValidation validation;
   std::optional<SceneChangeSet> changeSet;
-  std::vector<std::uint8_t> canonicalBytes;
+  ImmutableByteBuffer canonicalBytes;
 
   [[nodiscard]] bool succeeded() const noexcept {
     return validation.valid() && changeSet.has_value();
@@ -105,6 +105,11 @@ public:
       const SceneSha256Prefix& prefix, std::span<const std::uint8_t> suffix) noexcept;
   [[nodiscard]] static std::string
   encodeBase64(std::span<const std::uint8_t> bytes);
+
+private:
+  // Deterministic canonicalization without the digest memoization layer.
+  [[nodiscard]] static SceneCanonicalizationResult
+  canonicalizeUncached(SceneChangeSet input);
 };
 
 } // namespace demo::editor

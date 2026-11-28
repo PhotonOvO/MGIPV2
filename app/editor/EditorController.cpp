@@ -1402,7 +1402,9 @@ void EditorController::emitProjection(
     ProjectionPublication publication;
     publication.projection = &*m_projection;
     publication.refresh = refresh;
-    publication.canonical = canonical ? &*canonical : nullptr;
+    publication.canonical = canonical
+                                ? std::make_shared<const SceneCanonicalizationResult>(std::move(*canonical))
+                                : nullptr;
     m_callbacks.onPublication(publication);
   }
 }

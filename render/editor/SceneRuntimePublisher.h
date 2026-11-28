@@ -4,6 +4,7 @@
 #include "../../rhi/RHIQueue.h"
 #include "../../rhi/RHIResult.h"
 #include "../../common/AtomicSharedPtr.h"
+#include "../../common/ImmutableByteBuffer.h"
 #include "SceneDeltaCounters.h"
 #include "SceneDeltaResourceJournal.h"
 
@@ -246,7 +247,7 @@ struct ApplySceneChangeRequest final {
   RendererTargetFence expectedTarget;
   SceneCanonicalIdentity canonicalIdentity;
   SceneChangeSet changes;
-  std::vector<std::uint8_t> canonicalBytes;
+  ImmutableByteBuffer canonicalBytes;
   RendererSceneMappingSnapshot targetMapping;
   SceneGenerationStagePlan stagePlan;
   // Immutable projection-owner authority.  Public asset/mapping values are
@@ -348,7 +349,7 @@ public:
       std::vector<SceneJournalResource> resources,
       std::vector<rhi::SubmissionToken> lastUseSubmissionTokens,
       SceneCanonicalIdentity canonicalIdentity, SceneDigest canonicalDigest,
-      std::vector<std::uint8_t> canonicalBytes,
+      ImmutableByteBuffer canonicalBytes,
       RendererTargetFence canonicalBaseFence);
 
   [[nodiscard]] std::uint64_t generation() const noexcept {
@@ -398,7 +399,7 @@ private:
   std::vector<rhi::SubmissionToken> m_lastUseSubmissionTokens;
   SceneCanonicalIdentity m_canonicalIdentity{};
   SceneDigest m_canonicalDigest{};
-  std::vector<std::uint8_t> m_canonicalBytes;
+  ImmutableByteBuffer m_canonicalBytes;
   RendererTargetFence m_canonicalBaseFence{};
 };
 

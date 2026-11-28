@@ -48,6 +48,7 @@ struct CacheHeader
   uint32_t dependencyCount{0};
   uint32_t variantCount{0};
   uint32_t animationCount{0};
+  uint64_t dependencyOffset{0};
 };
 
 [[nodiscard]] bool hasReasonableCounts(const CacheHeader& header)
@@ -731,6 +732,7 @@ bool SceneCacheSerializer::saveCache(const std::filesystem::path& cachePath,
     writeLight(stream, light);
   }
   writeVector(stream, model.rootNodes);
+  header.dependencyOffset = static_cast<uint64_t>(stream.tellp());
   for(const GltfDependencyData& dependency : model.dependencies)
   {
     writeDependency(stream, dependency);
@@ -743,6 +745,13 @@ bool SceneCacheSerializer::saveCache(const std::filesystem::path& cachePath,
   {
     writeAnimation(stream, animation);
   }
+  writeVector(stream, model.cameraDocumentIndices);
+  writeVector(stream, model.lightDocumentIndices);
+
+  // Persist the dependency offset into the fixed-size header at the start so
+  // isCacheValid can seek straight to the dependency records.
+  stream.seekp(0, std::ios::beg);
+  writePod(stream, header);
 
   if(!stream)
   {
@@ -902,6 +911,12 @@ bool SceneCacheSerializer::loadCache(const std::filesystem::path& cachePath, Glt
         return false;
       }
     }
+    if(!readVector(stream, loadedModel.cameraDocumentIndices)
+       || !readVector(stream, loadedModel.lightDocumentIndices))
+    {
+      m_lastError = "Failed to read camera/light document-index payload";
+      return false;
+    }
 
     if(stream.peek() != std::char_traits<char>::eof())
     {
@@ -965,85 +980,16 @@ bool SceneCacheSerializer::isCacheValid(const std::filesystem::path& cachePath, 
   }
 
   const std::filesystem::path sourceDirectory = sourcePath.parent_path();
-  stream.seekg(0, std::ios::beg);
-  CacheHeader ignoredHeader{};
-  if(!readPod(stream, ignoredHeader))
+  // Dependencies live after the (large) model payload. Jump straight to them via
+  // the header offset instead of re-deserializing the whole model into throwaway
+  // objects, which cost ~1.5s for a 200MB scene on every load.
+  if(header.dependencyOffset == 0
+     || header.dependencyOffset >= std::filesystem::file_size(cachePath))
   {
     return false;
   }
-  std::string ignoredName;
-  std::string ignoredSourcePath;
-  std::string ignoredSourceDirectory;
-  if(!readString(stream, ignoredName) || !readString(stream, ignoredSourcePath) || !readString(stream, ignoredSourceDirectory))
-  {
-    return false;
-  }
-  for(uint32_t meshIndex = 0; meshIndex < header.meshCount; ++meshIndex)
-  {
-    GltfMeshData ignoredMesh;
-    if(!readMesh(stream, ignoredMesh))
-    {
-      return false;
-    }
-  }
-  for(uint32_t materialIndex = 0; materialIndex < header.materialCount; ++materialIndex)
-  {
-    GltfMaterialData ignoredMaterial;
-    if(!readMaterial(stream, ignoredMaterial))
-    {
-      return false;
-    }
-  }
-  for(uint32_t imageIndex = 0; imageIndex < header.imageCount; ++imageIndex)
-  {
-    GltfImageData ignoredImage;
-    if(!readImage(stream, ignoredImage))
-    {
-      return false;
-    }
-  }
-  for(uint32_t textureIndex = 0; textureIndex < header.textureCount; ++textureIndex)
-  {
-    GltfTextureData ignoredTexture;
-    if(!readTexture(stream, ignoredTexture))
-    {
-      return false;
-    }
-  }
-  for(uint32_t samplerIndex = 0; samplerIndex < header.samplerCount; ++samplerIndex)
-  {
-    GltfSamplerData ignoredSampler;
-    if(!readSampler(stream, ignoredSampler))
-    {
-      return false;
-    }
-  }
-  for(uint32_t nodeIndex = 0; nodeIndex < header.nodeCount; ++nodeIndex)
-  {
-    GltfNodeData ignoredNode;
-    if(!readNode(stream, ignoredNode))
-    {
-      return false;
-    }
-  }
-  for(uint32_t cameraIndex = 0; cameraIndex < header.cameraCount; ++cameraIndex)
-  {
-    SceneCamera ignoredCamera;
-    if(!readCamera(stream, ignoredCamera))
-    {
-      return false;
-    }
-  }
-  for(uint32_t lightIndex = 0; lightIndex < header.lightCount; ++lightIndex)
-  {
-    SceneLight ignoredLight;
-    if(!readLight(stream, ignoredLight))
-    {
-      return false;
-    }
-  }
-  std::vector<int> ignoredRootNodes;
-  if(!readVector(stream, ignoredRootNodes))
+  stream.seekg(static_cast<std::streamoff>(header.dependencyOffset), std::ios::beg);
+  if(!stream)
   {
     return false;
   }
@@ -1070,6 +1016,13 @@ bool SceneCacheSerializer::isCacheValid(const std::filesystem::path& cachePath, 
     {
       return false;
     }
+  }
+  std::vector<int> ignoredCameraDocumentIndices;
+  std::vector<int> ignoredLightDocumentIndices;
+  if(!readVector(stream, ignoredCameraDocumentIndices)
+     || !readVector(stream, ignoredLightDocumentIndices))
+  {
+    return false;
   }
 
   if(stream.peek() != std::char_traits<char>::eof())

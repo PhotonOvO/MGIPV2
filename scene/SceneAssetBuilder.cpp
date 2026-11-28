@@ -284,6 +284,14 @@ void SceneAssetBuilder::buildTextures(SceneAsset& asset, const GltfModel& model)
   VKDEMO_CPU_SCOPE("Scene.Asset.Build.Textures");
   asset.textures.reserve(model.images.size());
   std::vector<uint8_t> texturePayload;
+  // Reserve the full payload up front: without this, per-image insert() grows the
+  // vector geometrically, re-copying the (~200MB) texture blob several times.
+  size_t totalPayloadBytes = 0;
+  for(const GltfImageData& image : model.images) {
+    if(image.isKtx2 && !image.ktx2Data.empty()) totalPayloadBytes += image.ktx2Data.size();
+    else if(!image.pixels.empty()) totalPayloadBytes += image.pixels.size();
+  }
+  texturePayload.reserve(totalPayloadBytes);
 
   size_t payloadOffset = 0;
 

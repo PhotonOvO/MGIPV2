@@ -252,7 +252,7 @@ bool EditorRendererAdapter::enqueue(
     pending.projection = *publication.projection;
     pending.refresh = publication.refresh;
     if (publication.canonical != nullptr) {
-      pending.canonical = *publication.canonical;
+      pending.canonical = publication.canonical;
     }
     // A complete unbound projection is authoritative for a new document or an
     // explicit rebuild and safely supersedes older, not-yet-published deltas.
@@ -737,7 +737,7 @@ EditorRendererAdapter::FlushResult EditorRendererAdapter::apply(
     SceneCanonicalizationResult synthesized;
     const SceneCanonicalizationResult *canonical = nullptr;
     if (pending.canonical) {
-      canonical = &*pending.canonical;
+      canonical = pending.canonical.get();
     } else {
       synthesized = makeFullSnapshot(
           *m_activeFence, m_activeDocumentDigest, pending.projection,
