@@ -22,7 +22,6 @@
 #include "_autogen/rt_reflection_trace.metallib.h"
 #endif
 #include "_autogen/shader.bitonic_sort.slang.h"
-#include "_autogen/shader.light_culling.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
 #include "_autogen/shader.transparent_visibility_patch.slang.h"
 #include "_autogen/shader.visibility_sort_keygen.slang.h"
@@ -7187,7 +7186,6 @@ namespace demo
 		{
 			m_visibilitySortPass = std::make_unique<GPUDrivenVisibilitySortPass>(this);
 		}
-		m_lightCullingPass = std::make_unique<GPUDrivenLightCullingPass>(this);
 		m_clusteredLightCullingPass = std::make_unique<GPUDrivenClusteredLightCullingPass>(this);
 		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>(this);
 		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(this);
@@ -7226,7 +7224,6 @@ namespace demo
 		{
 			m_passExecutor.addPass(*m_visibilitySortPass);
 		}
-		m_passExecutor.addPass(*m_lightCullingPass);
 		m_passExecutor.addPass(*m_clusteredLightCullingPass);
 		// Software GI fallback: Global SDF + FlaxDDGI (no-ops when RTGI is active or GI disabled).
 		m_passExecutor.addPass(*m_globalSDFPass);
@@ -7373,7 +7370,6 @@ namespace demo
 		m_gbufferPass.reset();
 		m_shadowAtlasPass.reset();
 		m_csmShadowPass.reset();
-		m_lightCullingPass.reset();
 		m_clusteredLightCullingPass.reset();
 		if (m_visibilitySortPass != nullptr)
 		{
@@ -14124,28 +14120,6 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		{
 			const std::array<rhi::ArgumentLayoutHandle, 1> cullingArgumentLayouts{{m_lightCoarseCullingArgumentLayout}};
 			const rhi::PipelineBindingSchemaStorage cullingBindingSchema{cullingArgumentLayouts};
-			const rhi::ShaderLibraryHandle lightCullingLibrary = loadEmbeddedSpirvLibrary(
-				getRHIDevice(), shader_light_culling_slang, "light-culling");
-			const auto createComputePipeline = [&](const char* entryPoint, uint32_t variant)
-			{
-				const rhi::ComputePipelineDesc desc{
-					.shaderStage =
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::compute,
-						.library = lightCullingLibrary,
-						.entryPoint = entryPoint,
-						},
-						.bindingSchema = cullingBindingSchema.view(),
-						.threadgroupSize = {64, 1, 1},
-						.specializationVariant = variant,
-					};
-				return getRHIDevice().createComputePipeline(desc);
-			};
-			m_pointLightCoarseCullingPipeline =
-				createComputePipeline("kernelPointLightCoarseCulling", 0x6201u);
-			m_spotLightCoarseCullingPipeline =
-				createComputePipeline("kernelSpotLightCoarseCulling", 0x6202u);
-
 			const rhi::ComputePipelineDesc clusteredDesc{
 				.shaderStage =
 				rhi::ShaderEntry{
@@ -14179,11 +14153,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		// Fullscreen graphics pipelines live in the device pipeline registry and are
 		// destroyed by RenderDevice::destroyPipelines(); compute culling pipelines are
 		// backend-owned handles destroyed here.
-		getRHIDevice().destroyPipeline(m_pointLightCoarseCullingPipeline);
-		getRHIDevice().destroyPipeline(m_spotLightCoarseCullingPipeline);
 		getRHIDevice().destroyPipeline(m_clusteredLightCullingPipeline);
-		m_pointLightCoarseCullingPipeline = {};
-		m_spotLightCoarseCullingPipeline = {};
 		m_clusteredLightCullingPipeline = {};
 		destroyGraphicsPipeline(m_gpuDrivenLightHdrPipeline);
 		destroyGraphicsPipeline(m_gpuDrivenSkyboxPipeline);
@@ -14193,8 +14163,6 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		destroyGraphicsPipeline(m_gpuDrivenBloomUpsamplePipeline);
 		destroyGraphicsPipeline(m_gpuDrivenFinalColorPipeline);
 		destroyGraphicsPipeline(m_gpuDrivenVelocityPipeline);
-		destroyGraphicsPipeline(m_pointLightCoarseCullingPipeline);
-		destroyGraphicsPipeline(m_spotLightCoarseCullingPipeline);
 		destroyGraphicsPipeline(m_clusteredLightCullingPipeline);
 	}
 

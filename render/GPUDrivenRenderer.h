@@ -14,7 +14,6 @@
 #include "passes/GPUDrivenForwardPass.h"
 #include "passes/GPUDrivenGBufferPass.h"
 #include "passes/GPUDrivenImguiPass.h"
-#include "passes/GPUDrivenLightCullingPass.h"
 #include "passes/GPUDrivenClusteredLightCullingPass.h"
 #include "passes/GPUDrivenAOPass.h"
 #include "passes/GPUDrivenSSRPass.h"
@@ -782,13 +781,6 @@ namespace demo
 		[[nodiscard]] rhi::ArgumentTableHandle getShadowCullingArgumentTable(uint32_t frameIndex) const
 		{
 			return m_renderer.getShadowCullingArgumentTable(frameIndex);
-		}
-
-		[[nodiscard]] PipelineHandle getLightCullingPipelineHandle() const { return m_pointLightCoarseCullingPipeline; }
-
-		[[nodiscard]] PipelineHandle getSpotLightCullingPipelineHandle() const
-		{
-			return m_spotLightCoarseCullingPipeline;
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getGraphicsMaterialArgumentTable() const
@@ -1890,7 +1882,6 @@ namespace demo
 		std::unique_ptr<GPUDrivenDepthPyramidPass> m_depthPyramidPass;
 		std::unique_ptr<GPUDrivenCullingPass> m_gpuCullingPass;
 		std::unique_ptr<GPUDrivenVisibilitySortPass> m_visibilitySortPass;
-		std::unique_ptr<GPUDrivenLightCullingPass> m_lightCullingPass;
 		std::unique_ptr<GPUDrivenClusteredLightCullingPass> m_clusteredLightCullingPass;
 		std::unique_ptr<GPUDrivenCSMShadowPass> m_csmShadowPass;
 		std::unique_ptr<GPUDrivenShadowAtlasPass> m_shadowAtlasPass;
@@ -1997,8 +1988,6 @@ namespace demo
 		rhi::SamplerHandle m_iblLutSamplerHandle{};
 		std::array<rhi::ArgumentLayoutHandle, 2> m_lightPipelineArgumentLayouts{};
 		std::array<rhi::ArgumentLayoutHandle, 2> m_finalColorPipelineArgumentLayouts{};
-		PipelineHandle m_pointLightCoarseCullingPipeline{};
-		PipelineHandle m_spotLightCoarseCullingPipeline{};
 		// Fullscreen graphics pipelines now live in the device pipeline registry; only
 		// their handles are tracked here.
 		PipelineHandle m_gpuDrivenLightHdrPipeline{};

@@ -2337,8 +2337,6 @@ add_library(demo_core STATIC
   render/passes/GPUDrivenVelocityPass.cpp
   render/passes/GPUDrivenTAAResolvePass.h
   render/passes/GPUDrivenTAAResolvePass.cpp
-  render/passes/GPUDrivenLightCullingPass.h
-  render/passes/GPUDrivenLightCullingPass.cpp
   render/passes/GPUDrivenCSMShadowPass.h
   render/passes/GPUDrivenCSMShadowPass.cpp
   render/passes/GPUDrivenDebugPass.h

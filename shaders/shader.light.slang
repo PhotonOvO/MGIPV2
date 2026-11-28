@@ -552,19 +552,19 @@ vec3 evaluateFlaxEmissiveAreaLights(
 
 vec3 evaluatePointLightsCoarse(float2 uv, vec3 N, vec3 V, vec3 worldPos, vec3 baseColor, float metallic, float roughness)
 {
-    const uint2 tileCoord = computeLightTileCoord(uv);
+    // Direct fallback when a cluster overflows or clustered lighting is disabled
+    // (legacy Coarse XY light-culling pass has been removed).
     vec3 accumulated = vec3(0.0);
-    const uint pointLightCount = uint(lightCoarseCulling.lightCountInfo.x);
+    const uint pointLightCount = uint(clusteredLight.clusterZAndLightInfo.z);
+    const uint spotLightCount = uint(clusteredLight.clusterZAndLightInfo.w);
 
     for(uint lightIndex = 0; lightIndex < pointLightCount; ++lightIndex)
     {
-        const uint16_t4 bounds = pointLightXYCoarseCullIndicesBuffer[lightIndex];
-        if(!tileContainsLight(bounds, tileCoord))
-        {
-            continue;
-        }
-
         accumulated += evaluatePointLight(lightIndex, N, V, worldPos, baseColor, metallic, roughness);
+    }
+    for(uint lightIndex = 0; lightIndex < spotLightCount; ++lightIndex)
+    {
+        accumulated += evaluateSpotLight(lightIndex, N, V, worldPos, baseColor, metallic, roughness);
     }
 
     return accumulated;

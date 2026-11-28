@@ -181,8 +181,7 @@ void kernelClusteredLightCulling(uint3 dispatchThreadId : SV_DispatchThreadID)
     for(uint lightIndex = 0u; lightIndex < pointCount; ++lightIndex)
     {
         const LightData light = pointLightBuffer[lightIndex];
-        if(!clusterOverlapsCoarseBounds(clusterCoord, pointLightBounds[lightIndex])
-            || !localLightOverlapsCluster(light, minView, maxView))
+        if(!localLightOverlapsCluster(light, minView, maxView))
         {
             continue;
         }
@@ -201,8 +200,7 @@ void kernelClusteredLightCulling(uint3 dispatchThreadId : SV_DispatchThreadID)
         for(uint lightIndex = 0u; lightIndex < spotCount; ++lightIndex)
         {
             const LightData light = spotLightBuffer[lightIndex];
-            if(!clusterOverlapsCoarseBounds(clusterCoord, spotLightBounds[lightIndex])
-                || !localLightOverlapsCluster(light, minView, maxView))
+            if(!localLightOverlapsCluster(light, minView, maxView))
             {
                 continue;
             }
