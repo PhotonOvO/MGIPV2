@@ -17,6 +17,7 @@ enum class ResidencyResourceKind : uint8_t
   shaderLibrary,
   pipeline,
   argumentTable,
+  accelerationStructure,
 };
 
 struct ResidencyResource
@@ -53,6 +54,11 @@ template <typename Tag>
 [[nodiscard]] constexpr ResidencyResource residencyResource(TextureViewHandle handle) noexcept
 {
   return ResidencyResource{ResidencyResourceKind::textureView, handle.index, handle.generation};
+}
+
+[[nodiscard]] constexpr ResidencyResource residencyResource(AccelerationStructureHandle handle) noexcept
+{
+  return residencyResource(ResidencyResourceKind::accelerationStructure, handle);
 }
 
 struct ResidencySetDesc

@@ -18,6 +18,7 @@ enum class ArgumentType : uint8_t
   storageTexture,
   sampler,
   combinedImageSampler,
+  accelerationStructure,
 };
 
 enum class ArgumentTableLifetime : uint8_t
@@ -58,15 +59,16 @@ struct ArgumentLayoutDesc
 
 struct ArgumentWrite
 {
-  uint32_t          binding{0};
-  uint32_t          arrayElement{0};
-  ArgumentType      type{ArgumentType::uniformBuffer};
-  BufferHandle      buffer{};
-  TextureViewHandle textureView{};
-  SamplerHandle     sampler{};
-  uint64_t          offset{0};
-  uint64_t          size{0};  // 0 = entire buffer
-  ArgumentAccessIntent accessIntent{ArgumentAccessIntent::sampledRead};
+  uint32_t                    binding{0};
+  uint32_t                    arrayElement{0};
+  ArgumentType                type{ArgumentType::uniformBuffer};
+  BufferHandle                buffer{};
+  TextureViewHandle           textureView{};
+  SamplerHandle               sampler{};
+  AccelerationStructureHandle accelerationStructure{};
+  uint64_t                    offset{0};
+  uint64_t                    size{0};  // 0 = entire buffer
+  ArgumentAccessIntent        accessIntent{ArgumentAccessIntent::sampledRead};
 };
 
 enum class ArgumentTableUseState : uint8_t

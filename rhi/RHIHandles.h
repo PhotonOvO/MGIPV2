@@ -56,6 +56,7 @@ struct QueryPoolTag;
 struct ResidencySetTag;
 struct ShaderLibraryTag;
 struct QueueSyncTag;
+struct AccelerationStructureTag;
 
 using BufferHandle       = Handle<BufferTag>;
 using TextureHandle      = Handle<TextureTag>;
@@ -75,8 +76,9 @@ using FenceHandle        = Handle<FenceTag>;
 using ArgumentLayoutHandle = Handle<ArgumentLayoutTag>;
 using ArgumentTableHandle  = Handle<ArgumentTableTag>;
 using QueryPoolHandle      = Handle<QueryPoolTag>;
-using ResidencySetHandle   = Handle<ResidencySetTag>;
-using ShaderLibraryHandle  = Handle<ShaderLibraryTag>;
-using QueueSyncHandle       = Handle<QueueSyncTag>;
+using ResidencySetHandle          = Handle<ResidencySetTag>;
+using ShaderLibraryHandle         = Handle<ShaderLibraryTag>;
+using QueueSyncHandle             = Handle<QueueSyncTag>;
+using AccelerationStructureHandle = Handle<AccelerationStructureTag>;
 
 }  // namespace demo::rhi

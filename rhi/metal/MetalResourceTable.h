@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../common/HandlePool.h"
+#include "../RHIAccelerationStructure.h"
 #include "../RHIArgumentTable.h"
 #include "../RHIPipeline.h"
 #include "../RHIResidency.h"
@@ -14,6 +15,7 @@
 #include <vector>
 
 namespace MTL {
+class AccelerationStructure;
 class ArgumentEncoder;
 class Buffer;
 class ComputePipelineState;
@@ -100,6 +102,7 @@ struct MetalArgumentValue
   BufferHandle buffer{};
   TextureViewHandle textureView{};
   SamplerHandle sampler{};
+  AccelerationStructureHandle accelerationStructure{};
   uint64_t offset{0};
   uint64_t size{0};
   ArgumentAccessIntent accessIntent{ArgumentAccessIntent::sampledRead};
@@ -213,6 +216,14 @@ struct MetalResidencySetRecord
   SubmissionTokenSet pendingUses{};
 };
 
+struct MetalAccelerationStructureRecord
+{
+  MTL::AccelerationStructure* nativeAS{nullptr};
+  AccelerationStructureDesc desc{};
+  std::string debugName;
+  SubmissionTokenSet pendingUses{};
+};
+
 class MetalResourceTable
 {
 public:
@@ -266,6 +277,11 @@ public:
   [[nodiscard]] const MetalResidencySetRecord* tryGetResidencySet(ResidencySetHandle handle) const;
   MetalResidencySetRecord removeResidencySet(ResidencySetHandle handle);
 
+  AccelerationStructureHandle registerAccelerationStructure(MetalAccelerationStructureRecord record);
+  [[nodiscard]] MetalAccelerationStructureRecord* tryGetAccelerationStructure(AccelerationStructureHandle handle);
+  [[nodiscard]] const MetalAccelerationStructureRecord* tryGetAccelerationStructure(AccelerationStructureHandle handle) const;
+  MetalAccelerationStructureRecord removeAccelerationStructure(AccelerationStructureHandle handle);
+
   [[nodiscard]] bool isAlive(ResidencyResource resource) const;
 
   template <typename Fn> void forEachBuffer(Fn&& fn) { m_buffers.forEachActive(std::forward<Fn>(fn)); }
@@ -278,6 +294,7 @@ public:
   template <typename Fn> void forEachArgumentTable(Fn&& fn) { m_argumentTables.forEachActive(std::forward<Fn>(fn)); }
   template <typename Fn> void forEachPipeline(Fn&& fn) { m_pipelines.forEachActive(std::forward<Fn>(fn)); }
   template <typename Fn> void forEachResidencySet(Fn&& fn) { m_residencySets.forEachActive(std::forward<Fn>(fn)); }
+  template <typename Fn> void forEachAccelerationStructure(Fn&& fn) { m_accelerationStructures.forEachActive(std::forward<Fn>(fn)); }
 
 private:
   demo::HandlePool<BufferHandle, MetalBufferRecord> m_buffers;
@@ -290,6 +307,7 @@ private:
   demo::HandlePool<ArgumentTableHandle, MetalArgumentTableRecord> m_argumentTables;
   demo::HandlePool<PipelineHandle, MetalPipelineRecord> m_pipelines;
   demo::HandlePool<ResidencySetHandle, MetalResidencySetRecord> m_residencySets;
+  demo::HandlePool<AccelerationStructureHandle, MetalAccelerationStructureRecord> m_accelerationStructures;
 };
 
 }  // namespace demo::rhi::metal

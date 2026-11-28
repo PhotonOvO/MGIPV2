@@ -602,6 +602,8 @@ void VulkanResourceTable::prepareSubmission(
         self(self, reference.resource);
       return;
     }
+    case ResidencyResourceKind::accelerationStructure:
+      return;
     }
     throw std::runtime_error("Vulkan submission references an unknown resource kind");
   };
@@ -738,6 +740,8 @@ bool VulkanResourceTable::isAlive(ResidencyResource resource) const
       ArgumentTableHandle{resource.index, resource.generation});
     return record != nullptr && record->nativeSet != VK_NULL_HANDLE;
   }
+  case ResidencyResourceKind::accelerationStructure:
+    return false;
   }
   return false;
 }

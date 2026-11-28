@@ -1,5 +1,6 @@
 #include "MetalDevice.h"
 
+#include "MetalAccelerationStructureUtils.h"
 #include "MetalCommandAllocator.h"
 #include "MetalCommandBuffer.h"
 #include "MetalCommon.h"
@@ -107,7 +108,9 @@ bool argumentValueMatchesWrite(
   return value.written && value.binding == write.binding &&
          value.arrayElement == write.arrayElement && value.type == write.type &&
          value.buffer == write.buffer && value.textureView == write.textureView &&
-         value.sampler == write.sampler && value.offset == write.offset &&
+         value.sampler == write.sampler &&
+         value.accelerationStructure == write.accelerationStructure &&
+         value.offset == write.offset &&
          value.size == write.size && value.accessIntent == write.accessIntent;
 }
 
@@ -278,6 +281,9 @@ void MetalDevice::init(const DeviceCreateInfo& createInfo)
       .extensionAsyncCompute = true,
       .extensionMeshShader = false,
       .extensionRayTracing = m_device->supportsRaytracing(),
+      .rayQueryInCompute = m_device->supportsRaytracing(),
+      .accelerationStructureCompaction = m_device->supportsRaytracing(),
+      .accelerationStructureScratchAlignment = 256,
       .descriptorHeap = true,
       .explicitResidency = ExplicitResidencyLevel::managed,
       .pipelineCompiler = true,
@@ -1030,6 +1036,11 @@ void MetalDevice::updateArgumentTable(
     {
       throw std::invalid_argument("Metal argument write references a stale sampler");
     }
+    if(write.type == ArgumentType::accelerationStructure &&
+       m_resources->tryGetAccelerationStructure(write.accelerationStructure) == nullptr)
+    {
+      throw std::invalid_argument("Metal argument write references a stale acceleration structure");
+    }
     const auto indexIt = table->valueIndex.find(
       MetalArgumentTableRecord::valueKey(write.binding, write.arrayElement));
     if(indexIt == table->valueIndex.end())
@@ -1044,6 +1055,7 @@ void MetalDevice::updateArgumentTable(
       .buffer = write.buffer,
       .textureView = write.textureView,
       .sampler = write.sampler,
+      .accelerationStructure = write.accelerationStructure,
       .offset = write.offset,
       .size = write.size,
       .accessIntent = write.accessIntent,
@@ -1293,6 +1305,14 @@ MTL::Allocation* MetalDevice::resolveAllocation(
       ? reinterpret_cast<MTL::Allocation*>(record->nativeRenderPipeline)
       : reinterpret_cast<MTL::Allocation*>(record->nativeComputePipeline);
   }
+  case ResidencyResourceKind::accelerationStructure:
+  {
+    const auto* record = m_resources->tryGetAccelerationStructure(
+      AccelerationStructureHandle{resource.index, resource.generation});
+    return record != nullptr
+      ? reinterpret_cast<MTL::Allocation*>(record->nativeAS)
+      : nullptr;
+  }
   case ResidencyResourceKind::sampler:
   case ResidencyResourceKind::shaderLibrary:
   case ResidencyResourceKind::argumentTable:
@@ -1496,6 +1516,115 @@ TextureHandle MetalDevice::encodeTemporalUpscale(
                             desc.jitterX, desc.jitterY, desc.resetHistory);
   metalCommandBuffer.barrier(StageFlags::all, StageFlags::all, HazardFlags::textureWrites);
   return m_temporalUpscaleOutputHandle;
+}
+
+AccelerationStructureSizes MetalDevice::queryAccelerationStructureSizes(
+  const AccelerationStructureBuildDesc& desc) const
+{
+  if(!m_initialized || m_device == nullptr || m_resources == nullptr ||
+     !m_device->supportsRaytracing())
+  {
+    return {};
+  }
+  Metal4ASDescriptorOwner built = buildMetal4ASDescriptor(desc, *m_resources, false);
+  if(built.descriptor == nullptr)
+    return {};
+  const MTL::AccelerationStructureSizes sizes =
+    m_device->accelerationStructureSizes(built.descriptor);
+  return AccelerationStructureSizes{
+    .accelerationStructureSize = sizes.accelerationStructureSize,
+    .buildScratchSize = sizes.buildScratchBufferSize,
+    .updateScratchSize = sizes.refitScratchBufferSize,
+  };
+}
+
+AccelerationStructureHandle MetalDevice::createAccelerationStructure(
+  const AccelerationStructureDesc& desc)
+{
+  validateInitialized("MetalDevice::createAccelerationStructure");
+  if(!m_device->supportsRaytracing() || desc.sizeBytes == 0u)
+    return {};
+  MTL::AccelerationStructure* nativeAS =
+    m_device->newAccelerationStructure(desc.sizeBytes);
+  if(nativeAS == nullptr)
+    throw std::runtime_error("MTLDevice::newAccelerationStructure failed");
+  if(desc.debugName != nullptr && desc.debugName[0] != '\0')
+    nativeAS->setLabel(nsString(desc.debugName));
+  return m_resources->registerAccelerationStructure(MetalAccelerationStructureRecord{
+    .nativeAS = nativeAS,
+    .desc = desc,
+    .debugName = desc.debugName != nullptr ? std::string(desc.debugName) : std::string{},
+  });
+}
+
+void MetalDevice::destroyAccelerationStructure(AccelerationStructureHandle handle)
+{
+  if(handle.isNull() || m_resources == nullptr)
+    return;
+  MetalAccelerationStructureRecord record =
+    m_resources->removeAccelerationStructure(handle);
+  if(record.nativeAS != nullptr)
+    enqueueRetirement(asObject(record.nativeAS), record.pendingUses);
+}
+
+uint32_t MetalDevice::getRTInstanceStride() const
+{
+  return static_cast<uint32_t>(sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor));
+}
+
+bool MetalDevice::writeRTInstances(
+  std::span<const RTInstanceDesc> instances,
+  std::span<std::byte> outNativeBytes) const
+{
+  if(m_resources == nullptr)
+    return false;
+  const size_t stride = sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor);
+  if(outNativeBytes.size() < instances.size() * stride)
+    return false;
+  auto* dst = reinterpret_cast<MTL::IndirectAccelerationStructureInstanceDescriptor*>(
+    outNativeBytes.data());
+  for(size_t i = 0; i < instances.size(); ++i)
+  {
+    const RTInstanceDesc& src = instances[i];
+    const MetalAccelerationStructureRecord* blas =
+      m_resources->tryGetAccelerationStructure(src.blas);
+    if(blas == nullptr || blas->nativeAS == nullptr)
+      return false;
+    auto& d = dst[i];
+    std::memset(&d, 0, sizeof(d));
+    const float* t = src.transform;
+    d.transformationMatrix.columns[0] = MTL::PackedFloat3(t[0], t[1], t[2]);
+    d.transformationMatrix.columns[1] = MTL::PackedFloat3(t[4], t[5], t[6]);
+    d.transformationMatrix.columns[2] = MTL::PackedFloat3(t[8], t[9], t[10]);
+    d.transformationMatrix.columns[3] = MTL::PackedFloat3(t[12], t[13], t[14]);
+    NS::UInteger opts = MTL::AccelerationStructureInstanceOptionNone;
+    if(any(src.flags & RTInstanceFlags::triangleCullDisable))
+      opts |= MTL::AccelerationStructureInstanceOptionDisableTriangleCulling;
+    if(any(src.flags & RTInstanceFlags::triangleFrontCounterClockwise))
+      opts |= MTL::AccelerationStructureInstanceOptionTriangleFrontFacingWindingCounterClockwise;
+    if(any(src.flags & RTInstanceFlags::forceOpaque))
+      opts |= MTL::AccelerationStructureInstanceOptionOpaque;
+    if(any(src.flags & RTInstanceFlags::forceNonOpaque))
+      opts |= MTL::AccelerationStructureInstanceOptionNonOpaque;
+    d.options = static_cast<MTL::AccelerationStructureInstanceOptions>(opts);
+    d.mask = src.mask;
+    d.intersectionFunctionTableOffset = 0;
+    d.userID = src.instanceCustomIndex;
+    d.accelerationStructureID = blas->nativeAS->gpuResourceID();
+  }
+  return true;
+}
+
+uint64_t MetalDevice::getAccelerationStructureGpuId(
+  AccelerationStructureHandle handle) const
+{
+  if(m_resources == nullptr || handle.isNull())
+    return 0;
+  const MetalAccelerationStructureRecord* record =
+    m_resources->tryGetAccelerationStructure(handle);
+  if(record == nullptr || record->nativeAS == nullptr)
+    return 0;
+  return record->nativeAS->gpuResourceID()._impl;
 }
 
 bool MetalDevice::buildSceneAccelerationStructure(
@@ -1780,6 +1909,9 @@ void MetalDevice::releaseActiveResources()
   for(const ResidencySetHandle handle : collectHandles<ResidencySetHandle>(
         [this](auto&& fn) { m_resources->forEachResidencySet(fn); }))
     (void)destroyResidencySet(handle);
+  for(const AccelerationStructureHandle handle : collectHandles<AccelerationStructureHandle>(
+        [this](auto&& fn) { m_resources->forEachAccelerationStructure(fn); }))
+    destroyAccelerationStructure(handle);
   for(const ArgumentTableHandle handle : collectHandles<ArgumentTableHandle>(
         [this](auto&& fn) { m_resources->forEachArgumentTable(fn); }))
     destroyArgumentTable(handle);

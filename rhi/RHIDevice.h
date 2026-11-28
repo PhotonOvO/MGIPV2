@@ -1,5 +1,6 @@
 #pragma once
 
+#include "RHIAccelerationStructure.h"
 #include "RHIArgumentTable.h"
 #include "RHIBackend.h"
 #include "RHIBindlessTypes.h"
@@ -187,6 +188,18 @@ namespace demo::rhi
 		{
 			return {};
 		}
+
+		// --- Generic Hardware Ray Tracing Acceleration Structures (cross-backend symmetric) ---
+		virtual AccelerationStructureSizes queryAccelerationStructureSizes(
+			const AccelerationStructureBuildDesc&) const { return {}; }
+		virtual AccelerationStructureHandle createAccelerationStructure(
+			const AccelerationStructureDesc&) { return {}; }
+		virtual void destroyAccelerationStructure(AccelerationStructureHandle) {}
+		virtual uint32_t getRTInstanceStride() const { return 0; }
+		virtual bool writeRTInstances(
+			std::span<const RTInstanceDesc>, std::span<std::byte>) const { return false; }
+		virtual uint64_t getAccelerationStructureGpuId(
+			AccelerationStructureHandle) const { return 0; }
 
 		// --- Scene ray-tracing acceleration structure (Metal on Metal; no-op elsewhere) ---
 		// Builds BLAS-per-mesh + instance TLAS from scene geometry for hardware RT

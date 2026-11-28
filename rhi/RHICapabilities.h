@@ -38,6 +38,9 @@ struct CapabilityReport
   bool extensionAsyncCompute{false};
   bool extensionMeshShader{false};
   bool extensionRayTracing{false};
+  bool rayQueryInCompute{false};
+  bool accelerationStructureCompaction{false};
+  uint32_t accelerationStructureScratchAlignment{256};
   bool descriptorHeap{false};
   ExplicitResidencyLevel explicitResidency{ExplicitResidencyLevel::unsupported};
   bool pipelineCompiler{false};

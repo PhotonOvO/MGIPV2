@@ -168,6 +168,30 @@ MetalResidencySetRecord MetalResourceTable::removeResidencySet(ResidencySetHandl
   return removeRecord<MetalResidencySetRecord>(m_residencySets, handle);
 }
 
+AccelerationStructureHandle MetalResourceTable::registerAccelerationStructure(
+  MetalAccelerationStructureRecord record)
+{
+  return m_accelerationStructures.emplace(std::move(record));
+}
+
+MetalAccelerationStructureRecord* MetalResourceTable::tryGetAccelerationStructure(
+  AccelerationStructureHandle handle)
+{
+  return m_accelerationStructures.tryGet(handle);
+}
+
+const MetalAccelerationStructureRecord* MetalResourceTable::tryGetAccelerationStructure(
+  AccelerationStructureHandle handle) const
+{
+  return m_accelerationStructures.tryGet(handle);
+}
+
+MetalAccelerationStructureRecord MetalResourceTable::removeAccelerationStructure(
+  AccelerationStructureHandle handle)
+{
+  return removeRecord<MetalAccelerationStructureRecord>(m_accelerationStructures, handle);
+}
+
 bool MetalResourceTable::isAlive(ResidencyResource resource) const
 {
   switch(resource.kind)
@@ -186,6 +210,9 @@ bool MetalResourceTable::isAlive(ResidencyResource resource) const
     return m_pipelines.isAlive(PipelineHandle{resource.index, resource.generation});
   case ResidencyResourceKind::argumentTable:
     return m_argumentTables.isAlive(ArgumentTableHandle{resource.index, resource.generation});
+  case ResidencyResourceKind::accelerationStructure:
+    return m_accelerationStructures.isAlive(
+      AccelerationStructureHandle{resource.index, resource.generation});
   }
   return false;
 }

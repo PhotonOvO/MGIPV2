@@ -1882,6 +1882,8 @@ bool D3D12Device::isResidencyResourceAlive(
     return m_pipelines.find(resource.index) != m_pipelines.end();
   case ResidencyResourceKind::argumentTable:
     return m_argumentTables.find(resource.index) != m_argumentTables.end();
+  case ResidencyResourceKind::accelerationStructure:
+    return false;
   }
   return false;
 }

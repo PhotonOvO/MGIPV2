@@ -153,6 +153,7 @@ namespace demo::rhi::vulkan {
   case ArgumentType::storageTexture: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
   case ArgumentType::sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
   case ArgumentType::combinedImageSampler: return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  case ArgumentType::accelerationStructure: return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
   }
   return VK_DESCRIPTOR_TYPE_MAX_ENUM;
 }

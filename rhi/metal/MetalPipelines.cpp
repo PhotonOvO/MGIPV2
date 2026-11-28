@@ -362,6 +362,10 @@ MetalPipelineBindingLayout buildMetalPipelineBindingLayout(
         result.textureCount += binding.arrayCount;
         result.samplerCount += binding.arrayCount;
         break;
+      case ArgumentType::accelerationStructure:
+        placement.bufferIndex = result.bufferCount;
+        result.bufferCount += binding.arrayCount;
+        break;
       }
       result.stages |= slot.visibility;
       result.arguments.push_back(placement);

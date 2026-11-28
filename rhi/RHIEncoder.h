@@ -1,5 +1,6 @@
 #pragma once
 
+#include "RHIAccelerationStructure.h"
 #include "RHIArgumentTable.h"
 #include "RHIHandles.h"
 #include "RHIStageBarrier.h"
@@ -196,5 +197,25 @@ namespace demo::rhi
 		virtual void copyTextureToBuffer(const BufferTextureCopyDesc& desc) = 0;
 		virtual void blitTexture(const TextureBlitDesc& desc) = 0;
 		virtual void fillBuffer(BufferHandle buffer, uint64_t offset, uint64_t size, uint32_t data) = 0;
+
+		// --- acceleration structure build / refit / compaction (Metal 4 unified compute encoder) ---
+		virtual void buildAccelerationStructure(
+			AccelerationStructureHandle /*dst*/,
+			const AccelerationStructureBuildDesc& /*desc*/,
+			BufferHandle /*scratch*/,
+			uint64_t /*scratchOffset*/) {}
+		virtual void refitAccelerationStructure(
+			AccelerationStructureHandle /*src*/,
+			AccelerationStructureHandle /*dst*/,
+			const AccelerationStructureBuildDesc& /*desc*/,
+			BufferHandle /*scratch*/,
+			uint64_t /*scratchOffset*/) {}
+		virtual void writeCompactedAccelerationStructureSize(
+			AccelerationStructureHandle /*src*/,
+			BufferHandle /*sizeBuffer*/,
+			uint64_t /*sizeOffset*/) {}
+		virtual void copyAndCompactAccelerationStructure(
+			AccelerationStructureHandle /*src*/,
+			AccelerationStructureHandle /*dst*/) {}
 	};
 } // namespace demo::rhi

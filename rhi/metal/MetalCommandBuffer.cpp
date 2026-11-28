@@ -1,5 +1,6 @@
 #include "MetalCommandBuffer.h"
 
+#include "MetalAccelerationStructureUtils.h"
 #include "MetalCommandAllocator.h"
 #include "MetalCommon.h"
 #include "MetalQueue.h"
@@ -1312,6 +1313,207 @@ void MetalComputeEncoder::fillBuffer(
   });
 }
 
+void MetalComputeEncoder::buildAccelerationStructure(
+  AccelerationStructureHandle dst,
+  const AccelerationStructureBuildDesc& desc,
+  BufferHandle scratch,
+  uint64_t scratchOffset)
+{
+  requireCompute("MetalComputeEncoder::buildAccelerationStructure");
+  const MetalAccelerationStructureRecord* dstRecord =
+    m_owner->resources().tryGetAccelerationStructure(dst);
+  if(dstRecord == nullptr || dstRecord->nativeAS == nullptr)
+    throw std::invalid_argument("Metal AS build references a stale destination AS");
+  const MetalBufferRecord* scratchRecord =
+    m_owner->resources().tryGetBuffer(scratch);
+  if(scratchRecord == nullptr || scratchRecord->nativeBuffer == nullptr)
+    throw std::invalid_argument("Metal AS build references a stale scratch buffer");
+  if(scratchOffset > scratchRecord->desc.size)
+    throw std::out_of_range("Metal AS build scratch offset is out of range");
+
+  Metal4ASDescriptorOwner built =
+    buildMetal4ASDescriptor(desc, m_owner->resources(), true);
+  const uint64_t scratchRemaining = scratchRecord->desc.size - scratchOffset;
+  m_encoder->buildAccelerationStructure(
+    dstRecord->nativeAS,
+    built.descriptor,
+    MTL4::BufferRange::Make(
+      scratchRecord->nativeBuffer->gpuAddress() + scratchOffset,
+      scratchRemaining));
+
+  m_owner->trackAccelerationStructure(dst);
+  m_owner->retainNative(asObject(dstRecord->nativeAS));
+  m_owner->trackBuffer(scratch);
+  m_owner->retainNative(asObject(scratchRecord->nativeBuffer));
+  if(desc.type == AccelerationStructureType::bottomLevel)
+  {
+    for(const RTTriangleGeometryDesc& g : desc.geometries)
+    {
+      if(g.vertexBuffer.isValid())
+        m_owner->trackBuffer(g.vertexBuffer);
+      if(g.indexBuffer.isValid())
+        m_owner->trackBuffer(g.indexBuffer);
+    }
+  }
+  else if(desc.instanceBuffer.isValid())
+  {
+    m_owner->trackBuffer(desc.instanceBuffer);
+  }
+  for(MTL::Buffer* buf : built.referencedBuffers)
+    m_owner->retainNative(asObject(buf));
+
+  std::vector<RTTriangleGeometryDesc> replayGeos(
+    desc.geometries.begin(), desc.geometries.end());
+  AccelerationStructureBuildDesc replayDesc = desc;
+  replayDesc.geometries = {};
+  m_owner->recordCommand(
+    [dst, replayDesc, replayGeos = std::move(replayGeos), scratch, scratchOffset](
+      MetalCommandBuffer& owner) {
+      AccelerationStructureBuildDesc resolved = replayDesc;
+      resolved.geometries = replayGeos;
+      owner.m_computeEncoder.buildAccelerationStructure(
+        dst, resolved, scratch, scratchOffset);
+    });
+}
+
+void MetalComputeEncoder::refitAccelerationStructure(
+  AccelerationStructureHandle src,
+  AccelerationStructureHandle dst,
+  const AccelerationStructureBuildDesc& desc,
+  BufferHandle scratch,
+  uint64_t scratchOffset)
+{
+  requireCompute("MetalComputeEncoder::refitAccelerationStructure");
+  const MetalAccelerationStructureRecord* srcRecord =
+    m_owner->resources().tryGetAccelerationStructure(src);
+  if(srcRecord == nullptr || srcRecord->nativeAS == nullptr)
+    throw std::invalid_argument("Metal AS refit references a stale source AS");
+  const MetalAccelerationStructureRecord* dstRecord =
+    dst.isValid() ? m_owner->resources().tryGetAccelerationStructure(dst) : nullptr;
+  if(dst.isValid() && (dstRecord == nullptr || dstRecord->nativeAS == nullptr))
+    throw std::invalid_argument("Metal AS refit references a stale destination AS");
+
+  MTL4::BufferRange scratchRange = MTL4::BufferRange::Make(0, 0);
+  if(scratch.isValid())
+  {
+    const MetalBufferRecord* scratchRecord =
+      m_owner->resources().tryGetBuffer(scratch);
+    if(scratchRecord == nullptr || scratchRecord->nativeBuffer == nullptr)
+      throw std::invalid_argument("Metal AS refit references a stale scratch buffer");
+    if(scratchOffset > scratchRecord->desc.size)
+      throw std::out_of_range("Metal AS refit scratch offset is out of range");
+    scratchRange = MTL4::BufferRange::Make(
+      scratchRecord->nativeBuffer->gpuAddress() + scratchOffset,
+      scratchRecord->desc.size - scratchOffset);
+    m_owner->trackBuffer(scratch);
+    m_owner->retainNative(asObject(scratchRecord->nativeBuffer));
+  }
+
+  Metal4ASDescriptorOwner built =
+    buildMetal4ASDescriptor(desc, m_owner->resources(), true);
+  m_encoder->refitAccelerationStructure(
+    srcRecord->nativeAS,
+    built.descriptor,
+    dstRecord != nullptr ? dstRecord->nativeAS : nullptr,
+    scratchRange);
+
+  m_owner->trackAccelerationStructure(src);
+  m_owner->retainNative(asObject(srcRecord->nativeAS));
+  if(dstRecord != nullptr)
+  {
+    m_owner->trackAccelerationStructure(dst);
+    m_owner->retainNative(asObject(dstRecord->nativeAS));
+  }
+  if(desc.type == AccelerationStructureType::bottomLevel)
+  {
+    for(const RTTriangleGeometryDesc& g : desc.geometries)
+    {
+      if(g.vertexBuffer.isValid())
+        m_owner->trackBuffer(g.vertexBuffer);
+      if(g.indexBuffer.isValid())
+        m_owner->trackBuffer(g.indexBuffer);
+    }
+  }
+  else if(desc.instanceBuffer.isValid())
+  {
+    m_owner->trackBuffer(desc.instanceBuffer);
+  }
+  for(MTL::Buffer* buf : built.referencedBuffers)
+    m_owner->retainNative(asObject(buf));
+
+  std::vector<RTTriangleGeometryDesc> replayGeos(
+    desc.geometries.begin(), desc.geometries.end());
+  AccelerationStructureBuildDesc replayDesc = desc;
+  replayDesc.geometries = {};
+  m_owner->recordCommand(
+    [src, dst, replayDesc, replayGeos = std::move(replayGeos), scratch, scratchOffset](
+      MetalCommandBuffer& owner) {
+      AccelerationStructureBuildDesc resolved = replayDesc;
+      resolved.geometries = replayGeos;
+      owner.m_computeEncoder.refitAccelerationStructure(
+        src, dst, resolved, scratch, scratchOffset);
+    });
+}
+
+void MetalComputeEncoder::writeCompactedAccelerationStructureSize(
+  AccelerationStructureHandle src,
+  BufferHandle sizeBuffer,
+  uint64_t sizeOffset)
+{
+  requireCompute("MetalComputeEncoder::writeCompactedAccelerationStructureSize");
+  const MetalAccelerationStructureRecord* srcRecord =
+    m_owner->resources().tryGetAccelerationStructure(src);
+  if(srcRecord == nullptr || srcRecord->nativeAS == nullptr)
+    throw std::invalid_argument("Metal AS compacted-size query references a stale AS");
+  const MetalBufferRecord* sizeBufRecord =
+    m_owner->resources().tryGetBuffer(sizeBuffer);
+  if(sizeBufRecord == nullptr || sizeBufRecord->nativeBuffer == nullptr)
+    throw std::invalid_argument("Metal AS compacted-size query references a stale buffer");
+  checkedEnd(sizeOffset, sizeof(uint64_t), sizeBufRecord->desc.size,
+             "Metal AS compacted-size write");
+
+  m_encoder->writeCompactedAccelerationStructureSize(
+    srcRecord->nativeAS,
+    MTL4::BufferRange::Make(
+      sizeBufRecord->nativeBuffer->gpuAddress() + sizeOffset, sizeof(uint64_t)));
+
+  m_owner->trackAccelerationStructure(src);
+  m_owner->retainNative(asObject(srcRecord->nativeAS));
+  m_owner->trackBuffer(sizeBuffer);
+  m_owner->retainNative(asObject(sizeBufRecord->nativeBuffer));
+  m_owner->recordCommand([src, sizeBuffer, sizeOffset](MetalCommandBuffer& owner) {
+    owner.m_computeEncoder.writeCompactedAccelerationStructureSize(
+      src, sizeBuffer, sizeOffset);
+  });
+}
+
+void MetalComputeEncoder::copyAndCompactAccelerationStructure(
+  AccelerationStructureHandle src,
+  AccelerationStructureHandle dst)
+{
+  requireCompute("MetalComputeEncoder::copyAndCompactAccelerationStructure");
+  const MetalAccelerationStructureRecord* srcRecord =
+    m_owner->resources().tryGetAccelerationStructure(src);
+  const MetalAccelerationStructureRecord* dstRecord =
+    m_owner->resources().tryGetAccelerationStructure(dst);
+  if(srcRecord == nullptr || srcRecord->nativeAS == nullptr ||
+     dstRecord == nullptr || dstRecord->nativeAS == nullptr)
+  {
+    throw std::invalid_argument("Metal AS compaction references a stale AS");
+  }
+
+  m_encoder->copyAndCompactAccelerationStructure(
+    srcRecord->nativeAS, dstRecord->nativeAS);
+
+  m_owner->trackAccelerationStructure(src);
+  m_owner->trackAccelerationStructure(dst);
+  m_owner->retainNative(asObject(srcRecord->nativeAS));
+  m_owner->retainNative(asObject(dstRecord->nativeAS));
+  m_owner->recordCommand([src, dst](MetalCommandBuffer& owner) {
+    owner.m_computeEncoder.copyAndCompactAccelerationStructure(src, dst);
+  });
+}
+
 MetalCommandBuffer::MetalCommandBuffer(
   MetalCommandAllocator& allocator, MTL4::CommandBuffer* commandBuffer,
   MetalResourceTable* resourceTable)
@@ -2457,7 +2659,19 @@ MTL4::ArgumentTable* MetalCommandBuffer::materializeArgumentTable(
       if(value->type != placement.type)
         throw std::runtime_error("Metal argument table contains a mismatched binding type");
 
-      if(placement.bufferIndex != kInvalidMetalBinding)
+      if(placement.bufferIndex != kInvalidMetalBinding &&
+         placement.type == ArgumentType::accelerationStructure)
+      {
+        const MetalAccelerationStructureRecord* accel =
+          resources().tryGetAccelerationStructure(value->accelerationStructure);
+        if(accel == nullptr || accel->nativeAS == nullptr)
+          throw std::runtime_error("Metal argument table references a stale acceleration structure");
+        snapshot->setResource(accel->nativeAS->gpuResourceID(),
+                              placement.bufferIndex + element);
+        trackAccelerationStructure(value->accelerationStructure);
+        retainNative(asObject(accel->nativeAS));
+      }
+      else if(placement.bufferIndex != kInvalidMetalBinding)
       {
         BufferHandle bufferHandle = value->buffer;
         uint64_t dynamicOffset = 0;
@@ -2774,6 +2988,13 @@ void MetalCommandBuffer::rebuildAutomaticResidencySet()
       next.push_back(pipeline->nativeComputePipeline);
     }
   }
+  for(AccelerationStructureHandle handle : m_accelerationStructures)
+  {
+    const MetalAccelerationStructureRecord* accel =
+      m_resourceTable->tryGetAccelerationStructure(handle);
+    if(accel != nullptr && accel->nativeAS != nullptr)
+      next.push_back(accel->nativeAS);
+  }
   next.insert(next.end(), m_nativeAllocations.begin(), m_nativeAllocations.end());
 
   const std::less<const MTL::Allocation*> less;
@@ -2859,6 +3080,12 @@ void MetalCommandBuffer::trackResidencySet(ResidencySetHandle value)
   trackUnique(m_residencySets, value);
 }
 
+void MetalCommandBuffer::trackAccelerationStructure(
+  AccelerationStructureHandle value)
+{
+  m_accelerationStructures.add(value);
+}
+
 void MetalCommandBuffer::trackNativeAllocation(
   const MTL::Allocation* allocation)
 {
@@ -2880,6 +3107,7 @@ void MetalCommandBuffer::clearTracking()
   m_samplers.clear();
   m_queryPools.clear();
   m_residencySets.clear();
+  m_accelerationStructures.clear();
   m_nativeAllocations.clear();
   m_argumentTableSnapshotSources.clear();
   m_preparedIndexedIndirect.clear();
@@ -2999,6 +3227,12 @@ void MetalCommandBuffer::validateForSubmit(const MetalQueue& queue)
           throw std::runtime_error("Metal argument table references a stale sampler");
         trackSampler(value.sampler);
       }
+      if(value.accelerationStructure.isValid())
+      {
+        if(m_resourceTable->tryGetAccelerationStructure(value.accelerationStructure) == nullptr)
+          throw std::runtime_error("Metal argument table references a stale acceleration structure");
+        trackAccelerationStructure(value.accelerationStructure);
+      }
     }
   }
   for(PipelineHandle handle : m_pipelines)
@@ -3007,6 +3241,9 @@ void MetalCommandBuffer::validateForSubmit(const MetalQueue& queue)
   for(BufferHandle handle : m_buffers)
     if(m_resourceTable->tryGetBuffer(handle) == nullptr)
       throw std::runtime_error("Metal submission references a stale buffer");
+  for(AccelerationStructureHandle handle : m_accelerationStructures)
+    if(m_resourceTable->tryGetAccelerationStructure(handle) == nullptr)
+      throw std::runtime_error("Metal submission references a stale acceleration structure");
   for(TextureHandle handle : m_textures)
     if(m_resourceTable->tryGetTexture(handle) == nullptr)
       throw std::runtime_error("Metal submission references a stale texture (index=" +
@@ -3057,6 +3294,8 @@ void MetalCommandBuffer::markSubmitted(SubmissionToken token)
     recordUse(m_resourceTable->tryGetSampler(handle)->pendingUses);
   for(QueryPoolHandle handle : m_queryPools)
     recordUse(m_resourceTable->tryGetQueryPool(handle)->pendingUses);
+  for(AccelerationStructureHandle handle : m_accelerationStructures)
+    recordUse(m_resourceTable->tryGetAccelerationStructure(handle)->pendingUses);
   const auto recordResidencyResourceUse =
     [this, &recordUse](ResidencyResource resource) {
       switch(resource.kind)
@@ -3081,6 +3320,10 @@ void MetalCommandBuffer::markSubmitted(SubmissionToken token)
       case ResidencyResourceKind::pipeline:
         recordUse(m_resourceTable->tryGetPipeline(
           PipelineHandle{resource.index, resource.generation})->pendingUses);
+        break;
+      case ResidencyResourceKind::accelerationStructure:
+        recordUse(m_resourceTable->tryGetAccelerationStructure(
+          AccelerationStructureHandle{resource.index, resource.generation})->pendingUses);
         break;
       case ResidencyResourceKind::sampler:
       case ResidencyResourceKind::shaderLibrary:

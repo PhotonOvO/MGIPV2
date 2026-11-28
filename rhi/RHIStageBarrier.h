@@ -21,10 +21,11 @@ enum class StageFlags : uint64_t
   compute        = 1ull << 1u,
   vertexShader   = 1ull << 2u,
   fragmentShader = 1ull << 3u,
-  rasterColorOut = 1ull << 4u,
-  rasterDepthOut = 1ull << 5u,
-  commandInput   = 1ull << 6u,  // indirect draw/dispatch arguments
-  all            = ~0ull,
+  rasterColorOut             = 1ull << 4u,
+  rasterDepthOut             = 1ull << 5u,
+  commandInput               = 1ull << 6u,  // indirect draw/dispatch arguments
+  accelerationStructureBuild = 1ull << 7u,  // BLAS/TLAS build, refit, compaction
+  all                        = ~0ull,
 };
 
 constexpr StageFlags operator|(StageFlags a, StageFlags b)
@@ -55,6 +56,7 @@ enum class HazardFlags : uint32_t
   bufferWrites           = 1u << 4u,
   readBeforeWrite        = 1u << 5u,
   storageBufferReadWrite = 1u << 6u,
+  accelerationStructure  = 1u << 7u,
 };
 
 constexpr HazardFlags operator|(HazardFlags a, HazardFlags b)

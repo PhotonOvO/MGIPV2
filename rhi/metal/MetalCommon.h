@@ -316,6 +316,8 @@ inline MTL::Stages toMetalStages(StageFlags stages)
     result |= MTL::StageDispatch;
   if(any(stages & StageFlags::transfer))
     result |= MTL::StageBlit;
+  if(any(stages & StageFlags::accelerationStructureBuild))
+    result |= MTL::StageAccelerationStructure;
   return static_cast<MTL::Stages>(result);
 }
 

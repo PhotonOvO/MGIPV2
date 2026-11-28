@@ -106,6 +106,17 @@ public:
   RHIResult updateResidencySet(ResidencySetHandle handle,
                                const ResidencyUpdateBatch& batch) override;
 
+  AccelerationStructureSizes queryAccelerationStructureSizes(
+    const AccelerationStructureBuildDesc& desc) const override;
+  AccelerationStructureHandle createAccelerationStructure(
+    const AccelerationStructureDesc& desc) override;
+  void destroyAccelerationStructure(AccelerationStructureHandle handle) override;
+  uint32_t getRTInstanceStride() const override;
+  bool writeRTInstances(std::span<const RTInstanceDesc> instances,
+                        std::span<std::byte> outNativeBytes) const override;
+  uint64_t getAccelerationStructureGpuId(
+    AccelerationStructureHandle handle) const override;
+
   [[nodiscard]] MTL::Device* nativeDevice() const noexcept { return m_device; }
   [[nodiscard]] MTL4::Compiler* compiler() const noexcept { return m_compiler; }
   [[nodiscard]] MetalFXTemporalUpscaler& temporalUpscaler() noexcept { return m_temporalUpscaler; }

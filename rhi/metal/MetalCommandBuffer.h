@@ -214,6 +214,24 @@ public:
   void blitTexture(const TextureBlitDesc& desc) override;
   void fillBuffer(BufferHandle buffer, uint64_t offset, uint64_t size,
                   uint32_t data) override;
+  void buildAccelerationStructure(
+    AccelerationStructureHandle dst,
+    const AccelerationStructureBuildDesc& desc,
+    BufferHandle scratch,
+    uint64_t scratchOffset) override;
+  void refitAccelerationStructure(
+    AccelerationStructureHandle src,
+    AccelerationStructureHandle dst,
+    const AccelerationStructureBuildDesc& desc,
+    BufferHandle scratch,
+    uint64_t scratchOffset) override;
+  void writeCompactedAccelerationStructureSize(
+    AccelerationStructureHandle src,
+    BufferHandle sizeBuffer,
+    uint64_t sizeOffset) override;
+  void copyAndCompactAccelerationStructure(
+    AccelerationStructureHandle src,
+    AccelerationStructureHandle dst) override;
 
 private:
   void requireActive() const;
@@ -294,6 +312,7 @@ public:
   void trackSampler(SamplerHandle sampler);
   void trackQueryPool(QueryPoolHandle pool);
   void trackResidencySet(ResidencySetHandle set);
+  void trackAccelerationStructure(AccelerationStructureHandle accel);
   void trackNativeAllocation(const MTL::Allocation* allocation);
   void retainNative(NS::Object* object);
 
@@ -357,6 +376,7 @@ private:
   TrackedHandleList<SamplerHandle> m_samplers;
   std::vector<QueryPoolHandle> m_queryPools;
   std::vector<ResidencySetHandle> m_residencySets;
+  TrackedHandleList<AccelerationStructureHandle> m_accelerationStructures;
   std::vector<const MTL::Allocation*> m_nativeAllocations;
   std::vector<NS::Object*> m_retainedResources;
   // O(1) dedup for retainNative (the vector alone made retain O(n) -> O(n^2)).
