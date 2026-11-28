@@ -8,11 +8,14 @@
 
 namespace demo
 {
-	// Unified spatio-temporal signal reconstruction service for all Hybrid RT signals:
-	//  - Diffuse RTGI
-	//  - Pure HWRT Specular Reflection (parallax-aware reprojection + roughness edge-stopping)
-	//  - Stochastic RT Direct Lighting (demodulated diffuse & specular)
-	//  - RTAO (scalar AO stored in .r)
+	// Unified NRD-inspired (ReBLUR + SIGMA) spatio-temporal signal reconstruction
+	// service for all Hybrid RT signals:
+	//  - Fast / Slow Dual-History Anti-Lag (eliminates shadow & GI ghosting)
+	//  - Temporal Second-Moment Variance-Guided A-Trous Filtering
+	//  - Tangent-Plane Depth Weight (eliminates grazing-angle wall/floor noise)
+	//  - Hit-Distance / Roughness / SIGMA Penumbra-Adaptive Filter Footprint
+	//  - Parallax-Aware Specular Reflection Reprojection
+	//  - Zero-allocation persistent 3-frame ArgumentTable rings
 	class SignalReconstruction final
 	{
 	public:
@@ -23,12 +26,15 @@ namespace demo
 			DirectDiffuse = 2,
 			DirectSpecular = 3,
 			AmbientOcclusion = 4,
+			Count = 5,
 		};
 
 		struct DenoiseRequest
 		{
 			SignalKind kind{SignalKind::DiffuseGI};
 			rhi::Extent2D extent{};
+			uint32_t historyReadIndex{0u};
+			uint32_t historyWriteIndex{1u};
 
 			rhi::TextureViewHandle rawView{};
 			rhi::TextureHandle rawImage{};
@@ -52,16 +58,24 @@ namespace demo
 			bool temporalEnabled{true};
 			bool spatialEnabled{true};
 			uint32_t maxHistoryFrames{16u};
+			uint32_t fastHistoryMaxFrames{3u};
 			uint32_t spatialIterations{3u};
-			float varianceClampSigma{0.0f};   // 0 = disabled (preserves exact white furnace)
-			float depthEdgeScale{500.0f};
+
+			// NRD ReBLUR / SIGMA tuning knobs (0 disables corresponding heuristic for exact furnace)
+			float varianceClampSigma{0.0f};
+			float antiLagStrength{1.0f};
+			bool rawHasHitDistance{true};
+			float planeDistScale{1.5f};
 			float normalEdgePower{64.0f};
-			float luminanceEdgeScale{5.0f};
-			float roughnessEdgeWeight{0.0f};  // >0 for glossy reflections / direct specular
+			float variancePhiL{4.0f};
+			float roughnessEdgeWeight{0.0f};
+			float hitDistAdaptiveStrength{1.0f};
+			float sunTanAngularRadius{0.0f};
 		};
 
 		bool initialize(RenderDevice& renderDevice);
-		void ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D extent);
+		void ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D fullExtent,
+		                         rhi::Extent2D rtgiExtent);
 		void shutdown(RenderDevice& renderDevice);
 
 		void execute(RenderDevice& renderDevice, const PassContext& context,
@@ -73,11 +87,20 @@ namespace demo
 		}
 
 	private:
-		void destroyScratch(RenderDevice& renderDevice);
+		struct AuxHistoryPair
+		{
+			rhi::Extent2D extent{};
+			rhi::TextureHandle images[2]{};
+			rhi::TextureViewHandle views[2]{};
+		};
+
+		void ensureAuxPair(RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent);
+		void destroyScratchAndAux(RenderDevice& renderDevice);
 
 		static constexpr uint32_t kFrameSlots = 3u;
 		static constexpr uint32_t kTemporalPoolPerFrame = 8u;
 		static constexpr uint32_t kSpatialPoolPerFrame = 24u;
+		static constexpr uint32_t kSignalCount = static_cast<uint32_t>(SignalKind::Count);
 
 		rhi::ArgumentLayoutHandle m_temporalLayout{};
 		rhi::ArgumentLayoutHandle m_spatialLayout{};
@@ -94,5 +117,6 @@ namespace demo
 		rhi::Extent2D m_scratchExtent{};
 		rhi::TextureHandle m_scratchImages[2]{};
 		rhi::TextureViewHandle m_scratchViews[2]{};
+		AuxHistoryPair m_auxHistories[kSignalCount]{};
 	};
 } // namespace demo

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -428,6 +429,8 @@ namespace demo
 
 		SignalReconstruction::DenoiseRequest base{};
 		base.extent = m_extent;
+		base.historyReadIndex = readIdx;
+		base.historyWriteIndex = writeIdx;
 		base.depthView = sceneView->sceneDepthView;
 		base.gbuffer0View = sceneView->gbufferViews[0];
 		base.gbuffer1View = sceneView->gbufferViews[1];
@@ -439,8 +442,13 @@ namespace demo
 		base.temporalEnabled = true;
 		base.spatialEnabled = true;
 		base.maxHistoryFrames = 8u;
+		base.fastHistoryMaxFrames = 2u;
 		base.spatialIterations = 1u;
 		base.varianceClampSigma = 1.75f;
+		base.antiLagStrength = 1.0f;
+		base.rawHasHitDistance = true;
+		base.hitDistAdaptiveStrength = 1.0f;
+		base.sunTanAngularRadius = std::tan(std::max(cfg.rtSunAngularRadius, 0.0f));
 
 		{
 			SignalReconstruction::DenoiseRequest req = base;
@@ -452,7 +460,7 @@ namespace demo
 			req.historyWriteImage = m_directDiffuseHistory[writeIdx];
 			req.resolvedView = m_directDiffuseResolvedView;
 			req.resolvedImage = m_directDiffuseResolved;
-			req.luminanceEdgeScale = 3.0f;
+			req.variancePhiL = 3.5f;
 			req.roughnessEdgeWeight = 0.0f;
 			renderer.getSignalReconstruction().execute(rd, context, req);
 		}
@@ -466,7 +474,7 @@ namespace demo
 			req.historyWriteImage = m_directSpecularHistory[writeIdx];
 			req.resolvedView = m_directSpecularResolvedView;
 			req.resolvedImage = m_directSpecularResolved;
-			req.luminanceEdgeScale = 4.0f;
+			req.variancePhiL = 3.0f;
 			req.roughnessEdgeWeight = 12.0f;
 			renderer.getSignalReconstruction().execute(rd, context, req);
 		}
@@ -596,6 +604,8 @@ namespace demo
 		SignalReconstruction::DenoiseRequest req{};
 		req.kind = SignalReconstruction::SignalKind::AmbientOcclusion;
 		req.extent = m_extent;
+		req.historyReadIndex = readIdx;
+		req.historyWriteIndex = writeIdx;
 		req.rawView = m_rtaoRawView;
 		req.rawImage = m_rtaoRaw;
 		req.historyReadView = m_rtaoHistoryView[readIdx];
@@ -614,9 +624,13 @@ namespace demo
 		req.temporalEnabled = true;
 		req.spatialEnabled = true;
 		req.maxHistoryFrames = 12u;
+		req.fastHistoryMaxFrames = 3u;
 		req.spatialIterations = 2u;
 		req.varianceClampSigma = 1.5f;
-		req.luminanceEdgeScale = 2.0f;
+		req.antiLagStrength = 1.0f;
+		req.rawHasHitDistance = false;
+		req.variancePhiL = 3.0f;
+		req.hitDistAdaptiveStrength = 0.0f;
 		req.roughnessEdgeWeight = 0.0f;
 		renderer.getSignalReconstruction().execute(rd, context, req);
 

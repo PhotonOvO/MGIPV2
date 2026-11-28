@@ -12476,7 +12476,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
 			                    &kRTReflectionNoTrace);
-			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent);
+			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent, rtgiExtent);
 			m_rayScheduler.ensureExtent(m_renderer, rtgiExtent);
 			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent);
 		};

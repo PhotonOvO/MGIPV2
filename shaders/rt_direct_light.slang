@@ -148,6 +148,36 @@ bool directAcceptAlphaTest(uint instanceId, uint primIndex, float2 bary)
     return alpha >= mat.alphaAndWorkflow.x;
 }
 
+// Closest-hit sun shadow ray returning physical occluder distance for SIGMA penumbra filtering.
+// Returns true if lit (miss), false if shadowed (and writes occluderHitDist > 0).
+bool directTraceSunShadow(float3 origin, float3 dir, float tMin, float tMax, out float outHitDist)
+{
+    outHitDist = 0.0f;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+    RayQuery<RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+    q.TraceRayInline(sceneAS, RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (directAcceptAlphaTest(q.CandidateInstanceID(),
+                                      q.CandidatePrimitiveIndex(),
+                                      q.CandidateTriangleBarycentrics()))
+            {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (q.CommittedStatus() == COMMITTED_NOTHING)
+        return true;
+    outHitDist = q.CommittedRayT();
+    return false;
+}
+
 bool directTraceVisibility(float3 origin, float3 dir, float tMin, float tMax)
 {
     RayDesc ray;
@@ -260,9 +290,9 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
 
     float3 totalDemodDiffuse = float3(0, 0, 0);
     float3 totalSpecular = float3(0, 0, 0);
-    float sunVisAvg = 1.0f;
+    float occluderHitDist = 0.0f;
 
-    // 1. Directional Sun (soft area-disc shadow ray)
+    // 1. Directional Sun (soft area-disc shadow ray + SIGMA occluder hit distance)
     const float sunIntensity = directParams.sunDirection.w;
     if (sunIntensity > 0.0f)
     {
@@ -270,7 +300,8 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
         const float sunRadius = directParams.sunColorAndRadius.w;
         const float3 sunRadiance = directParams.sunColorAndRadius.rgb * sunIntensity;
         const uint sunSamples = clamp(uint(directParams.params1.w), 1u, 4u);
-        float visSum = 0.0f;
+        float hitDistSum = 0.0f;
+        uint hitCount = 0u;
         float3 diffSum = float3(0, 0, 0);
         float3 specSum = float3(0, 0, 0);
 
@@ -281,16 +312,22 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
             const float NdotL = saturate(dot(N, L));
             if (NdotL > 0.0f)
             {
-                if (directTraceVisibility(rayOrigin, L, 0.0f, 1e4f))
+                float hitT = 0.0f;
+                if (directTraceSunShadow(rayOrigin, L, 0.0f, 1e4f, hitT))
                 {
-                    visSum += 1.0f;
                     diffSum += sunRadiance * (NdotL / kDirectPi);
                     specSum += sunRadiance * evalGGXSpecular(N, V, L, F0, roughness) * NdotL;
+                }
+                else
+                {
+                    hitDistSum += hitT;
+                    hitCount += 1u;
                 }
             }
         }
         const float invS = 1.0f / float(sunSamples);
-        sunVisAvg = visSum * invS;
+        if (hitCount > 0u)
+            occluderHitDist = hitDistSum / float(hitCount);
         totalDemodDiffuse += diffSum * invS;
         totalSpecular += specSum * invS;
     }
@@ -350,6 +387,7 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    directDiffuseOut[tid.xy] = float4(max(totalDemodDiffuse, float3(0, 0, 0)), sunVisAvg);
-    directSpecularOut[tid.xy] = float4(max(totalSpecular, float3(0, 0, 0)), 1.0f);
+    // Carry physical occluder hit distance in .a for SIGMA penumbra-adaptive SignalReconstruction.
+    directDiffuseOut[tid.xy] = float4(max(totalDemodDiffuse, float3(0, 0, 0)), occluderHitDist);
+    directSpecularOut[tid.xy] = float4(max(totalSpecular, float3(0, 0, 0)), occluderHitDist);
 }

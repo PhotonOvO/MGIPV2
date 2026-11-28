@@ -39,6 +39,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const float3 radianceOffset = worldPos + normal * max(rtgiParams.params1.x, 0.0f);
     float3 accumulated = float3(0, 0, 0);
+    float hitDistSum = 0.0f;
 
     for (uint rayIndex = 0; rayIndex < raysPerPixel; ++rayIndex)
     {
@@ -53,10 +54,12 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             const float3 hitPosition = radianceOffset + rayDir * hitRes.rayT;
             const RTHit hit = fetchHit(hitRes, rayDir, 1.0f);
             accumulated += shadeHit(hit, hitPosition, rayDir, pixelHash + rayIndex * 2654435761u);
+            hitDistSum += hitRes.rayT;
         }
         else
         {
             accumulated += rtgiSampleEnvironment(rayDir);
+            hitDistSum += maxDistance;
         }
     }
 
@@ -68,6 +71,9 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (!all(isfinite(irradiance)))
         irradiance = float3(0.0f, 0.0f, 0.0f);
     irradiance = clamp(irradiance, float3(0.0f, 0.0f, 0.0f), float3(64.0f, 64.0f, 64.0f));
+    const float avgHitDist = max(hitDistSum / float(raysPerPixel), 0.01f);
+    // Keep alpha = 1.0 during furnace override (params4.y == 0) so surface readback stays exact.
+    const float outAlpha = (rtgiParams.params4.y > 0.5f) ? avgHitDist : 1.0f;
     rtgiOut[dispatchThreadId.xy] =
-        float4(irradiance * max(rtgiParams.params0.z, 0.0f), 1.0f);
+        float4(irradiance * max(rtgiParams.params0.z, 0.0f), outAlpha);
 }

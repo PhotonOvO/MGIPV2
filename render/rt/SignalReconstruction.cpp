@@ -40,7 +40,7 @@ namespace demo
 					.kind = rhi::RootBindingKind::constants,
 					.visibility = rhi::ShaderStage::compute,
 					.size = rootConstantBytes,
-					.alignment = alignof(shaderio::GPUDrivenAOPushConstants),
+					.alignment = alignof(shaderio::SignalReconPushConstants),
 				},
 			}};
 			const rhi::PipelineBindingSchemaStorage schema{layouts, roots};
@@ -56,40 +56,72 @@ namespace demo
 			});
 			return !outPipeline.isNull();
 		}
+
+		void createRGBA16Target(rhi::Device& device, rhi::Extent2D extent, const char* name,
+		                        rhi::TextureHandle& outImage, rhi::TextureViewHandle& outView)
+		{
+			outImage = device.createTexture(rhi::TextureDesc{
+				.dimension = rhi::TextureDimension::e2D,
+				.format = rhi::TextureFormat::rgba16Sfloat,
+				.usage = rhi::TextureUsageFlags::storage | rhi::TextureUsageFlags::sampled
+					| rhi::TextureUsageFlags::transferSrc | rhi::TextureUsageFlags::transferDst,
+				.extent = {extent.width, extent.height, 1u},
+				.mipLevels = 1u,
+				.arrayLayers = 1u,
+				.debugName = name,
+			});
+			if (!outImage.isNull())
+			{
+				outView = device.createTextureView(rhi::TextureViewCreateDesc{
+					.image = outImage,
+					.format = rhi::TextureFormat::rgba16Sfloat,
+					.viewType = rhi::ImageViewType::e2D,
+					.aspect = rhi::TextureAspect::color,
+					.levelCount = 1u,
+					.layerCount = 1u,
+					.debugName = name,
+				});
+			}
+		}
 	} // namespace
 
 	bool SignalReconstruction::initialize(RenderDevice& renderDevice)
 	{
 		shutdown(renderDevice);
 
-		const std::array<ArgumentLayoutEntry, 10> temporalEntries{{
-			{0, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{3, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{4, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
-			{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
-			{7, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{8, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
-			{9, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+		const std::array<ArgumentLayoutEntry, 12> temporalEntries{{
+			{0,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{1,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{2,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{3,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{4,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{5,  rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
+			{6,  rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
+			{7,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{8,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{9,  rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{10, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{11, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
 		}};
 		m_temporalLayout = renderDevice.createArgumentLayout(ArgumentLayoutDesc{
 			.entries = temporalEntries.data(),
 			.entryCount = static_cast<uint32_t>(temporalEntries.size()),
 		});
 
-		const std::array<ArgumentLayoutEntry, 5> spatialEntries{{
+		const std::array<ArgumentLayoutEntry, 7> spatialEntries{{
 			{0, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			{3, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
 			{4, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
+			{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
 		}};
 		m_spatialLayout = renderDevice.createArgumentLayout(ArgumentLayoutDesc{
 			.entries = spatialEntries.data(),
 			.entryCount = static_cast<uint32_t>(spatialEntries.size()),
 		});
+
 		for (uint32_t f = 0; f < kFrameSlots; ++f)
 		{
 			for (uint32_t i = 0; i < kTemporalPoolPerFrame; ++i)
@@ -111,59 +143,72 @@ namespace demo
 		createComputeShaderPipeline(
 			renderDevice, rtgi_temporal_slang,
 			"kernelRTGITemporal", m_temporalLayout,
-			sizeof(shaderio::GPUDrivenAOPushConstants), 0x6306u,
+			sizeof(shaderio::SignalReconPushConstants), 0x6306u,
 			"signal-recon-temporal", m_temporalShaderLib, m_temporalPipeline);
 		createComputeShaderPipeline(
 			renderDevice, rtgi_spatial_slang,
 			"kernelRTGISpatial", m_spatialLayout,
-			sizeof(shaderio::GPUDrivenAOPushConstants), 0x6307u,
+			sizeof(shaderio::SignalReconPushConstants), 0x6307u,
 			"signal-recon-spatial", m_spatialShaderLib, m_spatialPipeline);
 #endif
 		return isReady();
 	}
 
-	void SignalReconstruction::ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D extent)
+	void SignalReconstruction::ensureAuxPair(RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent)
 	{
-		if (extent.width == 0u || extent.height == 0u)
+		const uint32_t idx = static_cast<uint32_t>(kind);
+		if (idx >= kSignalCount || extent.width == 0u || extent.height == 0u)
+			return;
+		AuxHistoryPair& pair = m_auxHistories[idx];
+		if (pair.extent.width == extent.width && pair.extent.height == extent.height
+			&& !pair.images[0].isNull())
 		{
 			return;
 		}
-		if (m_scratchExtent.width == extent.width && m_scratchExtent.height == extent.height
-			&& !m_scratchImages[0].isNull())
-		{
-			return;
-		}
-		destroyScratch(renderDevice);
 		rhi::Device& device = renderDevice.getRHIDevice();
 		for (uint32_t i = 0; i < 2u; ++i)
 		{
-			m_scratchImages[i] = device.createTexture(rhi::TextureDesc{
-				.dimension = rhi::TextureDimension::e2D,
-				.format = rhi::TextureFormat::rgba16Sfloat,
-				.usage = rhi::TextureUsageFlags::storage | rhi::TextureUsageFlags::sampled
-					| rhi::TextureUsageFlags::transferSrc | rhi::TextureUsageFlags::transferDst,
-				.extent = {extent.width, extent.height, 1u},
-				.mipLevels = 1u,
-				.arrayLayers = 1u,
-				.debugName = i == 0u ? "SignalReconScratch0" : "SignalReconScratch1",
-			});
-			if (!m_scratchImages[i].isNull())
-			{
-				m_scratchViews[i] = device.createTextureView(rhi::TextureViewCreateDesc{
-					.image = m_scratchImages[i],
-					.format = rhi::TextureFormat::rgba16Sfloat,
-					.viewType = rhi::ImageViewType::e2D,
-					.aspect = rhi::TextureAspect::color,
-					.levelCount = 1u,
-					.layerCount = 1u,
-					.debugName = i == 0u ? "SignalReconScratch0View" : "SignalReconScratch1View",
-				});
-			}
+			if (!pair.views[i].isNull()) device.destroyTextureView(pair.views[i]);
+			if (!pair.images[i].isNull()) device.destroyTexture(pair.images[i]);
+			pair.views[i] = {};
+			pair.images[i] = {};
+			createRGBA16Target(device, extent, i == 0u ? "SignalReconAux0" : "SignalReconAux1",
+			                   pair.images[i], pair.views[i]);
 		}
-		m_scratchExtent = extent;
+		pair.extent = extent;
 	}
 
-	void SignalReconstruction::destroyScratch(RenderDevice& renderDevice)
+	void SignalReconstruction::ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D fullExtent,
+	                                               rhi::Extent2D rtgiExtent)
+	{
+		if (fullExtent.width == 0u || fullExtent.height == 0u)
+		{
+			return;
+		}
+		const rhi::Extent2D traceExt = (rtgiExtent.width > 0u && rtgiExtent.height > 0u) ? rtgiExtent : fullExtent;
+		if (m_scratchExtent.width != fullExtent.width || m_scratchExtent.height != fullExtent.height
+			|| m_scratchImages[0].isNull())
+		{
+			rhi::Device& device = renderDevice.getRHIDevice();
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				if (!m_scratchViews[i].isNull()) device.destroyTextureView(m_scratchViews[i]);
+				if (!m_scratchImages[i].isNull()) device.destroyTexture(m_scratchImages[i]);
+				m_scratchViews[i] = {};
+				m_scratchImages[i] = {};
+				createRGBA16Target(device, fullExtent, i == 0u ? "SignalReconScratch0" : "SignalReconScratch1",
+				                   m_scratchImages[i], m_scratchViews[i]);
+			}
+			m_scratchExtent = fullExtent;
+		}
+		ensureAuxPair(renderDevice, SignalKind::DiffuseGI, traceExt);
+		ensureAuxPair(renderDevice, SignalKind::SpecularReflection, traceExt);
+		ensureAuxPair(renderDevice, SignalKind::DirectDiffuse, fullExtent);
+		ensureAuxPair(renderDevice, SignalKind::DirectSpecular, fullExtent);
+		ensureAuxPair(renderDevice, SignalKind::AmbientOcclusion, fullExtent);
+	}
+
+	void SignalReconstruction::destroyScratchAndAux(RenderDevice& renderDevice)
 	{
 		rhi::Device& device = renderDevice.getRHIDevice();
 		for (uint32_t i = 0; i < 2u; ++i)
@@ -174,11 +219,22 @@ namespace demo
 			m_scratchImages[i] = {};
 		}
 		m_scratchExtent = {};
+		for (uint32_t k = 0; k < kSignalCount; ++k)
+		{
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				if (!m_auxHistories[k].views[i].isNull()) device.destroyTextureView(m_auxHistories[k].views[i]);
+				if (!m_auxHistories[k].images[i].isNull()) device.destroyTexture(m_auxHistories[k].images[i]);
+				m_auxHistories[k].views[i] = {};
+				m_auxHistories[k].images[i] = {};
+			}
+			m_auxHistories[k].extent = {};
+		}
 	}
 
 	void SignalReconstruction::shutdown(RenderDevice& renderDevice)
 	{
-		destroyScratch(renderDevice);
+		destroyScratchAndAux(renderDevice);
 		rhi::Device& device = renderDevice.getRHIDevice();
 		if (!m_temporalPipeline.isNull()) device.destroyPipeline(m_temporalPipeline);
 		if (!m_spatialPipeline.isNull()) device.destroyPipeline(m_spatialPipeline);
@@ -210,7 +266,9 @@ namespace demo
 	void SignalReconstruction::execute(RenderDevice& renderDevice, const PassContext& context,
 	                                   const DenoiseRequest& req) const
 	{
-		if (context.commandBuffer == nullptr || req.extent.width == 0u || req.extent.height == 0u
+		const uint32_t kindIdx = static_cast<uint32_t>(req.kind);
+		if (context.commandBuffer == nullptr || kindIdx >= kSignalCount
+			|| req.extent.width == 0u || req.extent.height == 0u
 			|| req.rawView.isNull() || req.resolvedView.isNull()
 			|| req.depthView.isNull() || req.gbuffer0View.isNull() || req.gbuffer1View.isNull())
 		{
@@ -225,31 +283,39 @@ namespace demo
 			m_spatialPoolCursor = 0u;
 		}
 		const uint32_t frameSlot = context.frameIndex % kFrameSlots;
+		const uint32_t readIdx = req.historyReadIndex & 1u;
+		const uint32_t writeIdx = req.historyWriteIndex & 1u;
+		const rhi::TextureViewHandle auxReadView = m_auxHistories[kindIdx].views[readIdx];
+		const rhi::TextureViewHandle auxWriteView = m_auxHistories[kindIdx].views[writeIdx];
 
-		// Stage 1: Temporal accumulation (surface motion vector or parallax reflection).
+		// Stage 1: ReBLUR Fast/Slow Dual-History Temporal Accumulation + Moment/HitDist tracking.
 		rhi::TextureViewHandle spatialSource = req.rawView;
 		rhi::TextureHandle spatialSourceImage = req.rawImage;
 		if (req.temporalEnabled && !m_temporalPipeline.isNull() && !m_temporalLayout.isNull()
 			&& !req.historyReadView.isNull() && !req.historyWriteView.isNull()
+			&& !auxReadView.isNull() && !auxWriteView.isNull()
 			&& !req.velocityView.isNull() && !req.prevDepthView.isNull()
 			&& !req.prevNormalView.isNull() && !req.cameraBuffer.isNull())
 		{
-			const std::array<rhi::ArgumentWrite, 10> writes{{
-				{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = req.rawView,
+			const std::array<rhi::ArgumentWrite, 12> writes{{
+				{.binding = 0,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.rawView,
 				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
-				{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = req.historyReadView,
+				{.binding = 1,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.historyReadView,
 				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
-				{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = req.depthView},
-				{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer1View},
-				{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = req.prevDepthView,
+				{.binding = 2,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.depthView},
+				{.binding = 3,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer1View},
+				{.binding = 4,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.prevDepthView,
 				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
-				{.binding = 5, .type = rhi::ArgumentType::uniformBuffer, .buffer = req.cameraBuffer,
+				{.binding = 5,  .type = rhi::ArgumentType::uniformBuffer, .buffer = req.cameraBuffer,
 				 .offset = req.cameraOffset, .size = sizeof(shaderio::CameraUniforms)},
-				{.binding = 6, .type = rhi::ArgumentType::storageTexture, .textureView = req.historyWriteView},
-				{.binding = 7, .type = rhi::ArgumentType::sampledTexture, .textureView = req.velocityView},
-				{.binding = 8, .type = rhi::ArgumentType::sampledTexture, .textureView = req.prevNormalView,
+				{.binding = 6,  .type = rhi::ArgumentType::storageTexture, .textureView = req.historyWriteView},
+				{.binding = 7,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.velocityView},
+				{.binding = 8,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.prevNormalView,
 				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
-				{.binding = 9, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer0View},
+				{.binding = 9,  .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer0View},
+				{.binding = 10, .type = rhi::ArgumentType::sampledTexture, .textureView = auxReadView,
+				 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+				{.binding = 11, .type = rhi::ArgumentType::storageTexture, .textureView = auxWriteView},
 			}};
 			const rhi::ArgumentTableHandle table =
 				(m_temporalPoolCursor < kTemporalPoolPerFrame)
@@ -258,14 +324,16 @@ namespace demo
 			if (!table.isNull())
 			{
 				renderDevice.getRHIDevice().updateArgumentTable(table, writes);
-				const float signalMode =
-					(req.kind == SignalKind::SpecularReflection) ? 1.0f : 0.0f;
-				const shaderio::GPUDrivenAOPushConstants push{
+				const shaderio::SignalReconPushConstants push{
 					.params0 = glm::vec4(static_cast<float>(req.extent.width),
 					                     static_cast<float>(req.extent.height),
 					                     static_cast<float>(std::max(1u, req.maxHistoryFrames)),
-					                     signalMode),
-					.params1 = glm::vec4(req.varianceClampSigma, 0.0f, 0.0f, 0.0f),
+					                     static_cast<float>(kindIdx)),
+					.params1 = glm::vec4(req.varianceClampSigma,
+					                     req.antiLagStrength,
+					                     static_cast<float>(std::max(1u, req.fastHistoryMaxFrames)),
+					                     req.rawHasHitDistance ? 1.0f : 0.0f),
+					.params2 = glm::vec4(req.sunTanAngularRadius, 0.0f, 0.0f, 0.0f),
 				};
 				rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 				enc->setPipeline(m_temporalPipeline);
@@ -280,9 +348,10 @@ namespace demo
 			}
 		}
 
-		// Stage 2: Multi-iteration A-Trous spatial filter (or bypass blit).
+		// Stage 2: Variance-Guided, Tangent-Plane, Hit-Dist/Penumbra-Adaptive A-Trous.
 		if (req.spatialEnabled && !m_spatialPipeline.isNull() && !m_spatialLayout.isNull()
-			&& !m_scratchViews[0].isNull() && !m_scratchViews[1].isNull())
+			&& !m_scratchViews[0].isNull() && !m_scratchViews[1].isNull()
+			&& !auxWriteView.isNull() && !req.cameraBuffer.isNull())
 		{
 			const uint32_t iterations = std::clamp(req.spatialIterations, 1u, 5u);
 			rhi::TextureViewHandle source = spatialSource;
@@ -290,13 +359,17 @@ namespace demo
 			{
 				const bool last = (i == iterations - 1u);
 				const rhi::TextureViewHandle dest = last ? req.resolvedView : m_scratchViews[i % 2u];
-				const std::array<rhi::ArgumentWrite, 5> writes{{
+				const std::array<rhi::ArgumentWrite, 7> writes{{
 					{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = source,
 					 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
 					{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = req.depthView},
 					{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer1View},
 					{.binding = 3, .type = rhi::ArgumentType::storageTexture, .textureView = dest},
 					{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = req.gbuffer0View},
+					{.binding = 5, .type = rhi::ArgumentType::sampledTexture, .textureView = auxWriteView,
+					 .accessIntent = rhi::ArgumentAccessIntent::readWrite},
+					{.binding = 6, .type = rhi::ArgumentType::uniformBuffer, .buffer = req.cameraBuffer,
+					 .offset = req.cameraOffset, .size = sizeof(shaderio::CameraUniforms)},
 				}};
 				const rhi::ArgumentTableHandle table =
 					(m_spatialPoolCursor < kSpatialPoolPerFrame)
@@ -307,13 +380,14 @@ namespace demo
 					break;
 				}
 				renderDevice.getRHIDevice().updateArgumentTable(table, writes);
-				const shaderio::GPUDrivenAOPushConstants push{
+				const shaderio::SignalReconPushConstants push{
 					.params0 = glm::vec4(static_cast<float>(req.extent.width),
 					                     static_cast<float>(req.extent.height),
 					                     static_cast<float>(1u << i),
-					                     0.0f),
-					.params1 = glm::vec4(req.depthEdgeScale, req.normalEdgePower,
-					                     req.luminanceEdgeScale, req.roughnessEdgeWeight),
+					                     static_cast<float>(kindIdx)),
+					.params1 = glm::vec4(req.planeDistScale, req.normalEdgePower,
+					                     req.variancePhiL, req.roughnessEdgeWeight),
+					.params2 = glm::vec4(req.hitDistAdaptiveStrength, req.sunTanAngularRadius, 0.0f, 0.0f),
 				};
 				rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 				enc->setPipeline(m_spatialPipeline);

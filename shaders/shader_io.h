@@ -273,6 +273,15 @@ struct GPUDrivenSSRPushConstants
   vec4 params1;  // stride, maxDistance, confidenceScale, frameIndex (float cast of frameIndex % 64)
 };
 
+// Unified NRD-style SignalReconstruction push constants (ReBLUR dual-history + SIGMA penumbra).
+struct SignalReconPushConstants
+{
+  vec4 params0;  // temporal: (w, h, maxSlowFrames, signalKind); spatial: (w, h, stepSize, signalKind)
+  vec4 params1;  // temporal: (varClampSigma, antiLagStrength, fastMaxFrames, hasHitDist);
+                 // spatial:  (planeDistScale, normalEdgePower, variancePhiL, roughnessEdgeWeight)
+  vec4 params2;  // (hitDistAdaptiveStrength, sunTanAngularRadius, reserved, reserved)
+};
+
 struct PushConstantCompute
 {
   uint64_t bufferAddress;

@@ -52,6 +52,8 @@ namespace demo
 
 		SignalReconstruction::DenoiseRequest base{};
 		base.extent = extent;
+		base.historyReadIndex = readIdx;
+		base.historyWriteIndex = writeIdx;
 		base.depthView = sceneView->sceneDepthView;
 		base.gbuffer0View = sceneView->gbufferViews[0];
 		base.gbuffer1View = sceneView->gbufferViews[1];
@@ -63,10 +65,11 @@ namespace demo
 		base.temporalEnabled = cfg.rtgiTemporalEnabled;
 		base.spatialEnabled = cfg.rtgiSpatialEnabled;
 		base.maxHistoryFrames = cfg.rtgiHistoryMaxFrames;
+		base.fastHistoryMaxFrames = 3u;
 		base.spatialIterations = cfg.rtgiSpatialIterations;
 
-		// 1. Diffuse RTGI (disable variance clamp only during white-furnace checks
-		// so furnace integration stays exact; normal runs clamp fireflies cleanly).
+		// 1. Diffuse RTGI (ReBLUR fast/slow dual-history anti-lag + variance-guided tangent-plane A-Trous;
+		// furnace mode disables variance clamp & anti-lag so white-furnace integration stays exact).
 		{
 			const bool furnaceActive = m_renderer->isRTGIFurnaceEnabled();
 			SignalReconstruction::DenoiseRequest req = base;
@@ -79,12 +82,16 @@ namespace demo
 			req.resolvedView = m_renderer->getRTGIDiffuseResolvedView();
 			req.resolvedImage = m_renderer->getRTGIDiffuseResolvedImage();
 			req.varianceClampSigma = furnaceActive ? 0.0f : 2.0f;
-			req.luminanceEdgeScale = furnaceActive ? 5.0f : 1.5f;
+			req.antiLagStrength = furnaceActive ? 0.0f : 1.0f;
+			req.rawHasHitDistance = !furnaceActive;
+			req.variancePhiL = furnaceActive ? 0.0f : 4.0f;
+			req.hitDistAdaptiveStrength = furnaceActive ? 0.0f : 1.0f;
 			req.roughnessEdgeWeight = 0.0f;
 			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
 		}
 
-		// 2. Specular RT Reflection (parallax-aware reprojection + roughness edge-stopping + variance clamp).
+		// 2. Specular RT Reflection (parallax-aware reprojection + fast/slow anti-lag +
+		// roughness/hit-distance-adaptive A-Trous).
 		if (cfg.rtgiReflectionsEnabled && !m_renderer->getRTReflectionRawView().isNull())
 		{
 			SignalReconstruction::DenoiseRequest req = base;
@@ -97,6 +104,10 @@ namespace demo
 			req.resolvedView = m_renderer->getRTReflectionResolvedView();
 			req.resolvedImage = m_renderer->getRTReflectionResolvedImage();
 			req.varianceClampSigma = 2.0f;
+			req.antiLagStrength = 1.0f;
+			req.rawHasHitDistance = true;
+			req.variancePhiL = 3.0f;
+			req.hitDistAdaptiveStrength = 1.0f;
 			req.roughnessEdgeWeight = 12.0f;
 			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
 		}

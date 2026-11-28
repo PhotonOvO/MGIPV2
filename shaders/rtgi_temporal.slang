@@ -1,15 +1,19 @@
-// rtgi_temporal.slang — unified temporal accumulation for Hybrid RT signals
-// (Diffuse RTGI, Pure RT Reflection, Stochastic Direct Diffuse/Specular, RTAO).
+// rtgi_temporal.slang — NRD-inspired (ReBLUR + SIGMA) temporal accumulation for
+// Hybrid RT signals (Diffuse RTGI, Pure RT Reflection, Stochastic Direct, RTAO).
 //
-// Features:
-//  - Surface motion-vector reprojection (`temporalVelocity`) with per-tap
-//    joint depth + normal disocclusion rejection (`PrevDepth` + `PrevNormal`).
-//  - Parallax-Aware Reflection Reprojection (`params0.w > 0.5`): computes the
-//    virtual reflected world point using `raw.a` (hit distance) and blends
-//    between virtual-point reprojection (smooth) and surface reprojection (rough).
-//  - Optional 3x3 neighborhood variance clamping (`params1.x > 0.0`) to suppress
-//    fireflies and fast-shadow ghosting while preserving exact white-furnace
-//    averages when sigma == 0.
+// Core upgrades over basic single-history temporal blending:
+//  1. Fast / Slow Dual-History Anti-Lag (ReBLUR): tracks fast-response luminance
+//     (max ~3 frames) alongside slow history in `temporalAuxOutput.r`; when fast
+//     and slow diverge (moving shadow, toggling light, sweeping reflection), clamps
+//     effective history length downward so ghosting clears in 2-3 frames while static
+//     surfaces retain full slow-history smoothness.
+//  2. Temporal Second-Moment Tracking (`temporalAuxOutput.g`): accumulates E[L^2]
+//     for true SVGF / ReBLUR variance-guided A-Trous spatial filtering.
+//  3. Temporally Stabilized Hit / Penumbra Distance (`temporalAuxOutput.b`): feeds
+//     hit-distance-adaptive contact sharpening (ReBLUR) and physical penumbra kernel
+//     scaling (SIGMA) in the spatial pass.
+//  4. Parallax-Aware Reflection Reprojection (`signalKind == 1`): blends virtual
+//     reflected hit point reprojection (smooth) with surface motion vector (rough).
 #include "shader_io.h"
 
 [[vk::binding(0, 0)]]
@@ -32,9 +36,19 @@ Texture2D<float2> temporalVelocity;
 Texture2D<float2> temporalPrevNormal;
 [[vk::binding(9, 0)]]
 Texture2D<float4> temporalGBuffer0;
+[[vk::binding(10, 0)]]
+Texture2D<float4> temporalAuxHistory;
+[[vk::binding(11, 0)]]
+RWTexture2D<float4> temporalAuxOutput;
 
 [[vk::push_constant]]
-ConstantBuffer<GPUDrivenAOPushConstants> temporalPush;
+ConstantBuffer<SignalReconPushConstants> temporalPush;
+
+static const uint kSignalDiffuseGI          = 0u;
+static const uint kSignalSpecularReflection = 1u;
+static const uint kSignalDirectDiffuse      = 2u;
+static const uint kSignalDirectSpecular     = 3u;
+static const uint kSignalAmbientOcclusion   = 4u;
 
 float2 temporalFbUvToNdc(float2 uv)
 {
@@ -73,7 +87,6 @@ float3 temporalReconstructWorld(float2 uv, float depth)
     return w.xyz / w.w;
 }
 
-// Reverse-Z linearization matching shader.light.slang linearizeViewZ.
 float temporalLinearize(float ndcDepth)
 {
     const float a = camera.projection[2][2];
@@ -84,6 +97,11 @@ float temporalLinearize(float ndcDepth)
     }
     const float near = abs(a + 1.0) > 1.0e-5 ? abs(b / (a + 1.0)) : 0.1;
     return near / max(ndcDepth, 1.0e-7);
+}
+
+float temporalLuminance(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
 [shader("compute")]
@@ -97,9 +115,13 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     const int2 coord = int2(dispatchThreadId.xy);
     const float2 uv = (float2(coord) + 0.5) / float2(size);
-    const float maxFrames = max(temporalPush.params0.z, 1.0);
-    const bool isParallaxReflection = temporalPush.params0.w > 0.5;
+    const float maxSlowFrames = max(temporalPush.params0.z, 1.0);
+    const uint signalKind = uint(temporalPush.params0.w + 0.5);
+    const bool isParallaxReflection = (signalKind == kSignalSpecularReflection);
     const float varianceClampSigma = temporalPush.params1.x;
+    const float antiLagStrength = saturate(temporalPush.params1.y);
+    const float maxFastFrames = max(temporalPush.params1.z, 1.0);
+    const bool rawHasHitDist = temporalPush.params1.w > 0.5;
 
     uint fullW = size.x;
     uint fullH = size.y;
@@ -112,13 +134,14 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     if(depth <= 0.0001)
     {
         temporalOutput[dispatchThreadId.xy] = float4(raw.rgb, isParallaxReflection ? -1.0 : 0.0);
+        temporalAuxOutput[dispatchThreadId.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    // Preserve untraced reflection sentinel (a < 0) for rough pixels so lighting
-    // smoothly falls back to prefiltered IBL without darkening rough surfaces.
+    // Preserve untraced reflection sentinel (a < 0) for matte rough pixels.
     if(isParallaxReflection && raw.a < 0.0)
     {
         temporalOutput[dispatchThreadId.xy] = float4(0.0, 0.0, 0.0, -1.0);
+        temporalAuxOutput[dispatchThreadId.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -131,17 +154,18 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float4 prevClip = mul(camera.prevUnjitteredViewProjection, float4(worldPos, 1.0));
     const float expectedPrevViewZ = prevClip.w > 1.0e-4 ? prevClip.w : temporalLinearize(depth);
 
-    // For specular reflections, compute parallax-aware virtual-hit reprojection UV
-    // using the reflected ray hit distance stored in raw.a (dominant on smooth surfaces).
+    const float rawHitDist = rawHasHitDist ? max(raw.a, 0.0) : 0.0;
+
+    // Parallax-aware reflection virtual-hit reprojection on glossy surfaces.
     float2 prevUv = surfacePrevUv;
     float parallaxFactor = 0.0;
-    if(isParallaxReflection && raw.a > 0.01)
+    if(isParallaxReflection && rawHitDist > 0.01)
     {
         const float3 viewVec = worldPos - camera.cameraPosition;
         const float viewDist = length(viewVec);
         if(viewDist > 1.0e-4)
         {
-            const float3 virtualPos = worldPos + (viewVec / viewDist) * min(raw.a, 50.0);
+            const float3 virtualPos = worldPos + (viewVec / viewDist) * min(rawHitDist, 50.0);
             const float4 prevVirtualClip = mul(camera.prevUnjitteredViewProjection, float4(virtualPos, 1.0));
             if(prevVirtualClip.w > 1.0e-4)
             {
@@ -157,16 +181,19 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float3 historyColor = float3(0, 0, 0);
     float historyLen = 0.0;
+    float prevFastLuma = 0.0;
+    float prevMoment2 = 0.0;
+    float prevHitDist = rawHitDist;
+
     if(prevClip.w > 0.0 && all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
     {
-        // Bilinear 4-tap history fetch with per-tap depth + normal disocclusion rejection.
         const float2 prevPixel = prevUv * float2(size) - 0.5;
         const int2 base = int2(floor(prevPixel));
         const float2 frac = prevPixel - float2(base);
         float3 acc = float3(0, 0, 0);
         float wsum = 0.0;
         float lenAcc = 0.0;
-        // Relax depth/normal tolerance slightly for parallax-shifted reflection taps.
+        float4 auxAcc = float4(0, 0, 0, 0);
         const float depthTol = lerp(0.05, 0.12, parallaxFactor);
         const float normalTol = lerp(0.85, 0.70, parallaxFactor);
         [unroll]
@@ -189,8 +216,10 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                     const float4 h = temporalHistory.Load(int3(tap, 0));
                     if(h.a > 0.0)
                     {
+                        const float4 aux = temporalAuxHistory.Load(int3(tap, 0));
                         acc += h.rgb * bw;
                         lenAcc += h.a * bw;
+                        auxAcc += aux * bw;
                         wsum += bw;
                     }
                 }
@@ -200,11 +229,17 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             historyColor = acc / wsum;
             historyLen = lenAcc / wsum;
+            const float4 prevAux = auxAcc / wsum;
+            prevFastLuma = prevAux.r;
+            prevMoment2 = prevAux.g;
+            prevHitDist = prevAux.b;
         }
     }
 
-    // Optional 3x3 neighborhood variance clamp (suppresses fireflies & stale shadow trails).
-    if(historyLen > 0.0 && varianceClampSigma > 0.0)
+    // 3x3 raw neighborhood stats (used for optional variance clamping and initial variance estimate).
+    float3 neighMean = raw.rgb;
+    float3 neighStd = float3(0, 0, 0);
+    if(varianceClampSigma > 0.0 || antiLagStrength > 0.0)
     {
         float3 m1 = float3(0, 0, 0);
         float3 m2 = float3(0, 0, 0);
@@ -220,16 +255,73 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                 m2 += c * c;
             }
         }
-        const float3 mean = m1 * (1.0 / 9.0);
-        const float3 stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0, 0, 0)));
-        const float3 boxMin = max(mean - stddev * varianceClampSigma, float3(0, 0, 0));
-        const float3 boxMax = mean + stddev * varianceClampSigma;
+        neighMean = m1 * (1.0 / 9.0);
+        neighStd = sqrt(max(m2 * (1.0 / 9.0) - neighMean * neighMean, float3(0, 0, 0)));
+    }
+
+    const float rawLuma = temporalLuminance(max(raw.rgb, float3(0, 0, 0)));
+    const float neighLuma = temporalLuminance(max(neighMean, float3(0, 0, 0)));
+
+    // --- NRD ReBLUR Fast / Slow Dual-History Anti-Lag ---
+    const float fastLen = min(historyLen + 1.0, maxFastFrames);
+    const float fastAlpha = 1.0 / fastLen;
+    // Feed neighborhood-smoothed luminance into fast history to resist single-sample Monte Carlo noise
+    // while still reacting within 2-3 frames to real shadow / light / disocclusion changes.
+    const float fastInputLuma = (antiLagStrength > 0.0) ? lerp(rawLuma, neighLuma, 0.5) : rawLuma;
+    const float newFastLuma = (historyLen > 0.0) ? lerp(prevFastLuma, fastInputLuma, fastAlpha) : fastInputLuma;
+
+    float effectiveHistoryLen = historyLen;
+    if(historyLen > 0.0 && antiLagStrength > 0.0)
+    {
+        const float slowLuma = temporalLuminance(max(historyColor, float3(0, 0, 0)));
+        const float neighSigmaL = max(temporalLuminance(neighStd), 0.02);
+        const float discrepancy = abs(newFastLuma - slowLuma);
+        // Trigger anti-lag only when fast vs slow divergence exceeds expected local Monte Carlo noise.
+        const float relDiff = discrepancy / max(max(newFastLuma, slowLuma) + neighSigmaL * 0.75, 0.05);
+        const float antiLag = smoothstep(0.28, 0.78, relDiff) * antiLagStrength
+                            * saturate((historyLen - maxFastFrames) / 4.0);
+        effectiveHistoryLen = lerp(historyLen, min(historyLen, maxFastFrames), antiLag);
+    }
+
+    // Optional 3x3 neighborhood variance clamping (disabled when sigma == 0 for exact white furnace).
+    if(effectiveHistoryLen > 0.0 && varianceClampSigma > 0.0)
+    {
+        const float3 boxMin = max(neighMean - neighStd * varianceClampSigma, float3(0, 0, 0));
+        const float3 boxMax = neighMean + neighStd * varianceClampSigma;
         historyColor = clamp(historyColor, boxMin, boxMax);
     }
 
-    // Standard exponential / running average: alpha = 1 / min(historyLen + 1, maxFrames).
-    const float newLen = min(historyLen + 1.0, maxFrames);
+    const float newLen = min(effectiveHistoryLen + 1.0, maxSlowFrames);
     const float alpha = 1.0 / newLen;
-    const float3 blended = historyLen > 0.0 ? lerp(historyColor, raw.rgb, alpha) : raw.rgb;
-    temporalOutput[dispatchThreadId.xy] = float4(max(blended, float3(0, 0, 0)), newLen);
+    const float3 blended = (effectiveHistoryLen > 0.0) ? lerp(historyColor, raw.rgb, alpha) : raw.rgb;
+    const float3 clampedOut = max(blended, float3(0, 0, 0));
+
+    // Temporal 2nd moment E[L^2] for variance-guided A-Trous spatial filtering.
+    const float newMoment2 = (effectiveHistoryLen > 0.0)
+        ? lerp(prevMoment2, rawLuma * rawLuma, alpha)
+        : (rawLuma * rawLuma + dot(neighStd, neighStd));
+
+    // Temporally stabilized hit / occluder distance (fast 6-frame window so penumbra/contact updates quickly).
+    float newHitDist = rawHitDist;
+    if(rawHasHitDist && effectiveHistoryLen > 0.0)
+    {
+        const float hitAlpha = 1.0 / min(effectiveHistoryLen + 1.0, 6.0);
+        // For Direct light (SIGMA), blend occluder distance smoothly only when shadowed or nearby.
+        if(signalKind == kSignalDirectDiffuse || signalKind == kSignalDirectSpecular)
+        {
+            newHitDist = (rawHitDist > 0.0 && prevHitDist > 0.0)
+                ? lerp(prevHitDist, rawHitDist, hitAlpha)
+                : max(rawHitDist, prevHitDist * (1.0 - hitAlpha));
+        }
+        else
+        {
+            newHitDist = lerp(prevHitDist, rawHitDist, hitAlpha);
+        }
+    }
+
+    // Store normalized slow variance directly in .a for fast access in spatial pass?
+    // Keep .a = slowLuma so spatial computes true Var = max(0, moment2 - slowLuma^2).
+    const float slowOutLuma = temporalLuminance(clampedOut);
+    temporalOutput[dispatchThreadId.xy] = float4(clampedOut, newLen);
+    temporalAuxOutput[dispatchThreadId.xy] = float4(newFastLuma, newMoment2, newHitDist, slowOutLuma);
 }
