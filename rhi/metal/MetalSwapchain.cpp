@@ -188,9 +188,10 @@ void MetalSwapchain::registerFgUiOverlays()
   {
     MTL::Texture* overlay = m_frameGen.uiOverlayAt(i);
     if(overlay == nullptr) continue;
+    const TextureFormat overlayFormat = getFormat();
     const TextureDesc desc{
       .dimension = TextureDimension::e2D,
-      .format = TextureFormat::rgba8Unorm,
+      .format = overlayFormat,
       .usage = TextureUsageFlags::colorAttachment | TextureUsageFlags::sampled | TextureUsageFlags::transferDst,
       .extent = {m_extent.width, m_extent.height, 1},
       .mipLevels = 1,
@@ -202,7 +203,7 @@ void MetalSwapchain::registerFgUiOverlays()
     m_fgUiOverlayHandles[i] = m_device->registerSwapchainTexture(overlay, desc);
     m_fgUiOverlayViews[i] = m_device->createTextureView(TextureViewCreateDesc{
       .image = m_fgUiOverlayHandles[i],
-      .format = TextureFormat::rgba8Unorm,
+      .format = overlayFormat,
       .viewType = ImageViewType::e2D,
       .aspect = TextureAspect::color,
       .baseMipLevel = 0,

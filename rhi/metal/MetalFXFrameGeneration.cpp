@@ -180,6 +180,34 @@ void MetalFXFrameGeneration::releaseTargets()
   }
 }
 
+void MetalFXFrameGeneration::ensureInterpolator(uint32_t inputWidth, uint32_t inputHeight)
+{
+  if(!m_supported || m_device == nullptr || m_compiler == nullptr ||
+     m_width == 0 || m_height == 0 || inputWidth == 0 || inputHeight == 0)
+    return;
+  if(m_interpolator != nullptr && m_inputWidth == inputWidth && m_inputHeight == inputHeight)
+    return;
+  if(m_interpolator != nullptr)
+  {
+    drainPendingPresents();
+    m_interpolator->release();
+    m_interpolator = nullptr;
+  }
+  auto* desc = MTLFX::FrameInterpolatorDescriptor::alloc()->init();
+  desc->setInputWidth(inputWidth);
+  desc->setInputHeight(inputHeight);
+  desc->setOutputWidth(m_width);
+  desc->setOutputHeight(m_height);
+  desc->setColorTextureFormat(MTL::PixelFormatBGRA8Unorm);
+  desc->setOutputTextureFormat(MTL::PixelFormatBGRA8Unorm);
+  desc->setDepthTextureFormat(MTL::PixelFormatDepth32Float);
+  desc->setMotionTextureFormat(MTL::PixelFormatRG16Float);
+  m_interpolator = desc->newFrameInterpolator(m_device, m_compiler);
+  desc->release();
+  m_inputWidth = inputWidth;
+  m_inputHeight = inputHeight;
+}
+
 void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
 {
   if(!m_supported || width == 0 || height == 0)
@@ -189,18 +217,11 @@ void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
   drainPendingPresents();
   releaseTargets();
   if(m_interpolator != nullptr) { m_interpolator->release(); m_interpolator = nullptr; }
-
-  auto* desc = MTLFX::FrameInterpolatorDescriptor::alloc()->init();
-  desc->setInputWidth(width);
-  desc->setInputHeight(height);
-  desc->setOutputWidth(width);
-  desc->setOutputHeight(height);
-  desc->setColorTextureFormat(MTL::PixelFormatBGRA8Unorm);
-  desc->setOutputTextureFormat(MTL::PixelFormatBGRA8Unorm);
-  desc->setDepthTextureFormat(MTL::PixelFormatDepth32Float);
-  desc->setMotionTextureFormat(MTL::PixelFormatRG16Float);
-  m_interpolator = desc->newFrameInterpolator(m_device, m_compiler);
-  desc->release();
+  m_inputWidth = 0;
+  m_inputHeight = 0;
+  m_width = width;
+  m_height = height;
+  ensureInterpolator(width, height);
 
   auto* texDesc = MTL::TextureDescriptor::texture2DDescriptor(
     MTL::PixelFormatBGRA8Unorm, width, height, false);
@@ -216,10 +237,15 @@ void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
   }
   texDesc->release();
 
-  // Screen-space UI overlay (RGBA8 so ImGui alpha blends correctly). Rendered by
-  // the render layer, alpha-blended onto the drawable by the present thread.
+  // Screen-space UI overlay matching the swapchain pixel format so ImGui's
+  // swapchain pipeline binds cleanly under Metal API validation. Alpha-blended
+  // onto each drawable by the present thread's copyBlendKernel.
+  const MTL::PixelFormat uiFormat =
+    (m_layer != nullptr && m_layer->pixelFormat() != MTL::PixelFormatInvalid)
+      ? m_layer->pixelFormat()
+      : MTL::PixelFormatBGRA8Unorm;
   auto* uiDesc = MTL::TextureDescriptor::texture2DDescriptor(
-    MTL::PixelFormatRGBA8Unorm, width, height, false);
+    uiFormat, width, height, false);
   uiDesc->setStorageMode(MTL::StorageModePrivate);
   uiDesc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
   for(uint32_t i = 0; i < kNumBuffers; ++i)
@@ -290,7 +316,16 @@ void MetalFXFrameGeneration::encodeInterpolation(
   float motionScaleX, float motionScaleY, float jitterX, float jitterY,
   float fovRadians, float nearZ, float farZ, float aspect)
 {
-  if(m_interpolator == nullptr || commandBuffer == nullptr)
+  if(commandBuffer == nullptr)
+    return;
+  const uint32_t inW = (motion != nullptr)
+    ? static_cast<uint32_t>(motion->width())
+    : ((depth != nullptr) ? static_cast<uint32_t>(depth->width()) : m_width);
+  const uint32_t inH = (motion != nullptr)
+    ? static_cast<uint32_t>(motion->height())
+    : ((depth != nullptr) ? static_cast<uint32_t>(depth->height()) : m_height);
+  ensureInterpolator(inW, inH);
+  if(m_interpolator == nullptr)
     return;
   if(m_fgResidencySet != nullptr)
     commandBuffer->useResidencySet(m_fgResidencySet);
