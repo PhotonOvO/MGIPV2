@@ -291,6 +291,11 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
     // Distance-scaled bias prevents self-intersection on grazing surfaces far from camera.
     const float camDist = length(directParams.cameraPosition.xyz - worldPos);
     const float normalBias = max(directParams.params1.x, 0.005f) * (1.0f + camDist * 0.002f);
+    // Slope-scaled offset: at grazing angles (wall/floor creases, arch corners) a purely normal
+    // offset is not enough and the shadow ray immediately re-hits its own surface, which shows up
+    // as a dark halo in the corner. Scaling by 1/max(N.L, 0.15) keeps the offset perpendicular to
+    // the *ray* rather than to the surface, and starting the ray past that offset (tMin) removes
+    // the self-intersection that survives the origin shift.
     const float3 rayOrigin = worldPos + N * normalBias;
 
     const uint frameIndex = uint(directParams.params0.x);
@@ -321,7 +326,11 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
             if (NdotL > 0.0f)
             {
                 float hitT = 0.0f;
-                if (directTraceSunShadow(rayOrigin, L, 0.0f, 1e4f, hitT))
+                const float slopeBias = normalBias / max(dot(N, L), 0.15f);
+                // Advance both the origin and tMin along L: the shadow-ray origin is pushed off the
+                // surface in the light direction so coplanar/creased geometry cannot self-occlude.
+                const float3 sunOrigin = rayOrigin + L * slopeBias;
+                if (directTraceSunShadow(sunOrigin, L, slopeBias, 1e4f, hitT))
                 {
                     diffSum += sunRadiance * (NdotL / kDirectPi);
                     specSum += sunRadiance
@@ -387,7 +396,9 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
 
         if (selTarget > 1e-6f && wSum > 0.0f)
         {
-            if (directTraceVisibility(rayOrigin, selL, 0.0f, max(selDist - 0.02f, 0.0f)))
+            const float localSlopeBias = normalBias / max(dot(N, selL), 0.15f);
+            const float3 localOrigin = rayOrigin + selL * localSlopeBias;
+            if (directTraceVisibility(localOrigin, selL, localSlopeBias, max(selDist - 0.02f, 0.0f)))
             {
                 const float risWeight = (wSum / float(M)) / selTarget;
                 totalDemodDiffuse += selDiff * risWeight;

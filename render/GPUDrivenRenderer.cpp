@@ -12577,8 +12577,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return 2u;
 		}
-		if (value != nullptr
-			&& (std::strcmp(value, "hit") == 0 || std::strcmp(value, "hitgray") == 0))
+		// "hit" forces the white albedo; "hitgray" must keep the real material albedo (that is the
+		// whole point of the grey run: verify that albedo actually reaches the bounce chain).
+		if (value != nullptr && std::strcmp(value, "hit") == 0)
 		{
 			return 1u;
 		}
