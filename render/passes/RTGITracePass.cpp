@@ -138,7 +138,11 @@ namespace demo
 		params.params3[2] = static_cast<float>(flags);
 		// params3.w is unused by both kernels; the diffuse kernel reads it as the world-space
 		// radiance cache cell size (0 disables the cache).
-		params.params3[3] = rtgiConfig.radianceCacheEnabled
+		static const bool cacheForcedOff = [] {
+			const char* v = std::getenv("MGIP_RTGI_CACHE");
+			return v != nullptr && std::strcmp(v, "0") == 0;
+		}();
+		params.params3[3] = (rtgiConfig.radianceCacheEnabled && !cacheForcedOff)
 			? rtgiConfig.radianceCacheCellSize
 			: 0.0f;
 		const float projA = camera.projection[2][2];
@@ -155,7 +159,7 @@ namespace demo
 			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
 		params.params4[2] = static_cast<float>(bindlessTexViews.size());
 		// Radiance cache tag: an entry is valid only when written by the previous frame.
-		params.params4[3] = rtgiConfig.radianceCacheEnabled
+		params.params4[3] = (rtgiConfig.radianceCacheEnabled && !cacheForcedOff)
 			? static_cast<float>(static_cast<uint32_t>(context.frameNumber) ^ 1u) : -1.0f;
 
 		if (m_renderer->isRTGIFurnaceEnabled() && !m_renderer->isRTGIFurnaceNormalMode())
