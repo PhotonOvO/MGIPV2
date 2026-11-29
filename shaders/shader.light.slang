@@ -1124,6 +1124,21 @@ float4 fragmentMain(VSOutput input) : SV_Target
     vec3 emissiveAreaLights = evaluateFlaxEmissiveAreaLights(N, V, worldPos, baseColor, metallic, roughness);
 
     vec3 color = ambient + directColor + emissiveAreaLights + emissiveSample.rgb;
+    // Term isolation views: 9 = direct + shadows only, 10 = indirect (GI) only. They let a dark
+    // patch be attributed to the shadowed direct term or to the reconstructed indirect term
+    // without guessing from the composited frame.
+    if(rtgiEnabled() && lighting.light.phase7Info.z > 8.5)
+    {
+        const int termView = int(lighting.light.phase7Info.z + 0.5);
+        if(termView == 9)
+        {
+            return vec4(directColor + emissiveSample.rgb, 1.0);
+        }
+        if(termView == 10)
+        {
+            return vec4(ambient + emissiveAreaLights, 1.0);
+        }
+    }
     return float4(toneMapACES(color), shadowSignal);
 }
 

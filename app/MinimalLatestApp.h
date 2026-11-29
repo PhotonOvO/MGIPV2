@@ -8719,7 +8719,8 @@ inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& c
 
   const char* debugViews[] = {"Off", "Diffuse raw", "Diffuse resolved", "Reflection raw",
                               "Reflection resolved", "History length", "Hit distance",
-                              "Furnace white (E/PI)", "Furnace tinted (E/PI)"};
+                              "Furnace white (E/PI)", "Furnace tinted (E/PI)",
+                              "Direct + shadows only", "Indirect (GI) only"};
   int debugView = config.rtgiDebugView;
   if(ImGui::Combo("RTGI Debug View", &debugView, debugViews, IM_ARRAYSIZE(debugViews)))
   {
