@@ -543,7 +543,20 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
 {
     const float3 albedo = max(hit.albedo, float3(0, 0, 0));
     float3 Lo = shadeHitDirect(hit, hitPos, rayDir, seed);
-    Lo += albedo * rtgiSampleEnvironment(hit.normal);
+    // Environment (sky) contribution WITH visibility. The previous form, albedo * sky(N), was a
+    // pure directional equirect lookup: no occlusion test, and its horizon produced a hard,
+    // noise-free edge wherever the shading normal crossed the environment horizon - visible as a
+    // curved patch that no amount of extra bounces or shorter rays could remove, because it is a
+    // path *termination* term rather than transport. A cosine-weighted sample of the environment
+    // with a shadow ray is the same unbiased estimator for a uniform environment (the furnace
+    // identity E = PI is preserved) but resolves the arch/alcove occlusion like an offline tracer.
+    const float u1 = rtgiRadicalInverse(rtgiHash(seed ^ 0x7A3F19C5u));
+    const float u2 = rtgiRadicalInverse(rtgiHash(seed ^ 0x2C6B8DA7u));
+    const float3 envDir = rtgiCosineHemisphere(float2(u1, u2), hit.normal);
+    const float hitBias = max(rtgiParams.params1.y, 0.0f);
+    const float envVis = rtTraceVisibilityRay(hitPos + hit.normal * hitBias, envDir, hitBias, 1e4f)
+        ? 1.0f : 0.0f;
+    Lo += albedo * rtgiSampleEnvironment(envDir) * envVis;
     return Lo;
 }
 
