@@ -1157,7 +1157,9 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
 
     // T6.3: RTGI debug view bypasses lighting and displays the selected target.
     const int rtgiDebugView = int(max(lighting.light.phase7Info.z, 0.0) + 0.5);
-    if(rtgiDebugView > 0 && rtgiEnabled())
+    // Views 9/10 are term-isolation passes: they are produced by the lighting path below, not by
+    // evaluateRTGIDebugView, so they must fall through instead of bypassing it.
+    if(rtgiDebugView > 0 && rtgiDebugView < 9 && rtgiEnabled())
     {
         return float4(evaluateRTGIDebugView(rtgiDebugView, input.uv), 1.0);
     }
@@ -1208,8 +1210,22 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
     }
     vec3 emissiveAreaLights = evaluateFlaxEmissiveAreaLights(N, V, worldPos, baseColor, metallic, roughness);
 
-    const vec3 hdrColor =
+    vec3 hdrColor =
         max(ambient + directColor + emissiveAreaLights + emissiveSample.rgb, 0.0);
+    // Term isolation views: 9 = direct + shadows, 10 = indirect (GI). Lets a dark patch be
+    // attributed to the shadowed direct term or to the reconstructed indirect term.
+    if(rtgiEnabled())
+    {
+        const int termView = int(lighting.light.phase7Info.z + 0.5);
+        if(termView == 9)
+        {
+            hdrColor = directColor + emissiveSample.rgb;
+        }
+        else if(termView == 10)
+        {
+            hdrColor = ambient + emissiveAreaLights;
+        }
+    }
 
     // Quantize in log2 space so each step is *relative* (2^(1/32) ~ 2.2%).
     // A linear floor() snapped every channel independently, which turned a dim
