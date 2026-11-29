@@ -159,9 +159,15 @@ void CS_TraceRTAO(uint3 tid : SV_DispatchThreadID)
         const float3 dir = rtaoCosineHemisphere(u, N);
 
         RayDesc ray;
-        ray.Origin = origin;
+        // Start the ray past the origin offset: with TMin = 0 a cosine-hemisphere ray immediately
+        // re-hits the emitting surface (the triangle the origin sits on), so creases and corners
+        // read as ~100% occluded and show up as a dark halo. Bias is scaled by 1/max(dir.N, 0.2)
+        // so grazing rays - the ones a corner actually produces - get a proportionally larger
+        // guard band, which is where the artefact lives.
+        const float aoSlopeBias = bias / max(dot(dir, N), 0.2f);
+        ray.Origin = origin + dir * aoSlopeBias;
         ray.Direction = dir;
-        ray.TMin = 0.0f;
+        ray.TMin = aoSlopeBias;
         ray.TMax = radius;
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
         q.TraceRayInline(sceneAS,

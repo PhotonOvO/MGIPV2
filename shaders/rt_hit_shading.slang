@@ -442,7 +442,12 @@ float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
         return float3(0, 0, 0);
 
     const float hitBias = max(rtgiParams.params1.y, 0.0f);
-    if (!rtTraceVisibilityRay(hitPos + N * hitBias, selectedL, 0.0f, selectedDist))
+    // Slope-scaled guard band. In a crease the selected light is nearly tangent to the surface, so
+    // a pure normal offset leaves the ray inside the neighbouring wall and the vertex reads as
+    // fully shadowed - the dark halo that shows up in corners and along wall/floor joins.
+    const float risSlopeBias = hitBias / max(dot(N, selectedL), 0.15f);
+    if (!rtTraceVisibilityRay(hitPos + N * hitBias + selectedL * risSlopeBias, selectedL,
+                              risSlopeBias, selectedDist))
         return float3(0, 0, 0);
 
     const float risWeight = (wSum / float(M)) / selectedTarget;
@@ -515,8 +520,12 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
         float shadow = 1.0f;
         if ((flags & kRTGIFlagSunShadow) != 0u)
         {
-            if (!rtTraceVisibilityRay(hitPos + N * hitBias, sunDir, 0.0f, 1e4f))
+            const float sunSlopeBias = hitBias / max(sunNdotL, 0.15f);
+            if (!rtTraceVisibilityRay(hitPos + N * hitBias + sunDir * sunSlopeBias, sunDir,
+                                      sunSlopeBias, 1e4f))
+            {
                 shadow = 0.0f;
+            }
         }
         Lo += albedo * (1.0f / kRTGIPi) * rtgiParams.sunColor.rgb
               * (rtgiParams.sunDirection.w * sunNdotL * shadow);
