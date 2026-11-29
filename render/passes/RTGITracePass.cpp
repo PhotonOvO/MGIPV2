@@ -118,7 +118,16 @@ namespace demo
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
 			| (rtgiConfig.rtgiSunShadow ? 8u : 0u);
-		if (rtgiConfig.rtgiMultiBounce && m_renderer->isTAAHistoryValid())
+		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
+		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
+		// false whenever MetalFX temporal upscaling or automation runs the resolve in
+		// pass-through mode -- even though that resolve still *writes* the history. Gate on
+		// "the history has been written at least once" instead, and rely on the per-tap
+		// depth comparison to reject stale reprojections.
+		if (rtgiConfig.rtgiMultiBounce
+			&& m_renderer->didTAAResolveWriteHistoryThisFrame()
+			&& !sceneView->sceneColorHistoryReadView.isNull()
+			&& !m_renderer->getRTGIPrevDepthView().isNull())
 		{
 			flags |= 1u;
 		}

@@ -445,8 +445,12 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
             if (all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
             {
                 const float prevDepth = prevDepthTex.SampleLevel(linearSampler, prevUv, 0.0f).r;
+                // Reject unwritten / stale history: an uninitialised depth texel is NaN or
+                // zero, which would otherwise compare arbitrarily against prevClip.w.
                 const float prevLinear = rtgiParams.params4.x / max(prevDepth, 1e-7f);
-                if (abs(prevLinear - prevClip.w) < 0.05f * prevClip.w)
+                const bool historySane = isfinite(prevDepth) && prevDepth > 1.0e-4f
+                    && isfinite(prevLinear) && prevLinear > 1.0e-3f && prevLinear < 1.0e6f;
+                if (historySane && abs(prevLinear - prevClip.w) < 0.05f * prevClip.w)
                 {
                     float3 feedback = prevHDRTex.SampleLevel(linearSampler, prevUv, 0.0f).rgb;
                     feedback = clamp(feedback, float3(0, 0, 0), float3(64, 64, 64));
