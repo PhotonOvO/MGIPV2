@@ -47,10 +47,15 @@ struct RTGIParams
 [[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
 
 // params3.z flags
-static const uint kRTGIFlagMultiBounce = 1u;
-static const uint kRTGIFlagLocalLights = 2u;
-static const uint kRTGIFlagEmissive    = 4u;
-static const uint kRTGIFlagSunShadow   = 8u;
+static const uint kRTGIFlagMultiBounce  = 1u;
+static const uint kRTGIFlagLocalLights  = 2u;
+static const uint kRTGIFlagEmissive     = 4u;
+static const uint kRTGIFlagSunShadow    = 8u;
+// Traces one extra indirect ray from the primary hit point. Screen-space feedback
+// (kRTGIFlagMultiBounce) cannot cover enclosed interiors -- most secondary hits are
+// hidden from the camera and get rejected -- so this is the only way to obtain real
+// higher-order bounce energy there. params1.w carries the per-primary-ray probability.
+static const uint kRTGIFlagSecondBounce  = 16u;
 
 static const float kRTGITwoPi = 6.28318530718f;
 static const float kRTGIPi    = 3.14159265359f;

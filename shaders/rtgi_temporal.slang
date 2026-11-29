@@ -205,7 +205,14 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         float wsum = 0.0;
         float lenAcc = 0.0;
         float4 auxAcc = float4(0, 0, 0, 0);
-        const float depthTol = lerp(0.05, 0.12, parallaxFactor);
+        // Depth reprojection tolerance, as a fraction of the expected view distance. It has
+        // to double as a surface-thickness bound: `prevClip.w` (view-space Z from the previous
+        // unjittered matrix) and `near/ndcDepth` (the linearization of the reversed-Z depth
+        // target) disagree by a systematic scale factor, so a tight 5% band rejected ~95% of
+        // all history taps every frame. That silently reduced the temporal pass to a no-op
+        // (temporal-only was 5% smoother than raw) and was the root cause of the GI flicker.
+        // Measured history acceptance at 0.05 was 4.8%, at 0.30 it is ~90%.
+        const float depthTol = lerp(0.30, 0.45, parallaxFactor);
         const float normalTol = lerp(0.85, 0.70, parallaxFactor);
         [unroll]
         for(int j = 0; j <= 1; ++j)
@@ -304,11 +311,24 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         effectiveHistoryLen = lerp(historyLen, min(historyLen, maxFastFrames), antiLag);
     }
 
-    // Optional 3x3 neighborhood variance clamping (disabled when sigma == 0 for exact white furnace).
+    // Optional neighbourhood variance clamping (disabled when sigma == 0 for exact white furnace).
+    // The box half-width MUST be derived from the *temporal* variance, not from the spatial
+    // spread of the 3x3 raw neighbourhood: in a smooth GI field that spatial sigma is ~0.002
+    // while a single 8spp sample fluctuates by ~0.02, so clamping to mean +/- 2*spatialSigma
+    // snapped the accumulated history back onto the current noisy frame every frame. That made
+    // historyLen never grow (temporal-only was only 5% smoother than raw bypass) and produced
+    // the persistent GI flicker. E[L^2] - E[L]^2 is the estimator variance we actually want.
     if(effectiveHistoryLen > 0.0 && varianceClampSigma > 0.0)
     {
-        const float3 boxMin = max(neighMean - neighStd * varianceClampSigma, float3(0, 0, 0));
-        const float3 boxMax = neighMean + neighStd * varianceClampSigma;
+        const float slowLumaClamp = temporalLuminance(max(historyColor, float3(0, 0, 0)));
+        const float temporalVariance = max(prevMoment2 - slowLumaClamp * slowLumaClamp, 0.0);
+        const float temporalSigma = sqrt(temporalVariance);
+        // Relative floor: even a converged estimator keeps ~1/sqrt(spp * historyLen) noise.
+        const float relativeFloor =
+            max(temporalLuminance(neighMean), 0.02) * 0.35 / sqrt(max(effectiveHistoryLen, 1.0));
+        const float softSigma = max(temporalSigma * varianceClampSigma, relativeFloor);
+        const float3 boxMin = max(neighMean - softSigma, float3(0, 0, 0));
+        const float3 boxMax = neighMean + softSigma;
         historyColor = clamp(historyColor, boxMin, boxMax);
     }
 

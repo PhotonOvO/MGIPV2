@@ -49,11 +49,57 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         const RTHitResult hitRes = rtTraceClosestHitRay(radianceOffset, rayDir, 0.0f, maxDistance);
 
+        const uint raySeed = pixelHash + rayIndex * 2654435761u;
         if (hitRes.hit)
         {
             const float3 hitPosition = radianceOffset + rayDir * hitRes.rayT;
             const RTHit hit = fetchHit(hitRes, rayDir, 1.0f);
-            accumulated += shadeHit(hit, hitPosition, rayDir, pixelHash + rayIndex * 2654435761u);
+            float3 Lo = shadeHit(hit, hitPosition, rayDir, raySeed);
+
+            // Second bounce: one extra cosine-weighted ray from the primary hit point.
+            // Cosine sampling means E_hit = PI * mean(L_in), so the outgoing radiance of the
+            // hit surface is albedo * L_in -- no PI factor needed here. Only a fraction of the
+            // primary rays carry the extra ray to bound cost, hence the 1/p scaling.
+            const uint flags = uint(rtgiParams.params3.z);
+            const float secondBounceProbability = rtgiParams.params1.w;
+            if ((flags & kRTGIFlagSecondBounce) != 0u && secondBounceProbability > 0.0f)
+            {
+                const float luck = frac(rtgiRadicalInverse(raySeed ^ 0x6F4F2B1Du)
+                                        + jitter * 0.6180339887f);
+                const float3 hitAlbedo = max(hit.albedo, float3(0, 0, 0));
+                const float albedoPeak = max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b));
+                if (luck < secondBounceProbability && albedoPeak > 0.02f)
+                {
+                    const float3 hitNormal = hit.normal;
+                    const float3 secondOrigin =
+                        hitPosition + hitNormal * max(rtgiParams.params1.y, 0.0f);
+                    const float3 secondDir = rtgiCosineHemisphere(
+                        float2(frac(luck + 0.5f), rtgiRadicalInverse(raySeed * 2246822519u)),
+                        hitNormal);
+
+                    float3 incoming = float3(0, 0, 0);
+                    const RTHitResult secondRes = rtTraceClosestHitRay(
+                        secondOrigin, secondDir, 0.0f, maxDistance);
+                    if (secondRes.hit)
+                    {
+                        const float3 secondPos = secondOrigin + secondDir * secondRes.rayT;
+                        const RTHit secondHit = fetchHit(secondRes, secondDir, 1.0f);
+                        incoming = shadeHit(secondHit, secondPos, secondDir,
+                                            rtgiHash(raySeed ^ 0x9E3779B9u));
+                    }
+                    else
+                    {
+                        incoming = rtgiSampleEnvironment(secondDir);
+                    }
+                    if (all(isfinite(incoming)))
+                    {
+                        Lo += hitAlbedo * clamp(incoming, float3(0, 0, 0), float3(64, 64, 64))
+                              * (1.0f / secondBounceProbability);
+                    }
+                }
+            }
+
+            accumulated += Lo;
             hitDistSum += hitRes.rayT;
         }
         else

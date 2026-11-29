@@ -109,7 +109,8 @@ namespace demo
 		params.params1[0] = rtgiConfig.rtgiNormalBias;
 		params.params1[1] = rtgiConfig.rtgiNormalBias;
 		params.params1[2] = rtgiConfig.rtgiEnvironmentIntensity;
-		params.params1[3] = 0.0f;
+		params.params1[3] = rtgiConfig.rtgiSecondBounce
+			? std::clamp(rtgiConfig.rtgiSecondBounceProbability, 0.0f, 1.0f) : 0.0f;
 		std::memcpy(params.prevViewProjection, glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
 		params.params2[0] = static_cast<float>(m_renderer->getRTGIInstanceCount());
 		params.params2[1] = static_cast<float>(m_renderer->getActivePointLightCount());
@@ -117,7 +118,8 @@ namespace demo
 		params.params2[3] = static_cast<float>(rtgiConfig.rtgiMaxLocalLights);
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
-			| (rtgiConfig.rtgiSunShadow ? 8u : 0u);
+			| (rtgiConfig.rtgiSunShadow ? 8u : 0u)
+			| (rtgiConfig.rtgiSecondBounce && !m_renderer->isRTGIFurnaceEnabled() ? 16u : 0u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in

@@ -104,6 +104,12 @@ namespace demo
 		// feeds back into the temporal upscaler. It needs the batch-6 temporal denoise
 		// (disocclusion rejection + clamped history) before it is safe to enable.
 		bool rtgiMultiBounce{false};
+		// Real second-bounce ray from the primary hit point. This is what actually closes
+		// the energy gap in enclosed interiors (screen-space feedback cannot: most secondary
+		// hits are hidden from the camera). Only a fraction of the primary rays carry the
+		// extra ray so the cost stays bounded; the estimator compensates by 1/probability.
+		bool rtgiSecondBounce{true};
+		float rtgiSecondBounceProbability{0.25f};
 		float rtgiMultiBounceIntensity{1.0f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw

@@ -420,6 +420,22 @@ public:
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
+    // MGIP_RTGI_TEMPORAL=0 / MGIP_RTGI_SPATIAL=0 isolate the two reconstruction stages
+    // (MGIP_RTGI_DENOISE toggles both at once) so a non-converging signal can be
+    // attributed to the temporal accumulation or to the A-Trous filter.
+    if(const char* tEnv = std::getenv("MGIP_RTGI_TEMPORAL"); tEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiTemporalEnabled = std::strtof(tEnv, nullptr) != 0.0f;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+    if(const char* sEnv = std::getenv("MGIP_RTGI_SPATIAL"); sEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiSpatialEnabled = std::strtof(sEnv, nullptr) != 0.0f;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
     // MGIP_RTGI_DEBUG=<0..6> selects the RTGI debug view (T6.3) for automation:
     // 0 off, 1 diffuse raw, 2 diffuse resolved, 3 reflection raw, 4 reflection
     // resolved, 5 history length, 6 hit distance.
