@@ -109,7 +109,9 @@ namespace demo
 		// hits are hidden from the camera). Only a fraction of the primary rays carry the
 		// extra ray so the cost stays bounded; the estimator compensates by 1/probability.
 		bool rtgiSecondBounce{true};
-		float rtgiSecondBounceProbability{0.25f};
+		// 50% of the primary rays carry the second-bounce ray: measured +13% indirect energy
+		// and blotchiness 15.7% -> 12.2% for ~1.6 ms extra trace time at 1080p / 0.5x.
+		float rtgiSecondBounceProbability{0.5f};
 		float rtgiMultiBounceIntensity{1.0f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw

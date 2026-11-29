@@ -431,6 +431,25 @@ float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
     return selectedContrib * risWeight;
 }
 
+// Jitters a direction inside the sun's angular radius. Sampling the disc instead of the exact
+// centre turns the binary "shadowed / not shadowed" test at every secondary hit into a
+// penumbra gradient for the cost of the shadow ray we already traced: with only 8 primary
+// rays a hard test produced a binomial salt-and-pepper shadow pattern (+/-18 % at 50 %
+// occlusion) that the A-Trous filter could not remove, which is what made the indirect
+// signal look blotchy instead of smooth.
+float3 rtSampleSunCone(float3 dir, float radius, uint seed)
+{
+    if (radius <= 1.0e-5f)
+        return dir;
+    const float u1 = rtgiRadicalInverse(rtgiHash(seed ^ 0x51ED270Bu));
+    const float u2 = rtgiRadicalInverse(rtgiHash(seed ^ 0x1B56C4E9u));
+    const float r = sqrt(u1) * tan(radius);
+    const float phi = kRTGITwoPi * u2;
+    float3 b1, b2;
+    rtgiBranchlessONB(dir, b1, b2);
+    return normalize(dir + b1 * (r * cos(phi)) + b2 * (r * sin(phi)));
+}
+
 // --- Hit shading (direct shadowed sun + RIS local light + emissive + bounce) -
 float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
 {

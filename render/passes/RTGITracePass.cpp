@@ -136,7 +136,9 @@ namespace demo
 		params.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
 		params.params3[1] = rtgiConfig.rtgiMultiBounceIntensity;
 		params.params3[2] = static_cast<float>(flags);
-		params.params3[3] = rtgiConfig.rtgiResolutionScale;
+		// params3.w carries the sun angular radius so secondary hits can sample the disc and
+		// produce a penumbra gradient instead of a binary shadow bit.
+		params.params3[3] = std::max(rtgiConfig.rtSunAngularRadius, 0.0f);
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
 		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();

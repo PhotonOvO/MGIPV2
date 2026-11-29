@@ -436,6 +436,37 @@ public:
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
+    // MGIP_RTGI_SCALE=<0.5..1.0> overrides the RTGI trace/denoise resolution scale so the
+    // uniformity cost of tracing at reduced resolution can be measured directly.
+    if(const char* scaleEnv = std::getenv("MGIP_RTGI_SCALE"); scaleEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiResolutionScale = std::strtof(scaleEnv, nullptr);
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
+    // MGIP_RTGI_HIT=<mask> overrides the hit-shading flags (1 sun shadow, 2 local
+    // lights, 4 emissive) so a blotchy indirect signal can be attributed to a term.
+    if(const char* hitEnv = std::getenv("MGIP_RTGI_HIT"); hitEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      const long mask = std::strtol(hitEnv, nullptr, 10);
+      rtgiConfig.rtgiSunShadow = (mask & 1) != 0;
+      rtgiConfig.rtgiLocalLights = (mask & 2) != 0;
+      rtgiConfig.rtgiEmissive = (mask & 4) != 0;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
+    // MGIP_RTGI_BOUNCE2=<0..1> sets the fraction of primary rays that trace a second
+    // bounce (1.0 = full second bounce, 0 = disabled).
+    if(const char* bEnv = std::getenv("MGIP_RTGI_BOUNCE2"); bEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiSecondBounceProbability = std::strtof(bEnv, nullptr);
+      rtgiConfig.rtgiSecondBounce = rtgiConfig.rtgiSecondBounceProbability > 0.0f;
+      m_renderer.setDDGIConfig(rtgiConfig);
+    }
+
     // MGIP_RTGI_DEBUG=<0..6> selects the RTGI debug view (T6.3) for automation:
     // 0 off, 1 diffuse raw, 2 diffuse resolved, 3 reflection raw, 4 reflection
     // resolved, 5 history length, 6 hit distance.
