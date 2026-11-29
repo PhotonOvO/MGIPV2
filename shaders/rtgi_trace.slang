@@ -47,65 +47,62 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         const float u1 = rtgiRadicalInverse(rayIndex * 2654435761u + pixelHash);
         const float3 rayDir = rtgiCosineHemisphere(float2(u0, u1), normal);
 
-        const RTHitResult hitRes = rtTraceClosestHitRay(radianceOffset, rayDir, 0.0f, maxDistance);
+        // Path trace: up to `bounceCount` vertices. Cosine sampling means each vertex
+        // contributes albedo * L_in, so the running throughput is just the product of the
+        // albedos along the path; a miss terminates the path with the sky radiance.
+        const uint bounceCount = max(uint(rtgiParams.params1.w + 0.5f), 1u);
+        float3 throughput = float3(1, 1, 1);
+        float3 pathOrigin = radianceOffset;
+        float3 pathDir = rayDir;
+        uint vertexSeed = pixelHash + rayIndex * 2654435761u;
 
-        const uint raySeed = pixelHash + rayIndex * 2654435761u;
-        if (hitRes.hit)
+        for (uint bounce = 0u; bounce < bounceCount; ++bounce)
         {
-            const float3 hitPosition = radianceOffset + rayDir * hitRes.rayT;
-            const RTHit hit = fetchHit(hitRes, rayDir, 1.0f);
-            float3 Lo = shadeHit(hit, hitPosition, rayDir, raySeed);
-
-            // Second bounce: one extra cosine-weighted ray from the primary hit point.
-            // Cosine sampling means E_hit = PI * mean(L_in), so the outgoing radiance of the
-            // hit surface is albedo * L_in -- no PI factor needed here. Only a fraction of the
-            // primary rays carry the extra ray to bound cost, hence the 1/p scaling.
-            const uint flags = uint(rtgiParams.params3.z);
-            const float secondBounceProbability = rtgiParams.params1.w;
-            if ((flags & kRTGIFlagSecondBounce) != 0u && secondBounceProbability > 0.0f)
+            const RTHitResult stepRes = rtTraceClosestHitRay(pathOrigin, pathDir, 0.0f, maxDistance);
+            if (!stepRes.hit)
             {
-                const float luck = frac(rtgiRadicalInverse(raySeed ^ 0x6F4F2B1Du)
-                                        + jitter * 0.6180339887f);
-                const float3 hitAlbedo = max(hit.albedo, float3(0, 0, 0));
-                const float albedoPeak = max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b));
-                if (luck < secondBounceProbability && albedoPeak > 0.02f)
+                accumulated += throughput * rtgiSampleEnvironment(pathDir);
+                if (bounce == 0u)
                 {
-                    const float3 hitNormal = hit.normal;
-                    const float3 secondOrigin =
-                        hitPosition + hitNormal * max(rtgiParams.params1.y, 0.0f);
-                    const float3 secondDir = rtgiCosineHemisphere(
-                        float2(frac(luck + 0.5f), rtgiRadicalInverse(raySeed * 2246822519u)),
-                        hitNormal);
-
-                    float3 incoming = float3(0, 0, 0);
-                    const RTHitResult secondRes = rtTraceClosestHitRay(
-                        secondOrigin, secondDir, 0.0f, maxDistance);
-                    if (secondRes.hit)
-                    {
-                        const float3 secondPos = secondOrigin + secondDir * secondRes.rayT;
-                        const RTHit secondHit = fetchHit(secondRes, secondDir, 1.0f);
-                        incoming = shadeHit(secondHit, secondPos, secondDir,
-                                            rtgiHash(raySeed ^ 0x9E3779B9u));
-                    }
-                    else
-                    {
-                        incoming = rtgiSampleEnvironment(secondDir);
-                    }
-                    if (all(isfinite(incoming)))
-                    {
-                        Lo += hitAlbedo * clamp(incoming, float3(0, 0, 0), float3(64, 64, 64))
-                              * (1.0f / secondBounceProbability);
-                    }
+                    hitDistSum += maxDistance;
                 }
+                break;
             }
 
-            accumulated += Lo;
-            hitDistSum += hitRes.rayT;
-        }
-        else
-        {
-            accumulated += rtgiSampleEnvironment(rayDir);
-            hitDistSum += maxDistance;
+            const float3 stepPos = pathOrigin + pathDir * stepRes.rayT;
+            if (bounce == 0u)
+            {
+                hitDistSum += stepRes.rayT;
+            }
+
+            const RTHit stepHit = fetchHit(stepRes, pathDir, 1.0f);
+            accumulated += throughput * shadeHitDirect(stepHit, stepPos, pathDir, vertexSeed);
+
+            const float3 stepAlbedo = max(stepHit.albedo, float3(0, 0, 0));
+            throughput *= stepAlbedo;
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
+            {
+                break;
+            }
+
+            const float3 stepNormal = stepHit.normal;
+            // Terminal vertex: closing the path with the analytic albedo * sky(N) keeps the
+            // estimator energy-conserving in closed environments. Without it every path that
+            // ends on a surface would contribute nothing (the white-furnace hit test lost
+            // 80% of its expected irradiance at 2 vertices).
+            if (bounce + 1u >= bounceCount)
+            {
+                accumulated += throughput * rtgiSampleEnvironment(stepNormal);
+                break;
+            }
+
+            // Continue from the vertex with a cosine-weighted direction.
+            vertexSeed = rtgiHash(vertexSeed ^ 0x9E3779B9u);
+            pathOrigin = stepPos + stepNormal * max(rtgiParams.params1.y, 0.0f);
+            pathDir = rtgiCosineHemisphere(
+                float2(frac(rtgiRadicalInverse(vertexSeed) + jitter),
+                       rtgiRadicalInverse(vertexSeed * 2246822519u)),
+                stepNormal);
         }
     }
 

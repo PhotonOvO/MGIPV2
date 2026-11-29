@@ -109,8 +109,8 @@ namespace demo
 		params.params1[0] = rtgiConfig.rtgiNormalBias;
 		params.params1[1] = rtgiConfig.rtgiNormalBias;
 		params.params1[2] = rtgiConfig.rtgiEnvironmentIntensity;
-		params.params1[3] = rtgiConfig.rtgiSecondBounce
-			? std::clamp(rtgiConfig.rtgiSecondBounceProbability, 0.0f, 1.0f) : 0.0f;
+		// params1.w carries the path-trace vertex count consumed by the diffuse kernel.
+		params.params1[3] = static_cast<float>(std::clamp(rtgiConfig.rtgiBounceCount, 1u, 4u));
 		std::memcpy(params.prevViewProjection, glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
 		params.params2[0] = static_cast<float>(m_renderer->getRTGIInstanceCount());
 		params.params2[1] = static_cast<float>(m_renderer->getActivePointLightCount());
@@ -119,7 +119,7 @@ namespace demo
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
 			| (rtgiConfig.rtgiSunShadow ? 8u : 0u)
-			| (rtgiConfig.rtgiSecondBounce && !m_renderer->isRTGIFurnaceEnabled() ? 16u : 0u);
+			| (rtgiConfig.rtgiBounceCount > 1u && !m_renderer->isRTGIFurnaceEnabled() ? 16u : 0u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in
@@ -136,9 +136,7 @@ namespace demo
 		params.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
 		params.params3[1] = rtgiConfig.rtgiMultiBounceIntensity;
 		params.params3[2] = static_cast<float>(flags);
-		// params3.w carries the sun angular radius so secondary hits can sample the disc and
-		// produce a penumbra gradient instead of a binary shadow bit.
-		params.params3[3] = std::max(rtgiConfig.rtSunAngularRadius, 0.0f);
+		params.params3[3] = rtgiConfig.rtgiReflectionRoughnessCutoff; // unused by the diffuse kernel
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
 		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();

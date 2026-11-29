@@ -457,13 +457,12 @@ public:
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
-    // MGIP_RTGI_BOUNCE2=<0..1> sets the fraction of primary rays that trace a second
-    // bounce (1.0 = full second bounce, 0 = disabled).
-    if(const char* bEnv = std::getenv("MGIP_RTGI_BOUNCE2"); bEnv != nullptr)
+    // MGIP_RTGI_BOUNCES=<1..4> sets the RTGI path-trace vertex count.
+    if(const char* bEnv = std::getenv("MGIP_RTGI_BOUNCES"); bEnv != nullptr)
     {
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
-      rtgiConfig.rtgiSecondBounceProbability = std::strtof(bEnv, nullptr);
-      rtgiConfig.rtgiSecondBounce = rtgiConfig.rtgiSecondBounceProbability > 0.0f;
+      const long bounces = std::strtol(bEnv, nullptr, 10);
+      rtgiConfig.rtgiBounceCount = static_cast<uint32_t>(std::clamp<long>(bounces, 1, 4));
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
@@ -8672,6 +8671,14 @@ inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& c
   }
 
   ImGui::SeparatorText("Hit Shading");
+  {
+    int bounces = static_cast<int>(config.rtgiBounceCount);
+    if(ImGui::SliderInt("Bounces (path vertices)", &bounces, 1, 4))
+    {
+      config.rtgiBounceCount = static_cast<uint32_t>(std::clamp(bounces, 1, 4));
+      changed = true;
+    }
+  }
   changed |= ImGui::Checkbox("Multi-bounce (prev-frame feedback)", &config.rtgiMultiBounce);
   if(config.rtgiMultiBounce)
     changed |= ImGui::SliderFloat("Multi-bounce Intensity", &config.rtgiMultiBounceIntensity, 0.0f, 1.0f, "%.2f");

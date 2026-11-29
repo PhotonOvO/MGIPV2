@@ -451,7 +451,10 @@ float3 rtSampleSunCone(float3 dir, float radius, uint seed)
 }
 
 // --- Hit shading (direct shadowed sun + RIS local light + emissive + bounce) -
-float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
+// Direct terms only (emissive + shadowed sun + local lights) for one path vertex.
+// The sky/environment is contributed by the caller when its continuation ray misses,
+// so chaining vertices must NOT add an environment term per vertex.
+float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
 {
     const float3 N = hit.normal;
     const float3 albedo = max(hit.albedo, float3(0, 0, 0));
@@ -504,9 +507,16 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
     if ((flags & kRTGIFlagLocalLights) != 0u)
         Lo += shadeLocalLightsRIS(hitPos, N, albedo, seed);
 
-    // Single-bounce sky indirect fallback (exact albedo * E_sky / PI * PI).
-    Lo += albedo * rtgiSampleEnvironment(N);
+    return Lo;
+}
 
+// Full shading for a single-scattering usage (RT specular reflection): direct terms plus the
+// sky indirect of this vertex, which is where its own continuation ray would have landed.
+float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
+{
+    const float3 albedo = max(hit.albedo, float3(0, 0, 0));
+    float3 Lo = shadeHitDirect(hit, hitPos, rayDir, seed);
+    Lo += albedo * rtgiSampleEnvironment(hit.normal);
     return Lo;
 }
 

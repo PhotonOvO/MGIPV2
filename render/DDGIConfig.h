@@ -104,14 +104,12 @@ namespace demo
 		// feeds back into the temporal upscaler. It needs the batch-6 temporal denoise
 		// (disocclusion rejection + clamped history) before it is safe to enable.
 		bool rtgiMultiBounce{false};
-		// Real second-bounce ray from the primary hit point. This is what actually closes
-		// the energy gap in enclosed interiors (screen-space feedback cannot: most secondary
-		// hits are hidden from the camera). Only a fraction of the primary rays carry the
-		// extra ray so the cost stays bounded; the estimator compensates by 1/probability.
-		bool rtgiSecondBounce{true};
-		// 50% of the primary rays carry the second-bounce ray: measured +13% indirect energy
-		// and blotchiness 15.7% -> 12.2% for ~1.6 ms extra trace time at 1080p / 0.5x.
-		float rtgiSecondBounceProbability{0.5f};
+		// Number of path vertices per primary ray (1 = single bounce, which is the classic
+		// screen-space-ish approximation; 2+ = real path tracing). More bounces fill enclosed
+		// interiors and smooth out the "sunlit patch" blotchiness that a single bounce leaves,
+		// at a proportional ray cost. Trace cost at 1080p / 0.5x, 8 rays/px:
+		//   1 -> ~1.5 ms, 2 -> ~3.2 ms, 3 -> ~4.8 ms, 4 -> ~6.4 ms
+		uint32_t rtgiBounceCount{2u};
 		float rtgiMultiBounceIntensity{1.0f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw
