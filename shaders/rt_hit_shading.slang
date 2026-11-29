@@ -299,6 +299,22 @@ RTHit fetchHit(RTHitResult hitRes, float3 rayDir, float rayConeRoughness)
     rtInterpolateNormalAndUV(inst, hitRes.primIndex, hitRes.bary, rayDir,
                              vertexArena, indexArena, hit.normal, uv);
 
+    // Forced furnace albedo (params4.y: 2 = white, 3 = strongly tinted). Used by the white /
+    // coloured furnace checks: the albedo must be exact, so texture sampling is skipped.
+    const uint albedoOverride = uint(max(rtgiParams.params4.y - 1.0f, 0.0f) + 0.5f);
+    if (rtgiParams.params4.y > 1.5f)
+    {
+        const float3 forcedAlbedo = (albedoOverride >= 2u)
+            ? float3(1.0f, 0.25f, 0.25f)   // tinted furnace: only the red channel is lit
+            : float3(1.0f, 1.0f, 1.0f);   // white furnace: E must equal PI
+        hit.albedo = forcedAlbedo;
+        hit.metallic = 0.0f;
+        hit.roughness = 1.0f;
+        hit.emissive = float3(0, 0, 0);
+        hit.emissiveStrength = 0.0f;
+        return hit;
+    }
+
     // Textured Hit Shading (disabled during white-furnace albedo override checks).
     const uint texCount = uint(rtgiParams.params4.z);
     if (rtgiParams.params4.y > 0.5f && texCount > 0u)

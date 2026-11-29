@@ -981,6 +981,9 @@ namespace demo
 		[[nodiscard]] bool isRTGIFurnaceGrayAlbedo() const;
 		// "normal" diagnostic: real env/sun/instance buffer, no furnace overrides.
 		[[nodiscard]] bool isRTGIFurnaceNormalMode() const;
+		// 0 = real material albedo, 1 = forced white, 2 = forced strongly tinted. Drives the
+		// white / coloured furnace checks (env MGIP_RTGI_FURNACE=hitcolor or RTGI debug view).
+		[[nodiscard]] uint32_t getRTGIFurnaceAlbedoOverride() const;
 		[[nodiscard]] rhi::TextureViewHandle getRTGIFurnaceEnvironmentView();
 		[[nodiscard]] rhi::BufferHandle getRTGIFurnaceWhiteInstanceBuffer();
 		void maybeRecordRTGIFurnaceReadback(rhi::CommandBuffer& cmd, uint64_t frameNumber);

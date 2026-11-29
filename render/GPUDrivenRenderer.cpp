@@ -12563,7 +12563,35 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	bool GPUDrivenRenderer::isRTGIFurnaceEnabled() const
 	{
 		static const bool enabled = std::getenv("MGIP_RTGI_FURNACE") != nullptr;
-		return enabled;
+		// Debug views 7/8 are the in-app white / coloured furnace inspections: they need the
+		// uniform environment and the albedo override just like the headless furnace run.
+		const int32_t view = getDDGIConfig().rtgiDebugView;
+		return enabled || view == 7 || view == 8;
+	}
+
+	uint32_t GPUDrivenRenderer::getRTGIFurnaceAlbedoOverride() const
+	{
+		// 0 = use the real material albedo, 1 = force white, 2 = force strongly tinted.
+		const char* value = std::getenv("MGIP_RTGI_FURNACE");
+		if (value != nullptr && std::strcmp(value, "hitcolor") == 0)
+		{
+			return 2u;
+		}
+		if (value != nullptr
+			&& (std::strcmp(value, "hit") == 0 || std::strcmp(value, "hitgray") == 0))
+		{
+			return 1u;
+		}
+		const int32_t view = getDDGIConfig().rtgiDebugView;
+		if (view == 7)
+		{
+			return 1u;
+		}
+		if (view == 8)
+		{
+			return 2u;
+		}
+		return 0u;
 	}
 
 	bool GPUDrivenRenderer::isRTGIFurnaceHitMode() const
@@ -12571,7 +12599,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		static const bool hit = [] {
 			const char* value = std::getenv("MGIP_RTGI_FURNACE");
 			return value != nullptr
-				&& (std::strcmp(value, "hit") == 0 || std::strcmp(value, "hitgray") == 0);
+				&& (std::strcmp(value, "hit") == 0 || std::strcmp(value, "hitgray") == 0
+				    || std::strcmp(value, "hitcolor") == 0);
 		}();
 		return hit;
 	}

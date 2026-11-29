@@ -146,7 +146,13 @@ namespace demo
 		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();
 		const auto bindlessTexViews = geomMatDB.getBindlessTextureViews();
 		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
-		params.params4[1] = (!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f;
+		// params4.y: 0 = no texture sampling, 1 = textured hit shading, 2/3 = forced furnace
+		// albedo (white / tinted) which also disables texture sampling so the check is exact.
+		const uint32_t albedoOverride =
+			m_renderer->isRTGIFurnaceEnabled() ? m_renderer->getRTGIFurnaceAlbedoOverride() : 0u;
+		params.params4[1] = albedoOverride >= 1u
+			? static_cast<float>(albedoOverride + 1u)
+			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
 		params.params4[2] = static_cast<float>(bindlessTexViews.size());
 		// Radiance cache tag: an entry is valid only when written by the previous frame.
 		params.params4[3] = rtgiConfig.radianceCacheEnabled
@@ -164,7 +170,7 @@ namespace demo
 			params.params3[3] = 0.0f;
 			params.params4[3] = -1.0f;
 			params.params1[3] = 1.0f;
-			params.params4[1] = 0.0f; // disable texture sampling so furnace albedo override is exact
+			// Texture sampling is already disabled by the albedo override encoding below.
 			if (m_renderer->isRTGIFurnaceHitMode())
 			{
 				instanceBuffer = m_renderer->getRTGIFurnaceWhiteInstanceBuffer();

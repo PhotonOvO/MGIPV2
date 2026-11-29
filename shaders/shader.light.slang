@@ -749,6 +749,13 @@ vec3 evaluateRTGIDebugView(int view, vec2 uv)
         float d = getBindlessTexture(kRTGIDiffuseRawDebugIndex).SampleLevel(uv, 0.0).a;
         return vec3(saturate(d / 30.0));
     }
+    // 7 / 8: white / coloured furnace inspection, displayed as E / PI so a correct result is
+    // exactly 1.0 on every lit surface (white furnace) and exactly (1, 0.25, 0.25) for the
+    // tinted one. Any deviation is an energy or albedo-propagation error.
+    if(view == 7 || view == 8)
+    {
+        return max(sampleRTGIIrradiance(uv) * (1.0 / PI), vec3(0.0));
+    }
     return vec3(0.0);
 }
 

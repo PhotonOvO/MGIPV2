@@ -336,6 +336,13 @@ namespace demo
 		{
 			return;
 		}
+		// The DDGI probe overlay is a view of the probe-grid signal, which does not exist as a
+		// light source when ray tracing (RTGI) or the furnace inspection is driving the GI.
+		if (context.params->debugOptions.flaxGIDebugMode <= 0
+			&& (m_renderer->isRTGIEnabled() || m_renderer->isRTGIFurnaceEnabled()))
+		{
+			return;
+		}
 		const FlaxDDGIResources& flaxResources = m_renderer->getFlaxDDGIResources();
 		const bool flaxReady = m_usesFlaxResources
 			&& flaxResources.isInitialized() && !m_probeDataView.isNull();
