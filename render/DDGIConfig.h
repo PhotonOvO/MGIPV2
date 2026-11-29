@@ -97,6 +97,10 @@ namespace demo
 		// RT reflections (T3.1): replace SSR/IBL specular with traced GGX reflections.
 		bool rtgiReflectionsEnabled{true};
 		uint32_t rtgiReflectionRaysPerPixel{4u};
+		// 0.6 keeps every surface in this scene classified as rough, so no pure-HWRT reflection tile is
+		// dispatched at all (see the RayScheduler log). Raising it to 0.85 makes 100% of the tiles
+		// active but the reflection signal stays empty and the frame only gets darker, so the
+		// reflection path needs its own fix before this is raised.
 		float rtgiReflectionRoughnessCutoff{0.6f};
 		// Multi-bounce (T2.6): reuse the previous-frame screen HDR as incident radiance
 		// at reprojected hit points instead of analytic single-bounce shading.

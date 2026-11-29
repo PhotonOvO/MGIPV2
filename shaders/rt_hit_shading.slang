@@ -556,7 +556,14 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
     const float hitBias = max(rtgiParams.params1.y, 0.0f);
     const float envVis = rtTraceVisibilityRay(hitPos + hit.normal * hitBias, envDir, hitBias, 1e4f)
         ? 1.0f : 0.0f;
-    Lo += albedo * rtgiSampleEnvironment(envDir) * envVis;
+    const float3 envRadiance = rtgiSampleEnvironment(envDir);
+    float3 cacheIrradiance;
+    const float3 cached = rtQueryRadianceCache(hitPos, hit.normal, rtgiParams.params3.w, cacheIrradiance)
+        ? max(cacheIrradiance * (1.0f / kRTGIPi), float3(0, 0, 0))
+        : float3(0, 0, 0);
+    // Take whichever field actually carries energy in this direction: the propagated neighbourhood
+    // irradiance in enclosed volumes, the visible environment in the open.
+    Lo += albedo * max(envRadiance * envVis, cached);
     return Lo;
 }
 
@@ -576,7 +583,9 @@ uint rtCacheCellIndex(float3 position, float cellSize, out float3 cellBase)
 }
 
 // Returns true and writes the cached irradiance when a valid entry is found.
-bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out float3 outIrradiance)
+// Single-cell lookup: strict, used by the tracing kernel to terminate a path with the value of
+// the cell it landed in.
+bool rtQueryRadianceCacheCell(float3 position, float3 normal, float cellSize, out float3 outIrradiance)
 {
     outIrradiance = float3(0, 0, 0);
     if (cellSize <= 0.0f)
@@ -616,6 +625,53 @@ bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out fl
         return false;
     }
     outIrradiance = clamp(irradiance, float3(0, 0, 0), float3(64, 64, 64));
+    return true;
+}
+
+// Neighbour-propagating lookup: averages the surrounding 3x3x3 cells, weighted by distance and by
+// normal agreement. This is the far-field half of the hybrid pipeline: a deeply occluded alcove
+// whose own hemisphere sees nothing still receives the irradiance measured a few metres away,
+// which is exactly what a probe grid (and an offline path tracer with many bounces) does. Without
+// it the terminal term degenerates to an environment lookup that is black below the horizon, so
+// enclosed corners resolved to a hard zero and no bounce count could change that.
+bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out float3 outIrradiance)
+{
+    outIrradiance = float3(0, 0, 0);
+    if (cellSize <= 0.0f)
+    {
+        return false;
+    }
+    float3 sum = float3(0, 0, 0);
+    float weightSum = 0.0f;
+    [unroll]
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                float3 probe = position + float3(float(dx), float(dy), float(dz)) * cellSize;
+                float3 e;
+                if (!rtQueryRadianceCacheCell(probe, normal, cellSize, e))
+                {
+                    continue;
+                }
+                const float distanceWeight = 1.0f / (1.0f + float(dx * dx + dy * dy + dz * dz));
+                // Entries whose irradiance is negligible must not damp the neighbourhood average
+                // (a black cell next to a lit one is the second half of the "hard zero" artefact).
+                const float energy = max(max(e.x, e.y), e.z);
+                sum += e * (distanceWeight * saturate(energy * 4.0f));
+                weightSum += distanceWeight * saturate(energy * 4.0f);
+            }
+        }
+    }
+    if (weightSum <= 1.0e-6f)
+    {
+        return false;
+    }
+    outIrradiance = sum / weightSum;
     return true;
 }
 
