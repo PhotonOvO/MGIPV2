@@ -50,6 +50,10 @@ namespace demo::rhi
 		bool dynamicRendering{false};
 		bool maintenance5{false};
 		bool maintenance6{false};
+		// vkCmdDrawIndirectCount / vkCmdDrawIndexedIndirectCount. The GPU-driven
+		// culling path submits count-driven indirect draws, so a device without this
+		// cannot run a scene (MoltenVK exposes neither the feature nor the extension).
+		bool drawIndirectCount{false};
 	};
 
 	struct MemoryTypeInfo

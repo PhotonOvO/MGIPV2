@@ -42,6 +42,16 @@ struct CapabilityReport
   ExplicitResidencyLevel explicitResidency{ExplicitResidencyLevel::unsupported};
   bool pipelineCompiler{false};
   bool multiQueue{false};
+
+  // Upper bound on combined image sampler descriptors that a single shader stage
+  // can access. A renderer that keeps one combined image sampler per bindless
+  // texture slot must stay below this or bind an array of sampled images plus one
+  // shared sampler instead. Metal reports 16 (Metal-backed Vulkan drivers such as
+  // MoltenVK inherit that bound); desktop Vulkan and D3D12 report far more.
+  std::uint32_t maxPerStageCombinedImageSamplers{UINT32_MAX};
+  // Upper bound on sampled image descriptors per stage, which bounds the capacity
+  // of the split table.
+  std::uint32_t maxPerStageSampledImages{UINT32_MAX};
 };
 
 // Requirements requested at device creation.

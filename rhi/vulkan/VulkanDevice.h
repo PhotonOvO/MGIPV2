@@ -208,6 +208,10 @@ private:
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceRayTracingPipelineFeaturesKHR m_rayTracingPipelineFeatures{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+  // VK_KHR_portability_subset feature set (Metal-backed drivers such as MoltenVK).
+  VkPhysicalDevicePortabilitySubsetFeaturesKHR m_portabilitySubsetFeatures{
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+  bool m_imageViewFormatSwizzleSupported{true};
   VkBaseOutStructure*                m_featuresChainHead{nullptr};
   std::vector<VkExtensionProperties> m_availableInstanceExtensions;
   std::vector<VkLayerProperties>     m_availableInstanceLayers;

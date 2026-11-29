@@ -282,6 +282,9 @@ void MetalDevice::init(const DeviceCreateInfo& createInfo)
       .explicitResidency = ExplicitResidencyLevel::managed,
       .pipelineCompiler = true,
       .multiQueue = true,
+      // Metal binds at most 16 sampler states and 128 read-only textures per stage.
+      .maxPerStageCombinedImageSamplers = 16u,
+      .maxPerStageSampledImages = 128u,
     };
     const RHICapabilityError capabilityError =
       evaluateCapabilityRequirements(m_capabilities,

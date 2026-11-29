@@ -164,6 +164,13 @@ namespace demo::rhi::vulkan
 			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, false, &sDynamicState3Features
 		});
 		m_createInfo.deviceExtensions.push_back({"VK_EXT_full_screen_exclusive", false, nullptr});
+		// Required by Metal-backed Vulkan drivers (MoltenVK): when the driver
+		// advertises VK_KHR_portability_subset the extension must be enabled, and its
+		// features gate things like image view swizzle. It stays optional so hardware
+		// drivers without it are unaffected.
+		m_createInfo.deviceExtensions.push_back({
+			"VK_KHR_portability_subset", false, &m_portabilitySubsetFeatures
+		});
 
 		initInstance();
 		ensure(m_instance != VK_NULL_HANDLE, "VulkanDevice::init failed: Vulkan instance is null");
@@ -309,6 +316,9 @@ namespace demo::rhi::vulkan
 		m_accelerationStructureFeatures = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
 		};
+		// Do not re-initialise the portability subset struct here: it is part of the
+		// device-create feature chain, and clearing it would drop the chain tail that
+		// was linked before this probe runs.
 		m_rayTracingPipelineFeatures = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
 		m_initialized = false;
 		m_pendingRetirements.clear();
@@ -1003,9 +1013,18 @@ namespace demo::rhi::vulkan
 		m_featuresChainHead = featureChain;
 		m_deviceFeatures.pNext = m_featuresChainHead;
 
+		// MoltenVK and other Metal-backed drivers disable image view swizzle through the
+		// portability subset; creating a view with a non-identity mapping is then invalid.
+		if (extensionAvailable("VK_KHR_portability_subset", m_availableDeviceExtensions))
+		{
+			m_imageViewFormatSwizzleSupported =
+				m_portabilitySubsetFeatures.imageViewFormatSwizzle == VK_TRUE;
+		}
+
 		m_featureInfo.timelineSemaphore = m_features12.timelineSemaphore == VK_TRUE;
 		m_featureInfo.synchronization2 = m_features13.synchronization2 == VK_TRUE;
 		m_featureInfo.dynamicRendering = m_features13.dynamicRendering == VK_TRUE;
+		m_featureInfo.drawIndirectCount = m_features12.drawIndirectCount == VK_TRUE;
 #ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
 		m_featureInfo.maintenance5 = m_features14.maintenance5 == VK_TRUE;
 		m_featureInfo.maintenance6 = m_features14.maintenance6 == VK_TRUE;
@@ -1014,12 +1033,22 @@ namespace demo::rhi::vulkan
 		m_featureInfo.maintenance6 = m_maintenance6Features.maintenance6 == VK_TRUE;
 #endif
 
+		// The GPU-driven renderer always submits count-driven indirect draws. Report the
+		// limitation instead of trapping later inside a render pass: MoltenVK (Vulkan on
+		// Metal) exposes neither drawIndirectCount nor VK_KHR_draw_indirect_count.
+		ensure(m_featureInfo.drawIndirectCount,
+		       "Vulkan device does not expose drawIndirectCount; the GPU-driven renderer "
+		       "requires vkCmdDrawIndexedIndirectCount (Metal-backed drivers such as "
+		       "MoltenVK do not provide it)");
+
 		detectCapabilities();
 		m_capabilityError = validateCapabilities();
 		ensure(m_capabilityError == RHICapabilityError::None, toString(m_capabilityError));
 
 		const VkDeviceCreateInfo deviceCreateInfo{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+			// m_deviceFeatures carries the queried core VkPhysicalDeviceFeatures (for
+			// example shaderInt64) and the versioned feature chain built above.
 			.pNext = &m_deviceFeatures,
 			.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size()),
 			.pQueueCreateInfos = queueCreateInfos.data(),
@@ -1200,6 +1229,15 @@ namespace demo::rhi::vulkan
 		m_capabilities.coreBindless = bindlessDescriptorIndexing && bindlessRuntimeArray
 			&& bindlessPartiallyBound && bindlessNonUniformSampling && coreFrameFeatures;
 
+		// Descriptor budget for the renderer's bindless texture table. MoltenVK and
+		// other Metal-backed drivers inherit Metal's 16 sampler slots per stage, which
+		// forces the split sampled-image + shared-sampler table.
+		const VkPhysicalDeviceLimits& limits = m_vkProperties2.properties.limits;
+		m_capabilities.maxPerStageCombinedImageSamplers =
+			limits.maxPerStageDescriptorSamplers;
+		m_capabilities.maxPerStageSampledImages =
+			limits.maxPerStageDescriptorSampledImages;
+
 		m_capabilities.extensionAsyncCompute =
 			m_computeQueue.familyIndex != ~0u && m_computeQueue.familyIndex != m_graphicsQueue.familyIndex;
 
@@ -1324,15 +1362,30 @@ namespace demo::rhi::vulkan
 		incrementHotPathCounter(BackendType::vulkan, HotPathCounter::textureViewCreations);
 		assert(m_resourceTable != nullptr && "VulkanDevice::setResourceTable must be called before createTextureView");
 		const VkImage nativeImage = resolveTexture(desc.image);
+		VkComponentMapping components{
+			toVkSwizzle(desc.components.r), toVkSwizzle(desc.components.g), toVkSwizzle(desc.components.b),
+			toVkSwizzle(desc.components.a)
+		};
+		const bool identitySwizzle =
+			components.r == VK_COMPONENT_SWIZZLE_IDENTITY
+			&& components.g == VK_COMPONENT_SWIZZLE_IDENTITY
+			&& components.b == VK_COMPONENT_SWIZZLE_IDENTITY
+			&& components.a == VK_COMPONENT_SWIZZLE_IDENTITY;
+		if (!identitySwizzle && !m_imageViewFormatSwizzleSupported)
+		{
+			// The device cannot express this mapping (MoltenVK portability subset).
+			// Keep the view valid and let the consumer handle the raw channels.
+			components = VkComponentMapping{
+				VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+				VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY
+			};
+		}
 		const VkImageViewCreateInfo info{
 			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
 			.image = nativeImage,
 			.viewType = toVkImageViewType(desc.viewType),
 			.format = toVkViewFormat(desc.format),
-			.components = {
-				toVkSwizzle(desc.components.r), toVkSwizzle(desc.components.g), toVkSwizzle(desc.components.b),
-				toVkSwizzle(desc.components.a)
-			},
+			.components = components,
 			.subresourceRange = {
 				.aspectMask = toVkImageAspect(desc.aspect),
 				.baseMipLevel = desc.baseMipLevel,
