@@ -12295,6 +12295,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_aoArgumentLayout, "gpu-driven-ssr-denoise");
 		}
 		m_temporalSurfaceHistory.init(getRHIDevice(), frameCount);
+		m_radianceCache.initialize(getRHIDevice());
 		m_signalReconstruction.initialize(m_renderer);
 		m_rayScheduler.initialize(m_renderer);
 		m_stochasticDirectLightFeature.initialize(m_renderer);
@@ -13104,7 +13105,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
 		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			const std::array<rhi::ArgumentBinding, 15> srvBindings{{
+			const std::array<rhi::ArgumentBinding, 16> srvBindings{{
 				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -13119,11 +13120,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{11, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{12, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{13, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{14, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
-			const std::array<rhi::ArgumentBinding, 1> uavBindings{{
+			const std::array<rhi::ArgumentBinding, 2> uavBindings{{
 				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+				{1, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 			}};
 			const std::array<rhi::ArgumentBinding, 1> smpBindings{{
 				{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
@@ -13460,6 +13463,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::TextureViewHandle prevDepthView,
 		rhi::BufferHandle materialBuffer,
 		rhi::BufferHandle activeReflectionTilesBuffer,
+		rhi::BufferHandle radianceCacheReadBuffer,
+		rhi::BufferHandle radianceCacheWriteBuffer,
 		std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 		rhi::TextureViewHandle outputView,
 		rhi::SamplerHandle linearSampler,
@@ -13507,6 +13512,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		addTex(11, prevDepthView);
 		addBuf(12, materialBuffer);
 		addBuf(13, activeReflectionTilesBuffer);
+		addBuf(14, radianceCacheReadBuffer);
 		const uint32_t texLimit = static_cast<uint32_t>(std::min<size_t>(
 			bindlessMaterialTextures.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures));
 		for (uint32_t i = 0; i < texLimit; ++i)
@@ -13522,8 +13528,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 
-		const std::array<rhi::ArgumentWrite, 1> uavWrites{{
+		std::array<rhi::ArgumentWrite, 2> uavWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
+			rhi::ArgumentWrite{.binding = 1, .type = rhi::ArgumentType::storageBuffer,
+			                   .buffer = radianceCacheWriteBuffer},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = linearSampler},

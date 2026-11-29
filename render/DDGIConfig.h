@@ -110,6 +110,13 @@ namespace demo
 		// at a proportional ray cost. Trace cost at 1080p / 0.5x, 8 rays/px:
 		//   1 -> ~1.5 ms, 2 -> ~3.2 ms, 3 -> ~4.8 ms, 4 -> ~6.4 ms
 		uint32_t rtgiBounceCount{2u};
+		// World-space radiance cache: lets a secondary vertex terminate with the previous
+		// frame's fully reconstructed irradiance instead of tracing more rays, which is what
+		// actually fills an enclosed interior.
+		bool radianceCacheEnabled{true};
+		// Sponza spans ~40 m, so 2 m cells give ~8k occupied cells against a 64k entry table
+		// and keep hash aliasing low enough for the cell-match test to pass.
+		float radianceCacheCellSize{2.0f};
 		float rtgiMultiBounceIntensity{1.0f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw

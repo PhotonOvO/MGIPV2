@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
+#include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
 #include "rt/SignalReconstruction.h"
 #include "rt/StochasticDirectLightFeature.h"
@@ -872,6 +873,8 @@ namespace demo
 		}
 		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_signalReconstruction; }
 		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_signalReconstruction; }
+		[[nodiscard]] const RadianceCache& getRadianceCache() const { return m_radianceCache; }
+		[[nodiscard]] RadianceCache& getRadianceCache() { return m_radianceCache; }
 		[[nodiscard]] const RayScheduler& getRayScheduler() const { return m_rayScheduler; }
 		[[nodiscard]] RayScheduler& getRayScheduler() { return m_rayScheduler; }
 		[[nodiscard]] const StochasticDirectLightFeature& getStochasticDirectLightFeature() const
@@ -950,6 +953,8 @@ namespace demo
 			rhi::TextureViewHandle prevDepthView,
 			rhi::BufferHandle materialBuffer,
 			rhi::BufferHandle activeReflectionTilesBuffer,
+			rhi::BufferHandle radianceCacheReadBuffer,
+			rhi::BufferHandle radianceCacheWriteBuffer,
 			std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 			rhi::TextureViewHandle outputView,
 			rhi::SamplerHandle linearSampler,
@@ -2148,6 +2153,7 @@ namespace demo
 		// all spatiotemporal denoisers and multi-bounce reprojection.
 		TemporalSurfaceHistory m_temporalSurfaceHistory;
 		SignalReconstruction m_signalReconstruction{};
+		RadianceCache m_radianceCache{};
 		RayScheduler m_rayScheduler{};
 		StochasticDirectLightFeature m_stochasticDirectLightFeature{};
 		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};

@@ -136,7 +136,11 @@ namespace demo
 		params.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
 		params.params3[1] = rtgiConfig.rtgiMultiBounceIntensity;
 		params.params3[2] = static_cast<float>(flags);
-		params.params3[3] = rtgiConfig.rtgiReflectionRoughnessCutoff; // unused by the diffuse kernel
+		// params3.w is unused by both kernels; the diffuse kernel reads it as the world-space
+		// radiance cache cell size (0 disables the cache).
+		params.params3[3] = rtgiConfig.radianceCacheEnabled
+			? rtgiConfig.radianceCacheCellSize
+			: 0.0f;
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
 		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();
@@ -144,6 +148,9 @@ namespace demo
 		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
 		params.params4[1] = (!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f;
 		params.params4[2] = static_cast<float>(bindlessTexViews.size());
+		// Radiance cache tag: an entry is valid only when written by the previous frame.
+		params.params4[3] = rtgiConfig.radianceCacheEnabled
+			? static_cast<float>(static_cast<uint32_t>(context.frameNumber) ^ 1u) : -1.0f;
 
 		if (m_renderer->isRTGIFurnaceEnabled() && !m_renderer->isRTGIFurnaceNormalMode())
 		{
@@ -152,6 +159,11 @@ namespace demo
 			params.params1[2] = 1.0f;
 			params.params0[2] = 1.0f;
 			params.params3[2] = 0.0f;
+			// The radiance cache would inject reconstructed energy into the closed furnace and
+			// break the exact E = PI check, and the furnace is a 1-vertex path by definition.
+			params.params3[3] = 0.0f;
+			params.params4[3] = -1.0f;
+			params.params1[3] = 1.0f;
 			params.params4[1] = 0.0f; // disable texture sampling so furnace albedo override is exact
 			if (m_renderer->isRTGIFurnaceHitMode())
 			{
@@ -200,6 +212,8 @@ namespace demo
 				m_renderer->getRTGIPrevDepthView(),
 				geomMatDB.getMaterialBuffer(),
 				rayScheduler.getActiveTileBuffer(),
+				m_renderer->getRadianceCache().getReadBuffer(static_cast<uint32_t>(context.frameNumber)),
+				m_renderer->getRadianceCache().getWriteBuffer(static_cast<uint32_t>(context.frameNumber)),
 				bindlessTexViews,
 				outputView,
 				m_renderer->getLinearClampSampler(),

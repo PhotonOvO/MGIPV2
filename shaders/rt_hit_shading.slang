@@ -24,10 +24,12 @@
 [[vk::binding(11, 0)]] Texture2D<float>  prevDepthTex     DEMO_REGISTER(t11);
 [[vk::binding(12, 0)]] StructuredBuffer<RTMaterialData> rtMaterials DEMO_REGISTER(t12);
 [[vk::binding(13, 0)]] StructuredBuffer<uint> activeReflectionTiles DEMO_REGISTER(t13);
+[[vk::binding(14, 0)]] StructuredBuffer<float4> radianceCacheRead DEMO_REGISTER(t14);
 [[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
 [[vk::binding(0, 1)]] RWTexture2D<float4> rtgiOut         DEMO_REGISTER(u0);
+[[vk::binding(1, 1)]] RWStructuredBuffer<float4> radianceCacheWrite DEMO_REGISTER(u1);
 
 struct RTGIParams
 {
@@ -42,7 +44,7 @@ struct RTGIParams
     float4x4 prevViewProjection;
     float4 params2;            // x = instanceCount, y = pointLightCount, z = spotLightCount, w = maxLocalLights
     float4 params3;            // x = reflectionRoughnessCutoff, y = multiBounceIntensity, z = flags, w = resolutionScale
-    float4 params4;            // x = near plane, y = texturedHitShadingEnabled (1=on, 0=furnace override), z = bindlessTexCount
+    float4 params4;            // x = near plane, y = texturedHitShadingEnabled (1=on, 0=furnace override), z = bindlessTexCount, w = radiance cache frame tag
 };
 [[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
 
@@ -518,6 +520,65 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
     float3 Lo = shadeHitDirect(hit, hitPos, rayDir, seed);
     Lo += albedo * rtgiSampleEnvironment(hit.normal);
     return Lo;
+}
+
+// --- World-space hashed irradiance cache ---------------------------------------
+// Entries are 4 x float4 = 64 B: (pos.xyz, cellSize), (normal.xyz, frameTag),
+// (E.xyz, weight), (padding). Readers reject entries written more than one frame ago, so the
+// two alternating buffers never need clearing.
+static const uint kRadianceCacheEntries = 65536u;
+
+uint rtCacheCellIndex(float3 position, float cellSize, out float3 cellBase)
+{
+    const float3 cell = floor(position / cellSize);
+    cellBase = cell * cellSize;
+    uint h = rtgiHash(uint(int(cell.x) * 73856093) ^ uint(int(cell.y) * 19349663)
+                      ^ uint(int(cell.z) * 83492791));
+    return h & (kRadianceCacheEntries - 1u);
+}
+
+// Returns true and writes the cached irradiance when a valid entry is found.
+bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out float3 outIrradiance)
+{
+    outIrradiance = float3(0, 0, 0);
+    if (cellSize <= 0.0f)
+    {
+        return false;
+    }
+    float3 cellBase;
+    const uint index = rtCacheCellIndex(position, cellSize, cellBase);
+    const float4 e0 = radianceCacheRead[index * 4u + 0u];
+    const float4 e1 = radianceCacheRead[index * 4u + 1u];
+    const float4 e2 = radianceCacheRead[index * 4u + 2u];
+    const float entryCell = e0.w;
+    if (entryCell <= 0.0f)
+    {
+        return false;
+    }
+    // Written by the immediately preceding frame only.
+    const float tag = e1.w;
+    const float expectedTag = rtgiParams.params4.w;
+    if (abs(tag - expectedTag) > 1.5f)
+    {
+        return false;
+    }
+    // Same cell (the hash can alias) and compatible orientation.
+    if (!all(isfinite(e0.xyz)) || any(abs(e0.xyz - cellBase) > float3(entryCell * 0.5f)))
+    {
+        return false;
+    }
+    const float3 entryNormal = e1.xyz;
+    if (!all(isfinite(entryNormal)) || dot(entryNormal, normal) < 0.75f)
+    {
+        return false;
+    }
+    const float3 irradiance = e2.xyz;
+    if (!all(isfinite(irradiance)))
+    {
+        return false;
+    }
+    outIrradiance = clamp(irradiance, float3(0, 0, 0), float3(64, 64, 64));
+    return true;
 }
 
 #endif // RT_HIT_SHADING_SLANG

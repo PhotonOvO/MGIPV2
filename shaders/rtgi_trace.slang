@@ -86,6 +86,19 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
 
             const float3 stepNormal = stepHit.normal;
+            // Second and deeper vertices already have a good irradiance estimate in the
+            // world-space cache (written by the previous frame from the fully reconstructed
+            // visible surface irradiance). Terminating the path here is equivalent to tracing
+            // many more bounces, which is the only way to fill an enclosed interior.
+            if (bounce >= 1u && rtgiParams.params4.w >= 0.0f)
+            {
+                float3 cachedIrradiance;
+                if (rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.z, cachedIrradiance))
+                {
+                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
+                    break;
+                }
+            }
             // Terminal vertex: closing the path with the analytic albedo * sky(N) keeps the
             // estimator energy-conserving in closed environments. Without it every path that
             // ends on a surface would contribute nothing (the white-furnace hit test lost
@@ -115,6 +128,21 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         irradiance = float3(0.0f, 0.0f, 0.0f);
     irradiance = clamp(irradiance, float3(0.0f, 0.0f, 0.0f), float3(64.0f, 64.0f, 64.0f));
     const float avgHitDist = max(hitDistSum / float(raysPerPixel), 0.01f);
+
+    // Insert this pixel's reconstructed primary-surface irradiance into the world-space cache
+    // for the next frame. Entries are keyed by a hashed grid cell around the primary hit; the
+    // last writer per cell wins, which is fine because the value is already temporally
+    // denoised upstream and readers only need a smooth low-frequency estimate.
+    if (rtgiParams.params3.z > 0.0f)
+    {
+        float3 cellBase;
+        const uint cellIndex = rtCacheCellIndex(worldPos, rtgiParams.params3.z, cellBase);
+        const uint base = cellIndex * 4u;
+        radianceCacheWrite[base + 0u] = float4(cellBase, rtgiParams.params3.z);
+        radianceCacheWrite[base + 1u] = float4(normal, rtgiParams.params4.w);
+        radianceCacheWrite[base + 2u] = float4(irradiance, 1.0f);
+        radianceCacheWrite[base + 3u] = float4(0, 0, 0, 0);
+    }
     // Keep alpha = 1.0 during furnace override (params4.y == 0) so surface readback stays exact.
     const float outAlpha = (rtgiParams.params4.y > 0.5f) ? avgHitDist : 1.0f;
     rtgiOut[dispatchThreadId.xy] =
