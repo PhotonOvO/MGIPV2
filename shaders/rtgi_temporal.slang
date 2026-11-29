@@ -290,11 +290,16 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     if(historyLen > 0.0 && antiLagStrength > 0.0)
     {
         const float slowLuma = temporalLuminance(max(historyColor, float3(0, 0, 0)));
-        const float neighSigmaL = max(temporalLuminance(neighStd), 0.02);
-        const float discrepancy = abs(newFastLuma - slowLuma);
-        // Trigger anti-lag only when fast vs slow divergence exceeds expected local Monte Carlo noise.
-        const float relDiff = discrepancy / max(max(newFastLuma, slowLuma) + neighSigmaL * 0.75, 0.05);
-        const float antiLag = smoothstep(0.28, 0.78, relDiff) * antiLagStrength
+        // Absolute Monte Carlo noise estimate from the 3x3 raw neighbourhood. Using the
+        // *absolute* difference against this floor (instead of a purely relative ratio)
+        // matters in dim, GI-only regions: there slowLuma is ~0.05, so a 0.01 noise
+        // wobble produced a 0.2-0.4 relative ratio, the anti-lag latched on every frame
+        // and `historyLen` never grew past ~8 -- which is exactly the permanent GI
+        // flicker. The 0.25 luminance floor keeps the ratio small at low radiance.
+        const float noiseEstimate = max(temporalLuminance(neighStd) * 2.5, 0.01);
+        const float absDiff = abs(newFastLuma - slowLuma);
+        const float relDiff = absDiff / max(newFastLuma + slowLuma + noiseEstimate, 0.25);
+        const float antiLag = smoothstep(0.35, 0.90, relDiff) * antiLagStrength
                             * saturate((historyLen - maxFastFrames) / 4.0);
         effectiveHistoryLen = lerp(historyLen, min(historyLen, maxFastFrames), antiLag);
     }
