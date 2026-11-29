@@ -651,6 +651,15 @@ namespace demo
 		getActiveSceneTransactionDrawRecords() const noexcept;
 		[[nodiscard]] const MeshRecord*
 		tryGetActiveSceneTransactionMesh(MeshHandle handle) const noexcept;
+
+		// Builds the scene BLAS/TLAS plus the unified RT geometry/material DB from one
+		// scene upload. `isSceneTransaction` selects the mesh lookup and texture-view
+		// source used by the packed material records. Returns true when the TLAS exists.
+		bool rebuildRayTracingScene(const SceneUploadResult& upload, bool isSceneTransaction,
+		                            const char* logTag);
+		[[nodiscard]] GPUGeometryMaterialDB::MaterialResolve resolveRTMaterialForDraw(
+			const SceneUploadResult::SceneDrawRecord& drawRecord, const MeshRecord& mesh,
+			const SceneUploadResult* upload) const;
 		[[nodiscard]] std::span<const shaderio::DrawUniforms>
 		getActivePersistentDrawUniforms() const noexcept;
 		[[nodiscard]] MeshPool& getMeshPool() { return m_renderer.getMeshPool(); }
@@ -886,6 +895,23 @@ namespace demo
 				&& !isRTGIEnabled()
 				&& m_stochasticDirectLightFeature.isRTAOReady()
 				&& m_asManager.isValid();
+		}
+
+		// True when at least one active pass traces rays against the scene acceleration
+		// structure this frame (RTGI diffuse/specular, Stochastic RT direct lighting,
+		// RTAO, or FlaxDDGI hardware-RT probes). A plain raster/software-GI session keeps
+		// this false so it never pays BLAS compaction, TLAS builds, or RT geometry packing
+		// -- and GPU captures of such a frame contain no acceleration-structure work for
+		// external tools to choke on.
+		[[nodiscard]] bool needsRayTracingScene() const
+		{
+			if (isRTGIFurnaceEnabled())
+			{
+				return true;
+			}
+			const DDGIConfig& cfg = getDDGIConfig();
+			return cfg.rtgiEnabled || cfg.hybridRTDirectLightingEnabled
+				|| cfg.rtaoEnabled || cfg.flaxGIHardwareRayTracing;
 		}
 		[[nodiscard]] RenderDevice& getRenderDevice() { return m_renderer; }
 		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_rtgiDiffuseHistoryView[i]; }

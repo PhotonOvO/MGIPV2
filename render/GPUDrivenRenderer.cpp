@@ -7776,8 +7776,33 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			previousConfig.surfaceAtlasResolution != config.surfaceAtlasResolution ||
 			previousConfig.surfaceAtlasTileResolution != config.surfaceAtlasTileResolution ||
 			previousConfig.surfaceAtlasCoverageDistance != config.surfaceAtlasCoverageDistance;
+		const bool wasRayTracing =
+			previousConfig.rtgiEnabled || previousConfig.hybridRTDirectLightingEnabled
+			|| previousConfig.rtaoEnabled || previousConfig.flaxGIHardwareRayTracing;
+		const bool willRayTracing =
+			config.rtgiEnabled || config.hybridRTDirectLightingEnabled
+			|| config.rtaoEnabled || config.flaxGIHardwareRayTracing;
 
 		m_renderer.getDDGIConfig() = config;
+
+		// A ray tracing feature just turned on in a live session. The scene acceleration
+		// structure is only built when RT is requested (rebuildRayTracingScene gating), so
+		// build it here on the off -> on transition instead of paying that cost up front.
+		if (!wasRayTracing && willRayTracing && m_renderer.hasRHIDevice()
+			&& getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
+			&& !m_asManager.isValid())
+		{
+			if (m_sceneTransactionRendererStateLease != nullptr)
+			{
+				rebuildRayTracingScene(m_sceneTransactionRendererStateLease->upload, true, "TLAS");
+			}
+			else if (!m_sceneDrawRecords.empty())
+			{
+				rebuildRayTracingScene(
+					m_activeUploadResult != nullptr ? *m_activeUploadResult : m_activeUploadResultStorage,
+					false, "acceleration structure");
+			}
+		}
 
 		if (wasEnabled && !willBeEnabled)
 		{
@@ -9647,6 +9672,126 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		return (static_cast<uint64_t>(handle.generation) << 32u) | static_cast<uint64_t>(handle.index);
 	}
 
+	GPUGeometryMaterialDB::MaterialResolve GPUDrivenRenderer::resolveRTMaterialForDraw(
+		const SceneUploadResult::SceneDrawRecord& drawRecord, const MeshRecord& mesh,
+		const SceneUploadResult* upload) const
+	{
+		GPUGeometryMaterialDB::MaterialResolve out{};
+		if (!drawRecord.materialHandle.isNull())
+		{
+			const RenderDevice::MaterialTextureIndices mat =
+				m_renderer.getMaterialTextureIndices(drawRecord.materialHandle, upload);
+			out.baseColorFactor = m_renderer.getMaterialBaseColorFactor(drawRecord.materialHandle);
+			out.emissiveFactor = glm::vec4(mat.emissiveFactor, 0.0f);
+			out.metallicFactor = mat.metallicFactor;
+			out.roughnessFactor = mat.roughnessFactor;
+			out.normalScale = mat.normalScale;
+			out.occlusionStrength = mat.occlusionStrength;
+			out.alphaCutoff = mat.alphaCutoff;
+			out.alphaMode = mat.alphaMode;
+			out.materialWorkflow = mesh.materialWorkflow;
+			out.baseColorTextureIndex = mat.baseColor;
+			out.normalTextureIndex = mat.normal;
+			out.metallicRoughnessTextureIndex = mat.metallicRoughness;
+			out.occlusionTextureIndex = mat.occlusion;
+			out.emissiveTextureIndex = mat.emissive;
+		}
+		else
+		{
+			out.baseColorFactor = mesh.baseColorFactor;
+			out.emissiveFactor = mesh.emissiveFactor;
+			out.metallicFactor = mesh.metallicFactor;
+			out.roughnessFactor = mesh.roughnessFactor;
+			out.normalScale = mesh.normalScale;
+			out.occlusionStrength = mesh.occlusionStrength;
+			out.alphaCutoff = mesh.alphaCutoff;
+			out.alphaMode = mesh.alphaMode;
+			out.materialWorkflow = mesh.materialWorkflow;
+			out.baseColorTextureIndex = mesh.baseColorTextureIndex;
+			out.normalTextureIndex = mesh.normalTextureIndex;
+			out.metallicRoughnessTextureIndex = mesh.metallicRoughnessTextureIndex;
+			out.occlusionTextureIndex = mesh.occlusionTextureIndex;
+			out.emissiveTextureIndex = mesh.emissiveTextureIndex;
+		}
+		return out;
+	}
+
+	bool GPUDrivenRenderer::rebuildRayTracingScene(const SceneUploadResult& upload,
+	                                               bool isSceneTransaction, const char* logTag)
+	{
+		if (!needsRayTracingScene())
+		{
+			return false;
+		}
+		// Scene-transaction uploads own a private texture table whose bindless indices
+		// start at 0, so the packed material records must resolve against that list.
+		std::vector<rhi::TextureViewHandle> txTextureViews;
+		if (isSceneTransaction && m_sceneTransactionRendererStateLease != nullptr
+			&& m_sceneTransactionRendererStateLease->deviceResources != nullptr)
+		{
+			const auto& txTextures = m_sceneTransactionRendererStateLease->deviceResources->textures;
+			std::unordered_map<uint64_t, rhi::TextureViewHandle> viewByHandle;
+			viewByHandle.reserve(txTextures.size());
+			for (const auto& entry : txTextures)
+			{
+				const uint64_t key = (static_cast<uint64_t>(entry.handle.generation) << 32u)
+					| static_cast<uint64_t>(entry.handle.index);
+				viewByHandle.emplace(key, entry.record.cold.ownedTextureView);
+			}
+			txTextureViews.resize(upload.textures.size());
+			for (size_t i = 0; i < upload.textures.size(); ++i)
+			{
+				const TextureHandle h = upload.textures[i];
+				const uint64_t key = (static_cast<uint64_t>(h.generation) << 32u)
+					| static_cast<uint64_t>(h.index);
+				if (const auto it = viewByHandle.find(key); it != viewByHandle.end())
+				{
+					txTextureViews[i] = it->second;
+				}
+			}
+		}
+
+		const SceneUploadResult* uploadRef = isSceneTransaction ? &upload : m_activeUploadResult;
+		const std::function<const MeshRecord*(MeshHandle)> meshLookup =
+			[this, isSceneTransaction](MeshHandle h) -> const MeshRecord*
+		{
+			return isSceneTransaction ? tryGetActiveSceneTransactionMesh(h)
+			                          : getMeshPool().tryGet(h);
+		};
+		const std::function<GPUGeometryMaterialDB::MaterialResolve(
+			const SceneUploadResult::SceneDrawRecord&, const MeshRecord&)> materialLookup =
+			[this, uploadRef](const SceneUploadResult::SceneDrawRecord& rec,
+			                  const MeshRecord& mesh) -> GPUGeometryMaterialDB::MaterialResolve
+		{
+			return resolveRTMaterialForDraw(rec, mesh, uploadRef);
+		};
+		const std::function<void(std::function<void(rhi::CommandBuffer&)>)> executeUpload =
+			[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); };
+
+		const bool rtBuilt = m_asManager.rebuildScene(
+			getRHIDevice(),
+			executeUpload,
+			upload.drawRecords,
+			meshLookup,
+			getMeshPool().getSharedVertexBufferRHIHandle(),
+			getMeshPool().getSharedIndexBufferRHIHandle());
+		m_geometryMaterialDB.rebuild(
+			getRHIDevice(),
+			executeUpload,
+			upload.drawRecords,
+			meshLookup,
+			materialLookup,
+			getMeshPool().getSharedVertexBufferRHIHandle(),
+			getMeshPool().getSharedIndexBufferRHIHandle(),
+			std::span<const rhi::TextureViewHandle>(txTextureViews));
+		m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
+		LOGI("[SceneRT] %s rebuilt=%d tlasID=%llu draws=%zu", logTag, rtBuilt ? 1 : 0,
+		     static_cast<unsigned long long>(m_asManager.getTlasGpuId(getRHIDevice())),
+		     upload.drawRecords.size());
+		return rtBuilt;
+	}
+
+
 	void GPUDrivenRenderer::rebuildGPUDrivenScene(const GltfModel& model, const GltfUploadResult& uploadResult,
 	                                              rhi::CommandBuffer& cmd)
 	{
@@ -9981,71 +10126,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 
 		// Hardware-RT scene acceleration structure + unified GPU geometry/material DB.
-		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
+		// Only built once a ray tracing feature is (or becomes) active: BLAS compaction
+		// plus RT geometry/material packing cost ~8 s and ~30 MiB on Sponza even when
+		// nothing traces rays. updateGPUDrivenLights() rebuilds lazily if RT is enabled
+		// later, so the raster / software-GI path never pays this cost.
+		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal && needsRayTracingScene())
 		{
-			auto resolveMaterial = [this](const SceneUploadResult::SceneDrawRecord& rec,
-			                              const MeshRecord& mesh) -> GPUGeometryMaterialDB::MaterialResolve
-			{
-				GPUGeometryMaterialDB::MaterialResolve out{};
-				if (!rec.materialHandle.isNull())
-				{
-					const RenderDevice::MaterialTextureIndices mat =
-						m_renderer.getMaterialTextureIndices(rec.materialHandle, m_activeUploadResult);
-					out.baseColorFactor = m_renderer.getMaterialBaseColorFactor(rec.materialHandle);
-					out.emissiveFactor = glm::vec4(mat.emissiveFactor, 0.0f);
-					out.metallicFactor = mat.metallicFactor;
-					out.roughnessFactor = mat.roughnessFactor;
-					out.normalScale = mat.normalScale;
-					out.occlusionStrength = mat.occlusionStrength;
-					out.alphaCutoff = mat.alphaCutoff;
-					out.alphaMode = mat.alphaMode;
-					out.materialWorkflow = mesh.materialWorkflow;
-					out.baseColorTextureIndex = mat.baseColor;
-					out.normalTextureIndex = mat.normal;
-					out.metallicRoughnessTextureIndex = mat.metallicRoughness;
-					out.occlusionTextureIndex = mat.occlusion;
-					out.emissiveTextureIndex = mat.emissive;
-				}
-				else
-				{
-					out.baseColorFactor = mesh.baseColorFactor;
-					out.emissiveFactor = mesh.emissiveFactor;
-					out.metallicFactor = mesh.metallicFactor;
-					out.roughnessFactor = mesh.roughnessFactor;
-					out.normalScale = mesh.normalScale;
-					out.occlusionStrength = mesh.occlusionStrength;
-					out.alphaCutoff = mesh.alphaCutoff;
-					out.alphaMode = mesh.alphaMode;
-					out.materialWorkflow = mesh.materialWorkflow;
-					out.baseColorTextureIndex = mesh.baseColorTextureIndex;
-					out.normalTextureIndex = mesh.normalTextureIndex;
-					out.metallicRoughnessTextureIndex = mesh.metallicRoughnessTextureIndex;
-					out.occlusionTextureIndex = mesh.occlusionTextureIndex;
-					out.emissiveTextureIndex = mesh.emissiveTextureIndex;
-				}
-				return out;
-			};
-			const bool rtBuilt = m_asManager.rebuildScene(
-				getRHIDevice(),
-				[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
-				m_sceneDrawRecords,
-				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
-				getMeshPool().getSharedVertexBufferRHIHandle(),
-				getMeshPool().getSharedIndexBufferRHIHandle());
-			m_geometryMaterialDB.rebuild(
-				getRHIDevice(),
-				[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
-				m_sceneDrawRecords,
-				[this](MeshHandle h) { return getMeshPool().tryGet(h); },
-				resolveMaterial,
-				getMeshPool().getSharedVertexBufferRHIHandle(),
-				getMeshPool().getSharedIndexBufferRHIHandle(),
-				{});
-			m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
-			LOGI("[SceneRT] acceleration structure rebuilt=%d tlasID=%llu draws=%zu",
-			     rtBuilt ? 1 : 0,
-			     static_cast<unsigned long long>(m_asManager.getTlasGpuId(getRHIDevice())),
-			     m_sceneDrawRecords.size());
+			rebuildRayTracingScene(uploadResult, false, "acceleration structure");
 		}
 
 		bool hasCompleteInstanceMeshletPayload =
@@ -11188,97 +11275,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_sceneTransactionRendererStateLease = std::move(publishedState);
 			// Hardware-RT scene acceleration structure + unified GPU geometry/material DB.
 			if (m_sceneTransactionRendererStateLease != nullptr &&
-				getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
+				getRHIDevice().getBackendInfo().type == rhi::BackendType::metal &&
+				needsRayTracingScene())
 			{
-				const SceneUploadResult* uploadRef = &m_sceneTransactionRendererStateLease->upload;
-				std::vector<rhi::TextureViewHandle> txTextureViews;
-				if (m_sceneTransactionRendererStateLease->deviceResources != nullptr)
-				{
-					// Index txTextureViews in exact upload->textures[i] order so it matches
-					// RenderDevice::getMaterialTextureIndices() (baseIndex = 0 on tx path).
-					const auto& txTextures = m_sceneTransactionRendererStateLease->deviceResources->textures;
-					std::unordered_map<uint64_t, rhi::TextureViewHandle> viewByHandle;
-					viewByHandle.reserve(txTextures.size());
-					for (const auto& entry : txTextures)
-					{
-						const uint64_t key = (static_cast<uint64_t>(entry.handle.generation) << 32u)
-							| static_cast<uint64_t>(entry.handle.index);
-						viewByHandle.emplace(key, entry.record.cold.ownedTextureView);
-					}
-					txTextureViews.resize(uploadRef->textures.size());
-					for (size_t i = 0; i < uploadRef->textures.size(); ++i)
-					{
-						const TextureHandle h = uploadRef->textures[i];
-						const uint64_t key = (static_cast<uint64_t>(h.generation) << 32u)
-							| static_cast<uint64_t>(h.index);
-						if (const auto it = viewByHandle.find(key); it != viewByHandle.end())
-						{
-							txTextureViews[i] = it->second;
-						}
-					}
-				}
-				auto resolveTxMaterial = [this, uploadRef](const SceneUploadResult::SceneDrawRecord& rec,
-				                                           const MeshRecord& mesh) -> GPUGeometryMaterialDB::MaterialResolve
-				{
-					GPUGeometryMaterialDB::MaterialResolve out{};
-					if (!rec.materialHandle.isNull())
-					{
-						const RenderDevice::MaterialTextureIndices mat =
-							m_renderer.getMaterialTextureIndices(rec.materialHandle, uploadRef);
-						out.baseColorFactor = m_renderer.getMaterialBaseColorFactor(rec.materialHandle);
-						out.emissiveFactor = glm::vec4(mat.emissiveFactor, 0.0f);
-						out.metallicFactor = mat.metallicFactor;
-						out.roughnessFactor = mat.roughnessFactor;
-						out.normalScale = mat.normalScale;
-						out.occlusionStrength = mat.occlusionStrength;
-						out.alphaCutoff = mat.alphaCutoff;
-						out.alphaMode = mat.alphaMode;
-						out.materialWorkflow = mesh.materialWorkflow;
-						out.baseColorTextureIndex = mat.baseColor;
-						out.normalTextureIndex = mat.normal;
-						out.metallicRoughnessTextureIndex = mat.metallicRoughness;
-						out.occlusionTextureIndex = mat.occlusion;
-						out.emissiveTextureIndex = mat.emissive;
-					}
-					else
-					{
-						out.baseColorFactor = mesh.baseColorFactor;
-						out.emissiveFactor = mesh.emissiveFactor;
-						out.metallicFactor = mesh.metallicFactor;
-						out.roughnessFactor = mesh.roughnessFactor;
-						out.normalScale = mesh.normalScale;
-						out.occlusionStrength = mesh.occlusionStrength;
-						out.alphaCutoff = mesh.alphaCutoff;
-						out.alphaMode = mesh.alphaMode;
-						out.materialWorkflow = mesh.materialWorkflow;
-						out.baseColorTextureIndex = mesh.baseColorTextureIndex;
-						out.normalTextureIndex = mesh.normalTextureIndex;
-						out.metallicRoughnessTextureIndex = mesh.metallicRoughnessTextureIndex;
-						out.occlusionTextureIndex = mesh.occlusionTextureIndex;
-						out.emissiveTextureIndex = mesh.emissiveTextureIndex;
-					}
-					return out;
-				};
-				const bool rtBuilt = m_asManager.rebuildScene(
-					getRHIDevice(),
-					[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
-					m_sceneTransactionRendererStateLease->upload.drawRecords,
-					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
-					getMeshPool().getSharedVertexBufferRHIHandle(),
-					getMeshPool().getSharedIndexBufferRHIHandle());
-				m_geometryMaterialDB.rebuild(
-					getRHIDevice(),
-					[this](std::function<void(rhi::CommandBuffer&)> fn) { executeUploadCommand(std::move(fn)); },
-					m_sceneTransactionRendererStateLease->upload.drawRecords,
-					[this](MeshHandle h) { return tryGetActiveSceneTransactionMesh(h); },
-					resolveTxMaterial,
-					getMeshPool().getSharedVertexBufferRHIHandle(),
-					getMeshPool().getSharedIndexBufferRHIHandle(),
-					txTextureViews);
-				m_rtgiInstanceCount = m_geometryMaterialDB.getInstanceCount();
-				LOGI("[SceneRT] TLAS rebuilt=%d tlasID=%llu draws=%zu", rtBuilt ? 1 : 0,
-					static_cast<unsigned long long>(m_asManager.getTlasGpuId(getRHIDevice())),
-					m_sceneTransactionRendererStateLease->upload.drawRecords.size());
+				rebuildRayTracingScene(m_sceneTransactionRendererStateLease->upload, true, "TLAS");
 			}
 		}
 		if (m_sceneTransactionRendererStateLease != nullptr &&
