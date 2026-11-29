@@ -43,7 +43,7 @@ float4 sampleBindlessTexture(uint index, float2 uv)
     return materialResources.textures[index].Sample(
         materialResources.sampler, uv);
 }
-#elif defined(DEMO_METAL)
+#elif defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 [[vk::binding(LBindTextures, LSetTextures)]]
 Texture2D<float4> inTextureResources[LMaterialTextureCapacity];
 [[vk::binding(LBindSharedTextureSampler, LSetTextures)]]

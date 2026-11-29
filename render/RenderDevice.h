@@ -952,6 +952,11 @@ namespace demo
 			std::vector<uint64_t> materialArgumentTableGenerations;
 			uint64_t materialDescriptorGeneration{0};
 			uint32_t maxTextures{10000};
+			// True when the bindless table binds an array of sampled images plus one
+			// shared sampler instead of one combined image sampler per slot. Metal and
+			// Metal-backed Vulkan drivers (MoltenVK) expose fewer combined sampler slots
+			// per stage than the table needs.
+			bool separateSamplerTable{false};
 		};
 
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)

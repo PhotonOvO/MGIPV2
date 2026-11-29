@@ -56,7 +56,16 @@ float2 demoNdcToFramebufferUv(float2 ndc)
 // through the [[vk::binding]] slot of its argument buffer instead.
 #define DEMO_REGISTER(...)
 #define DEMO_NON_UNIFORM_RESOURCE_INDEX(index) (index)
+#else
+#define DEMO_REGISTER(...) : register(__VA_ARGS__)
+#define DEMO_NON_UNIFORM_RESOURCE_INDEX(index) NonUniformResourceIndex(index)
+#endif
 
+// Split sampler table: an array of sampled textures plus one shared sampler,
+// instead of an array of combined image samplers. Metal needs it (16 sampler
+// slots per stage) and so does Vulkan on Metal-backed drivers such as MoltenVK;
+// desktop Vulkan and D3D12 keep the combined table.
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 struct DemoMetalSampler2D
 {
   Texture2D<float4> texture;
@@ -83,14 +92,15 @@ DemoMetalSampler2D makeDemoMetalSampler2D(
 }
 
 #define DEMO_BINDLESS_SAMPLER2D DemoMetalSampler2D
+#else
+#define DEMO_BINDLESS_SAMPLER2D Sampler2D
+#endif
 
+#ifdef DEMO_METAL
 __target_intrinsic(metal, "discard_fragment()")
 void demoDiscardFragment();
 #define DEMO_DISCARD_FRAGMENT() demoDiscardFragment()
 #else
-#define DEMO_REGISTER(...) : register(__VA_ARGS__)
-#define DEMO_NON_UNIFORM_RESOURCE_INDEX(index) NonUniformResourceIndex(index)
-#define DEMO_BINDLESS_SAMPLER2D Sampler2D
 #define DEMO_DISCARD_FRAGMENT() discard
 #endif
 
@@ -106,7 +116,7 @@ void combinedTextureGetDimensions<T>(Sampler2D<T> textureSampler, out uint width
   textureSampler.GetDimensions(width, height);
 }
 
-#ifdef DEMO_METAL
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 float4 combinedTextureLoad(DemoMetalSampler2D textureSampler, int3 location)
 {
   return textureSampler.texture.Load(location);
@@ -149,7 +159,11 @@ STATIC_CONST int LBindIBLBrdfLut = 11;
 STATIC_CONST int LBindShadowMap = 13;
 STATIC_CONST int LMetalMaterialTextureCapacity = 128;
 STATIC_CONST int LLightingTextureCapacity = 31;
-#ifdef DEMO_METAL
+// The split table samples an array of textures, so it is bounded by the sampled
+// image limit (Metal: 128 texture arguments per stage) rather than the sampler
+// limit. Backends that expose fewer than LMaterialTextureCapacity combined image
+// samplers per stage compile this variant instead.
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 STATIC_CONST int LMaterialTextureCapacity = LMetalMaterialTextureCapacity;
 #else
 STATIC_CONST int LMaterialTextureCapacity = 512;

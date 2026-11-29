@@ -44,7 +44,7 @@ struct PixelOutput
 
 // Bind an array of textures
 // Note: [[vk::binding(x,y)]] specifies binding=x in descriptor set=y for Vulkan
-#ifdef DEMO_METAL
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 [[vk::binding(LBindTextures, LSetTextures)]]
 Texture2D<float4> inTextureResources[LMaterialTextureCapacity];
 [[vk::binding(LBindSharedTextureSampler, LSetTextures)]]

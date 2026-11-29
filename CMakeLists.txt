@@ -1568,6 +1568,50 @@ if(USE_SLANG)
     SPVS_VAR GENERATED_SHADER_SPV_BINARIES
     EXTRA_FLAGS "-I${CMAKE_CURRENT_LIST_DIR}"
   )
+
+  # Split-sampler SPIR-V variant. The material table declares one combined image
+  # sampler per texture slot (512), which needs that many sampler descriptors on
+  # every stage. Metal and Metal-backed Vulkan drivers (MoltenVK) expose only 16
+  # sampler slots, so those backends bind an array of sampled images plus a
+  # single shared sampler instead. Only the shaders that sample the bindless
+  # table need the variant; everything else keeps the combined build.
+  set(DEMO_SPLIT_SAMPLER_SHADER_FILES
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.rast.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.gbuffer.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.forward.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.depth_prepass.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.shadow.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.light.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.sky.slang"
+    # The GPU-driven lighting module includes shader.light.slang and is the module
+    # the light/skybox/TAA/bloom/final-color pipelines are built from, so it samples
+    # the same bindless table and needs its own split build.
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.light_gpu_driven.slang"
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/editor_picking.slang"
+  )
+  compile_slang(
+    "${DEMO_SPLIT_SAMPLER_SHADER_FILES}"
+    "${SHADER_OUTPUT_DIR}"
+    HEADERS_VAR GENERATED_SHADER_SPLIT_SAMPLER_HEADERS
+    NAME_SUFFIX ".split"
+    EXTRA_FLAGS "-I${CMAKE_CURRENT_LIST_DIR}" "-DDEMO_SPLIT_SAMPLER=1"
+  )
+  set(DEMO_SPLIT_SAMPLER_CATALOG
+    "${SHADER_OUTPUT_DIR}/SplitSamplerShaderCatalog.h")
+  set(_split_catalog_includes "")
+  set(_split_catalog_cases "")
+  foreach(_split_shader IN LISTS DEMO_SPLIT_SAMPLER_SHADER_FILES)
+    get_filename_component(_split_name "${_split_shader}" NAME)
+    string(REPLACE "." "_" _split_base_symbol "${_split_name}")
+    # Include the base module as well so both symbol sets are visible where the
+    # catalog is consumed.
+    string(APPEND _split_catalog_includes
+      "#include \"${_split_name}.h\"\n#include \"${_split_name}.split.h\"\n")
+    string(APPEND _split_catalog_cases
+      "  if (base == ${_split_base_symbol})\n    return {${_split_base_symbol}_split, sizeof(${_split_base_symbol}_split)};\n")
+  endforeach()
+  file(GENERATE OUTPUT "${DEMO_SPLIT_SAMPLER_CATALOG}"
+    CONTENT "#pragma once\n\n#include <cstddef>\n#include <cstdint>\n\n${_split_catalog_includes}namespace demo {\nstruct EmbeddedSpirvVariant {\n  const std::uint32_t* words{};\n  std::size_t byteSize{};\n};\n\n// Maps a combined-image-sampler module to its sampled-image + shared-sampler\n// variant. Returns an empty result when the module has no split build.\ninline EmbeddedSpirvVariant findSplitSamplerSpirvVariant(const std::uint32_t* base)\n{\n${_split_catalog_cases}  return {};\n}\n} // namespace demo\n")
   if(APPLE AND DEMO_ENABLE_METAL4)
     execute_process(
       COMMAND xcodebuild -showComponent MetalToolchain -json
@@ -2458,6 +2502,10 @@ if(DEMO_ENABLE_VULKAN)
     rhi/vulkan/VulkanSwapchain.h
     rhi/vulkan/VulkanSwapchain.cpp
   )
+  # VK_KHR_portability_subset is a beta extension in the Vulkan headers. Metal-backed
+  # drivers (MoltenVK) require it to be enabled, and its feature bits gate image view
+  # swizzle, so the declarations must be visible.
+  target_compile_definitions(demo_core PRIVATE VK_ENABLE_BETA_EXTENSIONS=1)
 endif()
 
 if(NOT ANDROID)
@@ -2537,6 +2585,7 @@ if(APPLE AND DEMO_ENABLE_METAL4 AND NOT DEMO_ENABLE_VULKAN)
 endif()
 if(USE_SLANG)
   target_compile_definitions(demo_core PUBLIC USE_SLANG)
+  target_compile_definitions(demo_core PRIVATE DEMO_HAS_SPLIT_SAMPLER_SHADERS=1)
 endif()
 if(APPLE AND DEMO_ENABLE_METAL4 AND USE_SLANG)
   target_compile_definitions(demo_core PRIVATE DEMO_HAS_EMBEDDED_METAL_SHADERS=1)
@@ -2602,6 +2651,8 @@ target_sources(demo_core PRIVATE
   ${STB_IMAGE_PATH}
   ${GENERATED_SHADER_SLANG_HEADERS}
   ${GENERATED_SHADER_SPV_BINARIES}
+  ${GENERATED_SHADER_SPLIT_SAMPLER_HEADERS}
+  ${DEMO_SPLIT_SAMPLER_CATALOG}
   ${GENERATED_SHADER_METAL_HEADERS}
   ${DEMO_METAL_SHADER_CATALOG}
   ${DEMO_METAL_ICB_VARIANT_CATALOG}

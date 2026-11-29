@@ -12,7 +12,7 @@
 #define GPU_DRIVEN_SPLIT_SUM_IBL 1
 #endif
 
-#ifdef DEMO_METAL
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 [[vk::binding(LBindTextures, LSetTextures)]]
 Texture2D<float4> inTextureResources[LLightingTextureCapacity];
 [[vk::binding(LBindSharedTextureSampler, LSetTextures)]]

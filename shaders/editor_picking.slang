@@ -23,7 +23,7 @@ struct EditorPickingPushConstants
     uint framebufferToken;
 };
 
-#ifdef DEMO_METAL
+#if defined(DEMO_METAL) || defined(DEMO_SPLIT_SAMPLER)
 // Metal binds a fixed texture array plus one shared sampler. The DX/VK path
 // keeps the combined-image-sampler runtime array it has always used.
 [[vk::binding(LBindTextures, LSetTextures)]]

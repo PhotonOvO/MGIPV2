@@ -1600,6 +1600,21 @@ namespace demo
 			                                       uint32_t outputCapacity);
 
 	private:
+		// True when the bindless texture tables bind an array of sampled images plus
+		// one shared sampler instead of one combined image sampler per slot. Metal and
+		// Metal-backed Vulkan drivers (MoltenVK) expose fewer combined sampler slots
+		// per stage than the tables need.
+		[[nodiscard]] bool usesSeparateSamplerTables() const
+		{
+			const rhi::Device& device = getRHIDevice();
+			if (device.getBackendInfo().type == rhi::BackendType::metal)
+			{
+				return true;
+			}
+			return device.queryCapabilities().maxPerStageCombinedImageSamplers
+				< static_cast<uint32_t>(shaderio::LMaterialTextureCapacity);
+		}
+
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		friend class GPUDrivenSceneTransactionBridge;
 #endif

@@ -11770,7 +11770,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		};
 		std::vector<ArgumentLayoutEntry> backendLightingEntries(
 			lightingEntries.begin(), lightingEntries.end());
-		if (getRHIDevice().getBackendInfo().type == rhi::BackendType::metal)
+		if (usesSeparateSamplerTables())
 		{
 			backendLightingEntries.front().type = rhi::BindlessResourceType::sampledImage;
 			backendLightingEntries.push_back(ArgumentLayoutEntry{
@@ -14039,8 +14039,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			                                         ? m_linearClampSamplerHandle
 			                                         : m_iblLutSamplerHandle;
 
-		const bool useSeparateSamplerBinding =
-			getRHIDevice().getBackendInfo().type == rhi::BackendType::metal;
+		const bool useSeparateSamplerBinding = usesSeparateSamplerTables();
 		std::vector<rhi::ArgumentWrite> writes;
 		writes.reserve(kGPUDrivenLightPassTextureCount + 5);
 		for (uint32_t i = 0; i < kGPUDrivenLightPassTextureCount; ++i)

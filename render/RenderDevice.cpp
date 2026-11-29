@@ -3,6 +3,8 @@
 #include "ClipSpaceConvention.h"
 #include "ImguiAxis.h"
 #include "BatchUploadContext.h"
+
+#include <cstdlib>
 #include "EmbeddedShaderLibrary.h"
 #include "CSMShadowResources.h"
 #include "MipmapGenerator.h"
@@ -843,8 +845,10 @@ namespace demo
 		}
 		else if (m_backend == rhi::BackendType::metal)
 		{
-			// Metal shader functions expose at most 128 read-only texture arguments.
-			// A single shared sampler keeps this table below the independent sampler limit.
+			// Metal shader functions expose at most 128 read-only texture arguments
+			// and 16 sampler slots. A single shared sampler keeps this table below the
+			// independent sampler limit.
+			m_materials.separateSamplerTable = true;
 			m_materials.maxTextures = shaderio::LMetalMaterialTextureCapacity;
 		}
 
@@ -857,6 +861,15 @@ namespace demo
 #else
 		deviceCreateInfo.enableValidationLayers = false;
 #endif
+#if !defined(__ANDROID__)
+		// Diagnostic override: bring up the backend debug/validation layer in a
+		// non-_DEBUG tree (CMake Ninja Debug builds do not define _DEBUG).
+		if (const char* validationEnv = std::getenv("MGIF_ENABLE_VALIDATION");
+			validationEnv != nullptr && validationEnv[0] != '0')
+		{
+			deviceCreateInfo.enableValidationLayers = true;
+		}
+#endif
 		m_device.device = rhi::createDevice(m_backend);
 		m_device.device->init(deviceCreateInfo);
 		const rhi::CapabilityReport capabilityReport = m_device.device->queryCapabilities();
@@ -864,6 +877,25 @@ namespace demo
 		       "RenderDevice::init requires RHI Core capability tier");
 		ASSERT(capabilityReport.coreGraphics && capabilityReport.coreCompute && capabilityReport.coreBindless,
 		       "RenderDevice::init requires graphics+compute+bindless capability floor");
+
+		// Vulkan normally binds one combined image sampler per texture slot, which needs
+		// that many sampler descriptors on every stage. Metal-backed drivers (MoltenVK)
+		// expose only 16, so those devices get the sampled-image array plus one shared
+		// sampler that the Metal backend already uses. The shader modules for this shape
+		// are compiled as the split-sampler SPIR-V variant.
+		if (m_backend == rhi::BackendType::vulkan
+			&& capabilityReport.maxPerStageCombinedImageSamplers
+				< static_cast<uint32_t>(shaderio::LMaterialTextureCapacity))
+		{
+			m_materials.separateSamplerTable = true;
+			m_materials.maxTextures = std::min<uint32_t>(
+				static_cast<uint32_t>(shaderio::LMetalMaterialTextureCapacity),
+				capabilityReport.maxPerStageSampledImages);
+			LOGI("[Renderer] Vulkan exposes %u combined image samplers per stage; binding %u "
+			     "sampled images with one shared sampler instead",
+			     capabilityReport.maxPerStageCombinedImageSamplers,
+			     m_materials.maxTextures);
+		}
 
 		m_device.device->initSurface(surface, rhi::WindowHandle{window});
 
@@ -5560,7 +5592,7 @@ namespace demo
 	{
 		// Create per-frame material bind groups early - needed for pipeline layout creation
 		std::vector<rhi::ArgumentBinding> layoutEntries;
-		if (m_backend == rhi::BackendType::metal)
+		if (m_materials.separateSamplerTable)
 		{
 			layoutEntries = {
 				rhi::ArgumentBinding{
@@ -5617,7 +5649,7 @@ namespace demo
 		if (m_materials.materialArgumentTables.size() < m_perFrame.frameUserData.size())
 		{
 			std::vector<rhi::ArgumentBinding> layoutEntries;
-			if (m_backend == rhi::BackendType::metal)
+			if (m_materials.separateSamplerTable)
 			{
 				layoutEntries = {
 					rhi::ArgumentBinding{
@@ -5701,7 +5733,7 @@ namespace demo
 
 		// Demo material slots: Metal binds the textures and one shared sampler
 		// separately; Vulkan and D3D12 retain their combined descriptor contract.
-		const bool useSeparateSamplerBinding = m_backend == rhi::BackendType::metal;
+		const bool useSeparateSamplerBinding = m_materials.separateSamplerTable;
 		std::vector<rhi::ArgumentWrite> materialWrites(kDemoMaterialSlotCount);
 		for (uint32_t slot = 0; slot < kDemoMaterialSlotCount; ++slot)
 		{
@@ -5864,7 +5896,7 @@ namespace demo
 		}
 
 		std::vector<rhi::ArgumentWrite> writes;
-		const bool useSeparateSamplerBinding = m_backend == rhi::BackendType::metal;
+		const bool useSeparateSamplerBinding = m_materials.separateSamplerTable;
 		writes.reserve(m_materials.materialDescriptorViews.size() +
 		               (useSeparateSamplerBinding ? 1u : 0u));
 		for (uint32_t index = 0; index < m_materials.materialDescriptorViews.size(); ++index)
