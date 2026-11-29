@@ -18,7 +18,12 @@ namespace demo
 	{
 	public:
 		bool initialize(RenderDevice& renderDevice);
-		void ensureExtent(RenderDevice& renderDevice, rhi::Extent2D extent);
+		// `executeUpload` runs an immediate upload command buffer; every created target is
+		// explicitly cleared to transparent black because Metal private textures hold
+		// undefined bytes (fp16 0xFFFF = NaN) and one NaN in a history kills the signal.
+		void ensureExtent(RenderDevice& renderDevice, rhi::Extent2D extent,
+		                  const std::function<void(std::function<void(rhi::CommandBuffer&)>)>&
+		                      executeUpload);
 		void shutdown(RenderDevice& renderDevice);
 
 		void executeDirectLight(GPUDrivenRenderer& renderer, const PassContext& context) const;

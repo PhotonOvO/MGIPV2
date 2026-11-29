@@ -12476,9 +12476,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
 			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
 			                    &kRTReflectionNoTrace);
-			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent, rtgiExtent);
+			const auto executeUpload = [this](std::function<void(rhi::CommandBuffer&)> fn)
+			{
+				executeUploadCommand(std::move(fn));
+			};
+			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent, rtgiExtent, executeUpload);
 			m_rayScheduler.ensureExtent(m_renderer, rtgiExtent);
-			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent);
+			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent, executeUpload);
 		};
 
 		// Scale-only change (T1.2): rebuild just the RTGI targets. AO/SSR/shadow keep

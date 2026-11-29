@@ -114,6 +114,11 @@ public:
     bool rtDirect{false};
     bool noRtDirect{false};
     bool rtao{false};
+    // The demo spawns 128 animated random point lights purely to exercise
+    // GPUDrivenClusteredLightCulling. They are unshadowed in the deferred path, move
+    // every frame, and dominate the interior lighting, so any physically based GI
+    // comparison (or reproducible capture) must be able to switch them off.
+    bool noTestLights{false};
     bool noIbl{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
@@ -350,6 +355,11 @@ public:
       m_debugOptions.upscalingMode = 3; // MetalFX temporal
       m_debugOptions.renderScale = 0.5f;
       m_debugOptions.frameGeneration = true;
+    }
+
+    if(m_automationOptions.noTestLights)
+    {
+      m_debugOptions.enablePointLights = false;
     }
 
     if(m_automationOptions.noIbl)

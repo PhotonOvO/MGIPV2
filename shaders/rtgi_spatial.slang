@@ -101,7 +101,11 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float2 centerUv = (float2(coord) + 0.5) * invSize;
     const int2 centerFull = clamp(int2(centerUv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
 
-    const float4 center = spatialInput.Load(int3(coord, 0));
+    float4 center = spatialInput.Load(int3(coord, 0));
+    if(!all(isfinite(center)))
+    {
+        center = float4(0.0, 0.0, 0.0, 0.0);
+    }
     const float centerHistory = center.a;
     const float centerDepth = spatialDepth.Load(int3(centerFull, 0));
     if(centerDepth <= 0.0001 || centerHistory < 0.0)
@@ -189,8 +193,8 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             const int2 offset = int2(round(float2(x, y) * effectiveStep));
             const int2 sampleCoord = clamp(coord + offset, int2(0, 0), int2(size) - int2(1, 1));
-            const float4 s = spatialInput.Load(int3(sampleCoord, 0));
-            if(s.a < 0.0)
+            float4 s = spatialInput.Load(int3(sampleCoord, 0));
+            if(s.a < 0.0 || !all(isfinite(s)))
             {
                 continue;
             }
@@ -224,6 +228,11 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
             weightSum += w;
         }
     }
-    const float3 filtered = weightSum > 0.0 ? sum / weightSum : center.rgb;
-    spatialOutput[dispatchThreadId.xy] = float4(filtered, centerHistory);
+    float3 filtered = weightSum > 0.0 ? sum / weightSum : center.rgb;
+    if(!all(isfinite(filtered)))
+    {
+        filtered = center.rgb;
+    }
+    spatialOutput[dispatchThreadId.xy] = float4(clamp(filtered, float3(0, 0, 0), float3(1024, 1024, 1024)),
+                                                centerHistory);
 }

@@ -57,6 +57,45 @@ namespace demo
 			return !outPipeline.isNull();
 		}
 
+		// Private Metal textures carry undefined bytes unless cleared, and an uninitialized
+		// fp16 pattern (0xFFFF) reads back as NaN. A single NaN entering a temporal history
+		// poisons the signal for every later frame, so every target starts explicitly black.
+		void clearTargetToBlack(
+			const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload,
+			rhi::TextureHandle image, rhi::TextureAspect aspect)
+		{
+			if (executeUpload == nullptr || image.isNull())
+			{
+				return;
+			}
+			executeUpload([image, aspect](rhi::CommandBuffer& cmdBuffer)
+			{
+				const rhi::TextureSubresourceRange range{
+					.aspect = aspect,
+					.baseMipLevel = 0,
+					.levelCount = 1,
+					.baseArrayLayer = 0,
+					.layerCount = 1,
+				};
+				const rhi::TextureBarrier barrier{
+					.texture = image,
+					.before = rhi::ResourceState::Undefined,
+					.after = rhi::ResourceState::General,
+					.range = range,
+				};
+				cmdBuffer.resourceBarrier(std::span{&barrier, 1}, {});
+				cmdBuffer.clearColorTexture(
+					image, range, rhi::ClearColorValue{0.0f, 0.0f, 0.0f, 0.0f});
+				const rhi::TextureBarrier wawBarrier{
+					.texture = image,
+					.before = rhi::ResourceState::General,
+					.after = rhi::ResourceState::General,
+					.range = range,
+				};
+				cmdBuffer.resourceBarrier(std::span{&wawBarrier, 1}, {});
+			});
+		}
+
 		void createRGBA16Target(rhi::Device& device, rhi::Extent2D extent, const char* name,
 		                        rhi::TextureHandle& outImage, rhi::TextureViewHandle& outView)
 		{
@@ -154,7 +193,9 @@ namespace demo
 		return isReady();
 	}
 
-	void SignalReconstruction::ensureAuxPair(RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent)
+	void SignalReconstruction::ensureAuxPair(
+		RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent,
+		const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload)
 	{
 		const uint32_t idx = static_cast<uint32_t>(kind);
 		if (idx >= kSignalCount || extent.width == 0u || extent.height == 0u)
@@ -174,12 +215,14 @@ namespace demo
 			pair.images[i] = {};
 			createRGBA16Target(device, extent, i == 0u ? "SignalReconAux0" : "SignalReconAux1",
 			                   pair.images[i], pair.views[i]);
+			clearTargetToBlack(executeUpload, pair.images[i], rhi::TextureAspect::color);
 		}
 		pair.extent = extent;
 	}
 
-	void SignalReconstruction::ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D fullExtent,
-	                                               rhi::Extent2D rtgiExtent)
+	void SignalReconstruction::ensureScratchExtent(
+		RenderDevice& renderDevice, rhi::Extent2D fullExtent, rhi::Extent2D rtgiExtent,
+		const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload)
 	{
 		if (fullExtent.width == 0u || fullExtent.height == 0u)
 		{
@@ -198,14 +241,15 @@ namespace demo
 				m_scratchImages[i] = {};
 				createRGBA16Target(device, fullExtent, i == 0u ? "SignalReconScratch0" : "SignalReconScratch1",
 				                   m_scratchImages[i], m_scratchViews[i]);
+				clearTargetToBlack(executeUpload, m_scratchImages[i], rhi::TextureAspect::color);
 			}
 			m_scratchExtent = fullExtent;
 		}
-		ensureAuxPair(renderDevice, SignalKind::DiffuseGI, traceExt);
-		ensureAuxPair(renderDevice, SignalKind::SpecularReflection, traceExt);
-		ensureAuxPair(renderDevice, SignalKind::DirectDiffuse, fullExtent);
-		ensureAuxPair(renderDevice, SignalKind::DirectSpecular, fullExtent);
-		ensureAuxPair(renderDevice, SignalKind::AmbientOcclusion, fullExtent);
+		ensureAuxPair(renderDevice, SignalKind::DiffuseGI, traceExt, executeUpload);
+		ensureAuxPair(renderDevice, SignalKind::SpecularReflection, traceExt, executeUpload);
+		ensureAuxPair(renderDevice, SignalKind::DirectDiffuse, fullExtent, executeUpload);
+		ensureAuxPair(renderDevice, SignalKind::DirectSpecular, fullExtent, executeUpload);
+		ensureAuxPair(renderDevice, SignalKind::AmbientOcclusion, fullExtent, executeUpload);
 	}
 
 	void SignalReconstruction::destroyScratchAndAux(RenderDevice& renderDevice)

@@ -74,8 +74,14 @@ namespace demo
 		};
 
 		bool initialize(RenderDevice& renderDevice);
+		// `executeUpload` runs an immediate upload command buffer. Every created colour
+		// target is explicitly cleared to transparent black, because Metal private
+		// textures contain undefined bytes (fp16 0xFFFF decodes to NaN) and a single NaN
+		// in a temporal history poisons the signal permanently.
 		void ensureScratchExtent(RenderDevice& renderDevice, rhi::Extent2D fullExtent,
-		                         rhi::Extent2D rtgiExtent);
+		                         rhi::Extent2D rtgiExtent,
+		                         const std::function<void(std::function<void(rhi::CommandBuffer&)>)>&
+		                             executeUpload);
 		void shutdown(RenderDevice& renderDevice);
 
 		void execute(RenderDevice& renderDevice, const PassContext& context,
@@ -94,7 +100,9 @@ namespace demo
 			rhi::TextureViewHandle views[2]{};
 		};
 
-		void ensureAuxPair(RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent);
+		void ensureAuxPair(RenderDevice& renderDevice, SignalKind kind, rhi::Extent2D extent,
+		                   const std::function<void(std::function<void(rhi::CommandBuffer&)>)>&
+		                       executeUpload);
 		void destroyScratchAndAux(RenderDevice& renderDevice);
 
 		static constexpr uint32_t kFrameSlots = 3u;

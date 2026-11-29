@@ -47,6 +47,42 @@ namespace demo
 			float params1[4];
 		};
 
+		void clearTargetToBlack(
+			const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload,
+			rhi::TextureHandle image)
+		{
+			if (executeUpload == nullptr || image.isNull())
+			{
+				return;
+			}
+			executeUpload([image](rhi::CommandBuffer& cmdBuffer)
+			{
+				const rhi::TextureSubresourceRange range{
+					.aspect = rhi::TextureAspect::color,
+					.baseMipLevel = 0,
+					.levelCount = 1,
+					.baseArrayLayer = 0,
+					.layerCount = 1,
+				};
+				const rhi::TextureBarrier barrier{
+					.texture = image,
+					.before = rhi::ResourceState::Undefined,
+					.after = rhi::ResourceState::General,
+					.range = range,
+				};
+				cmdBuffer.resourceBarrier(std::span{&barrier, 1}, {});
+				cmdBuffer.clearColorTexture(
+					image, range, rhi::ClearColorValue{0.0f, 0.0f, 0.0f, 0.0f});
+				const rhi::TextureBarrier wawBarrier{
+					.texture = image,
+					.before = rhi::ResourceState::General,
+					.after = rhi::ResourceState::General,
+					.range = range,
+				};
+				cmdBuffer.resourceBarrier(std::span{&wawBarrier, 1}, {});
+			});
+		}
+
 		void createColorTarget(rhi::Device& device, rhi::Extent2D extent, const char* name,
 		                       rhi::TextureHandle& outImg, rhi::TextureViewHandle& outView)
 		{
@@ -196,7 +232,9 @@ namespace demo
 		return isDirectLightReady() || isRTAOReady();
 	}
 
-	void StochasticDirectLightFeature::ensureExtent(RenderDevice& renderDevice, rhi::Extent2D extent)
+	void StochasticDirectLightFeature::ensureExtent(
+		RenderDevice& renderDevice, rhi::Extent2D extent,
+		const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload)
 	{
 		if (extent.width == 0u || extent.height == 0u)
 			return;
@@ -221,6 +259,15 @@ namespace demo
 		createColorTarget(device, extent, "RTAOHist0", m_rtaoHistory[0], m_rtaoHistoryView[0]);
 		createColorTarget(device, extent, "RTAOHist1", m_rtaoHistory[1], m_rtaoHistoryView[1]);
 		createColorTarget(device, extent, "RTAOResolved", m_rtaoResolved, m_rtaoResolvedView);
+		for (rhi::TextureHandle image : {m_directDiffuseRaw, m_directDiffuseHistory[0],
+		                                 m_directDiffuseHistory[1], m_directDiffuseResolved,
+		                                 m_directSpecularRaw, m_directSpecularHistory[0],
+		                                 m_directSpecularHistory[1], m_directSpecularResolved,
+		                                 m_rtaoRaw, m_rtaoHistory[0], m_rtaoHistory[1],
+		                                 m_rtaoResolved})
+		{
+			clearTargetToBlack(executeUpload, image);
+		}
 		m_extent = extent;
 	}
 

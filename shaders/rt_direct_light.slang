@@ -387,7 +387,20 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
         }
     }
 
+    // Sanitise before writing: a single Inf/NaN texel would permanently poison the
+    // temporal history, and modulated NaN survives the lighting composite as black.
+    if (!all(isfinite(totalDemodDiffuse)))
+        totalDemodDiffuse = float3(0, 0, 0);
+    if (!all(isfinite(totalSpecular)))
+        totalSpecular = float3(0, 0, 0);
+    if (!isfinite(occluderHitDist))
+        occluderHitDist = 0.0f;
+
     // Carry physical occluder hit distance in .a for SIGMA penumbra-adaptive SignalReconstruction.
-    directDiffuseOut[tid.xy] = float4(max(totalDemodDiffuse, float3(0, 0, 0)), occluderHitDist);
-    directSpecularOut[tid.xy] = float4(max(totalSpecular, float3(0, 0, 0)), occluderHitDist);
+    directDiffuseOut[tid.xy] = float4(clamp(max(totalDemodDiffuse, float3(0, 0, 0)),
+                                            float3(0, 0, 0), float3(1024, 1024, 1024)),
+                                      occluderHitDist);
+    directSpecularOut[tid.xy] = float4(clamp(max(totalSpecular, float3(0, 0, 0)),
+                                             float3(0, 0, 0), float3(1024, 1024, 1024)),
+                                       occluderHitDist);
 }

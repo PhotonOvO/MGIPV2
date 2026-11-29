@@ -300,6 +300,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.rtao = true;
 		}
+		else if(argument == "--no-test-lights")
+		{
+			options.noTestLights = true;
+		}
 		else if(argument == "--no-ibl")
 		{
 			options.noIbl = true;

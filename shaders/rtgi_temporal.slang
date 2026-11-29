@@ -129,7 +129,18 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const int2 fullSize = int2(max(fullW, 1u), max(fullH, 1u));
     const int2 fullCoord = clamp(int2(uv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
 
-    const float4 raw = temporalRaw.Load(int3(coord, 0));
+    // Only rgba16 targets written by our own kernels are sampled here, but a single
+    // uninitialised (NaN) history texel would otherwise poison this pixel forever, so
+    // every value that reaches the accumulation is sanitised first.
+    float4 raw = temporalRaw.Load(int3(coord, 0));
+    if(!all(isfinite(raw.rgb)))
+    {
+        raw.rgb = float3(0.0, 0.0, 0.0);
+    }
+    if(!isfinite(raw.a))
+    {
+        raw.a = 0.0;
+    }
     const float depth = temporalDepth.Load(int3(fullCoord, 0));
     if(depth <= 0.0001)
     {
@@ -213,10 +224,14 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                 const float nDot = dot(currNormal, prevN);
                 if(prevDepth > 0.0001 && relErr < depthTol && nDot > normalTol)
                 {
-                    const float4 h = temporalHistory.Load(int3(tap, 0));
-                    if(h.a > 0.0)
+                    float4 h = temporalHistory.Load(int3(tap, 0));
+                    if(h.a > 0.0 && isfinite(h.a) && h.a <= 65504.0 && all(isfinite(h.rgb)))
                     {
-                        const float4 aux = temporalAuxHistory.Load(int3(tap, 0));
+                        float4 aux = temporalAuxHistory.Load(int3(tap, 0));
+                        if(!all(isfinite(aux)))
+                        {
+                            aux = float4(0.0, 0.0, 0.0, 0.0);
+                        }
                         acc += h.rgb * bw;
                         lenAcc += h.a * bw;
                         auxAcc += aux * bw;
@@ -231,8 +246,9 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
             historyLen = lenAcc / wsum;
             const float4 prevAux = auxAcc / wsum;
             prevFastLuma = prevAux.r;
-            prevMoment2 = prevAux.g;
-            prevHitDist = prevAux.b;
+            prevMoment2 = max(prevAux.g, 0.0);
+            prevHitDist = max(prevAux.b, 0.0);
+            historyLen = clamp(historyLen, 0.0, maxSlowFrames);
         }
     }
 
@@ -293,8 +309,12 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const float newLen = min(effectiveHistoryLen + 1.0, maxSlowFrames);
     const float alpha = 1.0 / newLen;
-    const float3 blended = (effectiveHistoryLen > 0.0) ? lerp(historyColor, raw.rgb, alpha) : raw.rgb;
-    const float3 clampedOut = max(blended, float3(0, 0, 0));
+    float3 blended = (effectiveHistoryLen > 0.0) ? lerp(historyColor, raw.rgb, alpha) : raw.rgb;
+    if(!all(isfinite(blended)))
+    {
+        blended = raw.rgb;
+    }
+    const float3 clampedOut = clamp(max(blended, float3(0, 0, 0)), float3(0, 0, 0), float3(1024, 1024, 1024));
 
     // Temporal 2nd moment E[L^2] for variance-guided A-Trous spatial filtering.
     const float newMoment2 = (effectiveHistoryLen > 0.0)

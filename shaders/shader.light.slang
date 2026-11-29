@@ -1099,9 +1099,12 @@ float4 fragmentMain(VSOutput input) : SV_Target
         const float3 rtSpecSample = getBindlessTexture(kRTDirectSpecularIndex).SampleLevel(input.uv, 0.0).rgb;
         const float3 F0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metallic);
         const float3 kD = (1.0 - F0) * (1.0 - metallic);
-        directColor = kD * baseColor * max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0))
-                    + max(rtSpecSample, float3(0.0, 0.0, 0.0));
-        shadowSignal = saturate(rtDiffSample.a);
+        const vec3 rtDiffuse = all(isfinite(rtDiffSample.rgb))
+            ? max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+        const vec3 rtSpecular = all(isfinite(rtSpecSample))
+            ? max(rtSpecSample, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+        directColor = kD * baseColor * rtDiffuse + rtSpecular;
+        shadowSignal = isfinite(rtDiffSample.a) ? saturate(rtDiffSample.a) : 1.0;
     }
     else
     {
@@ -1166,9 +1169,12 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
         const float3 rtSpecSample = getBindlessTexture(kRTDirectSpecularIndex).SampleLevel(input.uv, 0.0).rgb;
         const float3 F0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metallic);
         const float3 kD = (1.0 - F0) * (1.0 - metallic);
-        directColor = kD * baseColor * max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0))
-                    + max(rtSpecSample, float3(0.0, 0.0, 0.0));
-        shadowSignal = saturate(rtDiffSample.a);
+        const vec3 rtDiffuse = all(isfinite(rtDiffSample.rgb))
+            ? max(rtDiffSample.rgb, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+        const vec3 rtSpecular = all(isfinite(rtSpecSample))
+            ? max(rtSpecSample, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+        directColor = kD * baseColor * rtDiffuse + rtSpecular;
+        shadowSignal = isfinite(rtDiffSample.a) ? saturate(rtDiffSample.a) : 1.0;
     }
     else
     {
