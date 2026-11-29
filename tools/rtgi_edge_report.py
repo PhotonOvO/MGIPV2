@@ -25,14 +25,14 @@ def luma(path: str) -> np.ndarray:
     return 0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2]
 
 
-def step_map(l: np.ndarray) -> np.ndarray:
-    """|<luma(x+2)-luma(x-2)>| over 4 directions: a true step, not a gradient."""
-    p = np.pad(l, 2, mode="edge")
-    steps = []
-    for dy, dx in ((0, 4), (0, -4), (4, 0), (-4, 0)):
-        h, w = l.shape
-        steps.append(np.abs(p[2 + dy:2 + dy + h, 2 + dx:2 + dx + w] - l))
-    return np.maximum.reduce(steps)
+def step_map(l: np.ndarray, r: int = 4) -> np.ndarray:
+    """max over 4 directions of |luma(neighbour at +-r) - luma|: a true step, not a gradient."""
+    p = np.pad(l, r, mode="edge")
+    h, w = l.shape
+    out = np.zeros_like(l)
+    for dy, dx in ((0, r), (0, -r), (r, 0), (-r, 0)):
+        out = np.maximum(out, np.abs(p[r + dy:r + dy + h, r + dx:r + dx + w] - l))
+    return out
 
 
 def clusters(mask: np.ndarray, cell: int = 24, top: int = 6):
