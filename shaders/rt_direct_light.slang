@@ -93,7 +93,15 @@ float directRand(inout uint state)
 }
 
 // GGX microfacet specular BRDF matching shader.light.slang.
-float3 evalGGXSpecular(float3 N, float3 V, float3 L, float3 F0, float roughness)
+//
+// `minLobeWidth` widens the GGX lobe to at least the light's angular extent. A directional
+// light is a delta distribution in the deferred path, so a near-mirror surface produced a
+// spike orders of magnitude brighter than the actual sun-disc integral that an offline
+// renderer resolves -- that was the over-bright highlight tail (p95 0.39 vs Blender 0.25).
+// Clamping alpha to the disc radius keeps D's energy (integral ~1) while spreading it, so
+// the peak drops without darkening the average.
+float3 evalGGXSpecular(float3 N, float3 V, float3 L, float3 F0, float roughness,
+                       float minLobeWidth = 0.0f)
 {
     const float NdotL = saturate(dot(N, L));
     const float NdotV = max(dot(N, V), 1e-4f);
@@ -104,7 +112,7 @@ float3 evalGGXSpecular(float3 N, float3 V, float3 L, float3 F0, float roughness)
     const float NdotH = saturate(dot(N, H));
     const float VdotH = saturate(dot(V, H));
 
-    const float a = max(roughness * roughness, 0.002f);
+    const float a = max(max(roughness * roughness, 0.002f), minLobeWidth);
     const float a2 = a * a;
     const float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
     const float D = a2 / max(kDirectPi * denom * denom, 1e-6f);
@@ -316,7 +324,8 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
                 if (directTraceSunShadow(rayOrigin, L, 0.0f, 1e4f, hitT))
                 {
                     diffSum += sunRadiance * (NdotL / kDirectPi);
-                    specSum += sunRadiance * evalGGXSpecular(N, V, L, F0, roughness) * NdotL;
+                    specSum += sunRadiance
+                             * evalGGXSpecular(N, V, L, F0, roughness, sunRadius) * NdotL;
                 }
                 else
                 {
