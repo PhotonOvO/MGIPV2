@@ -8,6 +8,7 @@
 #define RT_HIT_SHADING_SLANG
 
 #include "rt_common.slang"
+#include "rt_transport.slang"
 
 // --- Shared resource layout --------------------------------------------------
 [[vk::binding(0, 0)]]  Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
@@ -445,9 +446,9 @@ float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
     // Slope-scaled guard band. In a crease the selected light is nearly tangent to the surface, so
     // a pure normal offset leaves the ray inside the neighbouring wall and the vertex reads as
     // fully shadowed - the dark halo that shows up in corners and along wall/floor joins.
-    const float risSlopeBias = hitBias / max(dot(N, selectedL), 0.15f);
-    if (!rtTraceVisibilityRay(hitPos + N * hitBias + selectedL * risSlopeBias, selectedL,
-                              risSlopeBias, selectedDist))
+    float risTMin = 0.0f;
+    const float3 risOrigin = rtTransportVisibilityOrigin(hitPos, N, selectedL, hitBias, risTMin);
+    if (!rtTraceVisibilityRay(risOrigin, selectedL, risTMin, selectedDist))
         return float3(0, 0, 0);
 
     const float risWeight = (wSum / float(M)) / selectedTarget;
@@ -520,9 +521,9 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
         float shadow = 1.0f;
         if ((flags & kRTGIFlagSunShadow) != 0u)
         {
-            const float sunSlopeBias = hitBias / max(sunNdotL, 0.15f);
-            if (!rtTraceVisibilityRay(hitPos + N * hitBias + sunDir * sunSlopeBias, sunDir,
-                                      sunSlopeBias, 1e4f))
+            float sunTMin = 0.0f;
+            const float3 sunOrigin = rtTransportVisibilityOrigin(hitPos, N, sunDir, hitBias, sunTMin);
+            if (!rtTraceVisibilityRay(sunOrigin, sunDir, sunTMin, 1e4f))
             {
                 shadow = 0.0f;
             }
@@ -563,7 +564,9 @@ float3 shadeHit(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
         : float3(0, 0, 0);
     // Take whichever field actually carries energy in this direction: the propagated neighbourhood
     // irradiance in enclosed volumes, the visible environment in the open.
-    Lo += albedo * max(envRadiance * envVis, cached);
+    // Single transport law (contract C-A-8): never a direction-only environment lookup.
+    Lo += rtTransportTerminal(albedo, envRadiance * envVis, cached * kRTTransportPi,
+                              rtgiParams.params3.y);
     return Lo;
 }
 
@@ -628,6 +631,10 @@ bool rtQueryRadianceCacheCell(float3 position, float3 normal, float cellSize, ou
     return true;
 }
 
+// Probe radius in cells. 1 = 3x3x3 (measured default); 2 = 5x5x5 doubles the reach into
+// enclosed volumes at the cost of blur (T035 tuning knob).
+static const int kRTProbeRadius = 1;
+
 // Neighbour-propagating lookup: averages the surrounding 3x3x3 cells, weighted by distance and by
 // normal agreement. This is the far-field half of the hybrid pipeline: a deeply occluded alcove
 // whose own hemisphere sees nothing still receives the irradiance measured a few metres away,
@@ -644,13 +651,13 @@ bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out fl
     float3 sum = float3(0, 0, 0);
     float weightSum = 0.0f;
     [unroll]
-    for (int dz = -1; dz <= 1; ++dz)
+    for (int dz = -kRTProbeRadius; dz <= kRTProbeRadius; ++dz)
     {
         [unroll]
-        for (int dy = -1; dy <= 1; ++dy)
+        for (int dy = -kRTProbeRadius; dy <= kRTProbeRadius; ++dy)
         {
             [unroll]
-            for (int dx = -1; dx <= 1; ++dx)
+            for (int dx = -kRTProbeRadius; dx <= kRTProbeRadius; ++dx)
             {
                 float3 probe = position + float3(float(dx), float(dy), float(dz)) * cellSize;
                 float3 e;
