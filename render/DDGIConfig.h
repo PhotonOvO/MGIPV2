@@ -101,6 +101,11 @@ namespace demo
 		// dispatched at all (see the RayScheduler log). Raising it to 0.85 makes 100% of the tiles
 		// active but the reflection signal stays empty and the frame only gets darker, so the
 		// reflection path needs its own fix before this is raised.
+		// 0.6 classifies every surface in this scene as matte, so no reflection tile is dispatched at all.
+		// Raising it to 0.85 makes 8160/8160 tiles trace (reflection raw goes from all-zero to 35.5% of
+		// pixels non-zero) but the frame darkens sharply - p50 0.0877 -> 0.0588, near-black 1.6% -> 8.8%
+		// - so the reflection *shading* is mis-scaled even though the tracing now works. Left at 0.6
+		// until that is fixed, to keep the image usable.
 		float rtgiReflectionRoughnessCutoff{0.6f};
 		// Multi-bounce (T2.6): reuse the previous-frame screen HDR as incident radiance
 		// at reprojected hit points instead of analytic single-bounce shading.
