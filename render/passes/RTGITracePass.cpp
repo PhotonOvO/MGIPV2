@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "RTGITracePass.h"
 #include "../rt/RTPipeline.h"
 
@@ -140,7 +141,15 @@ namespace demo
 			flags |= 1u;
 		}
 		params.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
-		params.params3[1] = rtgiConfig.rtgiMultiBounceIntensity;
+		// Multi-scatter energy compensation. Physically this is the light lost when a path is
+		// truncated before it has bounced enough times; it matters most at moderate albedo, which is
+		// what this scene is made of. MGIP_RTGI_ENERGY lets it be calibrated by measurement instead
+		// of taste (an A/B over 1.0 / 1.2 / 1.4 against the Cycles reference).
+		static const float energyOverride = [] {
+			const char* v = std::getenv("MGIP_RTGI_ENERGY");
+			return v != nullptr ? static_cast<float>(std::atof(v)) : 0.0f;
+		}();
+		params.params3[1] = energyOverride > 0.0f ? energyOverride : rtgiConfig.rtgiMultiBounceIntensity;
 		params.params3[2] = static_cast<float>(flags);
 		// params3.w is unused by both kernels; the diffuse kernel reads it as the world-space
 		// radiance cache cell size (0 disables the cache).
