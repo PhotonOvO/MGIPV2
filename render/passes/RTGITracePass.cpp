@@ -111,7 +111,14 @@ namespace demo
 		params.extentAndInvExtent[3] = h > 0.0f ? 1.0f / h : 0.0f;
 		params.params0[0] = rtgiConfig.rtgiMaxDistance;
 		params.params0[1] = static_cast<float>(rtgiConfig.rtgiRaysPerPixel);
-		params.params0[2] = rtgiConfig.rtgiIntensity;
+		// Intensity is applied exactly once (rtgi_trace.slang:149) - verified by grep, no second
+		// multiplication on the consumer side. MGIP_RTGI_INTENSITY exists to measure the response
+		// curve of the whole pipeline against the linear reference.
+		static const float intensityOverride = [] {
+			const char* v = std::getenv("MGIP_RTGI_INTENSITY");
+			return v != nullptr ? static_cast<float>(std::atof(v)) : 0.0f;
+		}();
+		params.params0[2] = intensityOverride > 0.0f ? intensityOverride : rtgiConfig.rtgiIntensity;
 		params.params0[3] = static_cast<float>(static_cast<uint32_t>(context.frameNumber));
 		params.params1[0] = rtgiConfig.rtgiNormalBias;
 		params.params1[1] = rtgiConfig.rtgiNormalBias;
