@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +111,15 @@ def metrics(path: Path, black_threshold: float, blotch_radius: int) -> dict:
     }
 
 
+def zero_stats(path: Path) -> dict:
+    """Exact-zero fraction of a debug capture. A pixel that is exactly 0 in the pre-denoise trace
+    output received no transport at all; a pixel that is 0 only after reconstruction was invented
+    by the filter."""
+    rgb = np.asarray(Image.open(path).convert("RGB")).astype(np.float32) / 255.0
+    l = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    return {"zero_pct": float((l < 1.0 / 255.0).mean() * 100.0), "mean": float(l.mean())}
+
+
 def read_telemetry(path: Path | None) -> dict:
     out = {k: None for k in TELEMETRY_KEYS}
     if path is None or not path.exists():
@@ -166,6 +176,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--black-threshold", type=float, default=0.02)
     ap.add_argument("--blotch-radius", type=int, default=12)
     ap.add_argument("--skip-run", action="store_true")
+    ap.add_argument("--raw-gi", action="store_true",
+                    help="also capture MGIP_RTGI_DEBUG=1 (pre-denoise trace output) and report the "
+                         "exactly-zero fraction, so darkness can be attributed to the trace or to "
+                         "the reconstruction")
     ap.add_argument("--frames", nargs="*", default=[])
     ap.add_argument("--extra", nargs="*", default=[])
     a = ap.parse_args(argv)
@@ -207,6 +221,15 @@ def main(argv: list[str]) -> int:
                 row[key] = float(np.median(values))
                 row[f"{key}_sigma"] = float(values.std())
             row["telemetry"] = read_telemetry(tjson if tjson.exists() else None)
+            if a.raw_gi:
+                raw_png = a.out / f"{stem}_rawgi.png"
+                os.environ["MGIP_RTGI_DEBUG"] = "1"
+                try:
+                    run_view(a.demo, view["automation"], mode, raw_png, tjson,
+                             a.warmup, a.motion, a.hold, a.extra)
+                finally:
+                    os.environ.pop("MGIP_RTGI_DEBUG", None)
+                row["raw_gi"] = zero_stats(raw_png)
             rows.append(row)
 
     for f in a.frames:
@@ -228,6 +251,10 @@ def main(argv: list[str]) -> int:
         print(f"{r['view']:22} {r['mode']:9} {r['mean']:7.4f} {r['p50']:7.4f} {r['p95']:7.3f} "
               f"{r['near_black_pct']:6.1f} {r['blotch']:7.4f} {r['mean_chroma']:7.4f} {r['tinted_pct']:6.1f} "
               f"{r['near_black_pct_sigma']:5.1f} {r['p50_sigma']:6.4f}")
+    for r in rows:
+        if "raw_gi" in r:
+            print(f"  raw-GI trace output: zero={r['raw_gi']['zero_pct']:.2f}% "
+                  f"mean={r['raw_gi']['mean']:.4f}  (pre-denoise; zero here means no transport)")
     if missing:
         print(f"\nUNAVAILABLE VIEWS: {', '.join(missing)} "
               f"(no automation mode in app/MinimalLatestApp.h — reported, not invented)")
