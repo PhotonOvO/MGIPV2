@@ -30,9 +30,11 @@ STATIC_CONST float PI = 3.14159265359;
 float2 directionToEquirectUv(vec3 direction)
 {
     vec3 d = normalize(direction);
+    // Same convention as the rest of the renderer and Blender (+90 degrees).
+    const float kEnvLongitudeOffset = 0.25;
     float phi = atan2(d.z, d.x);
     float theta = asin(clamp(d.y, -1.0, 1.0));
-    return float2(0.5 + phi / (2.0 * PI), 0.5 - theta / PI);
+    return float2(0.5 + phi / (2.0 * PI) + kEnvLongitudeOffset, 0.5 - theta / PI);
 }
 
 vec3 toneMapACES(vec3 color)

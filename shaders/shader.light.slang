@@ -177,7 +177,12 @@ vec2 approximateEnvironmentBRDF(float NdotV, float roughness)
 float2 directionToEquirectUv(vec3 direction)
 {
     vec3 d = normalize(direction);
-    float u = atan2(d.z, d.x) / TWO_PI + 0.5;
+    // Blender / Cycles equirect convention puts longitude zero at atan2(d.x, -d.z), which is our
+    // atan2(d.z, d.x) plus 90 degrees. Without the offset the same HDRI is rotated a quarter turn
+    // against the Blender reference, so every sky NEE ray samples the wrong part of the environment
+    // and the GI distribution shifts even though the estimator is correct.
+    const float kEnvLongitudeOffset = 0.25;
+    float u = atan2(d.z, d.x) / TWO_PI + 0.5 + kEnvLongitudeOffset;
     float v = asin(clamp(d.y, -1.0, 1.0)) / PI + 0.5;
     return float2(u, 1.0 - v);
 }
@@ -219,12 +224,11 @@ vec3 reconstructWorldRay(float2 uv)
 
 vec3 evaluateEnvironmentBackground(float2 uv)
 {
-    const bool useIBL = lighting.light.iblParams.x > 0.5 && lighting.light.iblParams.w > 0.5;
-    if(!useIBL)
-    {
-        return vec3(0.0, 0.0, 0.0);
-    }
-    return sampleEquirectEnvironment(reconstructWorldRay(uv), 0.0) * lighting.light.iblParams.y;
+    // Flat neutral grey for the background. The HDRI still lights the scene through IBL and sky NEE;
+    // only what the camera sees changes, so a background difference can no longer be read as a
+    // lighting difference. 0.18 is the standard photographic mid-grey in linear light.
+    const float kSceneWorldGrey = 0.18;
+    return vec3(kSceneWorldGrey, kSceneWorldGrey, kSceneWorldGrey);
 }
 
 bool tileContainsLight(uint16_t4 bounds, uint2 tileCoord)

@@ -91,7 +91,9 @@ float2 rtgiNdcToFramebufferUv(float2 ndc)
 float2 rtgiDirectionToEquirectUV(float3 direction)
 {
     float3 d = normalize(direction);
-    float u = atan2(d.z, d.x) / kRTGITwoPi + 0.5f;
+    // Same convention as the raster path and Blender (+90 degrees), see shader.light.slang.
+    const float kEnvLongitudeOffset = 0.25f;
+    float u = atan2(d.z, d.x) / kRTGITwoPi + 0.5f + kEnvLongitudeOffset;
     float v = asin(clamp(d.y, -1.0f, 1.0f)) / kRTGIPi + 0.5f;
     return float2(u, 1.0f - v);
 }
