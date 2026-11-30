@@ -45,25 +45,28 @@ uint introHashCombine(uint a, uint b)
 struct IntroRng
 {
     uint state;
-
-    void init(uint2 pixel, uint frameIndex, uint dimension = 0u)
-    {
-        state = introHashCombine(introHashCombine(pixel.x, pixel.y * 1973u),
-                                 introHashCombine(frameIndex, dimension));
-    }
-
-    float next()
-    {
-        state = introHashCombine(state, 0x68bc21ebu);
-        // 24 high bits -> float in [0, 1); enough mantissa for sampling, no bias worth caring about.
-        return float(state >> 8) * (1.0 / 16777216.0);
-    }
-
-    float2 next2()
-    {
-        return float2(next(), next());
-    }
 };
+
+// Free functions taking `inout` rather than struct methods: Slang rejects assigning to a member from
+// a method body in this compilation mode, and an explicit inout makes the mutation obvious at call sites.
+void introRngInit(inout IntroRng rng, uint2 pixel, uint frameIndex, uint dimension)
+{
+    rng.state = introHashCombine(introHashCombine(pixel.x, pixel.y * 1973u),
+                                 introHashCombine(frameIndex, dimension));
+}
+
+float introRngNext(inout IntroRng rng)
+{
+    rng.state = introHashCombine(rng.state, 0x68bc21ebu);
+    // 24 high bits -> float in [0, 1); enough mantissa for sampling, no bias worth caring about.
+    return float(rng.state >> 8) * (1.0 / 16777216.0);
+}
+
+float2 introRngNext2(inout IntroRng rng)
+{
+    const float a = introRngNext(rng);
+    return float2(a, introRngNext(rng));
+}
 
 // ---------------------------------------------------------------------------------------------
 // Scale-invariant ray offset (RT Gems 1, Waechter & Binder).
@@ -79,9 +82,9 @@ float3 introOffsetRay(float3 p, float3 geoNormal)
 
     const int3 of_i = int3(intScale * geoNormal.x, intScale * geoNormal.y, intScale * geoNormal.z);
     const float3 p_i = float3(
-        intAsFloat(floatAsInt(p.x) + ((p.x < 0.0) ? -of_i.x : of_i.x)),
-        intAsFloat(floatAsInt(p.y) + ((p.y < 0.0) ? -of_i.y : of_i.y)),
-        intAsFloat(floatAsInt(p.z) + ((p.z < 0.0) ? -of_i.z : of_i.z)));
+        asfloat(asint(p.x) + ((p.x < 0.0) ? -of_i.x : of_i.x)),
+        asfloat(asint(p.y) + ((p.y < 0.0) ? -of_i.y : of_i.y)),
+        asfloat(asint(p.z) + ((p.z < 0.0) ? -of_i.z : of_i.z)));
 
     return float3(
         abs(p.x) < origin ? p.x + floatScale * geoNormal.x : p_i.x,

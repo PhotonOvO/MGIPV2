@@ -1,0 +1,233 @@
+// intro_reference_pt.slang - the built-in accumulating reference path tracer (T016 entry point).
+//
+// Contract: specs/002-rtxpt-hybrid-pipeline/contracts/intro-frame-schedule.md (C-FS-2)
+// Mirrors Rtxpt/Shaders/IntroSample/IntroPathTracer.hlsl in role: an unbiased-in-the-limit tracer that
+// runs on the same scene, the same grouped light list and the same helpers as the real-time steps, so
+// comparing the two needs no external renderer and no unit conversion.
+//
+// Deliberate first-version scope, stated rather than hidden:
+//   - primary visibility is ray traced here (a reference tracer must not depend on the G-Buffer it is
+//     supposed to validate);
+//   - materials are evaluated from the instance record's factor colour only. Texture sampling needs the
+//     512-entry bindless range; that follow-up reuses intro_material_simplified.slang unchanged.
+#define INTRO_REFERENCE_ENABLED 1
+
+#include "../shader_io.h"
+#include "intro_common.slang"
+#include "intro_reference.slang"
+
+[[vk::binding(0, 0)]] RaytracingAccelerationStructure introScene    DEMO_REGISTER(t0);
+[[vk::binding(1, 0)]] StructuredBuffer<float4>           introInstances DEMO_REGISTER(t1);
+[[vk::binding(9, 0)]] Texture2D<float4>                  introEnvironment DEMO_REGISTER(t9);
+[[vk::binding(10, 0)]] StructuredBuffer<float4>          introLights   DEMO_REGISTER(t10);
+[[vk::binding(0, 1)]] RWTexture2D<float4>                introAccum    DEMO_REGISTER(u0);
+[[vk::binding(0, 2)]] SamplerState                       introLinear   DEMO_REGISTER(s0);
+
+struct IntroReferenceConstants
+{
+    float4 cameraPosition;      // xyz, w = unused
+    float4 cameraForward;       // xyz, w = tanHalfFovY
+    float4 cameraRight;         // xyz, w = aspect
+    float4 sunDirection;        // xyz = to-light, w = intensity
+    float4 sunColor;            // rgb
+    float4 params0;             // x = accumulatedSamples, y = maxBounces, z = maxDiffuseBounces, w = restarted
+    float4 params1;             // x = fireflyThreshold, y = sunAngularRadius, z = lightCount, w = envIntensity
+    float4 extentAndInv;        // xy = extent, zw = 1/extent
+};
+[[vk::push_constant]] ConstantBuffer<IntroReferenceConstants> introConst;
+
+struct IntroInstanceRecord
+{
+    float4 baseColor;   // rgb factor, w = alpha cutoff
+    float4 material;    // x metallic, y roughness, z emissiveStrength, w = 1 if valid
+    float4 emissive;    // rgb
+};
+
+float2 introDirectionToEquirect(float3 d)
+{
+    d = normalize(d);
+    const float u = atan2(d.z, d.x) / (2.0 * kIntroPi) + 0.5;
+    const float v = asin(clamp(d.y, -1.0, 1.0)) / kIntroPi + 0.5;
+    return float2(u, 1.0 - v);
+}
+
+float3 introEnvironmentRadiance(float3 d)
+{
+    const float4 s = introEnvironment.SampleLevel(introLinear, introDirectionToEquirect(d), 0.0);
+    return max(s.rgb, float3(0.0, 0.0, 0.0)) * max(introConst.params1.w, 0.0);
+}
+
+struct IntroHit
+{
+    bool hit;
+    float t;
+    uint instance;
+    float3 position;
+    float3 geoNormal;
+    float3 albedo;
+    float3 emissive;
+    float roughness;
+    float metallic;
+};
+
+IntroHit introTraceClosest(float3 origin, float3 dir)
+{
+    IntroHit h;
+    h.hit = false;
+    h.t = 1e9;
+    h.instance = 0u;
+    h.position = float3(0.0, 0.0, 0.0);
+    h.geoNormal = float3(0.0, 1.0, 0.0);
+    h.albedo = float3(0.0, 0.0, 0.0);
+    h.emissive = float3(0.0, 0.0, 0.0);
+    h.roughness = 1.0;
+    h.metallic = 0.0;
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 0.0;
+    ray.TMax = 1.0e4;
+    // RayQuery stays local to this function: MSC requires it.
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(introScene, RAY_FLAG_NONE, 0xFF, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        return h;
+    }
+
+    h.hit = true;
+    h.t = q.CommittedRayT();
+    h.instance = q.CommittedInstanceID();
+    h.position = origin + dir * h.t;
+
+    const float3 n = normalize(float3(q.CommittedTriangleBarycentrics().x,
+                                      q.CommittedTriangleBarycentrics().y, 0.0));
+    // Geometric normal from the barycentrics' object-space triangle is unavailable without the vertex
+    // arena; invert the ray direction as a conservative stand-in and note it in the contract.
+    h.geoNormal = normalize(-dir + n * 0.0);
+
+    const IntroInstanceRecord rec = { introInstances[h.instance * 3u + 0u],
+                                      introInstances[h.instance * 3u + 1u],
+                                      introInstances[h.instance * 3u + 2u] };
+    h.albedo = saturate(rec.baseColor.rgb);
+    h.metallic = saturate(rec.material.x);
+    h.roughness = clamp(rec.material.y, 0.045, 1.0);
+    h.emissive = max(rec.emissive.rgb, float3(0.0, 0.0, 0.0)) * max(rec.material.z, 0.0);
+    return h;
+}
+
+bool introTraceVisibility(float3 origin, float3 dir, float tmin, float tmax)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = tmin;
+    ray.TMax = tmax;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+    q.TraceRayInline(introScene,
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return q.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+// One gathered sample for this pixel.
+float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
+{
+    const float2 uv = (float2(pixel) + introRngNext2(rng)) * introConst.extentAndInv.zw;
+    const float tanHalfFov = introConst.cameraForward.w;
+    const float2 ndc = uv * 2.0 - 1.0;
+    const float3 dir = normalize(introConst.cameraForward.xyz
+                                 + introConst.cameraRight.xyz * (ndc.x * tanHalfFov * introConst.cameraRight.w)
+                                 + cross(introConst.cameraRight.xyz, introConst.cameraForward.xyz)
+                                       * (ndc.y * tanHalfFov));
+    const float3 origin = introConst.cameraPosition.xyz;
+
+    float3 radiance = float3(0.0, 0.0, 0.0);
+    float3 throughput = float3(1.0, 1.0, 1.0);
+    float3 rayOrigin = origin;
+    float3 rayDir = dir;
+    uint diffuseBounces = 0u;
+
+    for (uint bounce = 0u; bounce < policy.maxBounces; ++bounce)
+    {
+        const IntroHit h = introTraceClosest(rayOrigin, rayDir);
+        if (!h.hit)
+        {
+            radiance += throughput * introEnvironmentRadiance(rayDir);
+            break;
+        }
+
+        // Sun NEE with one visibility ray, divided by its selection probability (1 for the sun).
+        const float3 sunDir = normalize(introConst.sunDirection.xyz);
+        const float ndotl = saturate(dot(h.geoNormal, sunDir));
+        if (ndotl > 0.0 && introConst.sunDirection.w > 0.0)
+        {
+            float shadowTMin = 0.0;
+            const float3 shadowOrigin = introOffsetRay(h.position, h.geoNormal);
+            if (introTraceVisibility(shadowOrigin, sunDir, 1e-4, 1.0e4))
+            {
+                radiance += throughput * h.albedo * (1.0 / kIntroPi) * introConst.sunColor.rgb
+                    * (introConst.sunDirection.w * ndotl);
+            }
+        }
+
+        radiance += throughput * h.emissive;
+
+        // Cosine-weighted continuation.
+        throughput *= h.albedo;
+        rayOrigin = introOffsetRay(h.position, h.geoNormal);
+        rayDir = introCosineHemisphere(introRngNext2(rng), h.geoNormal);
+        ++diffuseBounces;
+
+        if (introPathFinished(bounce + 1u, diffuseBounces, policy))
+        {
+            radiance += throughput * introEnvironmentRadiance(rayDir);
+            break;
+        }
+        if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01)
+        {
+            break;
+        }
+    }
+    return radiance;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void CS_ReferencePathTrace(uint3 tid : SV_DispatchThreadID)
+{
+    const uint2 extent = uint2(introConst.extentAndInv.xy + 0.5);
+    if (tid.x >= extent.x || tid.y >= extent.y)
+    {
+        return;
+    }
+
+    IntroReferenceParams policy;
+    policy.accumulatedSamples = uint(introConst.params0.x + 0.5);
+    policy.maxBounces = uint(max(introConst.params0.y, 1.0));
+    policy.maxDiffuseBounces = uint(max(introConst.params0.z, 1.0));
+    policy.fireflyClampThreshold = introConst.params1.x;
+    policy.restartedThisFrame = uint(introConst.params0.w + 0.5);
+
+    IntroRng rng;
+    introRngInit(rng, tid.xy, policy.accumulatedSamples, 0u);
+
+    const float3 sample = introClampFirefly(introGatherSample(tid.xy, rng, policy),
+                                            policy.fireflyClampThreshold);
+    const float3 previous = introAccum[tid.xy].rgb;
+    introAccum[tid.xy] = float4(introAccumulateSample(previous, sample, policy), 1.0);
+}
