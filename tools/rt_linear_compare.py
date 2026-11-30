@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,14 +29,15 @@ from rt_compare_reference import engine_display, luma, load_pfm  # noqa: E402
 
 
 def run_case(demo: str, out_dir: Path, name: str, env: dict[str, str], runs: int,
-             warmup: int, motion: int, hold: int) -> tuple[float, float, float, float]:
+             warmup: int, motion: int, hold: int, extra: list[str]) -> tuple[float, float, float, float]:
     p50s, nbs = [], []
     out_dir.mkdir(parents=True, exist_ok=True)
     for i in range(runs):
         pfm = out_dir / f"{name}_{i}.pfm"
         cmd = [demo, "--backend=metal", "--automation=rt-sponza-cloister", "--rtgi",
                "--no-ui", "--auto-exit", f"--warmup-frames={warmup}",
-               f"--motion-frames={motion}", f"--hold-frames={hold}", f"--dump-frame-hdr={pfm}"]
+               f"--motion-frames={motion}", f"--hold-frames={hold}", f"--dump-frame-hdr={pfm}",
+               *extra]
         subprocess.run(cmd, check=True, env={**os.environ, **env},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         l = luma(engine_display(load_pfm(pfm)))
@@ -55,6 +57,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--motion", type=int, default=2)
     ap.add_argument("--hold", type=int, default=240)
     ap.add_argument("--demo", default="build-macos-xcode26/Debug/Demo")
+    ap.add_argument("--extra", default="", help="extra demo flags as one string, e.g. \"--no-ibl\"")
     ap.add_argument("--out", type=Path, default=Path("/tmp/rt_linear"))
     a = ap.parse_args(argv)
 
@@ -67,7 +70,7 @@ def main(argv: list[str]) -> int:
     for spec in a.case:
         name, _, envspec = spec.partition(":")
         env = dict(kv.split("=", 1) for kv in envspec.split(",") if kv)
-        p50, s50, nb, snb = run_case(a.demo, a.out, name, env, a.runs, a.warmup, a.motion, a.hold)
+        p50, s50, nb, snb = run_case(a.demo, a.out, name, env, a.runs, a.warmup, a.motion, a.hold, shlex.split(a.extra))
         gap = (p50 - ref_p50) / ref_p50 * 100.0
         significant = abs(gap) > max(20.0, 2.0 * s50 / ref_p50 * 100.0)
         verdict = ("PASS" if abs(gap) <= 20.0 else
