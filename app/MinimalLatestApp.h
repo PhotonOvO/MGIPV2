@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common/Common.h"
+#include "../render/rt/intro/IntroHybridPipeline.h"
 #include "../common/FrameDeferredValue.h"
 #include "../common/ProfilerMarkers.h"
 
@@ -114,6 +115,10 @@ public:
     bool noFrameGeneration{false};
     bool noDdgi{false};
     bool rtgi{false};
+    // IntroSample-style progression (feature 002). -1 = unset, use the mode default.
+    int introStep{-1};
+    bool ptReference{false};
+    uint32_t ptRefSamples{256u};
     bool rtDirect{false};
     bool noRtDirect{false};
     bool rtao{false};
@@ -379,6 +384,27 @@ public:
     if(m_automationOptions.noIbl)
     {
       m_debugOptions.enableIBL = false;
+    }
+
+    // IntroSample-style schedule (feature 002): one immutable per-frame decision, logged once so a
+    // capture states which steps ran instead of leaving it implicit.
+    {
+      demo::IntroScheduleInputs introInputs{};
+      introInputs.mode = m_automationOptions.ptReference ? demo::IntroMode::Reference
+                                                         : demo::IntroMode::Realtime;
+      introInputs.step = static_cast<uint8_t>(
+          m_automationOptions.introStep >= 0
+              ? std::min(m_automationOptions.introStep, static_cast<int>(demo::kIntroCustomStep))
+              : (m_automationOptions.rtgi ? demo::kIntroDefaultStep : demo::kIntroFallbackStep));
+      introInputs.rayTracingAvailable =
+          m_renderer.supportsRayQueryInCompute();
+      introInputs.desktopTarget = true;
+      const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
+      LOGI("[IntroSchedule] mode=%s step=%u passes=%u suppressed=0x%02X clamped=%d ref_samples=%u",
+           demo::introModeName(introSchedule.mode), static_cast<unsigned>(introSchedule.activeStep),
+           introSchedule.passCount(), introSchedule.suppressedSubstitutes,
+           introSchedule.clampedToFallback ? 1 : 0,
+           static_cast<unsigned>(m_automationOptions.ptRefSamples));
     }
 
     // --rtgi / --rt-direct / --rtao enable PC Hybrid RT features from CLI.

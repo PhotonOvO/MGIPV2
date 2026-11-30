@@ -308,6 +308,18 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.hiddenWindow = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--intro-step"); !value.empty())
+		{
+			options.introStep = std::atoi(std::string(value).c_str());
+		}
+		else if(argument == "--pt-reference")
+		{
+			options.ptReference = true;
+		}
+		else if(const std::string_view value = optionValue(argument, "--pt-ref-samples"); !value.empty())
+		{
+			options.ptRefSamples = static_cast<uint32_t>(std::max(1, std::atoi(std::string(value).c_str())));
+		}
 		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
 		{
 			options.dumpFrameHdrPath = std::filesystem::path(std::string(value));

@@ -154,6 +154,11 @@ namespace demo
 		{
 			return gpuDriven().getRHIDevice().supportsTemporalUpscaling();
 		}
+
+		[[nodiscard]] bool supportsRayQueryInCompute()
+		{
+			return gpuDriven().getRHIDevice().queryCapabilities().rayQueryInCompute;
+		}
 		// Hardware RTGI kernel is compiled and created, so the RT GI mode is selectable.
 		[[nodiscard]] bool isRTGIAvailable() const
 		{
