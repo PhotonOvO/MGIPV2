@@ -159,6 +159,24 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
     irradiance = clamp(irradiance, float3(0.0f, 0.0f, 0.0f), float3(64.0f, 64.0f, 64.0f));
     const float avgHitDist = max(hitDistSum / float(raysPerPixel), 0.01f);
 
+    // Sun diagnostic (flag 64): R = saturate(dot(N, sunDir)), G = sun visibility at the primary
+    // surface. Distinguishes a wrong normal from an over-occluding visibility ray without touching
+    // the shading path.
+    if ((uint(rtgiParams.params3.z) & 64u) != 0u)
+    {
+        const float3 sunDir = normalize(rtgiParams.sunDirection.xyz);
+        const float ndl = saturate(dot(normal, sunDir));
+        float diagTMin = 0.0f;
+        const float3 diagOrigin =
+            rtTransportVisibilityOrigin(worldPos, normal, sunDir, rtgiParams.params1.x, diagTMin);
+        const float vis = rtTraceVisibilityRay(diagOrigin, sunDir, diagTMin, 1e4f) ? 1.0f : 0.0f;
+        // .b = saturate(dot(N, -sunDir)): if this is large exactly where .r is small, the shading
+        // normal is flipped rather than the occlusion being wrong.
+        const float ndlFlipped = saturate(dot(normal, -sunDir));
+        rtgiOut[dispatchThreadId.xy] = float4(ndl, vis, ndlFlipped, 1.0f);
+        return;
+    }
+
     // Insert this pixel's reconstructed primary-surface irradiance into the world-space cache
     // for the next frame. Entries are keyed by a hashed grid cell around the primary hit; the
     // last writer per cell wins, which is fine because the value is already temporally

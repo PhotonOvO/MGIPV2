@@ -65,6 +65,10 @@ static const uint kRTGIFlagSecondBounce  = 16u;
 // bounce 2/3/4 giving p50 -27.7% / -30.0% / -29.5% against the reference, i.e. more bounces made the
 // image darker instead of brighter.
 static const uint kRTGIFlagSkyNee        = 32u;
+// Diagnostic: write saturate(dot(N, sunDir)) into .r and the sun visibility into .g for the primary
+// surface, so "the reference lights it but we do not" can be attributed to the normal or to the
+// occlusion ray. Enabled from the CPU with MGIP_RTGI_DEBUG=12.
+static const uint kRTGIFlagSunDiagnostic = 64u;
 
 static const float kRTGITwoPi = 6.28318530718f;
 static const float kRTGIPi    = 3.14159265359f;
