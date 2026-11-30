@@ -2512,6 +2512,8 @@ add_library(demo_core STATIC
   render/rt/intro/ReferencePathTracer.cpp
   render/rt/intro/ReferenceTarget.h
   render/rt/intro/ReferenceTarget.cpp
+  render/rt/intro/ReferenceConstants.h
+  render/rt/intro/ReferenceConstants.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

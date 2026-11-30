@@ -17,7 +17,9 @@
 #include "../../render/rt/intro/IntroLightPreparer.h"
 #include "../../render/rt/intro/IntroGuideBuffers.h"
 #include "../../render/rt/intro/ReferencePathTracer.h"
+#include "../../render/rt/intro/ReferenceConstants.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -299,6 +301,55 @@ namespace
 		check(!forever.converged(), "unbounded accumulation never converges");
 	}
 
+	void testReferenceConstants()
+	{
+		// The constant block must stay in lockstep with IntroReferenceConstants in
+		// shaders/intro/intro_reference_pt.slang (8 x float4).
+		check(sizeof(demo::IntroReferenceConstants) == 128u, "reference constants are 8 float4 (128 B)");
+
+		demo::IntroReferenceInputs in{};
+		in.cameraPosition[0] = 8.0f; in.cameraPosition[1] = 6.2f; in.cameraPosition[2] = -5.2f;
+		in.cameraForward[2] = -1.0f;
+		in.cameraRight[0] = 1.0f;
+		in.verticalFovRadians = static_cast<float>(3.14159265358979 / 4.0); // 45 deg
+		in.aspect = 16.0f / 9.0f;
+		in.sunToLight[1] = 1.0f;
+		in.sunIntensity = 50.0f;
+		in.sunColor[0] = 1.0f; in.sunColor[1] = 1.0f; in.sunColor[2] = 1.0f;
+		in.environmentIntensity = 1.0f;
+		in.lightCount = 3u;
+		in.width = 1920u; in.height = 1080u;
+
+		demo::ReferenceAccumulatorState st{};
+		st.accumulatedSamples = 7u;
+		st.maxBounces = 8u;
+		st.maxDiffuseBounces = 8u;
+		st.restartedThisFrame = true;
+
+		demo::IntroReferenceConstants c{};
+		check(demo::introFillReferenceConstants(in, st, c), "valid inputs produce a constant block");
+		check(c.extentAndInv[0] == 1920.0f && c.extentAndInv[1] == 1080.0f, "extent packed");
+		check(c.extentAndInv[2] > 0.00052f && c.extentAndInv[2] < 0.00053f, "1/width packed");
+		check(c.params0[0] == 7.0f && c.params0[1] == 8.0f && c.params0[2] == 8.0f,
+		      "accumulator state packed");
+		check(c.params0[3] == 1.0f, "restart flag packed");
+		check(c.cameraForward[3] > 0.41f && c.cameraForward[3] < 0.42f, "tanHalfFovY for 45 deg");
+		check(c.cameraRight[3] > 1.77f && c.cameraRight[3] < 1.78f, "aspect packed");
+		check(c.sunDirection[3] == 50.0f, "sun intensity packed");
+		check(c.params1[2] == 3.0f, "light count packed");
+
+		// Unusable inputs must be rejected rather than dispatching a garbage-ray pass.
+		demo::IntroReferenceInputs bad = in;
+		bad.width = 0u;
+		check(!demo::introFillReferenceConstants(bad, st, c), "zero extent rejected");
+		bad = in;
+		bad.aspect = 0.0f;
+		check(!demo::introFillReferenceConstants(bad, st, c), "zero aspect rejected");
+		bad = in;
+		bad.cameraPosition[0] = std::nanf("");
+		check(!demo::introFillReferenceConstants(bad, st, c), "non-finite camera rejected");
+	}
+
 	void testNames()
 	{
 		check(std::strcmp(demo::rtFeatureName(demo::RTFeatureId::GlobalIllumination),
@@ -323,6 +374,7 @@ int main()
 	testIntroLightPacking();
 	testIntroGuides();
 	testReferenceAccumulator();
+	testReferenceConstants();
 	testNames();
 
 	if (g_failures == 0)
