@@ -10,6 +10,7 @@
 // signature: SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0 (see rt_hit_shading).
 
 #include "rt_hit_shading.slang"
+#include "rt_transport.slang"
 
 [numthreads(8, 8, 1)]
 void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -58,7 +59,15 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         for (uint bounce = 0u; bounce < bounceCount; ++bounce)
         {
-            const RTHitResult stepRes = rtTraceClosestHitRay(pathOrigin, pathDir, 0.0f, maxDistance);
+            // Slope-scaled guard band from the transport law: a purely normal offset re-hits the
+            // emitting surface at grazing angles, truncating the path at every vertex. The furnace
+            // test cannot see this (a uniform field integrates to the same value for any topology),
+            // which is why it passed while the interior stayed dark.
+            float pathTMin = 0.0f;
+            const float3 pathOriginBiased =
+                rtTransportVisibilityOrigin(pathOrigin, normal, pathDir, rtgiParams.params1.x, pathTMin);
+            const RTHitResult stepRes =
+                rtTraceClosestHitRay(pathOriginBiased, pathDir, pathTMin, maxDistance);
             if (!stepRes.hit)
             {
                 accumulated += throughput * rtgiSampleEnvironment(pathDir);
