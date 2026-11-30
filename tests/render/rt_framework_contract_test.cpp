@@ -16,6 +16,7 @@
 #include "../../render/rt/intro/IntroHybridPipeline.h"
 #include "../../render/rt/intro/IntroLightPreparer.h"
 #include "../../render/rt/intro/IntroGuideBuffers.h"
+#include "../../render/rt/intro/ReferencePathTracer.h"
 
 #include <cstdio>
 #include <cstring>
@@ -253,6 +254,51 @@ namespace
 		check(guides.count() == 0u, "default guide set has no textures");
 	}
 
+	void testReferenceAccumulator()
+	{
+		demo::ReferenceAccumulatorState st{};
+		st.targetSamples = 3u;
+
+		// First frame always dispatches and overwrites.
+		check(demo::introAdvanceReference(st, 0xABCDu, false), "first reference frame dispatches");
+		check(st.accumulatedSamples == 1u, "one sample accumulated");
+		check(st.lastRevisionHash == 0xABCDu, "revision hash stored");
+
+		// Second frame blends with 1/(n+1).
+		check(demo::introAdvanceReference(st, 0xABCDu, false), "second frame dispatches");
+		check(st.accumulatedSamples == 2u, "two samples accumulated");
+		check(st.blendWeight() > 0.3f && st.blendWeight() < 0.35f, "blend weight is 1/(n+1)");
+
+		// A camera / scene / light change must restart, not blend.
+		check(demo::introAdvanceReference(st, 0x1234u, false), "revision change still dispatches");
+		check(st.accumulatedSamples == 1u, "revision change restarts accumulation");
+		check(st.lastRevisionHash == 0x1234u, "revision hash updated on restart");
+		check(st.restartedThisFrame == false, "restart flag consumed after the advance");
+		check(st.blendWeight() > 0.4f && st.blendWeight() < 0.6f, "first sample of a new run blends 1/2");
+
+		// Furnace forces the clamp off so the analytic identity is not biased.
+		st.fireflyClampThreshold = 5.0f;
+		(void)demo::introAdvanceReference(st, 0x1234u, true);
+		check(st.fireflyClampThreshold == 0.0f, "furnace disables the firefly clamp");
+
+		// Convergence stops dispatching.
+		demo::ReferenceAccumulatorState c{};
+		c.targetSamples = 2u;
+		check(demo::introAdvanceReference(c, 1u, false), "sample 1 dispatches");
+		check(demo::introAdvanceReference(c, 1u, false), "sample 2 dispatches");
+		check(c.converged(), "accumulator reports convergence");
+		check(!demo::introAdvanceReference(c, 1u, false), "converged accumulator stops dispatching");
+
+		// targetSamples = 0 means "accumulate for as long as the camera is still".
+		demo::ReferenceAccumulatorState forever{};
+		forever.targetSamples = 0u;
+		for (int i = 0; i < 5; ++i)
+		{
+			check(demo::introAdvanceReference(forever, 7u, false), "unbounded accumulation keeps going");
+		}
+		check(!forever.converged(), "unbounded accumulation never converges");
+	}
+
 	void testNames()
 	{
 		check(std::strcmp(demo::rtFeatureName(demo::RTFeatureId::GlobalIllumination),
@@ -276,6 +322,7 @@ int main()
 	testIntroSchedule();
 	testIntroLightPacking();
 	testIntroGuides();
+	testReferenceAccumulator();
 	testNames();
 
 	if (g_failures == 0)

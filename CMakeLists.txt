@@ -1555,7 +1555,8 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_common.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_material_simplified.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_hit_lighting.slang"
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_deferred_combine.slang")
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_deferred_combine.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_reference.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -2490,6 +2491,8 @@ add_library(demo_core STATIC
   render/rt/intro/IntroLightPreparer.h
   render/rt/intro/IntroLightPreparer.cpp
   render/rt/intro/IntroGuideBuffers.h
+  render/rt/intro/ReferencePathTracer.h
+  render/rt/intro/ReferencePathTracer.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
