@@ -14,9 +14,12 @@
 #include "../../render/rt/RTTransport.h"
 #include "../../render/rt/intro/IntroStepPresets.h"
 #include "../../render/rt/intro/IntroHybridPipeline.h"
+#include "../../render/rt/intro/IntroLightPreparer.h"
+#include "../../render/rt/intro/IntroGuideBuffers.h"
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace
 {
@@ -193,6 +196,63 @@ namespace
 		check(s8b.passCount() >= 6u, "step 8 schedules its full pass set");
 	}
 
+	void testIntroLightPacking()
+	{
+		demo::IntroLightDesc sun{};
+		sun.type = demo::IntroLightType::Directional;
+		sun.direction[1] = -1.0f;
+		sun.intensity = 3.0f;
+
+		demo::IntroLightDesc pointA{};
+		pointA.type = demo::IntroLightType::Point;
+		pointA.position[0] = 2.0f;
+		pointA.intensity = 5.0f;
+
+		demo::IntroLightDesc pointB{};
+		pointB.type = demo::IntroLightType::Point;
+		pointB.position[0] = -2.0f;
+		pointB.intensity = 1.0f;
+
+		std::vector<demo::IntroLightDesc> lights{pointA, sun, pointB}; // deliberately unsorted
+		std::vector<demo::IntroLightDesc> span(lights.begin(), lights.end());
+		demo::IntroLightBuffers packed = demo::introPackLights(span, 17u, 0u);
+
+		// Groups must be contiguous and ordered: directional first, then local analytic.
+		check(packed.directional.count == 1u, "one directional light packed");
+		check(packed.localAnalytic.count == 2u, "two local analytic lights packed");
+		check(packed.base.size() == 3u, "all lights packed");
+		check(packed.base[packed.directional.offset].type
+		          == static_cast<uint32_t>(demo::IntroLightType::Directional),
+		      "directional group starts with the directional light");
+		for (uint32_t i = 0; i < packed.localAnalytic.count; ++i)
+		{
+			check(packed.base[packed.localAnalytic.offset + i].type
+			          != static_cast<uint32_t>(demo::IntroLightType::Directional),
+			      "local analytic group contains no directional light");
+		}
+		check(packed.emissiveTriangles.offset == packed.base.size(),
+		      "emissive range starts after the analytic lights");
+		check(packed.emissiveTriangles.count == 17u, "emissive triangle count preserved");
+		check(packed.layoutRevision != 0u, "first pack assigns a revision");
+
+		// Identical input -> identical layout, so ReSTIR DI may keep its history.
+		demo::IntroLightBuffers again = demo::introPackLights(span, 17u, packed.layoutRevision);
+		check(demo::introLightLayoutMatches(packed, again), "identical lights keep the layout");
+
+		// Removing a light changes the layout and must be detected.
+		std::vector<demo::IntroLightDesc> fewer{pointA, sun};
+		demo::IntroLightBuffers shrunk = demo::introPackLights(fewer, 17u, packed.layoutRevision);
+		check(!demo::introLightLayoutMatches(packed, shrunk),
+		      "dropping a light invalidates the layout (ReSTIR must reset)");
+	}
+
+	void testIntroGuides()
+	{
+		demo::IntroGuideBuffers guides{};
+		check(!guides.complete(), "default guide set is incomplete");
+		check(guides.count() == 0u, "default guide set has no textures");
+	}
+
 	void testNames()
 	{
 		check(std::strcmp(demo::rtFeatureName(demo::RTFeatureId::GlobalIllumination),
@@ -214,6 +274,8 @@ int main()
 	testScheduleShapes();
 	testIntroStepPresets();
 	testIntroSchedule();
+	testIntroLightPacking();
+	testIntroGuides();
 	testNames();
 
 	if (g_failures == 0)

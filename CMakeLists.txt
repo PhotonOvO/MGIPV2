@@ -2487,6 +2487,9 @@ add_library(demo_core STATIC
   render/rt/intro/IntroStepPresets.cpp
   render/rt/intro/IntroHybridPipeline.h
   render/rt/intro/IntroHybridPipeline.cpp
+  render/rt/intro/IntroLightPreparer.h
+  render/rt/intro/IntroLightPreparer.cpp
+  render/rt/intro/IntroGuideBuffers.h
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
