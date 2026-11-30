@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <cstdlib>
 #include "RTGITracePass.h"
 #include "../rt/RTPipeline.h"
@@ -83,6 +84,28 @@ namespace demo
 		const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
 		const glm::mat4 inverseViewProjection = glm::inverse(camera.viewProjection);
 		const glm::vec3 sunDirection = glm::normalize(-context.params->lightSettings.direction);
+		// One-shot log of the effective sun so the reference renderer's light can be compared
+		// numerically instead of assumed. MGIP_SUN_LOG=1.
+		static const bool logSun = std::getenv("MGIP_SUN_LOG") != nullptr;
+		if (logSun)
+		{
+			static bool logged = false;
+			if (!logged)
+			{
+				logged = true;
+				std::fprintf(stderr,
+					"[suncontract] to-light=(%.4f, %.4f, %.4f) from-light.config=(%.4f, %.4f, %.4f) "
+					"color=(%.3f, %.3f, %.3f) intensity=%.3f\n",
+					sunDirection.x, sunDirection.y, sunDirection.z,
+					context.params->lightSettings.direction.x,
+					context.params->lightSettings.direction.y,
+					context.params->lightSettings.direction.z,
+					context.params->lightSettings.color.r,
+					context.params->lightSettings.color.g,
+					context.params->lightSettings.color.b,
+					context.params->lightSettings.shadowDistance);
+			}
+		}
 		const demo::DDGIConfig& rtgiConfig = m_renderer->getDDGIConfig();
 
 		rhi::TextureViewHandle envView = m_renderer->getIBLEnvironmentView();
@@ -136,9 +159,11 @@ namespace demo
 			| (rtgiConfig.rtgiBounceCount > 1u && !furnaceEnabled ? 16u : 0u)
 			// Sky NEE at every vertex so extra bounces add light instead of only attenuating.
 			| (furnaceEnabled ? 0u : 32u)
-			// Debug view 12: sun NdotL / visibility diagnostic written by the trace kernel.
-			| (std::getenv("MGIP_RTGI_DEBUG") != nullptr
-			       && std::atoi(std::getenv("MGIP_RTGI_DEBUG")) == 12 ? 64u : 0u);
+			// Sun diagnostic written by the trace kernel. Deliberately a separate switch from
+			// MGIP_RTGI_DEBUG: the diagnostic lands in the raw GI target, so it must be *displayed*
+			// with MGIP_RTGI_DEBUG=1 while being *produced* by MGIP_RTGI_SUNDIAG=1. Conflating the
+			// two made three earlier runs analyse the ordinary render instead of the diagnostic.
+			| (std::getenv("MGIP_RTGI_SUNDIAG") != nullptr ? 64u : 0u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in

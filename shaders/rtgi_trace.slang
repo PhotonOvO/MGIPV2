@@ -173,7 +173,8 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         // .b = saturate(dot(N, -sunDir)): if this is large exactly where .r is small, the shading
         // normal is flipped rather than the occlusion being wrong.
         const float ndlFlipped = saturate(dot(normal, -sunDir));
-        rtgiOut[dispatchThreadId.xy] = float4(ndl, vis, ndlFlipped, 1.0f);
+        // .b = world-space normal .y so a "floor vs wall" mix-up is directly visible.
+        rtgiOut[dispatchThreadId.xy] = float4(ndl, vis, normal.y * 0.5f + 0.5f, 1.0f);
         return;
     }
 
