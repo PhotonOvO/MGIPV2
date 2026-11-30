@@ -1,4 +1,5 @@
 #include "RTGIDenoisePass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../GPUDrivenRenderer.h"
 #include "../rt/SignalReconstruction.h"
@@ -30,10 +31,14 @@ namespace demo
 	void RTGIDenoisePass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
-			|| context.transientAllocator == nullptr || !m_renderer->isRTGIEnabled())
+			|| context.transientAllocator == nullptr
+			|| context.rtSchedule == nullptr
+			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
 		{
 			return;
 		}
+
+		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
 		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
 		if (sceneView == nullptr || sceneView->sceneDepthView.isNull())
 		{
@@ -71,7 +76,7 @@ namespace demo
 		// 1. Diffuse RTGI (ReBLUR fast/slow dual-history anti-lag + variance-guided tangent-plane A-Trous;
 		// furnace mode disables variance clamp & anti-lag so white-furnace integration stays exact).
 		{
-			const bool furnaceActive = m_renderer->isRTGIFurnaceEnabled();
+			const bool furnaceActive = furnaceEnabled;
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::DiffuseGI;
 			req.rawView = m_renderer->getRTGIView();

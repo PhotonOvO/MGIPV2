@@ -3711,6 +3711,7 @@ namespace demo
 			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, &cmdBuffer
 		};
 		context.executor = &passExecutor;
+		context.rtSchedule = m_rtSchedule;
 		resetPassGpuProfileQueries(*context.commandBuffer, currentFrameIndex);
 
 		{

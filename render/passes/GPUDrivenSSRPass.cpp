@@ -1,4 +1,5 @@
 #include "GPUDrivenSSRPass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
@@ -57,8 +58,10 @@ namespace demo
 
 		const rhi::BufferHandle cameraBuffer = context.transientAllocator->getBufferHandle();
 		const uint32_t cameraOffset = context.cameraAlloc.offset;
-		// RTGI replaces SSR specular with traced reflections (T3.2).
-		if (!context.params->debugOptions.enableSSR || m_renderer->isRTGIEnabled()
+		// Ray-traced reflection replaces SSR specular; the schedule says so, not the renderer (T022).
+		if (!context.params->debugOptions.enableSSR
+			|| (context.rtSchedule != nullptr
+				&& context.rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
 			|| m_renderer->getSSRTracePipelineHandle().isNull()
 			|| m_renderer->getSSRRawImageHandle().isNull() || cameraBuffer.isNull())
 		{

@@ -1,4 +1,5 @@
 #include "GPUDrivenShadowAtlasPass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
 
@@ -35,8 +36,8 @@ namespace demo
 			return;
 		}
 
-		// Phase 3C: skip Shadow Atlas rasterization when Stochastic RT Direct Lighting is active.
-		if (m_renderer->isHybridRTDirectLightingActive())
+		// Schedule-driven substitute suppression (T022).
+		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
 			m_renderer->setShadowAtlasAllocatedTiles(0u);
 			return;

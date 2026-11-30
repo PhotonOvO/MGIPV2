@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
+#include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
 #include "rt/SignalReconstruction.h"
@@ -1963,6 +1964,16 @@ namespace demo
 		std::optional<editor::SceneMaterialColorPreview>
 			m_editorMaterialColorPreview;
 		std::unique_ptr<GPUDrivenDepthPrepass> m_depthPrepass;
+		// Hybrid RT per-frame schedule (feature 001-hybrid-rt-gi, T022). Computed once per frame;
+		// it is the only place that decides which ray-traced features run.
+		FeatureSchedule m_rtSchedule{};
+		uint32_t m_rtScheduleLoggedState{0xFFFFFFFFu};
+
+	public:
+		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_rtSchedule; }
+
+	private:
+		void updateRTSchedule();
 		std::unique_ptr<GPUDrivenDepthPyramidPass> m_depthPyramidPass;
 		std::unique_ptr<GPUDrivenCullingPass> m_gpuCullingPass;
 		std::unique_ptr<GPUDrivenVisibilitySortPass> m_visibilitySortPass;

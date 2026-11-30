@@ -1,4 +1,5 @@
 #include "DDGIDebugPass.h"
+#include "../rt/RTPipeline.h"
 #include "../EmbeddedShaderLibrary.h"
 
 #include "../GPUDrivenRenderer.h"
@@ -339,7 +340,8 @@ namespace demo
 		// The DDGI probe overlay is a view of the probe-grid signal, which does not exist as a
 		// light source when ray tracing (RTGI) or the furnace inspection is driving the GI.
 		if (context.params->debugOptions.flaxGIDebugMode <= 0
-			&& (m_renderer->isRTGIEnabled() || m_renderer->isRTGIFurnaceEnabled()))
+			&& context.rtSchedule != nullptr
+			&& context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
 		{
 			return;
 		}

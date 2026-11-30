@@ -1,4 +1,5 @@
 #include "RTGITracePass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
@@ -52,10 +53,15 @@ namespace demo
 	void RTGITracePass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
-			|| context.transientAllocator == nullptr || !m_renderer->isRTGIEnabled())
+			|| context.transientAllocator == nullptr
+			|| context.rtSchedule == nullptr
+			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
 		{
 			return;
 		}
+
+		// Furnace mode comes from the schedule, not from a renderer predicate (contract C-F-2).
+		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
 
 		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
 		const AccelerationStructureManager& asManager = m_renderer->getASManager();
@@ -119,7 +125,7 @@ namespace demo
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
 			| (rtgiConfig.rtgiSunShadow ? 8u : 0u)
-			| (rtgiConfig.rtgiBounceCount > 1u && !m_renderer->isRTGIFurnaceEnabled() ? 16u : 0u);
+			| (rtgiConfig.rtgiBounceCount > 1u && !furnaceEnabled ? 16u : 0u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in
@@ -153,7 +159,7 @@ namespace demo
 		// params4.y: 0 = no texture sampling, 1 = textured hit shading, 2/3 = forced furnace
 		// albedo (white / tinted) which also disables texture sampling so the check is exact.
 		const uint32_t albedoOverride =
-			m_renderer->isRTGIFurnaceEnabled() ? m_renderer->getRTGIFurnaceAlbedoOverride() : 0u;
+			furnaceEnabled ? m_renderer->getRTGIFurnaceAlbedoOverride() : 0u;
 		params.params4[1] = albedoOverride >= 1u
 			? static_cast<float>(albedoOverride + 1u)
 			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
@@ -162,7 +168,7 @@ namespace demo
 		params.params4[3] = (rtgiConfig.radianceCacheEnabled && !cacheForcedOff)
 			? static_cast<float>(static_cast<uint32_t>(context.frameNumber) ^ 1u) : -1.0f;
 
-		if (m_renderer->isRTGIFurnaceEnabled() && !m_renderer->isRTGIFurnaceNormalMode())
+		if (furnaceEnabled && !m_renderer->isRTGIFurnaceNormalMode())
 		{
 			envView = m_renderer->getRTGIFurnaceEnvironmentView();
 			params.sunDirection[3] = 0.0f;
@@ -262,7 +268,7 @@ namespace demo
 
 		if (rtgiConfig.rtgiReflectionsEnabled && !m_renderer->getRTReflectionPipelineHandle().isNull()
 			&& !m_renderer->getRTReflectionRawView().isNull()
-			&& (!m_renderer->isRTGIFurnaceEnabled() || m_renderer->isRTGIFurnaceNormalMode()))
+			&& (!furnaceEnabled || m_renderer->isRTGIFurnaceNormalMode()))
 		{
 			RTGIParamsCBV reflParams = params;
 			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
@@ -289,7 +295,7 @@ namespace demo
 		context.commandBuffer->barrier(rhi::StageFlags::compute,
 		                               rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
 		                               rhi::HazardFlags::textureWrites);
-		if (m_renderer->isRTGIFurnaceEnabled())
+		if (furnaceEnabled)
 		{
 			m_renderer->maybeRecordRTGIFurnaceReadback(*context.commandBuffer, context.frameNumber);
 		}

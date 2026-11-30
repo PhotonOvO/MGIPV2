@@ -41,6 +41,7 @@
 
 namespace demo
 {
+	struct FeatureSchedule;
 	class GPUDrivenSceneTransactionBridge;
 	class RenderDevice
 	{
@@ -624,6 +625,10 @@ namespace demo
 	private:
 		friend class GPUDrivenSceneTransactionBridge;
 		friend class GPUDrivenRenderer;
+		// Hybrid RT schedule for the frame being recorded (feature 001-hybrid-rt-gi, T022). Owned by
+		// GPUDrivenRenderer for the duration of one render() call; RenderDevice only forwards the
+		// pointer into PassContext so passes stop asking the renderer whether their effect is active.
+		const FeatureSchedule* m_rtSchedule{nullptr};
 		// Created during RenderDevice::init() after feature negotiation.
 		// Destroyed during RenderDevice::shutdown() after the backend device is idle.
 		// Rebuild trigger: none while device is alive; recreated only on full renderer/device re-init.

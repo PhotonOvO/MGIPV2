@@ -8121,9 +8121,53 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		uploadPendingMeshletsAfterIdle();
 	}
 
+	void GPUDrivenRenderer::updateRTSchedule()
+	{
+		const DDGIConfig& config = getDDGIConfig();
+
+		HybridRTSettings settings{};
+		settings.mode = (config.rtgiEnabled || config.hybridRTDirectLightingEnabled)
+			? RTMode::HybridRT
+			: RTMode::Off;
+		settings.bounceCount = config.rtgiBounceCount;
+		settings.indirectStrength = config.rtgiIntensity;
+		settings.propagationCellSize = config.radianceCacheEnabled ? config.radianceCacheCellSize : 0.0f;
+		settings.resolutionScale = config.rtgiResolutionScale;
+		settings.reflectionRoughnessCutoff = config.rtgiReflectionRoughnessCutoff;
+		settings.diagnostics = true;
+
+		RTFurnaceMode furnace = RTFurnaceMode::Off;
+		if (isRTGIFurnaceEnabled())
+		{
+			furnace = isRTGIFurnaceNormalMode() ? RTFurnaceMode::Normal
+				: (getRTGIFurnaceAlbedoOverride() >= 2u ? RTFurnaceMode::HitTinted
+					: (isRTGIFurnaceHitMode() ? (isRTGIFurnaceGrayAlbedo() ? RTFurnaceMode::HitAlbedo
+						: RTFurnaceMode::HitWhite)
+						: RTFurnaceMode::Miss));
+		}
+
+		m_rtSchedule = rtBuildSchedule(settings, furnace, m_asManager.isValid());
+
+		// Log once per shape change so a capture states which features were scheduled.
+		const uint32_t state = (static_cast<uint32_t>(m_rtSchedule.entryCount) << 8)
+			| (m_rtSchedule.suppressedSubstitutes & 0xFFu)
+			| (static_cast<uint32_t>(m_rtSchedule.furnaceMode) << 16);
+		if (state != m_rtScheduleLoggedState)
+		{
+			m_rtScheduleLoggedState = state;
+			std::fprintf(stderr,
+				"[RTSchedule] mode=%s furnace=%s features=%u suppressed=0x%02X\n",
+				rtModeName(settings.mode), rtFurnaceModeName(m_rtSchedule.furnaceMode),
+				m_rtSchedule.entryCount, m_rtSchedule.suppressedSubstitutes);
+		}
+	}
+
 	void GPUDrivenRenderer::render(const RenderParams& params)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Render");
+		updateRTSchedule();
+		// Forward into the pass context so passes consult the schedule rather than the renderer.
+		getRenderDevice().m_rtSchedule = &m_rtSchedule;
 		// Consume the transient editor material preview before preparing draw data.
 		if (m_editorMaterialColorPreview != params.editorMaterialColorPreview)
 		{

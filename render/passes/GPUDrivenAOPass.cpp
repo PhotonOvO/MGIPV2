@@ -1,4 +1,5 @@
 #include "GPUDrivenAOPass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
@@ -34,8 +35,8 @@ namespace demo
 		// [1] enableAO=false is a legitimate off-switch; silent return.
 		if (!context.params->debugOptions.enableAO)
 			return;
-		// RTGI rays already account for occlusion; RTAO replaces GTAO when active.
-		if (m_renderer->isRTGIEnabled() || m_renderer->isRTAOActive())
+		// RTAO replaces the raster AO; the schedule says so, not the renderer (T022).
+		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::GroundTruthAO))
 			return;
 
 		const PipelineHandle aoTracePipeline = m_renderer->getAOTracePipelineHandle();

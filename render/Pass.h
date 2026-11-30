@@ -14,6 +14,7 @@ namespace demo
 	// hard dependency on the full RenderParams type from RenderDevice.
 	struct RenderParams;
 	struct SceneUploadResult;
+	struct FeatureSchedule;
 	class PassExecutor;
 
 	struct PassContext
@@ -42,6 +43,10 @@ namespace demo
 		// own layout transitions can be expressed with handle-based barriers.
 		// Set by the executor.
 		const PassExecutor* executor{nullptr};
+		// Hybrid RT schedule for this frame (feature 001-hybrid-rt-gi, T022). A pass consults this
+		// instead of asking the renderer whether its effect is active. Null when no hybrid RT
+		// pipeline is present, which reads as "no ray-traced feature runs".
+		const FeatureSchedule* rtSchedule{nullptr};
 	};
 
 	enum class ResourceAccess : uint8_t

@@ -1,4 +1,5 @@
 #include "FlaxDDGIPass.h"
+#include "../rt/RTPipeline.h"
 #include "../EmbeddedShaderLibrary.h"
 
 #include "../FlaxDDGIResources.h"
@@ -1317,7 +1318,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
     return;
 
   // RTGI fully replaces Flax DDGI; skip the pass when hardware RTGI is active.
-  if (m_renderer->isRTGIEnabled())
+  if (context.rtSchedule != nullptr && context.rtSchedule->entryCount > 0u)
     return;
 
   const DDGIConfig& ddgiConfig = m_renderer->getDDGIConfig();

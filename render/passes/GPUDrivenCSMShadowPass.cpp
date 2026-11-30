@@ -1,4 +1,5 @@
 #include "GPUDrivenCSMShadowPass.h"
+#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
@@ -70,8 +71,9 @@ namespace demo
 		{
 			return;
 		}
-		// Phase 3C: skip CSM shadow-map rasterization when Stochastic RT Direct Lighting is active.
-		if (m_renderer->isHybridRTDirectLightingActive())
+		// The schedule, not the renderer, decides whether the ray-traced direct-light substitute is
+		// active (T022): a pass either appears in FeatureSchedule or it does not run.
+		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
 			return;
 		}
