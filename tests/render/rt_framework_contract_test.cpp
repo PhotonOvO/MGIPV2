@@ -12,6 +12,7 @@
 #include "../../render/rt/RTFeature.h"
 #include "../../render/rt/RTPipeline.h"
 #include "../../render/rt/RTTransport.h"
+#include "../../render/rt/intro/IntroStepPresets.h"
 
 #include <cstdio>
 #include <cstring>
@@ -74,6 +75,42 @@ namespace
 		check(furnace.suppressedSubstitutes == 0u, "furnace suppresses no substitute");
 	}
 
+	void testIntroStepPresets()
+	{
+		// The preset table mirrors Rtxpt/IntroSample/IntroSampleUI.cpp; these invariants are what the
+		// UI relies on and what the schedule derives from them (contract intro-frame-schedule.md).
+		for (uint8_t i = 0u; i < demo::kIntroStepCount; ++i)
+		{
+			const demo::IntroStepPreset& p = demo::kIntroStepPresets[i];
+			check(p.stepIndex == i, "preset index matches its table position");
+			check(!p.label.empty(), "preset has a label");
+		}
+
+		// Step 0 is the only step with no ray tracing at all: it must stay the software fallback.
+		check(!demo::introStepNeedsRayTracing(demo::introPreset(0u)), "step 0 needs no ray tracing");
+		for (uint8_t i = 1u; i < demo::kIntroStepCount; ++i)
+		{
+			check(demo::introStepNeedsRayTracing(demo::introPreset(i)), "steps 1..8 need ray tracing");
+		}
+
+		// Cumulative progression: RTGI appears at step 2 and survives until Unified Indirect takes over.
+		check(!demo::introPreset(1u).useRTGI && demo::introPreset(2u).useRTGI, "RTGI starts at step 2");
+		check(demo::introPreset(3u).useRTReflections, "reflections start at step 3");
+		check(demo::introPreset(4u).directLighting == demo::IntroDirectLightingMode::StochasticMC,
+		      "stochastic direct starts at step 4");
+		check(demo::introPreset(5u).useSHaRC, "SHaRC starts at step 5");
+		check(demo::introPreset(6u).useUnifiedIndirect && !demo::introPreset(6u).useRTGI
+		          && !demo::introPreset(6u).useRTReflections,
+		      "step 6 replaces RTGI + reflections with the unified indirect pass");
+		check(demo::introPreset(7u).directLighting == demo::IntroDirectLightingMode::StreamingRIS,
+		      "streaming RIS at step 7");
+		check(demo::introPreset(8u).directLighting == demo::IntroDirectLightingMode::ReSTIRDI,
+		      "ReSTIR DI at step 8");
+
+		// Unknown step indices resolve to Custom, never out of bounds.
+		check(demo::introPreset(200u).stepIndex == demo::kIntroCustomStep, "unknown step -> Custom");
+	}
+
 	void testNames()
 	{
 		check(std::strcmp(demo::rtFeatureName(demo::RTFeatureId::GlobalIllumination),
@@ -93,6 +130,7 @@ int main()
 {
 	testTransportLawBudget();
 	testScheduleShapes();
+	testIntroStepPresets();
 	testNames();
 
 	if (g_failures == 0)

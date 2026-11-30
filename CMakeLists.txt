@@ -2478,6 +2478,8 @@ add_library(demo_core STATIC
   render/rt/RTSignalRegistry.cpp
   render/rt/RTPipeline.h
   render/rt/RTPipeline.cpp
+  render/rt/intro/IntroStepPresets.h
+  render/rt/intro/IntroStepPresets.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
