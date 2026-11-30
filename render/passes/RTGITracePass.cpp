@@ -209,8 +209,15 @@ namespace demo
 		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
 		// params4.y: 0 = no texture sampling, 1 = textured hit shading, 2/3 = forced furnace
 		// albedo (white / tinted) which also disables texture sampling so the check is exact.
+		// MGIP_RTGI_ALBEDO=<0..2> forces the hit albedo outside furnace mode, so the sun identity can
+		// be measured on a known albedo with the environment switched off (the equivalent of the
+		// Cycles white-plane calibration, on our side).
+		static const uint32_t albedoOverrideEnv = [] {
+			const char* v = std::getenv("MGIP_RTGI_ALBEDO");
+			return v != nullptr ? static_cast<uint32_t>(std::atoi(v)) : 0u;
+		}();
 		const uint32_t albedoOverride =
-			furnaceEnabled ? m_renderer->getRTGIFurnaceAlbedoOverride() : 0u;
+			furnaceEnabled ? m_renderer->getRTGIFurnaceAlbedoOverride() : albedoOverrideEnv;
 		params.params4[1] = albedoOverride >= 1u
 			? static_cast<float>(albedoOverride + 1u)
 			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
