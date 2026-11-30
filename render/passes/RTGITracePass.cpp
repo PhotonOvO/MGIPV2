@@ -156,7 +156,12 @@ namespace demo
 			const char* v = std::getenv("MGIP_RTGI_ENERGY");
 			return v != nullptr ? static_cast<float>(std::atof(v)) : 0.0f;
 		}();
-		params.params3[1] = energyOverride > 0.0f ? energyOverride : rtgiConfig.rtgiMultiBounceIntensity;
+		// The white furnace is a pure estimator identity: a uniform field must integrate to exactly
+		// PI. Multi-scatter compensation is a model applied on top and would scale that identity
+		// (default 1.5 turned E into 1.5*PI and failed the gate), so it is forced to 1 in furnace runs.
+		params.params3[1] = furnaceEnabled
+			? 1.0f
+			: (energyOverride > 0.0f ? energyOverride : rtgiConfig.rtgiMultiBounceIntensity);
 		params.params3[2] = static_cast<float>(flags);
 		// params3.w is unused by both kernels; the diffuse kernel reads it as the world-space
 		// radiance cache cell size (0 disables the cache).

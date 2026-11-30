@@ -121,7 +121,12 @@ namespace demo
 		// Sponza spans ~40 m, so 2 m cells give ~8k occupied cells against a 64k entry table
 		// and keep hash aliasing low enough for the cell-match test to pass.
 		float radianceCacheCellSize{2.0f};
-		float rtgiMultiBounceIntensity{1.0f};
+		// Multi-scatter energy compensation, applied through rt_transport.slang's terminal term.
+		// Measured on the linear reference (150 frames): 1.0 -> p50 -30.5% vs Cycles, 1.5 -> -22.8%,
+		// near-black 0.20% -> 0.01%. 1.5 is the physically plausible range for a ~0.5 albedo scene
+		// (the truncated multiple-scattering series is a/(1-a)); it does not fully close the gap,
+		// which needs more transport rather than more scale.
+		float rtgiMultiBounceIntensity{1.5f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw
 		// low-ray GI is noisy and ghosts under the temporal upscaler.

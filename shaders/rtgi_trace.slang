@@ -114,7 +114,23 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             // 80% of its expected irradiance at 2 vertices).
             if (bounce + 1u >= bounceCount)
             {
-                accumulated += throughput * rtgiSampleEnvironment(stepNormal);
+                // Terminal vertex, routed through the single transport law instead of a bare
+                // direction-only environment lookup. The bare lookup ignored the propagation volume
+                // (so an enclosed interior could never receive energy from nearby lit geometry) and
+                // ignored energy compensation, which is why MGIP_RTGI_ENERGY measured as inert.
+                // `throughput` already carries the albedo chain, so albedo stays 1 here.
+                float3 terminalPropagation = float3(0, 0, 0);
+                if (rtgiParams.params3.z > 0.0f)
+                {
+                    float3 cachedTerminal;
+                    if (rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.z, cachedTerminal))
+                    {
+                        terminalPropagation = cachedTerminal;
+                    }
+                }
+                accumulated += throughput * rtTransportTerminal(
+                    float3(1, 1, 1), rtgiSampleEnvironment(stepNormal), terminalPropagation,
+                    rtgiParams.params3.y);
                 break;
             }
 
