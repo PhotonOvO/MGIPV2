@@ -1073,7 +1073,11 @@ float4 fragmentMain(VSOutput input) : SV_Target
 
     if(depthSample <= 0.0001)
     {
-        return float4(toneMapACES(evaluateEnvironmentBackground(input.uv)), 1.0);
+        // Linear HDR: the final color pass owns the single display transform. Applying ACES
+        // here as well produced a double transform (ACES+gamma, then AgX+shoulder), which
+        // lifted shadows ~1.4x and crushed highlights to ~0.35x versus any single-tonemap
+        // reference.
+        return float4(evaluateEnvironmentBackground(input.uv), 1.0);
     }
 
     vec3 worldPos = reconstructWorldPosition(input.uv, depthSample);
@@ -1139,7 +1143,7 @@ float4 fragmentMain(VSOutput input) : SV_Target
             return vec4(ambient + emissiveAreaLights, 1.0);
         }
     }
-    return float4(toneMapACES(color), shadowSignal);
+    return float4(color, shadowSignal); // linear HDR, see fragmentFinalColorMain
 }
 
 [shader("fragment")]
@@ -1433,19 +1437,14 @@ float4 fragmentFinalColorMain(VSOutput input) : SV_Target
     float lensDirt = proceduralLensDirt(input.uv) * postProcess.params4.y * lensEnabled;
     float3 lensBloom = bloom * lensDirt;
     float3 color = (hdrColor + (bloom + lensBloom) * postProcess.params0.y * bloomEnabled) * exposure;
-    color = toneMapAgX(max(color, 0.0));
-    // Blender-reference display shoulder: compress only the upper midtones and
-    // highlights while preserving the AgX toe and the calibrated shadow median.
-    const float displayPeak = max(color.r, max(color.g, color.b));
-    const float shoulderWeight = smoothstep(0.08, 0.30, displayPeak);
-    const float highlightCompression = saturate(postProcess.params4.w);
-    const float highlightRecovery = 0.20 * smoothstep(0.50, 0.90, displayPeak);
-    color *= 1.0 - highlightCompression * shoulderWeight * (1.0 - highlightRecovery);
-
-    const float displayLuminance = luminance(color);
-    const float toeWeight = 1.0 - smoothstep(0.01, 0.08, displayLuminance);
-    const float shadowCompression = saturate(postProcess.params5.y);
-    color *= 1.0 - shadowCompression * toeWeight;
+    // Single display transform for the whole frame. The lighting pass now emits linear HDR, so this
+    // is the only place tone mapping happens. ACES (Narkowicz) is used because it is the transform
+    // the reference comparator applies to the offline render, which makes the two directly
+    // comparable; AgX can return later behind an explicit control if the look is wanted.
+    color = toneMapACES(max(color, 0.0));
+    // The former "Blender-reference display shoulder" and shadow compression were removed: they were
+    // tuned downstream of AgX to compensate for the double transform, and with one transform they
+    // have nothing left to compensate.
     color = applyColorGrade(color, input.uv);
     // Move the UNORM midpoint by 0.001 code values, beyond the measured driver
     // rounding delta but far below a visible 8-bit quantization step.
