@@ -13,6 +13,7 @@
 #include "../../render/rt/RTPipeline.h"
 #include "../../render/rt/RTTransport.h"
 #include "../../render/rt/intro/IntroStepPresets.h"
+#include "../../render/rt/intro/IntroHybridPipeline.h"
 
 #include <cstdio>
 #include <cstring>
@@ -111,6 +112,87 @@ namespace
 		check(demo::introPreset(200u).stepIndex == demo::kIntroCustomStep, "unknown step -> Custom");
 	}
 
+	void testIntroSchedule()
+	{
+		using demo::IntroMode;
+		using demo::IntroPass;
+		using demo::IntroSubstitute;
+
+		demo::IntroScheduleInputs in{};
+		in.mode = IntroMode::Realtime;
+
+		// Step 0 on a capable machine: no ray-traced pass at all, nothing suppressed.
+		in.step = 0u;
+		demo::IntroFrameSchedule s0 = demo::introBuildSchedule(in);
+		check(!s0.runs(IntroPass::RTGI) && !s0.runs(IntroPass::RTReflections)
+		          && !s0.runs(IntroPass::UnifiedIndirect) && !s0.runs(IntroPass::DirectLighting),
+		      "step 0 runs no ray-traced pass");
+		check(s0.suppressedSubstitutes == 0u, "step 0 suppresses no substitute");
+
+		// Step 2: RTGI on, reflections off, probe fallback and GTAO suppressed.
+		in.step = 2u;
+		demo::IntroFrameSchedule s2 = demo::introBuildSchedule(in);
+		check(s2.runs(IntroPass::RTGI), "step 2 runs RTGI");
+		check(!s2.runs(IntroPass::RTReflections), "step 2 does not run reflections");
+		check(s2.suppresses(IntroSubstitute::FlaxDDGI), "step 2 suppresses the probe fallback");
+		check(s2.suppresses(IntroSubstitute::GTAO), "step 2 suppresses raster AO");
+
+		// Step 3: reflections join and SSR is suppressed.
+		in.step = 3u;
+		demo::IntroFrameSchedule s3 = demo::introBuildSchedule(in);
+		check(s3.runs(IntroPass::RTReflections), "step 3 runs reflections");
+		check(s3.suppresses(IntroSubstitute::SSR), "step 3 suppresses screen-space reflections");
+
+		// Step 5: SHaRC train + resolve appear.
+		in.step = 5u;
+		demo::IntroFrameSchedule s5 = demo::introBuildSchedule(in);
+		check(s5.runs(IntroPass::SharcUpdate) && s5.runs(IntroPass::SharcResolve),
+		      "step 5 runs SHaRC update and resolve");
+
+		// Step 6: unified indirect replaces both RTGI and reflection passes.
+		in.step = 6u;
+		demo::IntroFrameSchedule s6 = demo::introBuildSchedule(in);
+		check(s6.runs(IntroPass::UnifiedIndirect), "step 6 runs the unified indirect pass");
+		check(!s6.runs(IntroPass::RTGI) && !s6.runs(IntroPass::RTReflections),
+		      "step 6 does not also run RTGI or reflections");
+
+		// Step 8: ray-traced direct lighting suppresses both raster shadow producers.
+		in.step = 8u;
+		demo::IntroFrameSchedule s8 = demo::introBuildSchedule(in);
+		check(s8.runs(IntroPass::DirectLighting), "step 8 runs ray-traced direct lighting");
+		check(s8.suppresses(IntroSubstitute::CSMShadow), "step 8 suppresses CSM");
+		check(s8.suppresses(IntroSubstitute::ShadowAtlas), "step 8 suppresses the shadow atlas");
+
+		// Reference mode: only the reference path tracer, every substitute suppressed.
+		in.mode = IntroMode::Reference;
+		demo::IntroFrameSchedule ref = demo::introBuildSchedule(in);
+		check(ref.runs(IntroPass::ReferencePathTrace), "reference mode runs the reference tracer");
+		check(!ref.runs(IntroPass::DirectLighting) && !ref.runs(IntroPass::RTGI),
+		      "reference mode skips the real-time passes");
+		check(ref.suppresses(IntroSubstitute::FlaxDDGI), "reference mode suppresses the probe fallback");
+
+		// Without an acceleration structure the schedule clamps to step 0 rather than tracing nothing.
+		in.mode = IntroMode::Realtime;
+		in.step = 8u;
+		in.rayTracingAvailable = false;
+		demo::IntroFrameSchedule clamped = demo::introBuildSchedule(in);
+		check(clamped.activeStep == demo::kIntroFallbackStep, "no AS -> clamp to step 0");
+		check(!clamped.runs(IntroPass::UnifiedIndirect), "clamped schedule runs no RT pass");
+
+		// Non-desktop target reports the clamp instead of silently falling back.
+		in.rayTracingAvailable = true;
+		in.desktopTarget = false;
+		demo::IntroFrameSchedule mobile = demo::introBuildSchedule(in);
+		check(mobile.activeStep == demo::kIntroFallbackStep, "non-desktop clamps to step 0");
+		check(mobile.clampedToFallback, "non-desktop reports clampedToFallback");
+
+		// Pass count is consistent with the mask.
+		in.desktopTarget = true;
+		in.step = 8u;
+		demo::IntroFrameSchedule s8b = demo::introBuildSchedule(in);
+		check(s8b.passCount() >= 6u, "step 8 schedules its full pass set");
+	}
+
 	void testNames()
 	{
 		check(std::strcmp(demo::rtFeatureName(demo::RTFeatureId::GlobalIllumination),
@@ -131,6 +213,7 @@ int main()
 	testTransportLawBudget();
 	testScheduleShapes();
 	testIntroStepPresets();
+	testIntroSchedule();
 	testNames();
 
 	if (g_failures == 0)
