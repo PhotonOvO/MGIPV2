@@ -44,9 +44,10 @@ namespace demo
 		}
 	} // namespace
 
-	RTSignalHandle RTSignalRegistry::create(rhi::Device& device, RTSignalKind kind,
-	                                        std::string_view name, rhi::Extent2D renderExtent,
-	                                        float resolutionScale, SignalPolicy policy)
+	RTSignalHandle RTSignalRegistry::create(rhi::Device& device, RTSignalClearSink& sink,
+	                                        RTSignalKind kind, std::string_view name,
+	                                        rhi::Extent2D renderExtent, float resolutionScale,
+	                                        SignalPolicy policy)
 	{
 		RTSignal signal;
 		signal.kind = kind;
@@ -61,14 +62,18 @@ namespace demo
 		createTarget(device, signal.extent, "rt_signal_resolved", signal.resolved,
 		             signal.resolvedView);
 
-		// C-S-1: driver-initialised private rgba16Sfloat content is 0xFFFF which is NaN. The caller is
-		// responsible for issuing the clear through the upload path; the registry reports whether the
-		// set is complete so a missing clear cannot pass silently.
 		if (signal.raw.isNull() || signal.history[0].isNull() || signal.history[1].isNull()
 		    || signal.resolved.isNull())
 		{
 			return {};
 		}
+
+		// C-S-1: a private rgba16Sfloat target is initialised to 0xFFFF, which is NaN. Every target
+		// is cleared here, inside create(), so no caller can forget it and poison the history.
+		sink.clearSignalTarget(signal.raw, signal.rawView, "rt_signal_raw");
+		sink.clearSignalTarget(signal.history[0], signal.historyView[0], "rt_signal_hist0");
+		sink.clearSignalTarget(signal.history[1], signal.historyView[1], "rt_signal_hist1");
+		sink.clearSignalTarget(signal.resolved, signal.resolvedView, "rt_signal_resolved");
 
 		m_signals.push_back(signal);
 		return {static_cast<uint32_t>(m_signals.size() - 1u), signal.generation};

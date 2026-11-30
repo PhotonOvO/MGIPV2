@@ -68,12 +68,25 @@ namespace demo
 		uint32_t validHistoryFrames{0u};
 	};
 
+	// Clears a freshly created target. Implemented by the renderer through its upload path and
+	// injected into create(), so the invariant lives inside the registry instead of in every caller
+	// (contract C-S-1: an uncleared private rgba16Sfloat target holds 0xFFFF = NaN and poisons the
+	// history permanently).
+	class RTSignalClearSink
+	{
+	public:
+		virtual ~RTSignalClearSink() = default;
+		virtual void clearSignalTarget(rhi::TextureHandle image, rhi::TextureViewHandle view,
+		                               std::string_view debugName) = 0;
+	};
+
 	class RTSignalRegistry final
 	{
 	public:
-		// Creates the raw/history[2]/resolved triple and clears every target (C-S-1).
-		RTSignalHandle create(rhi::Device& device, RTSignalKind kind, std::string_view name,
-		                      rhi::Extent2D renderExtent, float resolutionScale, SignalPolicy policy);
+		// Creates the raw/history[2]/resolved triple and clears every target through `sink`.
+		RTSignalHandle create(rhi::Device& device, RTSignalClearSink& sink, RTSignalKind kind,
+		                      std::string_view name, rhi::Extent2D renderExtent, float resolutionScale,
+		                      SignalPolicy policy);
 
 		// Bumps the generation and invalidates both history slots (C-S-3).
 		void invalidate(RTSignalHandle handle);
