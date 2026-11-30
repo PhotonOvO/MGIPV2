@@ -1551,8 +1551,11 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   # Header-only transport law module (feature 001-hybrid-rt-gi, T020): pure functions, no entry point,
   # included by the RT kernels. Same treatment as rt_common.slang.
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_transport.slang"
-  # Header-only shared helpers for the IntroSample-style pipeline (feature 002, T007).
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_common.slang")
+  # Header-only shared modules for the IntroSample-style pipeline (feature 002, T007/T009/T010/T013).
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_common.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_material_simplified.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_hit_lighting.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_deferred_combine.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
