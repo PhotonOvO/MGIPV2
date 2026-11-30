@@ -1875,6 +1875,145 @@ namespace demo
 		m_pendingFrameDumpPath = path != nullptr ? path : "";
 	}
 
+	void RenderDevice::requestOutputTextureHdrDump(const char* path)
+	{
+		m_pendingFrameHdrDumpPath = path != nullptr ? path : "";
+	}
+
+	bool RenderDevice::flushPendingOutputTextureHdrDump()
+	{
+		if (m_pendingFrameHdrDumpPath.empty())
+		{
+			return false;
+		}
+
+		// Linear source: the scene colour the final pass samples, *before* the display transform.
+		const rhi::TextureHandle image = getSceneColorHdrImage();
+		const rhi::TextureFormat format = getSceneColorHdrFormat();
+		const rhi::Extent2D extent = getSceneExtent();
+		if (image.isNull() || extent.width == 0u || extent.height == 0u)
+		{
+			LOGW("flushPendingOutputTextureHdrDump: scene colour image or extent unavailable");
+			m_pendingFrameHdrDumpPath.clear();
+			return false;
+		}
+		// Refuse anything but 16-bit float: writing half-decodable data from an 8-bit target would
+		// silently produce a plausible-looking but wrong linear image.
+		if (format != rhi::TextureFormat::rgba16Sfloat)
+		{
+			LOGW("flushPendingOutputTextureHdrDump: scene colour format is not rgba16Sfloat; "
+			     "refusing to write a misleading linear dump");
+			m_pendingFrameHdrDumpPath.clear();
+			return false;
+		}
+
+		const uint32_t bytesPerPixel = 8u; // 4 channels x half
+		const uint64_t rowPitch = static_cast<uint64_t>(extent.width) * bytesPerPixel;
+		const uint64_t bufferBytes = rowPitch * extent.height;
+
+		rhi::BufferHandle staging = m_device.device->createBuffer(rhi::BufferDesc{
+			.size = bufferBytes,
+			.usage = rhi::BufferUsageFlags::transferDst,
+			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
+			.debugName = "dumpFrameHdrStaging",
+		});
+		if (staging.isNull())
+		{
+			LOGW("flushPendingOutputTextureHdrDump: staging buffer creation failed");
+			m_pendingFrameHdrDumpPath.clear();
+			return false;
+		}
+
+		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
+			const std::array<rhi::TextureBarrier, 1> toTransferSrc{
+				rhi::TextureBarrier{
+					.texture = image,
+					.before = rhi::ResourceState::ColorAttachment,
+					.after = rhi::ResourceState::TransferSrc,
+				},
+			};
+			cmd.resourceBarrier(toTransferSrc, {});
+			rhi::ComputeEncoder* copy = cmd.beginComputePass();
+			copy->copyTextureToBuffer(rhi::BufferTextureCopyDesc{
+				.buffer = staging,
+				.bufferOffset = 0,
+				.texture = image,
+				.aspect = rhi::TextureAspect::color,
+				.width = extent.width,
+				.height = extent.height,
+				.depth = 1u,
+			});
+			cmd.endEncoding();
+		});
+
+		m_perFrame.frameScheduler.waitForAllFrames();
+
+		const rhi::Result<rhi::MappedBufferRange> mapped =
+			m_device.device->mapBufferRange(staging, rhi::BufferMapDesc{
+				.offset = 0,
+				.size = bufferBytes,
+				.mode = rhi::BufferMapMode::read,
+				.invalidateBeforeRead = true,
+			});
+
+		bool written = false;
+		if (mapped.succeeded())
+		{
+			const auto decodeHalf = [](uint16_t h) -> float {
+				const uint32_t sign = (h >> 15) & 0x1u;
+				const uint32_t exp = (h >> 10) & 0x1fu;
+				const uint32_t mant = h & 0x3ffu;
+				float value;
+				if (exp == 0u) value = std::ldexp(static_cast<float>(mant), -24);
+				else if (exp == 31u) value = mant != 0u ? NAN : INFINITY;
+				else value = std::ldexp(static_cast<float>(mant + 1024u), static_cast<int>(exp) - 25);
+				return sign != 0u ? -value : value;
+			};
+
+			const auto* half = static_cast<const uint16_t*>(mapped.value.data);
+			std::FILE* file = std::fopen(m_pendingFrameHdrDumpPath.c_str(), "wb");
+			if (file != nullptr)
+			{
+				// PFM, little-endian, rows bottom-up as the format requires.
+				std::fprintf(file, "PF\n%u %u\n-1.0\n", extent.width, extent.height);
+				std::vector<float> row(static_cast<size_t>(extent.width) * 3u);
+				for (uint32_t y = 0; y < extent.height; ++y)
+				{
+					const uint32_t srcY = extent.height - 1u - y;
+					for (uint32_t x = 0; x < extent.width; ++x)
+					{
+						const uint64_t src = (static_cast<uint64_t>(srcY) * extent.width + x) * 4u;
+						const float r = decodeHalf(half[src + 0u]);
+						const float g = decodeHalf(half[src + 1u]);
+						const float b = decodeHalf(half[src + 2u]);
+						row[x * 3u + 0u] = std::isfinite(r) ? r : 0.0f;
+						row[x * 3u + 1u] = std::isfinite(g) ? g : 0.0f;
+						row[x * 3u + 2u] = std::isfinite(b) ? b : 0.0f;
+					}
+					written = std::fwrite(row.data(), sizeof(float), row.size(), file) == row.size();
+					if (!written)
+					{
+						break;
+					}
+				}
+				std::fclose(file);
+			}
+			m_device.device->unmapBuffer(staging);
+		}
+		else
+		{
+			LOGW("flushPendingOutputTextureHdrDump: staging map failed");
+		}
+
+		if (!written)
+		{
+			LOGW("flushPendingOutputTextureHdrDump: write failed for %s",
+			     m_pendingFrameHdrDumpPath.c_str());
+		}
+		m_pendingFrameHdrDumpPath.clear();
+		return written;
+	}
+
 	bool RenderDevice::flushPendingOutputTextureDump()
 	{
 		if (m_pendingFrameDumpPath.empty())

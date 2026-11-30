@@ -562,6 +562,8 @@ namespace demo
 
 		// Forwards to the render device, which owns the output texture and the staging path.
 		void requestOutputTextureDump(const char* path) { m_renderer.requestOutputTextureDump(path); }
+		void requestOutputTextureHdrDump(const char* path) { m_renderer.requestOutputTextureHdrDump(path); }
+		bool flushPendingOutputTextureHdrDump() { return m_renderer.flushPendingOutputTextureHdrDump(); }
 		bool flushPendingOutputTextureDump() { return m_renderer.flushPendingOutputTextureDump(); }
 
 		[[nodiscard]] const std::vector<GPUCullOverlayObject>& getLastGPUCullingOverlayObjects() const

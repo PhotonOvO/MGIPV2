@@ -60,6 +60,21 @@ def load_rgb16(path: Path) -> np.ndarray:
     return arr[..., :3]
 
 
+def load_pfm(path: Path) -> np.ndarray:
+    """Linear-light PFM (PF, little endian). Rows are stored bottom-up; flipped on read so the image
+    matches the PNG orientation."""
+    with open(path, "rb") as fh:
+        magic = fh.readline().strip()
+        if magic != b"PF":
+            raise ValueError(f"{path}: not a colour PFM")
+        w, h = (int(v) for v in fh.readline().split())
+        scale = float(fh.readline())
+        if scale >= 0:
+            raise ValueError(f"{path}: big-endian PFM not supported")
+        data = np.frombuffer(fh.read(w * h * 3 * 4), dtype="<f4").reshape(h, w, 3)
+    return data[::-1]
+
+
 def luma(rgb: np.ndarray) -> np.ndarray:
     return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
 
@@ -106,8 +121,16 @@ def main(argv: list[str]) -> int:
                           file=sys.stderr)
                 return 2
 
-    ref_display = engine_display(srgb_to_linear(load_rgb16(a.reference)))
-    test_display = load_rgb16(a.test)          # already display-referred (engine tonemapped it)
+    linear_mode = a.reference.suffix.lower() == ".pfm" and a.test.suffix.lower() == ".pfm"
+    if linear_mode:
+        # Both sides are linear light: the same display transform is applied to both, so no tone
+        # curve asymmetry can be mistaken for a lighting difference.
+        ref_display = engine_display(load_pfm(a.reference))
+        test_display = engine_display(load_pfm(a.test))
+        print("mode: linear (PFM) - identical display transform applied to both sides")
+    else:
+        ref_display = engine_display(srgb_to_linear(load_rgb16(a.reference)))
+        test_display = load_rgb16(a.test)      # already display-referred (engine tonemapped it)
 
     if ref_display.shape != test_display.shape:
         print(f"ERROR: resolution mismatch {ref_display.shape} vs {test_display.shape}; "

@@ -220,6 +220,20 @@ def main() -> int:
     contract["contract_hash"] = hashlib.sha256(
         json.dumps(contract, sort_keys=True).encode()).hexdigest()[:16]
     out.with_suffix(".manifest.json").write_text(json.dumps(contract, indent=2))
+    # Linear PFM alongside the EXR: the comparison happens in linear light, so neither side goes
+    # through a display transform.
+    import numpy as np
+
+    img = bpy.data.images.load(str(out.with_suffix(".exr")), check_existing=False)
+    w, h = img.size
+    buf = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(buf)
+    rgb = buf.reshape(h, w, 4)[:, :, :3]  # bottom-up already, which is PFM's order
+    with open(str(out.with_suffix(".pfm")), "wb") as fh:
+        fh.write(f"PF\n{w} {h}\n-1.0\n".encode())
+        fh.write(rgb.astype("<f4").tobytes())
+    print(f"[cycles-ref] linear pfm written ({w}x{h})")
+
     print(f"[cycles-ref] manifest hash {contract['contract_hash']}")
     print("[cycles-ref] done")
     return 0

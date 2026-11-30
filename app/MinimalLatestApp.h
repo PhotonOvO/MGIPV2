@@ -143,6 +143,9 @@ public:
     // When set, the automation settled frame is written here as an 8-bit PNG so a rendering
     // change can be compared pixel-for-pixel against a recorded baseline.
     std::filesystem::path dumpFramePath{};
+    // Linear-HDR dump (PFM): the frame before the display transform, for comparison against an
+    // offline render in linear light.
+    std::filesystem::path dumpFrameHdrPath{};
     // Optional camera pose overrides for automation/indirect-lighting inspection.
     std::optional<glm::vec3> cameraPosOverride{};
     std::optional<float> cameraYawOverride{};
@@ -6971,6 +6974,15 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
     }
     m_automationComplete = true;
     writeAutomationMetrics();
+    if(!m_automationOptions.dumpFrameHdrPath.empty())
+    {
+      m_renderer.requestOutputTextureHdrDump(m_automationOptions.dumpFrameHdrPath.string().c_str());
+      const bool hdrDumped = m_renderer.flushPendingOutputTextureHdrDump();
+      LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu (linear HDR)",
+           hdrDumped ? "written" : "failed",
+           m_automationOptions.dumpFrameHdrPath.string().c_str(),
+           static_cast<unsigned long long>(m_automationFrame));
+    }
     if(!m_automationOptions.dumpFramePath.empty())
     {
       // The settled frame has already been submitted at this point, so the copy is issued as its

@@ -308,6 +308,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.hiddenWindow = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
+		{
+			options.dumpFrameHdrPath = std::filesystem::path(std::string(value));
+		}
 		else if(argument == "--no-ibl")
 		{
 			options.noIbl = true;

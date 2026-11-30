@@ -247,6 +247,13 @@ namespace demo
 		void requestOutputTextureDump(const char* path);
 		bool flushPendingOutputTextureDump();
 
+		// Linear-HDR frame dump (feature 001-hybrid-rt-gi). Writes the linear scene colour, i.e. the
+		// image *before* the display transform, as a PFM. Comparing two renders in linear light is
+		// the only way to evaluate lighting without a tone curve in the way: doing it in display
+		// space produced three separate retracted verdicts on this feature.
+		void requestOutputTextureHdrDump(const char* path);
+		bool flushPendingOutputTextureHdrDump();
+
 		[[nodiscard]] const std::vector<GPUCullOverlayObject>& getLastGPUCullingOverlayObjects() const
 		{
 			return m_lastGPUCullingOverlayObjects;
@@ -1173,6 +1180,7 @@ namespace demo
 		uint32_t m_statsReadFailures{0};
 		// --dump-frame state: a pending path means the next flush copies and writes it.
 		std::string m_pendingFrameDumpPath;
+		std::string m_pendingFrameHdrDumpPath;
 		// Submit token of each frame slot's most recent submission. Used to gate staging readback.
 		std::vector<rhi::SubmissionToken> m_frameSlotSubmissions;
 		const shaderio::GPUCullObject* m_externalGPUCullingOverlayObjects{nullptr};
