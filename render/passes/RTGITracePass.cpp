@@ -133,7 +133,9 @@ namespace demo
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
 			| (rtgiConfig.rtgiSunShadow ? 8u : 0u)
-			| (rtgiConfig.rtgiBounceCount > 1u && !furnaceEnabled ? 16u : 0u);
+			| (rtgiConfig.rtgiBounceCount > 1u && !furnaceEnabled ? 16u : 0u)
+			// Sky NEE at every vertex so extra bounces add light instead of only attenuating.
+			| (furnaceEnabled ? 0u : 32u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in

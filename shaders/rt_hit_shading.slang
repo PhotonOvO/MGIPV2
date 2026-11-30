@@ -59,6 +59,12 @@ static const uint kRTGIFlagSunShadow    = 8u;
 // hidden from the camera and get rejected -- so this is the only way to obtain real
 // higher-order bounce energy there. params1.w carries the per-primary-ray probability.
 static const uint kRTGIFlagSecondBounce  = 16u;
+// Environment (sky) next-event estimation at every vertex, with a visibility ray. Without it an
+// interior vertex has no NEE at all (the sun is occluded and there are no local lights), so every
+// additional bounce only multiplies throughput by albedo and the path loses energy - measured as
+// bounce 2/3/4 giving p50 -27.7% / -30.0% / -29.5% against the reference, i.e. more bounces made the
+// image darker instead of brighter.
+static const uint kRTGIFlagSkyNee        = 32u;
 
 static const float kRTGITwoPi = 6.28318530718f;
 static const float kRTGIPi    = 3.14159265359f;
@@ -534,6 +540,21 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
 
     if ((flags & kRTGIFlagLocalLights) != 0u)
         Lo += shadeLocalLightsRIS(hitPos, N, albedo, seed);
+
+    // Sky NEE: one cosine-weighted environment sample with a visibility ray. Unbiased estimator of
+    // albedo * E[L] for the diffuse term (albedo/PI * integral(L cos)).
+    if ((flags & kRTGIFlagSkyNee) != 0u)
+    {
+        const float u1 = rtgiRadicalInverse(rtgiHash(seed ^ 0x6D2B79F5u));
+        const float u2 = rtgiRadicalInverse(rtgiHash(seed ^ 0x2545F491u));
+        const float3 neeDir = rtgiCosineHemisphere(float2(u1, u2), N);
+        float neeTMin = 0.0f;
+        const float3 neeOrigin = rtTransportVisibilityOrigin(hitPos, N, neeDir, hitBias, neeTMin);
+        if (rtTraceVisibilityRay(neeOrigin, neeDir, neeTMin, 1e4f))
+        {
+            Lo += albedo * rtgiSampleEnvironment(neeDir);
+        }
+    }
 
     return Lo;
 }

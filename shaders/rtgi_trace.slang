@@ -128,9 +128,14 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                         terminalPropagation = cachedTerminal;
                     }
                 }
+                // The environment is already sampled at every vertex by sky NEE (flag 32), so the
+                // terminal only contributes the propagation irradiance; otherwise the env term would
+                // be counted twice.
+                const bool skyNeeActive = (uint(rtgiParams.params3.z) & 32u) != 0u;
                 accumulated += throughput * rtTransportTerminal(
-                    float3(1, 1, 1), rtgiSampleEnvironment(stepNormal), terminalPropagation,
-                    rtgiParams.params3.y);
+                    float3(1, 1, 1),
+                    skyNeeActive ? float3(0, 0, 0) : rtgiSampleEnvironment(stepNormal),
+                    terminalPropagation, rtgiParams.params3.y);
                 break;
             }
 
