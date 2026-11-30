@@ -167,8 +167,10 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         const float3 sunDir = normalize(rtgiParams.sunDirection.xyz);
         const float ndl = saturate(dot(normal, sunDir));
         float diagTMin = 0.0f;
+        const float diagDist = max(length(worldPos - rtgiParams.cameraPosition.xyz), 0.0f);
+        const float diagBias = rtgiParams.params1.x * (1.0f + diagDist * 0.50f);
         const float3 diagOrigin =
-            rtTransportVisibilityOrigin(worldPos, normal, sunDir, rtgiParams.params1.x, diagTMin);
+            rtTransportVisibilityOrigin(worldPos, normal, sunDir, diagBias, diagTMin);
         const float vis = rtTraceVisibilityRay(diagOrigin, sunDir, diagTMin, 1e4f) ? 1.0f : 0.0f;
         // .b = saturate(dot(N, -sunDir)): if this is large exactly where .r is small, the shading
         // normal is flipped rather than the occlusion being wrong.
