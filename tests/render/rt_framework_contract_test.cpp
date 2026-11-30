@@ -19,9 +19,11 @@
 namespace
 {
 	int g_failures = 0;
+	int g_checks = 0;
 
 	void check(bool condition, const char* what)
 	{
+		g_checks += 1;
 		if (!condition)
 		{
 			std::printf("FAIL  %s\n", what);
@@ -95,9 +97,9 @@ int main()
 
 	if (g_failures == 0)
 	{
-		std::printf("PASS  rt_framework_contract (%d checks)\n", 0);
+		std::printf("PASS  rt_framework_contract (%d checks, 0 failures)\n", g_checks);
 		return 0;
 	}
-	std::printf("FAIL  rt_framework_contract (%d failures)\n", g_failures);
+	std::printf("FAIL  rt_framework_contract (%d of %d checks failed)\n", g_failures, g_checks);
 	return 1;
 }
