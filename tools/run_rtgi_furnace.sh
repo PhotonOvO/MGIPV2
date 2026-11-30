@@ -20,11 +20,17 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+# The camera matters. This used to run on --automation=csm-translate-stop, i.e. the CSM shadow
+# demo view, so the energy identity was verified on a view that never exercises an enclosed
+# interior: it could pass while the GI view was leaving 6% of the frame at zero. Default is now
+# the GI reference view; override with MGIP_FURNACE_VIEW to inspect another camera.
+VIEW="${MGIP_FURNACE_VIEW:-rt-sponza-cloister}"
+
 run() {
   local mode="$1" envval="$2"
   local log="/tmp/rtgi_furnace_${mode}.log"
   MGIP_RTGI_FURNACE="$envval" "$BIN" \
-    --backend=metal --automation=csm-translate-stop --no-ui --auto-exit \
+    --backend=metal --automation="$VIEW" --no-ui --auto-exit \
     --warmup-frames=8 --motion-frames=8 --hold-frames=12 >"$log" 2>&1
   local line
   line=$(grep -E 'RTGI-furnace] mode' "$log" | tail -1)
