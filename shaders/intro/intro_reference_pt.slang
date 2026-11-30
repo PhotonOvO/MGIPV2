@@ -16,12 +16,16 @@
 #include "intro_common.slang"
 #include "intro_reference.slang"
 
+// Binding numbers are SEQUENTIAL (0..N-1) to match rhi::ArgumentLayout, which enumerates bindings
+// 0..N-1 rather than using register spaces. The order below is the order the C++ layout must declare:
+//   0 scene TLAS, 1 instance records, 2 environment, 3 grouped lights, 4 accumulation UAV, 5 sampler.
+// Getting this wrong is silent: the dispatch runs and reads whatever happens to be in the slot.
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure introScene    DEMO_REGISTER(t0);
 [[vk::binding(1, 0)]] StructuredBuffer<float4>           introInstances DEMO_REGISTER(t1);
-[[vk::binding(9, 0)]] Texture2D<float4>                  introEnvironment DEMO_REGISTER(t9);
-[[vk::binding(10, 0)]] StructuredBuffer<float4>          introLights   DEMO_REGISTER(t10);
-[[vk::binding(0, 1)]] RWTexture2D<float4>                introAccum    DEMO_REGISTER(u0);
-[[vk::binding(0, 2)]] SamplerState                       introLinear   DEMO_REGISTER(s0);
+[[vk::binding(2, 0)]] Texture2D<float4>                  introEnvironment DEMO_REGISTER(t2);
+[[vk::binding(3, 0)]] StructuredBuffer<float4>          introLights   DEMO_REGISTER(t3);
+[[vk::binding(4, 0)]] RWTexture2D<float4>                introAccum    DEMO_REGISTER(u0);
+[[vk::binding(5, 0)]] SamplerState                       introLinear   DEMO_REGISTER(s0);
 
 struct IntroReferenceConstants
 {
