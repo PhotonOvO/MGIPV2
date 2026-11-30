@@ -223,6 +223,15 @@ if(DEMO_RHI_CONTRACT_ONLY)
   )
 
   if(BUILD_TESTING)
+  # Hybrid RT framework contract (feature 001-hybrid-rt-gi). Device-free by design: see the file
+  # header for why the device-backed signal tests stay open until the T022 wiring lands.
+  add_executable(rt_framework_contract_tests
+    tests/render/rt_framework_contract_test.cpp
+    render/rt/RTFeature.cpp
+    render/rt/RTPipeline.cpp
+  )
+  target_include_directories(rt_framework_contract_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+  add_test(NAME rt_framework_contract COMMAND rt_framework_contract_tests)
     add_test(NAME rhi_public_contract COMMAND rhi_public_contract_tests)
     add_test(NAME scene_editor.rhi_contract COMMAND editor_rhi_contract_tests)
   endif()
@@ -1538,7 +1547,10 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_direct_light.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rtao_trace.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_hit_shading.slang"
-  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_common.slang")
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_common.slang"
+  # Header-only transport law module (feature 001-hybrid-rt-gi, T020): pure functions, no entry point,
+  # included by the RT kernels. Same treatment as rt_common.slang.
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_transport.slang")
 file(GLOB SHADER_GLSL_FILES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/shaders/*.glsl")
 file(GLOB SHADER_H_FILES     "${CMAKE_CURRENT_LIST_DIR}/shaders/*.h")
@@ -2450,6 +2462,22 @@ add_library(demo_core STATIC
   render/rt/RayScheduler.cpp
   render/rt/SignalReconstruction.cpp
   render/rt/StochasticDirectLightFeature.cpp
+  # Hybrid RT feature framework (feature 001-hybrid-rt-gi). Feature implementations are added
+  # under render/rt/features/ and the configuration panel under render/rt/ui/ by tasks T030/T052/
+  # T054/T056 and T061; the directories exist from T007 so those tasks only add files.
+  render/rt/features/RTFeatures.h
+  render/rt/ui/RTUi.h
+  render/rt/RTFeature.h
+  render/rt/RTFeature.cpp
+  render/rt/RTTransport.h
+  render/rt/HybridRTSettings.h
+  render/rt/RTContext.h
+  render/rt/RTDiagnostics.h
+  render/rt/RTDiagnostics.cpp
+  render/rt/RTSignalRegistry.h
+  render/rt/RTSignalRegistry.cpp
+  render/rt/RTPipeline.h
+  render/rt/RTPipeline.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

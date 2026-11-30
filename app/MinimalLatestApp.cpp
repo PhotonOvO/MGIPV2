@@ -304,6 +304,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noTestLights = true;
 		}
+		else if(argument == "--hidden-window")
+		{
+			options.hiddenWindow = true;
+		}
 		else if(argument == "--no-ibl")
 		{
 			options.noIbl = true;

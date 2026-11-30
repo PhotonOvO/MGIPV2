@@ -104,6 +104,9 @@ public:
     uint32_t motionFrames{60u};
     uint32_t holdFrames{60u};
     bool noUi{false};
+    // Batch rendering must not steal focus. Hidden by default whenever a frame is dumped with the UI
+    // off (that is always an automated run); --hidden-window forces it for manual sessions too.
+    bool hiddenWindow{false};
     // Performance viewer: hide the editor/ImGui UI (full-screen 3D only) and
     // enable MetalFX temporal upscaling at 0.5x render scale plus frame generation.
     bool viewer{false};
@@ -216,6 +219,14 @@ public:
     if(m_automationOptions.windowUndecorated)
     {
       glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    }
+    // Silent batch output: an automated dump run has no reason to raise a window to the foreground.
+    const bool hiddenWindow = m_automationOptions.hiddenWindow
+                              || (m_automationOptions.noUi && !m_automationOptions.dumpFramePath.empty());
+    if(hiddenWindow)
+    {
+      glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+      std::fprintf(stderr, "[window] hidden (batch render); the frame is written to --dump-frame\n");
     }
 #ifdef USE_SLANG
     const char* windowTitle = m_automationOptions.mode == AutomationMode::none
