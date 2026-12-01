@@ -7248,7 +7248,6 @@ namespace demo
 		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
 		// the freshly written irradiance; it no-ops when RTGI is disabled.
 		m_passExecutor.addPass(*m_rtgiTracePass);
-		m_passExecutor.addPass(*m_unifiedPathTracePass);
 		// Batch-6 denoise writes the resolved targets the lighting pass samples.
 		m_passExecutor.addPass(*m_rtgiDenoisePass);
 		m_passExecutor.addPass(*m_aoPass);
@@ -7268,6 +7267,9 @@ namespace demo
 		m_passExecutor.addPass(*m_taaResolvePass);
 		m_passExecutor.addPass(*m_bloomPrefilterPass);
 		m_passExecutor.addPass(*m_bloomDownsamplePass);
+		// Reference composite must run after every writer of the scene HDR colour target, so it is
+		// registered here rather than next to the other ray-traced passes.
+		m_passExecutor.addPass(*m_unifiedPathTracePass);
 		m_passExecutor.addPass(*m_finalColorPass);
 #if !defined(__ANDROID__)
 			m_passExecutor.addPass(*m_editorHighlightPass);
@@ -8372,6 +8374,36 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		context.commandBuffer->endEncoding();
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 		                               rhi::HazardFlags::textureWrites);
+
+		// Composite. The accumulator and the scene HDR colour target share rgba16Sfloat, so this is a
+		// straight blit and the existing final colour pass keeps ownership of the single tone map.
+		// Doing it here rather than in the combine shader is deliberate: Reference mode has no
+		// direct/diffuse/specular split to combine, it has one converged radiance value.
+		const rhi::TextureHandle sceneHdr = getSceneColorHdrImage();
+		if (sceneHdr.isNull() || getSceneColorHdrFormat() != rhi::TextureFormat::rgba16Sfloat)
+		{
+			if (!m_introReferenceLogged)
+			{
+				m_introReferenceLogged = true;
+				LOGI("[IntroRef] composite skipped: scene HDR target missing or not rgba16Sfloat");
+			}
+			return false;
+		}
+		{
+			rhi::ComputeEncoder* blitEncoder = context.commandBuffer->beginComputePass();
+			rhi::TextureBlitDesc blit{};
+			blit.srcTexture = m_introReferenceTarget.image();
+			blit.dstTexture = sceneHdr;
+			blit.aspect = rhi::TextureAspect::color;
+			blit.srcOffsets[1] = {static_cast<int32_t>(extent.width),
+			                      static_cast<int32_t>(extent.height), 1};
+			blit.dstOffsets[1] = {static_cast<int32_t>(extent.width),
+			                      static_cast<int32_t>(extent.height), 1};
+			blitEncoder->blitTexture(blit);
+			context.commandBuffer->endEncoding();
+			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
+			                               rhi::HazardFlags::textureWrites);
+		}
 
 		if (!m_introReferenceLogged)
 		{
