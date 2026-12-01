@@ -40,7 +40,7 @@
 
 struct IntroReferenceConstants
 {
-    float4 cameraPosition;      // xyz, w = unused
+    float4 cameraPosition;      // xyz, w = furnaceMode (0=normal, 1=white, 2=tinted (1,0.25,0.25))
     float4 cameraForward;       // xyz, w = tanHalfFovY
     float4 cameraRight;         // xyz, w = aspect
     float4 sunDirection;        // xyz = to-light, w = intensity
@@ -208,6 +208,16 @@ IntroHit introTraceClosest(float3 origin, float3 dir, uint bounce)
     h.roughness = clamp(inst.material.y, 0.045, 1.0);
     h.emissive = max(inst.emissive.rgb, float3(0.0, 0.0, 0.0)) * max(inst.material.z, 0.0);
 
+    const uint furnaceMode = uint(max(introConst.cameraPosition.w, 0.0f) + 0.5f);
+    if (furnaceMode >= 1u)
+    {
+        h.albedo = (furnaceMode >= 2u) ? float3(1.0f, 0.25f, 0.25f) : float3(1.0f, 1.0f, 1.0f);
+        h.metallic = 0.0f;
+        h.roughness = 1.0f;
+        h.emissive = float3(0.0f, 0.0f, 0.0f);
+        return h;
+    }
+
     const uint texCount = uint(max(introConst.sunColor.w, 0.0f) + 0.5f);
     if (texCount > 0u)
     {
@@ -336,6 +346,12 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 
         if (introPathFinished(bounce + 1u, diffuseBounces, policy))
         {
+            // Analytic 1-vertex furnace closure (SC-003): only active when furnaceMode != 0.
+            // Normal rendering must never add unoccluded sky on max-bounce termination.
+            if (uint(max(introConst.cameraPosition.w, 0.0f) + 0.5f) >= 1u)
+            {
+                radiance += throughput * introEnvironmentRadiance(rayDir);
+            }
             break;
         }
         if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01)

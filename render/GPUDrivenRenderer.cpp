@@ -8374,7 +8374,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_introReferenceState.restartedThisFrame = true;
 		}
 
-		const bool shouldTrace = introAdvanceReference(m_introReferenceState, revision, false);
+		const bool furnaceActive = isRTGIFurnaceEnabled() && !isRTGIFurnaceNormalMode();
+		const bool shouldTrace = introAdvanceReference(m_introReferenceState, revision, furnaceActive);
 		if (shouldTrace)
 		{
 			IntroReferenceInputs in{};
@@ -8395,12 +8396,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			in.sunToLight[0] = toLight.x;
 			in.sunToLight[1] = toLight.y;
 			in.sunToLight[2] = toLight.z;
-			in.sunIntensity = 1.0f;
+			in.sunIntensity = furnaceActive ? 0.0f : 1.0f;
 			in.sunColor[0] = sun.color.r;
 			in.sunColor[1] = sun.color.g;
 			in.sunColor[2] = sun.color.b;
 			in.environmentIntensity = 1.0f;
-			in.lightCount = static_cast<uint32_t>(context.params->sceneLights.size());
+			in.lightCount = furnaceActive ? 0u : static_cast<uint32_t>(context.params->sceneLights.size());
 			in.width = extent.width;
 			in.height = extent.height;
 
@@ -8412,11 +8413,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				? (m_introReferenceState.accumulatedSamples - 1u)
 				: 0u;
 			dispatchState.restartedThisFrame = (dispatchState.accumulatedSamples == 0u);
+			if (furnaceActive)
+			{
+				// Analytic 1-vertex furnace identity (SC-003): sun off, uniform white sky, exact albedo.
+				dispatchState.maxBounces = 1u;
+				dispatchState.maxDiffuseBounces = 1u;
+				dispatchState.fireflyClampThreshold = 0.0f;
+			}
 			if (!introFillReferenceConstants(in, dispatchState, m_introReferenceConstants))
 			{
 				LOGI("[IntroRef] invalid constants (extent/camera); pass skipped");
 				return false;
 			}
+			m_introReferenceConstants.cameraPosition[3] = furnaceActive
+				? (getRTGIFurnaceAlbedoOverride() >= 2u ? 2.0f : 1.0f)
+				: 0.0f;
 
 			const uint32_t frameSlot = static_cast<uint32_t>(context.frameNumber % 3u);
 			const rhi::ArgumentTableHandle srvTable = m_introRefSrvTables[frameSlot];
@@ -8434,12 +8445,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 			const rhi::BufferHandle materialBuffer = m_geometryMaterialDB.getMaterialBuffer();
 			const auto bindlessTexViews = m_geometryMaterialDB.getBindlessTextureViews();
-			const uint32_t texLimit = (!materialBuffer.isNull() && !bindlessTexViews.empty())
+			const uint32_t texLimit = (!furnaceActive && !materialBuffer.isNull() && !bindlessTexViews.empty())
 				? static_cast<uint32_t>(std::min<size_t>(
 					bindlessTexViews.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures))
 				: 0u;
 			// Pack bindless texture count into the unused sunColor.w slot (keeps 128B ABI intact).
 			m_introReferenceConstants.sunColor[3] = static_cast<float>(texLimit);
+
+			const rhi::TextureViewHandle envView = furnaceActive
+				? getRTGIFurnaceEnvironmentView()
+				: getIBLEnvironmentView();
 
 			std::vector<rhi::ArgumentWrite> srvWrites;
 			srvWrites.reserve(7u + texLimit);
@@ -8447,7 +8462,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                     .accelerationStructure = m_asManager.getTLAS()});
 			srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
 			srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture,
-			                     .textureView = getIBLEnvironmentView()});
+			                     .textureView = envView});
 			// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
 			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
 			srvWrites.push_back({.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = vertexArena});
