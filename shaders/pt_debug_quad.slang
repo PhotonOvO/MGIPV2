@@ -12,6 +12,8 @@
 [[vk::binding(5, 0)]] Texture2D<float4>   rtReflResolved DEMO_REGISTER(t4);
 [[vk::binding(6, 0)]] Texture2D<float4>   rtDirectDiff   DEMO_REGISTER(t5);
 [[vk::binding(7, 0)]] Texture2D<float2>   velocityTex    DEMO_REGISTER(t6);
+[[vk::binding(8, 0)]] Texture2D<float4>   rtDirectSpec   DEMO_REGISTER(t7);
+[[vk::binding(9, 0)]] Texture2D<float4>   sceneHdrColor  DEMO_REGISTER(t8);
 
 struct PTDebugQuadPush
 {
@@ -174,14 +176,30 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
         const float2 vel = velocityTex.Load(int3(ptDebugLoadCoordF2(velocityTex, uv), 0));
         color = float3(saturate(abs(vel.x) * 40.0), saturate(abs(vel.y) * 40.0), 0.12);
     }
-    else // Material AO
+    else if (mode == 8u) // Material AO
     {
         if (!isSky)
         {
-            const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+            const float4 gb1 = ptDebugSampleBilinear(gbuffer1, uv);
             const float ao = saturate(gb1.a);
             color = float3(ao, ao, ao);
         }
+    }
+    else if (mode == 9u) // RTGI history length (stored in resolved alpha, 0..32 frames)
+    {
+        const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
+        const float len = saturate(gi.a / 32.0);
+        color = lerp(float3(0.05, 0.10, 0.35), float3(1.0, 0.95, 0.55), len);
+    }
+    else if (mode == 10u) // RT Direct Specular
+    {
+        const float4 spec = ptDebugSampleBilinear(rtDirectSpec, uv);
+        color = ptDebugToneMap(spec.rgb, exposure);
+    }
+    else // Scene HDR (linear, post-lighting / post-reference-composite)
+    {
+        const float4 hdr = ptDebugSampleBilinear(sceneHdrColor, uv);
+        color = ptDebugToneMap(hdr.rgb, exposure);
     }
 
     outAtlas[tid.xy] = float4(saturate(color), 1.0);

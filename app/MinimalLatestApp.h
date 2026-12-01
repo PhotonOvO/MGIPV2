@@ -1680,7 +1680,8 @@ private:
             static constexpr const char* kPtDebugModeNames[] = {
               "Depth", "World Normal", "Albedo", "Roughness / Metallic",
               "RTGI Irradiance", "RT Reflections", "RT Direct Diffuse",
-              "Motion Vectors", "Material AO",
+              "Motion Vectors", "Material AO", "History Length",
+              "RT Direct Specular", "Scene HDR",
             };
             constexpr int kPtDebugModeCount = static_cast<int>(IM_ARRAYSIZE(kPtDebugModeNames));
             ImGui::Indent();
@@ -9272,6 +9273,9 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     "RT Direct Diffuse",
     "Motion Vectors",
     "Material AO",
+    "History Length",
+    "RT Direct Specular",
+    "Scene HDR",
   };
   constexpr int kModeCount = static_cast<int>(IM_ARRAYSIZE(kModeNames));
 

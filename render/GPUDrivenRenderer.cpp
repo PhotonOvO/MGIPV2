@@ -8625,7 +8625,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		rhi::Device& device = getRHIDevice();
 
-		const std::array<rhi::ArgumentBinding, 8> bindings{{
+		const std::array<rhi::ArgumentBinding, 10> bindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 			{1, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
@@ -8634,6 +8634,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{5, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 			{6, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 			{7, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{8, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{9, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 		}};
 		m_ptDebugQuadLayout = device.createArgumentLayout({
 			.bindings = bindings,
@@ -8875,8 +8877,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			? m_stochasticDirectLightFeature.getDirectDiffuseResolvedView() : fallbackColor;
 		const rhi::TextureViewHandle velView = !sceneView->velocityView.isNull()
 			? sceneView->velocityView : fallbackColor;
+		const rhi::TextureViewHandle directSpecView =
+			!m_stochasticDirectLightFeature.getDirectSpecularResolvedView().isNull()
+				? m_stochasticDirectLightFeature.getDirectSpecularResolvedView() : fallbackColor;
+		const rhi::TextureViewHandle sceneHdrView = !sceneView->sceneColorHdrView.isNull()
+			? sceneView->sceneColorHdrView : fallbackColor;
 
-		const std::array<rhi::ArgumentWrite, 8> writes{{
+		const std::array<rhi::ArgumentWrite, 10> writes{{
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_ptDebugQuadView},
 			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView},
 			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]},
@@ -8891,6 +8898,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			 .accessIntent = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			{.binding = 7, .type = rhi::ArgumentType::sampledTexture, .textureView = velView},
+			{.binding = 8, .type = rhi::ArgumentType::sampledTexture, .textureView = directSpecView,
+			 .accessIntent = !m_stochasticDirectLightFeature.getDirectSpecularResolvedView().isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			// Scene HDR is restored to ShaderRead by the Reference composite / lighting pass, so it is a
+			// plain sampled read here.
+			{.binding = 9, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneHdrView},
 		}};
 		getRHIDevice().updateArgumentTable(table, writes);
 
