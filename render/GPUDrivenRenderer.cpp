@@ -8174,11 +8174,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		// Binding order is fixed by the shader (see shaders/intro/intro_reference_pt.slang): the MSC
 		// root-signature ABI uses one table per resource kind, each enumerated 0..N-1 in its own space.
-		const std::array<rhi::ArgumentBinding, 4> srvBindings{{
+		const std::array<rhi::ArgumentBinding, 6> srvBindings{{
 			{0, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 			{1, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 			{3, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+			{4, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+			{5, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 		}};
 		const std::array<rhi::ArgumentBinding, 1> uavBindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
@@ -8366,13 +8368,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			const rhi::ArgumentTableHandle uavTable = m_introRefUavTables[frameSlot];
 			const rhi::ArgumentTableHandle smpTable = m_introRefSamplerTables[frameSlot];
 			const rhi::BufferHandle instances = getRTGIInstanceBuffer();
-			if (srvTable.isNull() || uavTable.isNull() || smpTable.isNull() || instances.isNull())
+			const rhi::BufferHandle vertexArena = getRTGeometryVertexArena();
+			const rhi::BufferHandle indexArena = getRTGeometryIndexArena();
+			if (srvTable.isNull() || uavTable.isNull() || smpTable.isNull()
+			    || instances.isNull() || vertexArena.isNull() || indexArena.isNull())
 			{
-				if (!loggedGuard) { loggedGuard = true; LOGI("[IntroRef] guard: handles srv=%d uav=%d smp=%d inst=%d", !srvTable.isNull(), !uavTable.isNull(), !smpTable.isNull(), !instances.isNull()); }
+				if (!loggedGuard) { loggedGuard = true; LOGI("[IntroRef] guard: handles srv=%d uav=%d smp=%d inst=%d vb=%d ib=%d", !srvTable.isNull(), !uavTable.isNull(), !smpTable.isNull(), !instances.isNull(), !vertexArena.isNull(), !indexArena.isNull()); }
 				return false;
 			}
 
-			const std::array<rhi::ArgumentWrite, 4> srvWrites{{
+			const std::array<rhi::ArgumentWrite, 6> srvWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::accelerationStructure,
 				 .accelerationStructure = m_asManager.getTLAS()},
 				{.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
@@ -8380,6 +8385,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				 .textureView = getIBLEnvironmentView()},
 				// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
 				{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
+				{.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = vertexArena},
+				{.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = indexArena},
 			}};
 			const std::array<rhi::ArgumentWrite, 1> uavWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::storageTexture,

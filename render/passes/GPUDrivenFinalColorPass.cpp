@@ -4,6 +4,7 @@
 
 #include "../GPUDrivenRenderer.h"
 #include "../PassExecutor.h"
+#include "../rt/intro/IntroHybridPipeline.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
@@ -87,6 +88,11 @@ namespace demo
 			enc->setPipeline(pipelineHandle);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
+			// In Reference mode, UnifiedPathTracePass composites directly into sceneColorHdr after
+			// TAAResolve and Bloom have already run on the raster frame; sample sceneColorHdr directly
+			// and bypass raster bloom so both the window and --dump-frame display the reference image.
+			const bool introReferenceActive =
+				context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference;
 			const float exposure = context.params->debugOptions.enablePostProcessing
 				                       ? std::max(context.params->debugOptions.postExposure, 0.01f)
 				                       : 1.0f;
@@ -94,7 +100,8 @@ namespace demo
 				.params0 = glm::vec4(exposure,
 				                     context.params->debugOptions.bloomIntensity,
 				                     context.params->debugOptions.bloomThreshold,
-				                     (context.params->debugOptions.enablePostProcessing
+				                     (!introReferenceActive
+					                     && context.params->debugOptions.enablePostProcessing
 					                     && context.params->debugOptions.enableBloom)
 					                     ? 1.0f
 					                     : 0.0f),
@@ -136,7 +143,8 @@ namespace demo
 					                     : 0.0f,
 					                     std::clamp(context.params->debugOptions.agxHighlightCompression,
 					                                0.0f, 0.5f)),
-				.params5 = glm::vec4((context.params->debugOptions.enablePostProcessing
+				.params5 = glm::vec4((!introReferenceActive
+					                     && context.params->debugOptions.enablePostProcessing
 					                     && ((context.params->debugOptions.enableTAA
 					                          && !m_renderer->getTAAResolvePipelineHandle().isNull())
 					                         || m_renderer->metalFxTemporalActive()))

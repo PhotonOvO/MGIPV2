@@ -13,23 +13,27 @@
 #define INTRO_REFERENCE_ENABLED 1
 
 #include "../shader_io.h"
+#include "../rt_common.slang"
 #include "intro_common.slang"
 #include "intro_reference.slang"
 
 // Binding layout follows the MSC root-signature ABI the other RT kernels use: one descriptor table
 // per resource kind, each enumerated 0..N-1 inside its own space (space 0 SRV, 1 UAV, 2 sampler, 3 CBV).
 // rhi/metal/MetalMscDescriptorBridge builds exactly these four tables, so:
-//   SRV  0 scene TLAS, 1 instance records, 2 environment, 3 grouped lights
+//   SRV  0 scene TLAS, 1 instance records (RTInstance), 2 environment, 3 grouped lights,
+//        4 vertex arena, 5 index arena
 //   UAV  0 accumulation
 //   SMP  0 linear sampler
-// and the C++ side must mirror that order in its four ArgumentLayouts. A mismatch here is silent at
+// and the C++ side must mirror that order in its ArgumentLayouts. A mismatch here is silent at
 // runtime - the dispatch succeeds and reads whatever happens to be in the slot.
-[[vk::binding(0, 0)]] RaytracingAccelerationStructure introScene    DEMO_REGISTER(t0);
-[[vk::binding(1, 0)]] StructuredBuffer<float4>           introInstances DEMO_REGISTER(t1);
-[[vk::binding(2, 0)]] Texture2D<float4>                  introEnvironment DEMO_REGISTER(t2);
-[[vk::binding(3, 0)]] StructuredBuffer<float4>          introLights   DEMO_REGISTER(t3);
-[[vk::binding(0, 1)]] RWTexture2D<float4>                introAccum    DEMO_REGISTER(u0);
-[[vk::binding(0, 2)]] SamplerState                       introLinear   DEMO_REGISTER(s0);
+[[vk::binding(0, 0)]] RaytracingAccelerationStructure introScene       DEMO_REGISTER(t0);
+[[vk::binding(1, 0)]] StructuredBuffer<RTInstance>    introInstances   DEMO_REGISTER(t1);
+[[vk::binding(2, 0)]] Texture2D<float4>               introEnvironment DEMO_REGISTER(t2);
+[[vk::binding(3, 0)]] StructuredBuffer<float4>        introLights      DEMO_REGISTER(t3);
+[[vk::binding(4, 0)]] ByteAddressBuffer               introVertexArena DEMO_REGISTER(t4);
+[[vk::binding(5, 0)]] ByteAddressBuffer               introIndexArena  DEMO_REGISTER(t5);
+[[vk::binding(0, 1)]] RWTexture2D<float4>             introAccum       DEMO_REGISTER(u0);
+[[vk::binding(0, 2)]] SamplerState                    introLinear      DEMO_REGISTER(s0);
 
 struct IntroReferenceConstants
 {
@@ -43,13 +47,6 @@ struct IntroReferenceConstants
     float4 extentAndInv;        // xy = extent, zw = 1/extent
 };
 [[vk::push_constant]] ConstantBuffer<IntroReferenceConstants> introConst;
-
-struct IntroInstanceRecord
-{
-    float4 baseColor;   // rgb factor, w = alpha cutoff
-    float4 material;    // x metallic, y roughness, z emissiveStrength, w = 1 if valid
-    float4 emissive;    // rgb
-};
 
 float2 introDirectionToEquirect(float3 d)
 {
@@ -72,11 +69,44 @@ struct IntroHit
     uint instance;
     float3 position;
     float3 geoNormal;
+    float3 shadingNormal;
     float3 albedo;
     float3 emissive;
     float roughness;
     float metallic;
 };
+
+float3 introTriangleGeoNormal(RTInstance inst, uint primIndex, float3 rayDir)
+{
+    if ((inst.geometry.w & 1u) == 0u)
+    {
+        return normalize(-rayDir);
+    }
+    const uint indexBase = inst.geometry.y + primIndex * 12u;
+    const uint i0 = introIndexArena.Load(indexBase);
+    const uint i1 = introIndexArena.Load(indexBase + 4u);
+    const uint i2 = introIndexArena.Load(indexBase + 8u);
+    const uint stride = inst.geometry.z;
+    const uint vbase = inst.geometry.x;
+    const float3 p0 = asfloat(introVertexArena.Load3(vbase + i0 * stride));
+    const float3 p1 = asfloat(introVertexArena.Load3(vbase + i1 * stride));
+    const float3 p2 = asfloat(introVertexArena.Load3(vbase + i2 * stride));
+    const float3 geoLocal = cross(p1 - p0, p2 - p0);
+    float3 geoWorld = float3(
+        dot(inst.normalRow0.xyz, geoLocal),
+        dot(inst.normalRow1.xyz, geoLocal),
+        dot(inst.normalRow2.xyz, geoLocal));
+    if (dot(geoWorld, geoWorld) <= 1e-12f)
+    {
+        return normalize(-rayDir);
+    }
+    geoWorld = normalize(geoWorld);
+    if (dot(geoWorld, -rayDir) < 0.0f)
+    {
+        geoWorld = -geoWorld;
+    }
+    return geoWorld;
+}
 
 IntroHit introTraceClosest(float3 origin, float3 dir)
 {
@@ -86,6 +116,7 @@ IntroHit introTraceClosest(float3 origin, float3 dir)
     h.instance = 0u;
     h.position = float3(0.0, 0.0, 0.0);
     h.geoNormal = float3(0.0, 1.0, 0.0);
+    h.shadingNormal = float3(0.0, 1.0, 0.0);
     h.albedo = float3(0.0, 0.0, 0.0);
     h.emissive = float3(0.0, 0.0, 0.0);
     h.roughness = 1.0;
@@ -116,22 +147,24 @@ IntroHit introTraceClosest(float3 origin, float3 dir)
     h.instance = q.CommittedInstanceID();
     h.position = origin + dir * h.t;
 
-    const float3 n = normalize(float3(q.CommittedTriangleBarycentrics().x,
-                                      q.CommittedTriangleBarycentrics().y, 0.0));
-    // Geometric normal from the barycentrics' object-space triangle is unavailable without the vertex
-    // arena; invert the ray direction as a conservative stand-in and note it in the contract.
-    h.geoNormal = normalize(-dir + n * 0.0);
+    const RTInstance inst = introInstances[h.instance];
+    const uint primIndex = q.CommittedPrimitiveIndex();
+    const float2 bary = q.CommittedTriangleBarycentrics();
+    h.geoNormal = introTriangleGeoNormal(inst, primIndex, dir);
+    float3 shadeN;
+    float2 uv;
+    rtInterpolateNormalAndUV(inst, primIndex, bary, dir,
+                             introVertexArena, introIndexArena, shadeN, uv);
+    if (dot(shadeN, h.geoNormal) < 0.0f)
+    {
+        shadeN = -shadeN;
+    }
+    h.shadingNormal = shadeN;
 
-    // RTInstanceShading (render/scene/GPUGeometryMaterialDB.h) is 7 float4s (112 bytes):
-    // [0] baseColor, [1] material, [2] emissive, [3] geometry, [4..6] normalRow0..2.
-    const uint instBase = h.instance * 7u;
-    const IntroInstanceRecord rec = { introInstances[instBase + 0u],
-                                      introInstances[instBase + 1u],
-                                      introInstances[instBase + 2u] };
-    h.albedo = saturate(rec.baseColor.rgb);
-    h.metallic = saturate(rec.material.x);
-    h.roughness = clamp(rec.material.y, 0.045, 1.0);
-    h.emissive = max(rec.emissive.rgb, float3(0.0, 0.0, 0.0)) * max(rec.material.z, 0.0);
+    h.albedo = saturate(inst.baseColor.rgb);
+    h.metallic = saturate(inst.material.x);
+    h.roughness = clamp(inst.material.y, 0.045, 1.0);
+    h.emissive = max(inst.emissive.rgb, float3(0.0, 0.0, 0.0)) * max(inst.material.z, 0.0);
     return h;
 }
 
@@ -160,10 +193,8 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 {
     const float2 uv = (float2(pixel) + introRngNext2(rng)) * introConst.extentAndInv.zw;
     const float tanHalfFov = introConst.cameraForward.w;
-    float2 ndc = uv * 2.0 - 1.0;
-#if DEMO_FRAMEBUFFER_Y_FLIP
-    ndc.y = -ndc.y;
-#endif
+    // tid.y = 0 is the top row of the texture on every backend; map top -> +up (cross(right, forward)).
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     const float3 dir = normalize(introConst.cameraForward.xyz
                                  + introConst.cameraRight.xyz * (ndc.x * tanHalfFov * introConst.cameraRight.w)
                                  + cross(introConst.cameraRight.xyz, introConst.cameraForward.xyz)
@@ -187,10 +218,9 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 
         // Sun NEE with one visibility ray, divided by its selection probability (1 for the sun).
         const float3 sunDir = normalize(introConst.sunDirection.xyz);
-        const float ndotl = saturate(dot(h.geoNormal, sunDir));
-        if (ndotl > 0.0 && introConst.sunDirection.w > 0.0)
+        const float ndotl = saturate(dot(h.shadingNormal, sunDir));
+        if (ndotl > 0.0 && dot(h.geoNormal, sunDir) > 0.0 && introConst.sunDirection.w > 0.0)
         {
-            float shadowTMin = 0.0;
             const float3 shadowOrigin = introOffsetRay(h.position, h.geoNormal);
             if (introTraceVisibility(shadowOrigin, sunDir, 1e-4, 1.0e4))
             {
@@ -201,15 +231,20 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 
         radiance += throughput * h.emissive;
 
-        // Cosine-weighted continuation.
+        // Cosine-weighted continuation around the shading normal, kept strictly above the
+        // geometric plane so rays cannot plunge back into the triangle they just hit.
         throughput *= h.albedo;
         rayOrigin = introOffsetRay(h.position, h.geoNormal);
-        rayDir = introCosineHemisphere(introRngNext2(rng), h.geoNormal);
+        const float2 bounceU = introRngNext2(rng);
+        rayDir = introCosineHemisphere(bounceU, h.shadingNormal);
+        if (dot(rayDir, h.geoNormal) <= 0.0)
+        {
+            rayDir = introCosineHemisphere(bounceU, h.geoNormal);
+        }
         ++diffuseBounces;
 
         if (introPathFinished(bounce + 1u, diffuseBounces, policy))
         {
-            radiance += throughput * introEnvironmentRadiance(rayDir);
             break;
         }
         if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01)
