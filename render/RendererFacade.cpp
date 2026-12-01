@@ -497,9 +497,29 @@ namespace demo
 		return m_gpuDrivenRenderer.getIntroSchedule();
 	}
 
+	bool RendererFacade::isIntroReferenceAvailable() const
+	{
+		return m_gpuDrivenRenderer.isIntroReferenceAvailable();
+	}
+
+	ReferenceAccumulatorState RendererFacade::getIntroReferenceState() const
+	{
+		return m_gpuDrivenRenderer.getIntroReferenceState();
+	}
+
 	void RendererFacade::setIntroReferenceTargetSamples(uint32_t samples)
 	{
 		m_gpuDrivenRenderer.setIntroReferenceTargetSamples(samples);
+	}
+
+	void RendererFacade::setIntroReferenceMaxBounces(uint32_t bounces)
+	{
+		m_gpuDrivenRenderer.setIntroReferenceMaxBounces(bounces);
+	}
+
+	void RendererFacade::resetIntroReferenceAccumulation()
+	{
+		m_gpuDrivenRenderer.resetIntroReferenceAccumulation();
 	}
 
 } // namespace demo

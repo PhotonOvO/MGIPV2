@@ -1989,9 +1989,13 @@ namespace demo
 		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_rtSchedule; }
 		// Feature 002: the app owns CLI/settings and builds the schedule once per settings change; the
 		// renderer only stores it and republishes it into the pass context each frame.
-		void setIntroSchedule(const IntroFrameSchedule& schedule) { m_introSchedule = schedule; }
+		void setIntroSchedule(const IntroFrameSchedule& schedule);
 		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
-		void setIntroReferenceTargetSamples(uint32_t samples) { m_introReferenceState.targetSamples = samples; }
+		[[nodiscard]] bool isIntroReferenceAvailable() const;
+		[[nodiscard]] ReferenceAccumulatorState getIntroReferenceState() const { return m_introReferenceState; }
+		void setIntroReferenceTargetSamples(uint32_t samples);
+		void setIntroReferenceMaxBounces(uint32_t bounces);
+		void resetIntroReferenceAccumulation() { m_introReferenceState.restartedThisFrame = true; }
 
 		// Feature 002 T016: records the built-in reference path tracer for this frame. Returns false
 		// when the pass is not scheduled, converged, or its resources are not ready, so the caller can

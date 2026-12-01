@@ -134,7 +134,11 @@ namespace demo
 		// the facade only forwards it so passes never consult renderer predicates.
 		void setIntroSchedule(const IntroFrameSchedule& schedule);
 		[[nodiscard]] IntroFrameSchedule getIntroSchedule() const;
+		[[nodiscard]] bool isIntroReferenceAvailable() const;
+		[[nodiscard]] ReferenceAccumulatorState getIntroReferenceState() const;
 		void setIntroReferenceTargetSamples(uint32_t samples);
+		void setIntroReferenceMaxBounces(uint32_t bounces);
+		void resetIntroReferenceAccumulation();
 		[[nodiscard]] FlaxGIDebugStatus getFlaxGIDebugStatus() const;
 		[[nodiscard]] FlaxGIDebugSnapshot getFlaxGIDebugSnapshot() const;
 		[[nodiscard]] FlaxGIDebugViewSet getFlaxGIDebugViewSet() const;

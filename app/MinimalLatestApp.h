@@ -1097,6 +1097,12 @@ private:
         waitForRenderThreadIdle();
         m_renderer.setDDGIConfig(*pendingConfig);
       }
+      if(std::optional<demo::IntroFrameSchedule> pendingIntro = m_pendingIntroSchedule.consume())
+      {
+        framePhase = "ApplyPendingIntroSchedule";
+        waitForRenderThreadIdle();
+        m_renderer.setIntroSchedule(*pendingIntro);
+      }
 
       // Publish controller-prepared candidates at the frame boundary. The
       // previously accepted renderer scene remains active until this succeeds.
@@ -1418,34 +1424,112 @@ private:
         ImGui::Separator();
         ImGui::Text("Global Illumination");
         {
-          // T6.1: single GI mode selector. RTGI (hardware RT) fully replaces probe
-          // GI (DDGI / FlaxGI); the probe path remains the non-RT fallback. The RTGI
-          // parameter block is shared via drawRTGIConfigUI (defined once).
+          // T6.1: single GI mode selector. DDGI (probe GI), RTGI (hardware RT), and
+          // Reference PT (unbiased progressive path tracer) are mutually exclusive peers.
           demo::DDGIConfig giConfig = m_renderer.getDDGIConfig();
           bool giChanged = false;
           const bool rtAvailable = m_renderer.isRTGIAvailable();
+          const bool refAvailable = m_renderer.isIntroReferenceAvailable();
+          const demo::IntroFrameSchedule currentIntro = m_renderer.getIntroSchedule();
+          const bool refActive = currentIntro.mode == demo::IntroMode::Reference;
 
-          const int giMode = giConfig.rtgiEnabled ? 1 : 0;
+          const auto deferIntroMode = [&](demo::IntroMode mode, bool rtgiOn)
+          {
+            demo::IntroScheduleInputs introInputs{};
+            introInputs.mode = mode;
+            introInputs.step = static_cast<uint8_t>(
+                m_automationOptions.introStep >= 0
+                    ? std::min(m_automationOptions.introStep, static_cast<int>(demo::kIntroCustomStep))
+                    : (rtgiOn ? demo::kIntroDefaultStep : demo::kIntroFallbackStep));
+            introInputs.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
+            introInputs.desktopTarget = true;
+            m_pendingIntroSchedule.defer(demo::introBuildSchedule(introInputs));
+          };
+
+          const int giMode = refActive ? 2 : (giConfig.rtgiEnabled ? 1 : 0);
           if(ImGui::RadioButton("DDGI (probe GI)", giMode == 0))
           {
-            giConfig.rtgiEnabled = false;
-            giChanged = true;
+            if(giConfig.rtgiEnabled)
+            {
+              giConfig.rtgiEnabled = false;
+              giChanged = true;
+            }
+            if(refActive)
+            {
+              deferIntroMode(demo::IntroMode::Realtime, false);
+            }
           }
           ImGui::SameLine();
           if(!rtAvailable) ImGui::BeginDisabled();
           if(ImGui::RadioButton("RTGI (hardware RT)", giMode == 1))
           {
-            giConfig.rtgiEnabled = true;
-            giChanged = true;
+            if(!giConfig.rtgiEnabled)
+            {
+              giConfig.rtgiEnabled = true;
+              giChanged = true;
+            }
+            if(refActive)
+            {
+              deferIntroMode(demo::IntroMode::Realtime, true);
+            }
           }
           if(!rtAvailable)
           {
             ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled("(RT kernel unavailable)");
+          }
+          ImGui::SameLine();
+          if(!refAvailable) ImGui::BeginDisabled();
+          if(ImGui::RadioButton("Reference PT", giMode == 2))
+          {
+            if(giConfig.rtgiEnabled)
+            {
+              giConfig.rtgiEnabled = false;
+              giChanged = true;
+            }
+            if(!refActive)
+            {
+              deferIntroMode(demo::IntroMode::Reference, false);
+            }
+          }
+          if(!refAvailable)
+          {
+            ImGui::EndDisabled();
+          }
+          if(!rtAvailable && !refAvailable)
+          {
+            ImGui::TextDisabled("(RT kernels unavailable)");
           }
 
-          if(giConfig.rtgiEnabled)
+          if(giMode == 2)
+          {
+            const demo::ReferenceAccumulatorState refState = m_renderer.getIntroReferenceState();
+            if(refState.targetSamples == 0u)
+            {
+              ImGui::Text("Samples: %u (unbounded)", refState.accumulatedSamples);
+            }
+            else
+            {
+              ImGui::Text("Samples: %u / %u%s",
+                          refState.accumulatedSamples,
+                          refState.targetSamples,
+                          refState.converged() ? " (converged)" : "");
+            }
+            int targetSamples = static_cast<int>(refState.targetSamples);
+            if(ImGui::SliderInt("Target Samples (0=inf)", &targetSamples, 0, 1024))
+            {
+              m_renderer.setIntroReferenceTargetSamples(static_cast<uint32_t>(std::max(targetSamples, 0)));
+            }
+            int maxBounces = static_cast<int>(refState.maxBounces);
+            if(ImGui::SliderInt("Max Bounces", &maxBounces, 1, 16))
+            {
+              m_renderer.setIntroReferenceMaxBounces(static_cast<uint32_t>(std::clamp(maxBounces, 1, 16)));
+            }
+            if(ImGui::Button("Restart Accumulation"))
+            {
+              m_renderer.resetIntroReferenceAccumulation();
+            }
+          }
+          else if(giMode == 1)
           {
             drawRTGIConfigUI(giConfig, giChanged);
           }
@@ -2549,6 +2633,7 @@ private:
   float m_lightElevationDegrees{0.0f};
   demo::DebugPassOptions m_debugOptions{};
   demo::FrameDeferredValue<demo::DDGIConfig> m_pendingDDGIConfig;
+  demo::FrameDeferredValue<demo::IntroFrameSchedule> m_pendingIntroSchedule;
 
   // CSM Shadow debug settings (copied to debugOptions in run())
   bool  m_showShadowCascades{true};

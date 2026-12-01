@@ -8168,6 +8168,58 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 	}
 
+	bool GPUDrivenRenderer::isIntroReferenceAvailable() const
+	{
+#if defined(DEMO_HAS_RTGI_KERNEL) && DEMO_HAS_RTGI_KERNEL
+		return m_renderer.hasRHIDevice() && getRHIDevice().queryCapabilities().rayQueryInCompute;
+#else
+		return false;
+#endif
+	}
+
+	void GPUDrivenRenderer::setIntroSchedule(const IntroFrameSchedule& schedule)
+	{
+		const bool modeChanged = m_introSchedule.mode != schedule.mode;
+		m_introSchedule = schedule;
+		if (modeChanged)
+		{
+			m_introReferenceState.restartedThisFrame = true;
+		}
+		// Turning Reference PT on in a live DDGI session needs the scene acceleration structure
+		// just like enabling RTGI does in setDDGIConfig().
+		if (schedule.mode == IntroMode::Reference && m_renderer.hasRHIDevice()
+		    && getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
+		    && !m_asManager.isValid())
+		{
+			if (m_sceneTransactionRendererStateLease != nullptr)
+			{
+				rebuildRayTracingScene(m_sceneTransactionRendererStateLease->upload, true, "TLAS");
+			}
+			else if (!m_sceneDrawRecords.empty())
+			{
+				rebuildRayTracingScene(
+					m_activeUploadResult != nullptr ? *m_activeUploadResult : m_activeUploadResultStorage,
+					false, "acceleration structure");
+			}
+		}
+	}
+
+	void GPUDrivenRenderer::setIntroReferenceTargetSamples(uint32_t samples)
+	{
+		m_introReferenceState.targetSamples = samples;
+	}
+
+	void GPUDrivenRenderer::setIntroReferenceMaxBounces(uint32_t bounces)
+	{
+		const uint32_t clamped = std::clamp(bounces, 1u, 16u);
+		if (m_introReferenceState.maxBounces != clamped || m_introReferenceState.maxDiffuseBounces != clamped)
+		{
+			m_introReferenceState.maxBounces = clamped;
+			m_introReferenceState.maxDiffuseBounces = clamped;
+			m_introReferenceState.restartedThisFrame = true;
+		}
+	}
+
 	bool GPUDrivenRenderer::initIntroReferenceResources()
 	{
 		rhi::Device& device = getRHIDevice();
