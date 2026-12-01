@@ -1512,9 +1512,13 @@ private:
           if(!refAvailable) ImGui::BeginDisabled();
           if(ImGui::RadioButton("Reference PT", giMode == 2))
           {
-            if(giConfig.rtgiEnabled)
+            if(giConfig.rtgiEnabled || giConfig.rtaoEnabled
+               || giConfig.rtgiReflectionsEnabled || giConfig.hybridRTDirectLightingEnabled)
             {
               giConfig.rtgiEnabled = false;
+              giConfig.rtaoEnabled = false;
+              giConfig.rtgiReflectionsEnabled = false;
+              giConfig.hybridRTDirectLightingEnabled = false;
               giChanged = true;
             }
             if(!refActive)
@@ -1599,6 +1603,14 @@ private:
                                 currentIntro.passCount(),
                                 suppressed.c_str(),
                                 currentIntro.clampedToFallback ? " (clamped)" : "");
+            if(activeStep == 5u)
+            {
+              ImGui::TextDisabled("Backend: voxel RadianceCache (SHaRC pending Phase 5)");
+            }
+            else if(activeStep >= 6u && activeStep < demo::kIntroStepCount)
+            {
+              ImGui::TextDisabled("Backend: Step 4/5 fallback (Unified/RIS/ReSTIR pending)");
+            }
           }
 
           const bool giChangedBeforeManualControls = giChanged;
@@ -9361,14 +9373,24 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(0, 0, 0, 175), 3.0f);
     drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
   };
-  const auto modeName = [&](uint32_t m) -> const char*
+  const uint32_t activeSignals = m_renderer.getActivePTDebugSignalMask();
+  const auto cornerText = [&](uint32_t m) -> std::string
   {
-    return m < static_cast<uint32_t>(kModeCount) ? kModeNames[m] : "Debug";
+    std::string label = (m < static_cast<uint32_t>(kModeCount)) ? kModeNames[m] : "Debug";
+    const bool inactive =
+        ((m == 4u || m == 9u) && (activeSignals & 1u) == 0u)
+        || (m == 5u && (activeSignals & 2u) == 0u)
+        || ((m == 6u || m == 10u) && (activeSignals & 4u) == 0u);
+    if(inactive)
+    {
+      label += " (inactive)";
+    }
+    return label;
   };
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false, modeName(m_ptDebugQuadConfig.quadrantModes[0]));
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true,  false, modeName(m_ptDebugQuadConfig.quadrantModes[1]));
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  modeName(m_ptDebugQuadConfig.quadrantModes[2]));
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  modeName(m_ptDebugQuadConfig.quadrantModes[3]));
+  drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false, cornerText(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
+  drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true,  false, cornerText(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
+  drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  cornerText(m_ptDebugQuadConfig.quadrantModes[2]).c_str());
+  drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  cornerText(m_ptDebugQuadConfig.quadrantModes[3]).c_str());
 
   // 2. Center viewport (5th viewport): aspect-fitted live PT / Final Color output centered over the 4 quadrants.
   const ImVec2 maxInsetMin(viewportMid.x - viewportW * m_ptDebugCenterScale * 0.5f,

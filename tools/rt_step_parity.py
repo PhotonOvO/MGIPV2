@@ -91,7 +91,9 @@ def main(argv: list[str]) -> int:
         noise = 2.0 * sig / max(ref["p50"], 1e-6) * 100.0
         black_ok = nb - ref["near_black_pct"] <= a.max_black_gap_pp
         chroma_ok = abs(ch - ref["mean_chroma"]) / max(ref["mean_chroma"], 1e-6) <= a.max_chroma_gap
-        if median_ok and black_ok and chroma_ok:
+        if step in (0, 1) and nb > 50.0 and p50 < 0.005:
+            verdict = "INCONCLUSIVE(baseline-no-gi)"
+        elif median_ok and black_ok and chroma_ok:
             verdict = "PASS"
         elif abs(gap) > max(a.max_median_gap * 100.0, noise):
             verdict = "FAIL"

@@ -532,6 +532,11 @@ namespace demo
 		return m_gpuDrivenRenderer.getPTDebugQuadTextureId();
 	}
 
+	uint32_t RendererFacade::getActivePTDebugSignalMask() const
+	{
+		return m_gpuDrivenRenderer.getActivePTDebugSignalMask();
+	}
+
 	rhi::Extent2D RendererFacade::getDisplayExtent() const
 	{
 		return m_gpuDrivenRenderer.getDisplayExtent();

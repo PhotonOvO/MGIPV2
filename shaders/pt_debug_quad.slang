@@ -19,7 +19,7 @@ struct PTDebugQuadPush
 {
     float4 params0; // xy = atlasSize, z = nearPlane, w = exposure
     float4 params1; // x = TL mode, y = TR mode, z = BL mode, w = BR mode
-    float4 params2; // xy = framebuffer UV shift of current TAA jitter (subtracted to unjitter)
+    float4 params2; // xy = framebuffer UV shift of current TAA jitter, z = activeSignalMask (b0=RTGI, b1=Refl, b2=Direct)
 };
 
 [[vk::push_constant]] ConstantBuffer<PTDebugQuadPush> debugPush;
@@ -115,6 +115,9 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     const float depth = sceneDepth.Load(int3(ptDebugLoadCoordF1(sceneDepth, uv), 0));
     const bool isSky = depth <= 1e-5;
     const float exposure = max(debugPush.params0.w, 0.05);
+    const uint activeSignals = uint(max(debugPush.params2.z, 0.0) + 0.5);
+    const uint stripe = ((localCoord.x + localCoord.y) >> 4u) & 1u;
+    const float3 inactiveColor = stripe == 0u ? float3(0.05, 0.055, 0.07) : float3(0.075, 0.08, 0.10);
 
     float3 color = float3(0.0, 0.0, 0.0);
     if (mode == 0u) // Linear Depth (near bright, far dark)
@@ -158,18 +161,39 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     }
     else if (mode == 4u) // RTGI Irradiance
     {
-        const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
-        color = ptDebugToneMap(gi.rgb, exposure);
+        if ((activeSignals & 1u) != 0u)
+        {
+            const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
+            color = ptDebugToneMap(gi.rgb, exposure);
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
     else if (mode == 5u) // RT Reflections
     {
-        const float4 refl = rtReflResolved.Load(int3(ptDebugLoadCoord(rtReflResolved, uv), 0));
-        color = refl.a < 0.0 ? float3(0.04, 0.04, 0.05) : ptDebugToneMap(refl.rgb, exposure);
+        if ((activeSignals & 2u) != 0u)
+        {
+            const float4 refl = rtReflResolved.Load(int3(ptDebugLoadCoord(rtReflResolved, uv), 0));
+            color = refl.a < 0.0 ? float3(0.04, 0.04, 0.05) : ptDebugToneMap(refl.rgb, exposure);
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
     else if (mode == 6u) // RT Direct Diffuse
     {
-        const float4 dir = ptDebugSampleBilinear(rtDirectDiff, uv);
-        color = ptDebugToneMap(dir.rgb, exposure);
+        if ((activeSignals & 4u) != 0u)
+        {
+            const float4 dir = ptDebugSampleBilinear(rtDirectDiff, uv);
+            color = ptDebugToneMap(dir.rgb, exposure);
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
     else if (mode == 7u) // Motion Vectors
     {
@@ -187,14 +211,28 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     }
     else if (mode == 9u) // RTGI history length (stored in resolved alpha, 0..32 frames)
     {
-        const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
-        const float len = saturate(gi.a / 32.0);
-        color = lerp(float3(0.05, 0.10, 0.35), float3(1.0, 0.95, 0.55), len);
+        if ((activeSignals & 1u) != 0u)
+        {
+            const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
+            const float len = saturate(gi.a / 32.0);
+            color = lerp(float3(0.05, 0.10, 0.35), float3(1.0, 0.95, 0.55), len);
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
     else if (mode == 10u) // RT Direct Specular
     {
-        const float4 spec = ptDebugSampleBilinear(rtDirectSpec, uv);
-        color = ptDebugToneMap(spec.rgb, exposure);
+        if ((activeSignals & 4u) != 0u)
+        {
+            const float4 spec = ptDebugSampleBilinear(rtDirectSpec, uv);
+            color = ptDebugToneMap(spec.rgb, exposure);
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
     else // Scene HDR (linear, post-lighting / post-reference-composite)
     {

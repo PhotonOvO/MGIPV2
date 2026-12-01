@@ -8937,7 +8937,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[1]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[2]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[3])),
-			.params2 = glm::vec4(jitterUvX, jitterUvY, 0.0f, 0.0f),
+			.params2 = glm::vec4(jitterUvX, jitterUvY,
+			                     static_cast<float>(getActivePTDebugSignalMask()), 0.0f),
 		};
 
 		context.commandBuffer->beginEvent("PTDebugQuad");

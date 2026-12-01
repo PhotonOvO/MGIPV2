@@ -894,17 +894,42 @@ namespace demo
 		}
 		[[nodiscard]] bool isHybridRTDirectLightingActive() const
 		{
-			return getDDGIConfig().hybridRTDirectLightingEnabled
+			return m_introSchedule.mode != IntroMode::Reference
+				&& getDDGIConfig().hybridRTDirectLightingEnabled
 				&& m_stochasticDirectLightFeature.isDirectLightReady()
 				&& m_asManager.isValid()
 				&& !isRTGIFurnaceEnabled();
 		}
 		[[nodiscard]] bool isRTAOActive() const
 		{
-			return getDDGIConfig().rtaoEnabled
+			return m_introSchedule.mode != IntroMode::Reference
+				&& getDDGIConfig().rtaoEnabled
 				&& !isRTGIEnabled()
 				&& m_stochasticDirectLightFeature.isRTAOReady()
 				&& m_asManager.isValid();
+		}
+		// Bitmask of RT signals actively produced this frame for the 5-viewport PT debug split:
+		// bit0 = RTGI diffuse, bit1 = RT reflections, bit2 = Stochastic RT direct lighting.
+		[[nodiscard]] uint32_t getActivePTDebugSignalMask() const
+		{
+			if (m_introSchedule.mode == IntroMode::Reference)
+			{
+				return 0u;
+			}
+			uint32_t mask = 0u;
+			if (isRTGIEnabled())
+			{
+				mask |= 1u;
+				if (getDDGIConfig().rtgiReflectionsEnabled && !m_rtReflectionResolvedView.isNull())
+				{
+					mask |= 2u;
+				}
+			}
+			if (isHybridRTDirectLightingActive())
+			{
+				mask |= 4u;
+			}
+			return mask;
 		}
 
 		// True when at least one active pass traces rays against the scene acceleration
