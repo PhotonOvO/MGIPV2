@@ -2096,7 +2096,8 @@ private:
         // The visual evidence harness owns the editor viewport surface.  The
         // optional Flax diagnostic atlas uses a separate read/write texture
         // contract and is intentionally excluded from this focused capture.
-        if(!m_editorController || !m_editorController->hasDocument())
+        if((!m_editorController || !m_editorController->hasDocument())
+           && m_renderer.getIntroSchedule().mode != demo::IntroMode::Reference)
         {
           drawFlaxDebugUI();
         }
@@ -7798,7 +7799,9 @@ inline void MinimalLatestApp::loadMeshSDFForDDGI()
 inline void MinimalLatestApp::drawFlaxDebugViewportOverlay(const ImVec2& viewportMin,
                                                             const ImVec2& viewportMax)
 {
-  if(!m_debugOptions.flaxGIDebugOverlayEnabled)
+  if(!m_debugOptions.flaxGIDebugOverlayEnabled
+     || m_renderer.getIntroSchedule().mode == demo::IntroMode::Reference
+     || m_renderer.getDDGIConfig().rtgiEnabled)
   {
     return;
   }
@@ -8887,6 +8890,12 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
   {
     // Shared RTGI parameter block (same implementation as the GI panel, T6.1).
     drawRTGIConfigUI(config, configChanged);
+    if(configChanged)
+    {
+      m_pendingDDGIConfig.defer(config);
+    }
+    ImGui::End();
+    return;
   }
 
   ImGui::SeparatorText("Software Fallback GI (FlaxGI)");

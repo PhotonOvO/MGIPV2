@@ -516,9 +516,9 @@ namespace demo
 		}
 		[[nodiscard]] bool isDDGIProbeDataPathEnabled() const
 		{
-			// RTGI fully replaces the DDGI probe data path (FlaxDDGI / global SDF);
+			// RTGI and Reference PT both replace the DDGI probe data path (FlaxDDGI / global SDF);
 			// keep FlaxDDGI only as the non-RT software fallback.
-			if (isRTGIEnabled())
+			if (isRTGIEnabled() || m_introSchedule.mode == IntroMode::Reference)
 				return false;
 			return getDDGIConfig().enabled;
 		}
