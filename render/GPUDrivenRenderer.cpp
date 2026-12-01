@@ -8360,8 +8360,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture,
 			 .textureView = m_introReferenceTarget.view()},
 		}};
+		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
+			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = m_linearClampSamplerHandle},
+		}};
 		device.updateArgumentTable(srvTable, srvWrites);
 		device.updateArgumentTable(uavTable, uavWrites);
+		// The sampler table was created but never written at first, so every environment fetch read
+		// an unbound sampler and returned black - exactly the pixels where a primary ray misses the
+		// scene, which is most of the view through the cloister arches.
+		device.updateArgumentTable(smpTable, smpWrites);
 
 		rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 		enc->setPipeline(m_introReferencePipeline);
