@@ -9278,11 +9278,66 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
   const ImVec2 viewportMid((viewportMin.x + viewportMax.x) * 0.5f,
                            (viewportMin.y + viewportMax.y) * 0.5f);
 
-  // 1. Four outer quadrants: 2x2 debug quad atlas filling the main viewport.
+  // Preserve the actual rendered aspect ratio (never squash/stretch images into mismatched boxes).
+  const demo::rhi::Extent2D renderExt = m_renderer.getDisplayExtent();
+  const float renderAspect = (renderExt.width > 0u && renderExt.height > 0u)
+      ? static_cast<float>(renderExt.width) / static_cast<float>(renderExt.height)
+      : (viewportW / viewportH);
+
+  const auto aspectFitRect = [&](const ImVec2& boxMin, const ImVec2& boxMax,
+                                 ImVec2& outMin, ImVec2& outMax)
+  {
+    const float boxW = std::max(boxMax.x - boxMin.x, 1.0f);
+    const float boxH = std::max(boxMax.y - boxMin.y, 1.0f);
+    float fitW = boxW;
+    float fitH = fitW / renderAspect;
+    if(fitH > boxH)
+    {
+      fitH = boxH;
+      fitW = fitH * renderAspect;
+    }
+    const float cx = (boxMin.x + boxMax.x) * 0.5f;
+    const float cy = (boxMin.y + boxMax.y) * 0.5f;
+    outMin = ImVec2(cx - fitW * 0.5f, cy - fitH * 0.5f);
+    outMax = ImVec2(cx + fitW * 0.5f, cy + fitH * 0.5f);
+  };
+
+  drawList->AddRectFilled(viewportMin, viewportMax, IM_COL32(14, 14, 18, 255));
+
+  // 1. Four outer quadrants: each fixed 1/4 slot renders its debug slice at exact renderAspect.
   const demo::ImGuiRhiRenderer::TextureID quadTexId = m_renderer.getPTDebugQuadTextureId();
+  const ImVec2 quadBoxMin[4] = {
+    ImVec2(viewportMin.x, viewportMin.y),
+    ImVec2(viewportMid.x, viewportMin.y),
+    ImVec2(viewportMin.x, viewportMid.y),
+    ImVec2(viewportMid.x, viewportMid.y),
+  };
+  const ImVec2 quadBoxMax[4] = {
+    ImVec2(viewportMid.x, viewportMid.y),
+    ImVec2(viewportMax.x, viewportMid.y),
+    ImVec2(viewportMid.x, viewportMax.y),
+    ImVec2(viewportMax.x, viewportMax.y),
+  };
+  const ImVec2 quadUv0[4] = {
+    ImVec2(0.0f, 0.0f),
+    ImVec2(0.5f, 0.0f),
+    ImVec2(0.0f, 0.5f),
+    ImVec2(0.5f, 0.5f),
+  };
+  const ImVec2 quadUv1[4] = {
+    ImVec2(0.5f, 0.5f),
+    ImVec2(1.0f, 0.5f),
+    ImVec2(0.5f, 1.0f),
+    ImVec2(1.0f, 1.0f),
+  };
   if(quadTexId != 0u)
   {
-    drawList->AddImage(static_cast<ImTextureID>(quadTexId), viewportMin, viewportMax);
+    for(int q = 0; q < 4; ++q)
+    {
+      ImVec2 imgMin, imgMax;
+      aspectFitRect(quadBoxMin[q], quadBoxMax[q], imgMin, imgMax);
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), imgMin, imgMax, quadUv0[q], quadUv1[q]);
+    }
   }
 
   // Thin crosshair separating the 4 debug quadrants.
@@ -9311,11 +9366,13 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
   drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  modeName(m_ptDebugQuadConfig.quadrantModes[2]));
   drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  modeName(m_ptDebugQuadConfig.quadrantModes[3]));
 
-  // 2. Center viewport (5th viewport): live PT / Final Color output centered over the 4 quadrants.
-  const float insetW = viewportW * m_ptDebugCenterScale;
-  const float insetH = viewportH * m_ptDebugCenterScale;
-  const ImVec2 insetMin(viewportMid.x - insetW * 0.5f, viewportMid.y - insetH * 0.5f);
-  const ImVec2 insetMax(viewportMid.x + insetW * 0.5f, viewportMid.y + insetH * 0.5f);
+  // 2. Center viewport (5th viewport): aspect-fitted live PT / Final Color output centered over the 4 quadrants.
+  const ImVec2 maxInsetMin(viewportMid.x - viewportW * m_ptDebugCenterScale * 0.5f,
+                           viewportMid.y - viewportH * m_ptDebugCenterScale * 0.5f);
+  const ImVec2 maxInsetMax(viewportMid.x + viewportW * m_ptDebugCenterScale * 0.5f,
+                           viewportMid.y + viewportH * m_ptDebugCenterScale * 0.5f);
+  ImVec2 insetMin, insetMax;
+  aspectFitRect(maxInsetMin, maxInsetMax, insetMin, insetMax);
 
   drawList->AddRectFilled(ImVec2(insetMin.x - 4.0f, insetMin.y - 4.0f),
                           ImVec2(insetMax.x + 4.0f, insetMax.y + 4.0f),

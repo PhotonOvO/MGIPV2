@@ -532,4 +532,9 @@ namespace demo
 		return m_gpuDrivenRenderer.getPTDebugQuadTextureId();
 	}
 
+	rhi::Extent2D RendererFacade::getDisplayExtent() const
+	{
+		return m_gpuDrivenRenderer.getDisplayExtent();
+	}
+
 } // namespace demo

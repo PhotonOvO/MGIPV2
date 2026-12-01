@@ -8099,6 +8099,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 			m_hiZDepthPyramid.resize(getSceneExtent());
 			resizePhase7Resources();
+			if (m_ptDebugQuadConfig.enabled)
+			{
+				(void)ensurePTDebugQuadTarget(getDisplayExtent());
+			}
 			m_passExecutor.clearResourceBindings();
 #if !defined(__ANDROID__)
 			if (m_editorOverlayPass != nullptr)
@@ -8352,6 +8356,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		mix(camera.cameraPosition.y);
 		mix(camera.cameraPosition.z);
 		mix(forward.x); mix(forward.y); mix(forward.z);
+		mix(right.x); mix(right.y); mix(right.z);
+		mix(static_cast<float>(extent.width));
+		mix(static_cast<float>(extent.height));
 		mix(sun.direction.x); mix(sun.direction.y); mix(sun.direction.z);
 		mix(sun.color.r); mix(sun.color.g); mix(sun.color.b);
 		mix(static_cast<float>(context.introSchedule->activeStep));
@@ -8431,7 +8438,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				? (getRTGIFurnaceAlbedoOverride() >= 2u ? 2.0f : 1.0f)
 				: 0.0f;
 
-			const uint32_t frameSlot = static_cast<uint32_t>(context.frameNumber % 3u);
+			const uint32_t frameSlot = context.frameIndex % static_cast<uint32_t>(std::size(m_introRefSrvTables));
 			const rhi::ArgumentTableHandle srvTable = m_introRefSrvTables[frameSlot];
 			const rhi::ArgumentTableHandle uavTable = m_introRefUavTables[frameSlot];
 			const rhi::ArgumentTableHandle smpTable = m_introRefSamplerTables[frameSlot];
@@ -8586,6 +8593,25 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		return true;
 	}
 
+	void GPUDrivenRenderer::setPTDebugQuadConfig(const PTDebugQuadConfig& config)
+	{
+		m_ptDebugQuadConfig = config;
+		if (m_ptDebugQuadConfig.enabled && m_renderer.hasRHIDevice())
+		{
+			const rhi::Extent2D ext = getDisplayExtent();
+			if (ext.width >= 2u && ext.height >= 2u
+			    && (!m_ptDebugQuadReady
+			        || m_ptDebugQuadExtent.width != std::max(2u, ext.width & ~1u)
+			        || m_ptDebugQuadExtent.height != std::max(2u, ext.height & ~1u)))
+			{
+				if (initPTDebugQuadResources())
+				{
+					(void)ensurePTDebugQuadTarget(ext);
+				}
+			}
+		}
+	}
+
 	bool GPUDrivenRenderer::initPTDebugQuadResources()
 	{
 		if (m_ptDebugQuadReady)
@@ -8598,37 +8624,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return false;
 		}
 		rhi::Device& device = getRHIDevice();
-		constexpr uint32_t kAtlasWidth = 1280u;
-		constexpr uint32_t kAtlasHeight = 720u;
-
-		m_ptDebugQuadImage = device.createTexture(rhi::TextureDesc{
-			.dimension = rhi::TextureDimension::e2D,
-			.format = rhi::TextureFormat::rgba8Unorm,
-			.usage = rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
-				| rhi::TextureUsageFlags::transferDst,
-			.extent = {kAtlasWidth, kAtlasHeight, 1u},
-			.mipLevels = 1u,
-			.arrayLayers = 1u,
-			.debugName = "PTDebugQuadAtlas",
-		});
-		if (m_ptDebugQuadImage.isNull())
-		{
-			return false;
-		}
-		m_ptDebugQuadView = device.createTextureView(rhi::TextureViewCreateDesc{
-			.image = m_ptDebugQuadImage,
-			.format = rhi::TextureFormat::rgba8Unorm,
-			.viewType = rhi::ImageViewType::e2D,
-			.aspect = rhi::TextureAspect::color,
-			.levelCount = 1u,
-			.layerCount = 1u,
-			.debugName = "PTDebugQuadAtlasView",
-		});
-		if (m_ptDebugQuadView.isNull())
-		{
-			shutdownPTDebugQuadResources();
-			return false;
-		}
 
 		const std::array<rhi::ArgumentBinding, 8> bindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
@@ -8689,8 +8684,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return false;
 		}
 
-		m_ptDebugQuadTextureId = registerDebugTexture(m_ptDebugQuadView);
-		m_ptDebugQuadLayoutInitialized = false;
 		m_ptDebugQuadReady = true;
 		return true;
 #else
@@ -8698,10 +8691,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 #endif
 	}
 
-	void GPUDrivenRenderer::shutdownPTDebugQuadResources()
+	void GPUDrivenRenderer::destroyPTDebugQuadTarget()
 	{
-		m_ptDebugQuadReady = false;
 		m_ptDebugQuadLayoutInitialized = false;
+		m_ptDebugQuadExtent = {};
 		if (m_ptDebugQuadTextureId != 0u)
 		{
 			unregisterDebugTexture(m_ptDebugQuadTextureId);
@@ -8709,11 +8702,94 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		if (!m_renderer.hasRHIDevice())
 		{
+			m_ptDebugQuadView = {};
+			m_ptDebugQuadImage = {};
+			return;
+		}
+		rhi::Device& device = getRHIDevice();
+		if (!m_ptDebugQuadView.isNull())
+		{
+			device.destroyTextureView(m_ptDebugQuadView);
+			m_ptDebugQuadView = {};
+		}
+		if (!m_ptDebugQuadImage.isNull())
+		{
+			device.destroyTexture(m_ptDebugQuadImage);
+			m_ptDebugQuadImage = {};
+		}
+	}
+
+	bool GPUDrivenRenderer::ensurePTDebugQuadTarget(rhi::Extent2D targetExtent)
+	{
+		if (!m_renderer.hasRHIDevice() || targetExtent.width < 2u || targetExtent.height < 2u)
+		{
+			return false;
+		}
+		// Match actual display extent (even dimensions so all 4 quadrants are exact half-resolution
+		// with the exact same aspect ratio as the rendered viewport).
+		const rhi::Extent2D desired{
+			std::max(2u, targetExtent.width & ~1u),
+			std::max(2u, targetExtent.height & ~1u),
+		};
+		if (!m_ptDebugQuadImage.isNull() && !m_ptDebugQuadView.isNull()
+		    && m_ptDebugQuadTextureId != 0u
+		    && m_ptDebugQuadExtent.width == desired.width
+		    && m_ptDebugQuadExtent.height == desired.height)
+		{
+			return true;
+		}
+
+		if (!m_ptDebugQuadImage.isNull())
+		{
+			waitForIdle();
+			destroyPTDebugQuadTarget();
+		}
+
+		rhi::Device& device = getRHIDevice();
+		m_ptDebugQuadImage = device.createTexture(rhi::TextureDesc{
+			.dimension = rhi::TextureDimension::e2D,
+			.format = rhi::TextureFormat::rgba8Unorm,
+			.usage = rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
+				| rhi::TextureUsageFlags::transferDst,
+			.extent = {desired.width, desired.height, 1u},
+			.mipLevels = 1u,
+			.arrayLayers = 1u,
+			.debugName = "PTDebugQuadAtlas",
+		});
+		if (m_ptDebugQuadImage.isNull())
+		{
+			return false;
+		}
+		m_ptDebugQuadView = device.createTextureView(rhi::TextureViewCreateDesc{
+			.image = m_ptDebugQuadImage,
+			.format = rhi::TextureFormat::rgba8Unorm,
+			.viewType = rhi::ImageViewType::e2D,
+			.aspect = rhi::TextureAspect::color,
+			.levelCount = 1u,
+			.layerCount = 1u,
+			.debugName = "PTDebugQuadAtlasView",
+		});
+		if (m_ptDebugQuadView.isNull())
+		{
+			destroyPTDebugQuadTarget();
+			return false;
+		}
+
+		m_ptDebugQuadTextureId = registerDebugTexture(m_ptDebugQuadView);
+		m_ptDebugQuadExtent = desired;
+		m_ptDebugQuadLayoutInitialized = false;
+		return m_ptDebugQuadTextureId != 0u;
+	}
+
+	void GPUDrivenRenderer::shutdownPTDebugQuadResources()
+	{
+		m_ptDebugQuadReady = false;
+		destroyPTDebugQuadTarget();
+		if (!m_renderer.hasRHIDevice())
+		{
 			m_ptDebugQuadPipeline = {};
 			m_ptDebugQuadTables.fill({});
 			m_ptDebugQuadLayout = {};
-			m_ptDebugQuadView = {};
-			m_ptDebugQuadImage = {};
 			return;
 		}
 		rhi::Device& device = getRHIDevice();
@@ -8735,16 +8811,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			device.destroyArgumentLayout(m_ptDebugQuadLayout);
 			m_ptDebugQuadLayout = {};
 		}
-		if (!m_ptDebugQuadView.isNull())
-		{
-			device.destroyTextureView(m_ptDebugQuadView);
-			m_ptDebugQuadView = {};
-		}
-		if (!m_ptDebugQuadImage.isNull())
-		{
-			device.destroyTexture(m_ptDebugQuadImage);
-			m_ptDebugQuadImage = {};
-		}
 	}
 
 	void GPUDrivenRenderer::recordPTDebugQuad(const PassContext& context)
@@ -8763,9 +8829,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return;
 		}
+		if (m_ptDebugQuadImage.isNull() || m_ptDebugQuadView.isNull()
+		    || m_ptDebugQuadExtent.width < 2u || m_ptDebugQuadExtent.height < 2u)
+		{
+			if (!ensurePTDebugQuadTarget(getDisplayExtent()))
+			{
+				return;
+			}
+		}
 
-		constexpr uint32_t kAtlasWidth = 1280u;
-		constexpr uint32_t kAtlasHeight = 720u;
+		const uint32_t atlasWidth = m_ptDebugQuadExtent.width;
+		const uint32_t atlasHeight = m_ptDebugQuadExtent.height;
 		const rhi::TextureSubresourceRange colorRange{
 			.aspect = rhi::TextureAspect::color,
 			.baseMipLevel = 0,
@@ -8785,7 +8859,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_ptDebugQuadLayoutInitialized = true;
 		}
 
-		const uint32_t slot = static_cast<uint32_t>(context.frameNumber % 3u);
+		const uint32_t slot = context.frameIndex % static_cast<uint32_t>(m_ptDebugQuadTables.size());
 		const rhi::ArgumentTableHandle table = m_ptDebugQuadTables[slot];
 		if (table.isNull())
 		{
@@ -8836,7 +8910,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			glm::vec4 params0;
 			glm::vec4 params1;
 		} push{
-			.params0 = glm::vec4(static_cast<float>(kAtlasWidth), static_cast<float>(kAtlasHeight),
+			.params0 = glm::vec4(static_cast<float>(atlasWidth), static_cast<float>(atlasHeight),
 			                     nearPlane, std::max(m_ptDebugQuadConfig.exposure, 0.05f)),
 			.params1 = glm::vec4(static_cast<float>(m_ptDebugQuadConfig.quadrantModes[0]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[1]),
@@ -8849,7 +8923,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		enc->setPipeline(m_ptDebugQuadPipeline);
 		enc->setArgumentTable(0, table);
 		enc->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
-		enc->dispatch(rhi::DispatchDesc{(kAtlasWidth + 7u) / 8u, (kAtlasHeight + 7u) / 8u, 1u});
+		enc->dispatch(rhi::DispatchDesc{(atlasWidth + 7u) / 8u, (atlasHeight + 7u) / 8u, 1u});
 		context.commandBuffer->endEncoding();
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::fragmentShader,
 		                               rhi::HazardFlags::textureWrites);

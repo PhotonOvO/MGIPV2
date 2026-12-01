@@ -141,6 +141,7 @@ namespace demo
 		void resetIntroReferenceAccumulation();
 		void setPTDebugQuadConfig(const PTDebugQuadConfig& config);
 		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const;
+		[[nodiscard]] rhi::Extent2D getDisplayExtent() const;
 		[[nodiscard]] FlaxGIDebugStatus getFlaxGIDebugStatus() const;
 		[[nodiscard]] FlaxGIDebugSnapshot getFlaxGIDebugSnapshot() const;
 		[[nodiscard]] FlaxGIDebugViewSet getFlaxGIDebugViewSet() const;

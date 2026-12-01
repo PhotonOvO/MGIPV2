@@ -1996,7 +1996,7 @@ namespace demo
 		void setIntroReferenceTargetSamples(uint32_t samples);
 		void setIntroReferenceMaxBounces(uint32_t bounces);
 		void resetIntroReferenceAccumulation() { m_introReferenceState.restartedThisFrame = true; }
-		void setPTDebugQuadConfig(const PTDebugQuadConfig& config) { m_ptDebugQuadConfig = config; }
+		void setPTDebugQuadConfig(const PTDebugQuadConfig& config);
 		[[nodiscard]] const PTDebugQuadConfig& getPTDebugQuadConfig() const { return m_ptDebugQuadConfig; }
 		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const { return m_ptDebugQuadTextureId; }
 		void recordPTDebugQuad(const struct PassContext& context);
@@ -2018,8 +2018,11 @@ namespace demo
 		rhi::ArgumentTableHandle m_introRefUavTables[3]{};
 		rhi::ArgumentTableHandle m_introRefSamplerTables[3]{};
 		bool initPTDebugQuadResources();
+		bool ensurePTDebugQuadTarget(rhi::Extent2D targetExtent);
+		void destroyPTDebugQuadTarget();
 		void shutdownPTDebugQuadResources();
 		PTDebugQuadConfig m_ptDebugQuadConfig{};
+		rhi::Extent2D m_ptDebugQuadExtent{};
 		rhi::TextureHandle m_ptDebugQuadImage{};
 		rhi::TextureViewHandle m_ptDebugQuadView{};
 		ImGuiRhiRenderer::TextureID m_ptDebugQuadTextureId{0u};
