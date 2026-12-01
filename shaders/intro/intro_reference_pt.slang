@@ -21,19 +21,22 @@
 // per resource kind, each enumerated 0..N-1 inside its own space (space 0 SRV, 1 UAV, 2 sampler, 3 CBV).
 // rhi/metal/MetalMscDescriptorBridge builds exactly these four tables, so:
 //   SRV  0 scene TLAS, 1 instance records (RTInstance), 2 environment, 3 grouped lights,
-//        4 vertex arena, 5 index arena
+//        4 vertex arena, 5 index arena, 6 material records (RTMaterialData),
+//        16..527 bindless material textures
 //   UAV  0 accumulation
 //   SMP  0 linear sampler
 // and the C++ side must mirror that order in its ArgumentLayouts. A mismatch here is silent at
 // runtime - the dispatch succeeds and reads whatever happens to be in the slot.
-[[vk::binding(0, 0)]] RaytracingAccelerationStructure introScene       DEMO_REGISTER(t0);
-[[vk::binding(1, 0)]] StructuredBuffer<RTInstance>    introInstances   DEMO_REGISTER(t1);
-[[vk::binding(2, 0)]] Texture2D<float4>               introEnvironment DEMO_REGISTER(t2);
-[[vk::binding(3, 0)]] StructuredBuffer<float4>        introLights      DEMO_REGISTER(t3);
-[[vk::binding(4, 0)]] ByteAddressBuffer               introVertexArena DEMO_REGISTER(t4);
-[[vk::binding(5, 0)]] ByteAddressBuffer               introIndexArena  DEMO_REGISTER(t5);
-[[vk::binding(0, 1)]] RWTexture2D<float4>             introAccum       DEMO_REGISTER(u0);
-[[vk::binding(0, 2)]] SamplerState                    introLinear      DEMO_REGISTER(s0);
+[[vk::binding(0, 0)]]  RaytracingAccelerationStructure introScene       DEMO_REGISTER(t0);
+[[vk::binding(1, 0)]]  StructuredBuffer<RTInstance>    introInstances   DEMO_REGISTER(t1);
+[[vk::binding(2, 0)]]  Texture2D<float4>               introEnvironment DEMO_REGISTER(t2);
+[[vk::binding(3, 0)]]  StructuredBuffer<float4>        introLights      DEMO_REGISTER(t3);
+[[vk::binding(4, 0)]]  ByteAddressBuffer               introVertexArena DEMO_REGISTER(t4);
+[[vk::binding(5, 0)]]  ByteAddressBuffer               introIndexArena  DEMO_REGISTER(t5);
+[[vk::binding(6, 0)]]  StructuredBuffer<RTMaterialData> introMaterials  DEMO_REGISTER(t6);
+[[vk::binding(16, 0)]] Texture2D<float4>               introBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
+[[vk::binding(0, 1)]]  RWTexture2D<float4>             introAccum       DEMO_REGISTER(u0);
+[[vk::binding(0, 2)]]  SamplerState                    introLinear      DEMO_REGISTER(s0);
 
 struct IntroReferenceConstants
 {
@@ -41,7 +44,7 @@ struct IntroReferenceConstants
     float4 cameraForward;       // xyz, w = tanHalfFovY
     float4 cameraRight;         // xyz, w = aspect
     float4 sunDirection;        // xyz = to-light, w = intensity
-    float4 sunColor;            // rgb
+    float4 sunColor;            // rgb, w = bindlessTexCount (0 = factor fallback)
     float4 params0;             // x = accumulatedSamples, y = maxBounces, z = maxDiffuseBounces, w = restarted
     float4 params1;             // x = fireflyThreshold, y = sunAngularRadius, z = lightCount, w = envIntensity
     float4 extentAndInv;        // xy = extent, zw = 1/extent
@@ -108,7 +111,42 @@ float3 introTriangleGeoNormal(RTInstance inst, uint primIndex, float3 rayDir)
     return geoWorld;
 }
 
-IntroHit introTraceClosest(float3 origin, float3 dir)
+bool introAcceptAlphaTest(uint instanceId, uint primIndex, float2 bary)
+{
+    const uint texCount = uint(max(introConst.sunColor.w, 0.0f) + 0.5f);
+    if (texCount == 0u)
+    {
+        return true;
+    }
+    uint instCount = 0u, instStride = 0u;
+    introInstances.GetDimensions(instCount, instStride);
+    if (instanceId >= instCount)
+    {
+        return true;
+    }
+    const RTMaterialData mat = introMaterials[instanceId];
+    const uint alphaMode = uint(mat.alphaAndWorkflow.y + 0.5f);
+    if (alphaMode == 0u)
+    {
+        return true;
+    }
+    if (alphaMode == 2u)
+    {
+        return false; // transparent blend geometry does not block opaque/shadow rays
+    }
+    float alpha = mat.baseColorFactor.a;
+    const int baseTex = mat.textureIndices0.x;
+    if (baseTex >= 0 && uint(baseTex) < texCount && uint(baseTex) < kRTBindlessMaterialTextureCapacity)
+    {
+        const RTInstance inst = introInstances[instanceId];
+        const float2 uv = rtInterpolateUV(inst, primIndex, bary, introVertexArena, introIndexArena);
+        alpha *= introBindlessTextures[NonUniformResourceIndex(uint(baseTex))]
+                     .SampleLevel(introLinear, uv, 1.0f).a;
+    }
+    return alpha >= mat.alphaAndWorkflow.x;
+}
+
+IntroHit introTraceClosest(float3 origin, float3 dir, uint bounce)
 {
     IntroHit h;
     h.hit = false;
@@ -134,7 +172,11 @@ IntroHit introTraceClosest(float3 origin, float3 dir)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            q.CommitNonOpaqueTriangleHit();
+            if (introAcceptAlphaTest(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
+                                     q.CandidateTriangleBarycentrics()))
+            {
+                q.CommitNonOpaqueTriangleHit();
+            }
         }
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
@@ -165,6 +207,51 @@ IntroHit introTraceClosest(float3 origin, float3 dir)
     h.metallic = saturate(inst.material.x);
     h.roughness = clamp(inst.material.y, 0.045, 1.0);
     h.emissive = max(inst.emissive.rgb, float3(0.0, 0.0, 0.0)) * max(inst.material.z, 0.0);
+
+    const uint texCount = uint(max(introConst.sunColor.w, 0.0f) + 0.5f);
+    if (texCount > 0u)
+    {
+        const RTMaterialData mat = introMaterials[h.instance];
+        const float mip = bounce == 0u ? 0.0f : rtComputeRayConeMip(h.t, 0.5f);
+
+        const int baseTex = mat.textureIndices0.x;
+        if (baseTex >= 0 && uint(baseTex) < texCount && uint(baseTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            const float3 texRgb = introBindlessTextures[NonUniformResourceIndex(uint(baseTex))]
+                                      .SampleLevel(introLinear, uv, mip).rgb;
+            h.albedo = saturate(texRgb * mat.baseColorFactor.rgb);
+        }
+        else
+        {
+            h.albedo = saturate(mat.baseColorFactor.rgb);
+        }
+
+        const int mrTex = mat.textureIndices0.z;
+        if (mrTex >= 0 && uint(mrTex) < texCount && uint(mrTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            const float4 mr = introBindlessTextures[NonUniformResourceIndex(uint(mrTex))]
+                                  .SampleLevel(introLinear, uv, mip);
+            const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
+            if (workflow == 1u)
+            {
+                h.metallic = 0.0f;
+                h.roughness = clamp(1.0f - mr.a * mat.pbrFactors.y, 0.045f, 1.0f);
+            }
+            else
+            {
+                h.metallic = saturate(mr.b * mat.pbrFactors.x);
+                h.roughness = clamp(mr.g * mat.pbrFactors.y, 0.045f, 1.0f);
+            }
+        }
+
+        const int emTex = mat.textureIndices1.x;
+        if (emTex >= 0 && uint(emTex) < texCount && uint(emTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            h.emissive = max(introBindlessTextures[NonUniformResourceIndex(uint(emTex))]
+                                 .SampleLevel(introLinear, uv, mip).rgb * mat.emissiveFactor.rgb,
+                             float3(0.0, 0.0, 0.0)) * max(mat.emissiveFactor.a, 0.0f);
+        }
+    }
     return h;
 }
 
@@ -182,7 +269,11 @@ bool introTraceVisibility(float3 origin, float3 dir, float tmin, float tmax)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            q.CommitNonOpaqueTriangleHit();
+            if (introAcceptAlphaTest(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
+                                     q.CandidateTriangleBarycentrics()))
+            {
+                q.CommitNonOpaqueTriangleHit();
+            }
         }
     }
     return q.CommittedStatus() == COMMITTED_NOTHING;
@@ -209,7 +300,7 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 
     for (uint bounce = 0u; bounce < policy.maxBounces; ++bounce)
     {
-        const IntroHit h = introTraceClosest(rayOrigin, rayDir);
+        const IntroHit h = introTraceClosest(rayOrigin, rayDir, bounce);
         if (!h.hit)
         {
             radiance += throughput * introEnvironmentRadiance(rayDir);

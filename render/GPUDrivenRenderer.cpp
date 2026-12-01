@@ -8174,13 +8174,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		// Binding order is fixed by the shader (see shaders/intro/intro_reference_pt.slang): the MSC
 		// root-signature ABI uses one table per resource kind, each enumerated 0..N-1 in its own space.
-		const std::array<rhi::ArgumentBinding, 6> srvBindings{{
-			{0, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
-			{1, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
-			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{3, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
-			{4, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
-			{5, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+		const std::array<rhi::ArgumentBinding, 8> srvBindings{{
+			{0,  rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
+			{1,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+			{3,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{4,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{5,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{6,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
+			 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 		}};
 		const std::array<rhi::ArgumentBinding, 1> uavBindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
@@ -8377,17 +8380,40 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				return false;
 			}
 
-			const std::array<rhi::ArgumentWrite, 6> srvWrites{{
-				{.binding = 0, .type = rhi::ArgumentType::accelerationStructure,
-				 .accelerationStructure = m_asManager.getTLAS()},
-				{.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
-				{.binding = 2, .type = rhi::ArgumentType::sampledTexture,
-				 .textureView = getIBLEnvironmentView()},
-				// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
-				{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
-				{.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = vertexArena},
-				{.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = indexArena},
-			}};
+			const rhi::BufferHandle materialBuffer = m_geometryMaterialDB.getMaterialBuffer();
+			const auto bindlessTexViews = m_geometryMaterialDB.getBindlessTextureViews();
+			const uint32_t texLimit = (!materialBuffer.isNull() && !bindlessTexViews.empty())
+				? static_cast<uint32_t>(std::min<size_t>(
+					bindlessTexViews.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures))
+				: 0u;
+			// Pack bindless texture count into the unused sunColor.w slot (keeps 128B ABI intact).
+			m_introReferenceConstants.sunColor[3] = static_cast<float>(texLimit);
+
+			std::vector<rhi::ArgumentWrite> srvWrites;
+			srvWrites.reserve(7u + texLimit);
+			srvWrites.push_back({.binding = 0, .type = rhi::ArgumentType::accelerationStructure,
+			                     .accelerationStructure = m_asManager.getTLAS()});
+			srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
+			srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture,
+			                     .textureView = getIBLEnvironmentView()});
+			// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
+			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
+			srvWrites.push_back({.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = vertexArena});
+			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = indexArena});
+			if (!materialBuffer.isNull())
+			{
+				srvWrites.push_back({.binding = 6, .type = rhi::ArgumentType::storageBuffer,
+				                     .buffer = materialBuffer});
+			}
+			for (uint32_t i = 0u; i < texLimit; ++i)
+			{
+				if (!bindlessTexViews[i].isNull())
+				{
+					srvWrites.push_back({.binding = 16u, .arrayElement = i,
+					                     .type = rhi::ArgumentType::sampledTexture,
+					                     .textureView = bindlessTexViews[i]});
+				}
+			}
 			const std::array<rhi::ArgumentWrite, 1> uavWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::storageTexture,
 				 .textureView = m_introReferenceTarget.view()},
