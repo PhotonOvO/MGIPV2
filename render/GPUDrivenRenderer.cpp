@@ -17,6 +17,7 @@
 #include "_autogen/ao_denoise.slang.h"
 #include "_autogen/clustered_light_cull.slang.h"
 #include "_autogen/gtao.slang.h"
+#include "_autogen/pt_debug_quad.slang.h"
 #if DEMO_HAS_RTGI_KERNEL
 #include "_autogen/rtgi_trace.metallib.h"
 #include "_autogen/rt_reflection_trace.metallib.h"
@@ -7344,6 +7345,7 @@ namespace demo
 		}
 		shutdownTransparentVisibilityPatchResources();
 		shutdownPhase7Resources();
+		shutdownPTDebugQuadResources();
 		clearDDGIMeshSDF();
 		shutdownDDGIResources();
 		if (m_renderer.hasRHIDevice())
@@ -8582,6 +8584,276 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 		return true;
+	}
+
+	bool GPUDrivenRenderer::initPTDebugQuadResources()
+	{
+		if (m_ptDebugQuadReady)
+		{
+			return true;
+		}
+#ifdef USE_SLANG
+		if (!m_renderer.hasRHIDevice())
+		{
+			return false;
+		}
+		rhi::Device& device = getRHIDevice();
+		constexpr uint32_t kAtlasWidth = 1280u;
+		constexpr uint32_t kAtlasHeight = 720u;
+
+		m_ptDebugQuadImage = device.createTexture(rhi::TextureDesc{
+			.dimension = rhi::TextureDimension::e2D,
+			.format = rhi::TextureFormat::rgba8Unorm,
+			.usage = rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
+				| rhi::TextureUsageFlags::transferDst,
+			.extent = {kAtlasWidth, kAtlasHeight, 1u},
+			.mipLevels = 1u,
+			.arrayLayers = 1u,
+			.debugName = "PTDebugQuadAtlas",
+		});
+		if (m_ptDebugQuadImage.isNull())
+		{
+			return false;
+		}
+		m_ptDebugQuadView = device.createTextureView(rhi::TextureViewCreateDesc{
+			.image = m_ptDebugQuadImage,
+			.format = rhi::TextureFormat::rgba8Unorm,
+			.viewType = rhi::ImageViewType::e2D,
+			.aspect = rhi::TextureAspect::color,
+			.levelCount = 1u,
+			.layerCount = 1u,
+			.debugName = "PTDebugQuadAtlasView",
+		});
+		if (m_ptDebugQuadView.isNull())
+		{
+			shutdownPTDebugQuadResources();
+			return false;
+		}
+
+		const std::array<rhi::ArgumentBinding, 8> bindings{{
+			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+			{1, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{3, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{4, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{5, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{6, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{7, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+		}};
+		m_ptDebugQuadLayout = device.createArgumentLayout({
+			.bindings = bindings,
+			.debugName = "PTDebugQuad.Layout",
+		});
+		if (m_ptDebugQuadLayout.isNull())
+		{
+			shutdownPTDebugQuadResources();
+			return false;
+		}
+
+		for (uint32_t f = 0u; f < 3u; ++f)
+		{
+			m_ptDebugQuadTables[f] = m_renderer.createPersistentArgumentTable(m_ptDebugQuadLayout, "pt-debug-quad");
+			if (m_ptDebugQuadTables[f].isNull())
+			{
+				shutdownPTDebugQuadResources();
+				return false;
+			}
+		}
+
+		const std::array<rhi::ArgumentLayoutHandle, 1> layouts{{m_ptDebugQuadLayout}};
+		const std::array<rhi::RootBindingDesc, 1> roots{{
+			rhi::RootBindingDesc{
+				.slot = kPrimaryRootConstantsSlot,
+				.kind = rhi::RootBindingKind::constants,
+				.visibility = rhi::ShaderStage::compute,
+				.size = sizeof(glm::vec4) * 2u,
+				.alignment = 4u,
+			},
+		}};
+		const rhi::PipelineBindingSchemaStorage schema{layouts, roots};
+		m_ptDebugQuadPipeline = device.createComputePipeline(rhi::ComputePipelineDesc{
+			.shaderStage = rhi::ShaderEntry{
+				.stage = rhi::ShaderStage::compute,
+				.library = loadEmbeddedSpirvLibrary(
+					device, pt_debug_quad_slang,
+					std::size(pt_debug_quad_slang) * sizeof(uint32_t), "CS_PTDebugQuad"),
+				.entryPoint = "CS_PTDebugQuad",
+			},
+			.bindingSchema = schema.view(),
+			.threadgroupSize = {8u, 8u, 1u},
+			.specializationVariant = 0x7022u,
+		});
+		if (m_ptDebugQuadPipeline.isNull())
+		{
+			shutdownPTDebugQuadResources();
+			return false;
+		}
+
+		m_ptDebugQuadTextureId = registerDebugTexture(m_ptDebugQuadView);
+		m_ptDebugQuadLayoutInitialized = false;
+		m_ptDebugQuadReady = true;
+		return true;
+#else
+		return false;
+#endif
+	}
+
+	void GPUDrivenRenderer::shutdownPTDebugQuadResources()
+	{
+		m_ptDebugQuadReady = false;
+		m_ptDebugQuadLayoutInitialized = false;
+		if (m_ptDebugQuadTextureId != 0u)
+		{
+			unregisterDebugTexture(m_ptDebugQuadTextureId);
+			m_ptDebugQuadTextureId = 0u;
+		}
+		if (!m_renderer.hasRHIDevice())
+		{
+			m_ptDebugQuadPipeline = {};
+			m_ptDebugQuadTables.fill({});
+			m_ptDebugQuadLayout = {};
+			m_ptDebugQuadView = {};
+			m_ptDebugQuadImage = {};
+			return;
+		}
+		rhi::Device& device = getRHIDevice();
+		if (!m_ptDebugQuadPipeline.isNull())
+		{
+			device.destroyPipeline(m_ptDebugQuadPipeline);
+			m_ptDebugQuadPipeline = {};
+		}
+		for (auto& t : m_ptDebugQuadTables)
+		{
+			if (!t.isNull())
+			{
+				m_renderer.destroyArgumentTable(t);
+				t = {};
+			}
+		}
+		if (!m_ptDebugQuadLayout.isNull())
+		{
+			device.destroyArgumentLayout(m_ptDebugQuadLayout);
+			m_ptDebugQuadLayout = {};
+		}
+		if (!m_ptDebugQuadView.isNull())
+		{
+			device.destroyTextureView(m_ptDebugQuadView);
+			m_ptDebugQuadView = {};
+		}
+		if (!m_ptDebugQuadImage.isNull())
+		{
+			device.destroyTexture(m_ptDebugQuadImage);
+			m_ptDebugQuadImage = {};
+		}
+	}
+
+	void GPUDrivenRenderer::recordPTDebugQuad(const PassContext& context)
+	{
+		if (!m_ptDebugQuadConfig.enabled || context.commandBuffer == nullptr || context.params == nullptr)
+		{
+			return;
+		}
+		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
+		if (sceneView == nullptr || sceneView->sceneDepthView.isNull()
+		    || sceneView->gbufferViews[0].isNull() || sceneView->gbufferViews[1].isNull())
+		{
+			return;
+		}
+		if (!m_ptDebugQuadReady && !initPTDebugQuadResources())
+		{
+			return;
+		}
+
+		constexpr uint32_t kAtlasWidth = 1280u;
+		constexpr uint32_t kAtlasHeight = 720u;
+		const rhi::TextureSubresourceRange colorRange{
+			.aspect = rhi::TextureAspect::color,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		};
+		if (!m_ptDebugQuadLayoutInitialized)
+		{
+			const rhi::TextureBarrier initBarrier{
+				.texture = m_ptDebugQuadImage,
+				.before = rhi::ResourceState::Undefined,
+				.after = rhi::ResourceState::General,
+				.range = colorRange,
+			};
+			context.commandBuffer->resourceBarrier(std::span{&initBarrier, 1}, {});
+			m_ptDebugQuadLayoutInitialized = true;
+		}
+
+		const uint32_t slot = static_cast<uint32_t>(context.frameNumber % 3u);
+		const rhi::ArgumentTableHandle table = m_ptDebugQuadTables[slot];
+		if (table.isNull())
+		{
+			return;
+		}
+
+		const rhi::TextureViewHandle fallbackColor = sceneView->gbufferViews[0];
+		const rhi::TextureViewHandle giView = !m_rtgiDiffuseResolvedView.isNull()
+			? m_rtgiDiffuseResolvedView : fallbackColor;
+		const rhi::TextureViewHandle reflView = !m_rtReflectionResolvedView.isNull()
+			? m_rtReflectionResolvedView : fallbackColor;
+		const rhi::TextureViewHandle directView = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
+			? m_stochasticDirectLightFeature.getDirectDiffuseResolvedView() : fallbackColor;
+		const rhi::TextureViewHandle velView = !sceneView->velocityView.isNull()
+			? sceneView->velocityView : fallbackColor;
+
+		const std::array<rhi::ArgumentWrite, 8> writes{{
+			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_ptDebugQuadView},
+			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView},
+			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]},
+			{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[1]},
+			{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = giView,
+			 .accessIntent = !m_rtgiDiffuseResolvedView.isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 5, .type = rhi::ArgumentType::sampledTexture, .textureView = reflView,
+			 .accessIntent = !m_rtReflectionResolvedView.isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 6, .type = rhi::ArgumentType::sampledTexture, .textureView = directView,
+			 .accessIntent = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 7, .type = rhi::ArgumentType::sampledTexture, .textureView = velView},
+		}};
+		getRHIDevice().updateArgumentTable(table, writes);
+
+		float nearPlane = 0.1f;
+		if (context.params->cameraUniforms != nullptr)
+		{
+			const float projA = context.params->cameraUniforms->projection[2][2];
+			const float projB = context.params->cameraUniforms->projection[2][3];
+			if (std::abs(projA + 1.0f) > 1e-5f)
+			{
+				nearPlane = std::max(std::abs(projB / (projA + 1.0f)), 0.01f);
+			}
+		}
+
+		struct PTDebugQuadPush
+		{
+			glm::vec4 params0;
+			glm::vec4 params1;
+		} push{
+			.params0 = glm::vec4(static_cast<float>(kAtlasWidth), static_cast<float>(kAtlasHeight),
+			                     nearPlane, std::max(m_ptDebugQuadConfig.exposure, 0.05f)),
+			.params1 = glm::vec4(static_cast<float>(m_ptDebugQuadConfig.quadrantModes[0]),
+			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[1]),
+			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[2]),
+			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[3])),
+		};
+
+		context.commandBuffer->beginEvent("PTDebugQuad");
+		rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
+		enc->setPipeline(m_ptDebugQuadPipeline);
+		enc->setArgumentTable(0, table);
+		enc->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
+		enc->dispatch(rhi::DispatchDesc{(kAtlasWidth + 7u) / 8u, (kAtlasHeight + 7u) / 8u, 1u});
+		context.commandBuffer->endEncoding();
+		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::fragmentShader,
+		                               rhi::HazardFlags::textureWrites);
+		context.commandBuffer->endEvent();
 	}
 
 	void GPUDrivenRenderer::render(const RenderParams& params)

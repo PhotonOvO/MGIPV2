@@ -1,0 +1,170 @@
+// pt_debug_quad.slang - 2x2 diagnostic quad atlas for the PT Debug View window.
+//
+// Each quadrant renders one selectable G-Buffer or RT signal into a 1280x720 rgba8Unorm atlas
+// sampled by ImGui, while the center inset displays the live Path Trace / Final Color output.
+#include "shader_io.h"
+
+[[vk::binding(0, 0)]] RWTexture2D<float4> outAtlas       DEMO_REGISTER(u0);
+[[vk::binding(1, 0)]] Texture2D<float>    sceneDepth     DEMO_REGISTER(t0);
+[[vk::binding(2, 0)]] Texture2D<float4>   gbuffer0       DEMO_REGISTER(t1);
+[[vk::binding(3, 0)]] Texture2D<float4>   gbuffer1       DEMO_REGISTER(t2);
+[[vk::binding(4, 0)]] Texture2D<float4>   rtgiResolved   DEMO_REGISTER(t3);
+[[vk::binding(5, 0)]] Texture2D<float4>   rtReflResolved DEMO_REGISTER(t4);
+[[vk::binding(6, 0)]] Texture2D<float4>   rtDirectDiff   DEMO_REGISTER(t5);
+[[vk::binding(7, 0)]] Texture2D<float2>   velocityTex    DEMO_REGISTER(t6);
+
+struct PTDebugQuadPush
+{
+    float4 params0; // xy = atlasSize, z = nearPlane, w = exposure
+    float4 params1; // x = TL mode, y = TR mode, z = BL mode, w = BR mode
+};
+
+[[vk::push_constant]] ConstantBuffer<PTDebugQuadPush> debugPush;
+
+float3 ptDebugDecodeNormalOct(float2 encoded)
+{
+    float2 f = encoded * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0)
+    {
+        float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return normalize(n);
+}
+
+float3 ptDebugLinearToSrgb(float3 c)
+{
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, float3(1e-6, 1e-6, 1e-6)), float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+    return float3(c.x <= 0.0031308 ? lo.x : hi.x,
+                  c.y <= 0.0031308 ? lo.y : hi.y,
+                  c.z <= 0.0031308 ? lo.z : hi.z);
+}
+
+float3 ptDebugToneMap(float3 hdr, float exposure)
+{
+    float3 v = max(hdr * max(exposure, 0.01), float3(0.0, 0.0, 0.0));
+    return ptDebugLinearToSrgb(v / (1.0 + v));
+}
+
+int2 ptDebugLoadCoord(Texture2D<float4> tex, float2 uv)
+{
+    uint w = 1u, h = 1u;
+    tex.GetDimensions(w, h);
+    return clamp(int2(uv * float2(w, h)), int2(0, 0), int2(max(w, 1u) - 1u, max(h, 1u) - 1u));
+}
+
+int2 ptDebugLoadCoordF1(Texture2D<float> tex, float2 uv)
+{
+    uint w = 1u, h = 1u;
+    tex.GetDimensions(w, h);
+    return clamp(int2(uv * float2(w, h)), int2(0, 0), int2(max(w, 1u) - 1u, max(h, 1u) - 1u));
+}
+
+int2 ptDebugLoadCoordF2(Texture2D<float2> tex, float2 uv)
+{
+    uint w = 1u, h = 1u;
+    tex.GetDimensions(w, h);
+    return clamp(int2(uv * float2(w, h)), int2(0, 0), int2(max(w, 1u) - 1u, max(h, 1u) - 1u));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
+{
+    const uint2 atlasSize = uint2(max(debugPush.params0.xy, float2(2.0, 2.0)) + 0.5);
+    if (tid.x >= atlasSize.x || tid.y >= atlasSize.y)
+    {
+        return;
+    }
+
+    const uint2 halfSize = atlasSize / 2u;
+    const uint qx = tid.x >= halfSize.x ? 1u : 0u;
+    const uint qy = tid.y >= halfSize.y ? 1u : 0u;
+    const uint2 localCoord = tid.xy - uint2(qx * halfSize.x, qy * halfSize.y);
+    const float2 uv = (float2(localCoord) + 0.5) / float2(max(halfSize, uint2(1u, 1u)));
+
+    uint mode = 0u;
+    if (qy == 0u && qx == 0u) mode = uint(debugPush.params1.x + 0.5);
+    else if (qy == 0u && qx == 1u) mode = uint(debugPush.params1.y + 0.5);
+    else if (qy == 1u && qx == 0u) mode = uint(debugPush.params1.z + 0.5);
+    else mode = uint(debugPush.params1.w + 0.5);
+
+    const float depth = sceneDepth.Load(int3(ptDebugLoadCoordF1(sceneDepth, uv), 0));
+    const bool isSky = depth <= 1e-5;
+    const float exposure = max(debugPush.params0.w, 0.05);
+
+    float3 color = float3(0.0, 0.0, 0.0);
+    if (mode == 0u) // Linear Depth (near bright, far dark)
+    {
+        if (!isSky)
+        {
+            const float nearPlane = max(debugPush.params0.z, 0.01);
+            const float viewZ = nearPlane / max(depth, 1e-6);
+            const float d = 1.0 / (1.0 + viewZ * 0.10);
+            color = float3(d, d, d);
+        }
+    }
+    else if (mode == 1u) // World Normal
+    {
+        if (!isSky)
+        {
+            const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+            const float3 n = ptDebugDecodeNormalOct(gb1.rg);
+            color = saturate(n * 0.5 + 0.5);
+        }
+    }
+    else if (mode == 2u) // Albedo (BaseColor)
+    {
+        if (!isSky)
+        {
+            const float4 gb0 = gbuffer0.Load(int3(ptDebugLoadCoord(gbuffer0, uv), 0));
+            color = ptDebugLinearToSrgb(gb0.rgb);
+        }
+    }
+    else if (mode == 3u) // Roughness / Metallic
+    {
+        if (!isSky)
+        {
+            const float4 gb0 = gbuffer0.Load(int3(ptDebugLoadCoord(gbuffer0, uv), 0));
+            const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+            const float rough = saturate(gb0.a);
+            const float metal = saturate(gb1.b);
+            // Smoothness/roughness grayscale with warm gold highlight on metallic surfaces.
+            color = lerp(float3(rough, rough, rough), float3(1.0, 0.92, 0.72), metal);
+        }
+    }
+    else if (mode == 4u) // RTGI Irradiance
+    {
+        const float4 gi = rtgiResolved.Load(int3(ptDebugLoadCoord(rtgiResolved, uv), 0));
+        color = ptDebugToneMap(gi.rgb, exposure);
+    }
+    else if (mode == 5u) // RT Reflections
+    {
+        const float4 refl = rtReflResolved.Load(int3(ptDebugLoadCoord(rtReflResolved, uv), 0));
+        color = refl.a < 0.0 ? float3(0.04, 0.04, 0.05) : ptDebugToneMap(refl.rgb, exposure);
+    }
+    else if (mode == 6u) // RT Direct Diffuse
+    {
+        const float4 dir = rtDirectDiff.Load(int3(ptDebugLoadCoord(rtDirectDiff, uv), 0));
+        color = ptDebugToneMap(dir.rgb, exposure);
+    }
+    else if (mode == 7u) // Motion Vectors
+    {
+        const float2 vel = velocityTex.Load(int3(ptDebugLoadCoordF2(velocityTex, uv), 0));
+        color = float3(saturate(abs(vel.x) * 40.0), saturate(abs(vel.y) * 40.0), 0.12);
+    }
+    else // Material AO
+    {
+        if (!isSky)
+        {
+            const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+            const float ao = saturate(gb1.a);
+            color = float3(ao, ao, ao);
+        }
+    }
+
+    outAtlas[tid.xy] = float4(saturate(color), 1.0);
+}

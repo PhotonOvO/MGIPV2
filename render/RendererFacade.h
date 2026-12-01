@@ -139,6 +139,8 @@ namespace demo
 		void setIntroReferenceTargetSamples(uint32_t samples);
 		void setIntroReferenceMaxBounces(uint32_t bounces);
 		void resetIntroReferenceAccumulation();
+		void setPTDebugQuadConfig(const PTDebugQuadConfig& config);
+		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const;
 		[[nodiscard]] FlaxGIDebugStatus getFlaxGIDebugStatus() const;
 		[[nodiscard]] FlaxGIDebugSnapshot getFlaxGIDebugSnapshot() const;
 		[[nodiscard]] FlaxGIDebugViewSet getFlaxGIDebugViewSet() const;

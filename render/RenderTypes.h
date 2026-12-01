@@ -611,4 +611,13 @@ namespace demo
 		uint32_t flags{0u};
 		uint32_t result{shaderio::LGPUCullResultVisible};
 	};
+
+	struct PTDebugQuadConfig
+	{
+		bool enabled{false};
+		// 0=Depth, 1=WorldNormal, 2=Albedo, 3=Roughness/Metallic, 4=RTGI, 5=RTReflection,
+		// 6=RTDirectDiffuse, 7=MotionVectors, 8=MaterialAO
+		std::array<uint32_t, 4> quadrantModes{0u, 1u, 2u, 3u};
+		float exposure{1.0f};
+	};
 } // namespace demo

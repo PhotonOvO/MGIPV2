@@ -1996,6 +1996,10 @@ namespace demo
 		void setIntroReferenceTargetSamples(uint32_t samples);
 		void setIntroReferenceMaxBounces(uint32_t bounces);
 		void resetIntroReferenceAccumulation() { m_introReferenceState.restartedThisFrame = true; }
+		void setPTDebugQuadConfig(const PTDebugQuadConfig& config) { m_ptDebugQuadConfig = config; }
+		[[nodiscard]] const PTDebugQuadConfig& getPTDebugQuadConfig() const { return m_ptDebugQuadConfig; }
+		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const { return m_ptDebugQuadTextureId; }
+		void recordPTDebugQuad(const struct PassContext& context);
 
 		// Feature 002 T016: records the built-in reference path tracer for this frame. Returns false
 		// when the pass is not scheduled, converged, or its resources are not ready, so the caller can
@@ -2013,6 +2017,17 @@ namespace demo
 		rhi::ArgumentTableHandle m_introRefSrvTables[3]{};
 		rhi::ArgumentTableHandle m_introRefUavTables[3]{};
 		rhi::ArgumentTableHandle m_introRefSamplerTables[3]{};
+		bool initPTDebugQuadResources();
+		void shutdownPTDebugQuadResources();
+		PTDebugQuadConfig m_ptDebugQuadConfig{};
+		rhi::TextureHandle m_ptDebugQuadImage{};
+		rhi::TextureViewHandle m_ptDebugQuadView{};
+		ImGuiRhiRenderer::TextureID m_ptDebugQuadTextureId{0u};
+		rhi::ArgumentLayoutHandle m_ptDebugQuadLayout{};
+		std::array<rhi::ArgumentTableHandle, 3> m_ptDebugQuadTables{};
+		rhi::PipelineHandle m_ptDebugQuadPipeline{};
+		bool m_ptDebugQuadReady{false};
+		bool m_ptDebugQuadLayoutInitialized{false};
 		ReferenceTarget m_introReferenceTarget{};
 		rhi::TextureHandle m_introReferenceInitializedImage{};
 		ReferenceAccumulatorState m_introReferenceState{};

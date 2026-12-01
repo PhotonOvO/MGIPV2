@@ -120,6 +120,7 @@ public:
     bool ptReference{false};
     uint32_t ptRefSamples{256u};
     bool noSharc{false};
+    bool ptDebugWindow{false};
     bool rtDirect{false};
     bool noRtDirect{false};
     bool rtao{false};
@@ -403,6 +404,10 @@ public:
       const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
       m_renderer.setIntroSchedule(introSchedule);
       m_renderer.setIntroReferenceTargetSamples(m_automationOptions.ptRefSamples);
+      if(m_automationOptions.ptDebugWindow)
+      {
+        m_showPTDebugWindow = true;
+      }
       if(!m_automationOptions.ptReference && m_automationOptions.introStep >= 0)
       {
         const demo::IntroStepPreset& preset = demo::introPreset(introSchedule.activeStep);
@@ -1662,6 +1667,7 @@ private:
           {
             m_pendingDDGIConfig.defer(giConfig);
           }
+          ImGui::Checkbox("PT Debug Window (4-Corner + Center)", &m_showPTDebugWindow);
         }
         ImGui::Separator();
         ImGui::SliderFloat("Shadow Distance", &m_lightSettings.shadowDistance, 10.0f, 250.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
@@ -2197,6 +2203,7 @@ private:
         {
           drawFlaxDebugUI();
         }
+        drawPTDebugWindow();
       }
 
       framePhase = "Render";
@@ -2661,6 +2668,9 @@ private:
   demo::editor::LogicalViewportPoint m_p6NativeHitPoint{};
   demo::editor::LogicalViewportPoint m_p6NativeBlankPoint{};
 
+  bool m_showPTDebugWindow{false};
+  demo::PTDebugQuadConfig m_ptDebugQuadConfig{};
+  float m_ptDebugCenterScale{0.42f};
   EditorVisualStage m_editorVisualStage{EditorVisualStage::idle};
   bool m_editorVisualEnabled{false};
   bool m_editorVisualStateWritten{false};
@@ -2822,6 +2832,7 @@ private:
   }
 
   void drawFlaxDebugUI();
+  void drawPTDebugWindow();
   void drawRTGIConfigUI(demo::DDGIConfig& config, bool& changed);
   void drawFlaxDebugViewportOverlay(const ImVec2& viewportMin, const ImVec2& viewportMax);
   void updateCameraInput();
@@ -9190,6 +9201,170 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
   {
     m_pendingDDGIConfig.defer(config);
   }
+  ImGui::End();
+}
+
+inline void MinimalLatestApp::drawPTDebugWindow()
+{
+  m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
+  if(!m_showPTDebugWindow)
+  {
+    m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
+    return;
+  }
+
+  ImGui::SetNextWindowSize(ImVec2(1120.0f, 680.0f), ImGuiCond_FirstUseEver);
+  if(!ImGui::Begin("PT Debug View", &m_showPTDebugWindow))
+  {
+    m_ptDebugQuadConfig.enabled = false;
+    m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
+    ImGui::End();
+    return;
+  }
+
+  static constexpr const char* kModeNames[] = {
+    "Depth",
+    "World Normal",
+    "Albedo",
+    "Roughness / Metallic",
+    "RTGI Irradiance",
+    "RT Reflections",
+    "RT Direct Diffuse",
+    "Motion Vectors",
+    "Material AO",
+  };
+  constexpr int kModeCount = static_cast<int>(IM_ARRAYSIZE(kModeNames));
+
+  if(ImGui::Button("G-Buffer 4-Up"))
+  {
+    m_ptDebugQuadConfig.quadrantModes = {0u, 1u, 2u, 3u};
+  }
+  ImGui::SameLine();
+  if(ImGui::Button("RT Signals 4-Up"))
+  {
+    m_ptDebugQuadConfig.quadrantModes = {6u, 4u, 5u, 0u};
+  }
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(110.0f);
+  ImGui::SliderFloat("Center Size", &m_ptDebugCenterScale, 0.25f, 0.65f, "%.2f");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(100.0f);
+  ImGui::SliderFloat("Exposure", &m_ptDebugQuadConfig.exposure, 0.2f, 4.0f, "%.2f");
+
+  const char* cornerLabels[4] = {"TL", "TR", "BL", "BR"};
+  for(int i = 0; i < 4; ++i)
+  {
+    if(i > 0) ImGui::SameLine();
+    int mode = static_cast<int>(std::min<uint32_t>(m_ptDebugQuadConfig.quadrantModes[i],
+                                                   static_cast<uint32_t>(kModeCount - 1)));
+    ImGui::SetNextItemWidth(135.0f);
+    std::string comboLabel = std::string(cornerLabels[i]) + "##PTDebugQ" + std::to_string(i);
+    if(ImGui::Combo(comboLabel.c_str(), &mode, kModeNames, kModeCount))
+    {
+      m_ptDebugQuadConfig.quadrantModes[i] = static_cast<uint32_t>(std::clamp(mode, 0, kModeCount - 1));
+    }
+  }
+
+  m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
+  m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
+
+  ImGui::Separator();
+
+  const ImVec2 avail = ImGui::GetContentRegionAvail();
+  if(avail.x > 16.0f && avail.y > 16.0f)
+  {
+    constexpr float kTargetAspect = 16.0f / 9.0f;
+    float canvasW = avail.x;
+    float canvasH = canvasW / kTargetAspect;
+    if(canvasH > avail.y)
+    {
+      canvasH = avail.y;
+      canvasW = canvasH * kTargetAspect;
+    }
+    const ImVec2 cursor = ImGui::GetCursorScreenPos();
+    const ImVec2 canvasMin(cursor.x + (avail.x - canvasW) * 0.5f,
+                           cursor.y + (avail.y - canvasH) * 0.5f);
+    const ImVec2 canvasMax(canvasMin.x + canvasW, canvasMin.y + canvasH);
+    const ImVec2 canvasMid((canvasMin.x + canvasMax.x) * 0.5f,
+                           (canvasMin.y + canvasMax.y) * 0.5f);
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddRectFilled(canvasMin, canvasMax, IM_COL32(16, 16, 20, 255));
+
+    // 1. Background 2x2 debug quad atlas filling all four corners.
+    const demo::ImGuiRhiRenderer::TextureID quadTexId = m_renderer.getPTDebugQuadTextureId();
+    if(quadTexId != 0u)
+    {
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), canvasMin, canvasMax);
+    }
+
+    // Thin crosshair dividing the 4 corners.
+    const ImU32 dividerCol = IM_COL32(255, 255, 255, 72);
+    drawList->AddLine(ImVec2(canvasMid.x, canvasMin.y), ImVec2(canvasMid.x, canvasMax.y), dividerCol, 1.0f);
+    drawList->AddLine(ImVec2(canvasMin.x, canvasMid.y), ImVec2(canvasMax.x, canvasMid.y), dividerCol, 1.0f);
+
+    // Outer-corner labels for the 4 debug quadrants.
+    const auto drawCornerBadge = [&](const ImVec2& anchor, bool rightAlign, bool bottomAlign, const char* text)
+    {
+      const ImVec2 textSize = ImGui::CalcTextSize(text);
+      const float padX = 6.0f;
+      const float padY = 3.0f;
+      const float boxW = textSize.x + padX * 2.0f;
+      const float boxH = textSize.y + padY * 2.0f;
+      const float x = rightAlign ? (anchor.x - boxW - 6.0f) : (anchor.x + 6.0f);
+      const float y = bottomAlign ? (anchor.y - boxH - 6.0f) : (anchor.y + 6.0f);
+      drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(0, 0, 0, 170), 3.0f);
+      drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
+    };
+    const auto modeName = [&](uint32_t m) -> const char*
+    {
+      return m < static_cast<uint32_t>(kModeCount) ? kModeNames[m] : "Debug";
+    };
+    drawCornerBadge(ImVec2(canvasMin.x, canvasMin.y), false, false, modeName(m_ptDebugQuadConfig.quadrantModes[0]));
+    drawCornerBadge(ImVec2(canvasMax.x, canvasMin.y), true,  false, modeName(m_ptDebugQuadConfig.quadrantModes[1]));
+    drawCornerBadge(ImVec2(canvasMin.x, canvasMax.y), false, true,  modeName(m_ptDebugQuadConfig.quadrantModes[2]));
+    drawCornerBadge(ImVec2(canvasMax.x, canvasMax.y), true,  true,  modeName(m_ptDebugQuadConfig.quadrantModes[3]));
+
+    // 2. Centered PT / Final Color inset over the intersection of the 4 debug quadrants.
+    const float insetW = canvasW * m_ptDebugCenterScale;
+    const float insetH = canvasH * m_ptDebugCenterScale;
+    const ImVec2 insetMin(canvasMid.x - insetW * 0.5f, canvasMid.y - insetH * 0.5f);
+    const ImVec2 insetMax(canvasMid.x + insetW * 0.5f, canvasMid.y + insetH * 0.5f);
+
+    drawList->AddRectFilled(ImVec2(insetMin.x - 4.0f, insetMin.y - 4.0f),
+                            ImVec2(insetMax.x + 4.0f, insetMax.y + 4.0f),
+                            IM_COL32(0, 0, 0, 200), 6.0f);
+    const demo::TextureHandle outputTex = m_renderer.getViewportTextureHandle();
+    const ImTextureID ptTexId = m_renderer.getViewportTextureID(outputTex);
+    if(ptTexId != ImTextureID{})
+    {
+      drawList->AddImage(ptTexId, insetMin, insetMax);
+    }
+    drawList->AddRect(insetMin, insetMax, IM_COL32(255, 72, 82, 240), 4.0f, 0, 2.5f);
+
+    // Center badge showing live PT / Hybrid step status.
+    const demo::IntroFrameSchedule introSched = m_renderer.getIntroSchedule();
+    std::string centerLabel;
+    if(introSched.mode == demo::IntroMode::Reference)
+    {
+      const demo::ReferenceAccumulatorState st = m_renderer.getIntroReferenceState();
+      centerLabel = "Reference PT (" + std::to_string(st.accumulatedSamples) + "/"
+                  + (st.targetSamples == 0u ? std::string("inf") : std::to_string(st.targetSamples)) + ")";
+    }
+    else
+    {
+      centerLabel = "PT Result | " + std::string(demo::introPreset(introSched.activeStep).label);
+    }
+    const ImVec2 lblSize = ImGui::CalcTextSize(centerLabel.c_str());
+    drawList->AddRectFilled(ImVec2(insetMin.x + 6.0f, insetMin.y + 6.0f),
+                            ImVec2(insetMin.x + 18.0f + lblSize.x, insetMin.y + 12.0f + lblSize.y),
+                            IM_COL32(0, 0, 0, 185), 3.0f);
+    drawList->AddText(ImVec2(insetMin.x + 12.0f, insetMin.y + 9.0f),
+                      IM_COL32(255, 255, 255, 250), centerLabel.c_str());
+
+    ImGui::Dummy(avail);
+  }
+
   ImGui::End();
 }
 inline void MinimalLatestApp::drawCSMDebugPanel()

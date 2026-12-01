@@ -324,6 +324,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noSharc = true;
 		}
+		else if(argument == "--pt-debug-window")
+		{
+			options.ptDebugWindow = true;
+		}
 		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
 		{
 			options.dumpFrameHdrPath = std::filesystem::path(std::string(value));

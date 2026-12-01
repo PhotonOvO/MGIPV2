@@ -522,4 +522,14 @@ namespace demo
 		m_gpuDrivenRenderer.resetIntroReferenceAccumulation();
 	}
 
+	void RendererFacade::setPTDebugQuadConfig(const PTDebugQuadConfig& config)
+	{
+		m_gpuDrivenRenderer.setPTDebugQuadConfig(config);
+	}
+
+	ImGuiRhiRenderer::TextureID RendererFacade::getPTDebugQuadTextureId() const
+	{
+		return m_gpuDrivenRenderer.getPTDebugQuadTextureId();
+	}
+
 } // namespace demo
