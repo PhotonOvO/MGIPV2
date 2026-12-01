@@ -8356,9 +8356,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
 			{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
 		}};
+		// Write the scene HDR colour target directly. Routing the accumulation through a blit left the
+		// result sample-count invariant, which a composited mean cannot be - so the transfer path was
+		// never reading what the kernel wrote. One UAV write removes the whole question.
+		const rhi::TextureViewHandle sceneHdrView = getSceneColorHdrView();
+		if (sceneHdrView.isNull())
+		{
+			return false;
+		}
 		const std::array<rhi::ArgumentWrite, 1> uavWrites{{
-			{.binding = 0, .type = rhi::ArgumentType::storageTexture,
-			 .textureView = m_introReferenceTarget.view()},
+			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = sceneHdrView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = m_linearClampSamplerHandle},
@@ -8381,36 +8388,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		context.commandBuffer->endEncoding();
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 		                               rhi::HazardFlags::textureWrites);
-
-		// Composite. The accumulator and the scene HDR colour target share rgba16Sfloat, so this is a
-		// straight blit and the existing final colour pass keeps ownership of the single tone map.
-		// Doing it here rather than in the combine shader is deliberate: Reference mode has no
-		// direct/diffuse/specular split to combine, it has one converged radiance value.
-		const rhi::TextureHandle sceneHdr = getSceneColorHdrImage();
-		if (sceneHdr.isNull() || getSceneColorHdrFormat() != rhi::TextureFormat::rgba16Sfloat)
-		{
-			if (!m_introReferenceLogged)
-			{
-				m_introReferenceLogged = true;
-				LOGI("[IntroRef] composite skipped: scene HDR target missing or not rgba16Sfloat");
-			}
-			return false;
-		}
-		{
-			rhi::ComputeEncoder* blitEncoder = context.commandBuffer->beginComputePass();
-			rhi::TextureBlitDesc blit{};
-			blit.srcTexture = m_introReferenceTarget.image();
-			blit.dstTexture = sceneHdr;
-			blit.aspect = rhi::TextureAspect::color;
-			blit.srcOffsets[1] = {static_cast<int32_t>(extent.width),
-			                      static_cast<int32_t>(extent.height), 1};
-			blit.dstOffsets[1] = {static_cast<int32_t>(extent.width),
-			                      static_cast<int32_t>(extent.height), 1};
-			blitEncoder->blitTexture(blit);
-			context.commandBuffer->endEncoding();
-			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
-			                               rhi::HazardFlags::textureWrites);
-		}
 
 		if (!m_introReferenceLogged)
 		{
