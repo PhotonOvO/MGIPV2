@@ -330,7 +330,8 @@ namespace demo
 		{
 			RTGIParamsCBV reflParams = params;
 			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
-			reflParams.params0[2] = 1.0f;
+			// Keep the same intensity scale as diffuse RTGI so rough specular matches diffuse GI energy.
+			reflParams.params0[2] = params.params0[2];
 			reflParams.params3[0] = rtgiConfig.rtgiReflectionRoughnessCutoff;
 			// 1.B Pure HWRT Reflection: 8x8 Tile Classify + Stream Compaction -> dispatchIndirect
 			// (skips sky and rough tiles above roughnessCutoff completely).
@@ -342,7 +343,10 @@ namespace demo
 				sceneView->gbufferViews[0],
 				sceneView->sceneDepthView,
 				m_renderer->getRTReflectionRawView());
-			reflParams.params4[3] = classified ? 1.0f : 0.0f;
+			// Encode indirect tile-dispatch in params3.z (bit 128) so params4.w keeps the
+			// radiance-cache frame tag intact for rtQueryRadianceCache inside the reflection kernel.
+			const uint32_t reflFlags = flags | (classified ? 128u : 0u);
+			reflParams.params3[2] = static_cast<float>(reflFlags);
 			dispatchKernel(1u,
 			               m_renderer->getRTReflectionPipelineHandle(),
 			               m_renderer->getRTReflectionRawView(),

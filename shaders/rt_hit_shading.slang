@@ -69,6 +69,8 @@ static const uint kRTGIFlagSkyNee        = 32u;
 // surface, so "the reference lights it but we do not" can be attributed to the normal or to the
 // occlusion ray. Enabled from the CPU with MGIP_RTGI_DEBUG=12.
 static const uint kRTGIFlagSunDiagnostic = 64u;
+// Reflection kernel indirect tile-list dispatch (keeps params4.w free for radiance-cache tag).
+static const uint kRTGIFlagIndirectTileDispatch = 128u;
 
 static const float kRTGITwoPi = 6.28318530718f;
 static const float kRTGIPi    = 3.14159265359f;

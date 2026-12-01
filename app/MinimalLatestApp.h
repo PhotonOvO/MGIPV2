@@ -402,6 +402,25 @@ public:
       const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
       m_renderer.setIntroSchedule(introSchedule);
       m_renderer.setIntroReferenceTargetSamples(m_automationOptions.ptRefSamples);
+      if(!m_automationOptions.ptReference && m_automationOptions.introStep >= 0)
+      {
+        const demo::IntroStepPreset& preset = demo::introPreset(introSchedule.activeStep);
+        demo::DDGIConfig stepConfig = m_renderer.getDDGIConfig();
+        const bool useGi = preset.useRTGI || preset.useUnifiedIndirect;
+        const bool useRefl = preset.useRTReflections || preset.useUnifiedIndirect;
+        const bool useDirect = preset.directLighting != demo::IntroDirectLightingMode::RasterUnshadowed;
+        stepConfig.rtaoEnabled = preset.useRTAO && !useGi;
+        stepConfig.rtgiEnabled = useGi;
+        stepConfig.rtgiReflectionsEnabled = useRefl;
+        if(useRefl)
+        {
+          // Step 3+ traces reflections across all roughnesses (no artificial 0.6 skip cutoff).
+          stepConfig.rtgiReflectionRoughnessCutoff = 1.0f;
+        }
+        stepConfig.hybridRTDirectLightingEnabled = useDirect;
+        stepConfig.radianceCacheEnabled = preset.useSHaRC;
+        m_renderer.setDDGIConfig(stepConfig);
+      }
       LOGI("[IntroSchedule] mode=%s step=%u passes=%u suppressed=0x%02X clamped=%d ref_samples=%u",
            demo::introModeName(introSchedule.mode), static_cast<unsigned>(introSchedule.activeStep),
            introSchedule.passCount(), introSchedule.suppressedSubstitutes,
