@@ -122,9 +122,12 @@ IntroHit introTraceClosest(float3 origin, float3 dir)
     // arena; invert the ray direction as a conservative stand-in and note it in the contract.
     h.geoNormal = normalize(-dir + n * 0.0);
 
-    const IntroInstanceRecord rec = { introInstances[h.instance * 3u + 0u],
-                                      introInstances[h.instance * 3u + 1u],
-                                      introInstances[h.instance * 3u + 2u] };
+    // RTInstanceShading (render/scene/GPUGeometryMaterialDB.h) is 7 float4s (112 bytes):
+    // [0] baseColor, [1] material, [2] emissive, [3] geometry, [4..6] normalRow0..2.
+    const uint instBase = h.instance * 7u;
+    const IntroInstanceRecord rec = { introInstances[instBase + 0u],
+                                      introInstances[instBase + 1u],
+                                      introInstances[instBase + 2u] };
     h.albedo = saturate(rec.baseColor.rgb);
     h.metallic = saturate(rec.material.x);
     h.roughness = clamp(rec.material.y, 0.045, 1.0);
@@ -157,7 +160,10 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 {
     const float2 uv = (float2(pixel) + introRngNext2(rng)) * introConst.extentAndInv.zw;
     const float tanHalfFov = introConst.cameraForward.w;
-    const float2 ndc = uv * 2.0 - 1.0;
+    float2 ndc = uv * 2.0 - 1.0;
+#if DEMO_FRAMEBUFFER_Y_FLIP
+    ndc.y = -ndc.y;
+#endif
     const float3 dir = normalize(introConst.cameraForward.xyz
                                  + introConst.cameraRight.xyz * (ndc.x * tanHalfFov * introConst.cameraRight.w)
                                  + cross(introConst.cameraRight.xyz, introConst.cameraForward.xyz)
