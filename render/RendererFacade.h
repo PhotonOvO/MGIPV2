@@ -130,6 +130,10 @@ namespace demo
 		void resetDDGIHistory();
 		[[nodiscard]] DDGIConfig getDDGIConfig() const;
 		void setDDGIConfig(const DDGIConfig& config);
+		// Feature 002: the app is the single owner of CLI/settings and builds the intro schedule once;
+		// the facade only forwards it so passes never consult renderer predicates.
+		void setIntroSchedule(const IntroFrameSchedule& schedule);
+		[[nodiscard]] IntroFrameSchedule getIntroSchedule() const;
 		[[nodiscard]] FlaxGIDebugStatus getFlaxGIDebugStatus() const;
 		[[nodiscard]] FlaxGIDebugSnapshot getFlaxGIDebugSnapshot() const;
 		[[nodiscard]] FlaxGIDebugViewSet getFlaxGIDebugViewSet() const;

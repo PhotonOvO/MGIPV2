@@ -8168,6 +8168,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		updateRTSchedule();
 		// Forward into the pass context so passes consult the schedule rather than the renderer.
 		getRenderDevice().m_rtSchedule = &m_rtSchedule;
+		getRenderDevice().m_introSchedule = &m_introSchedule;
 		// Consume the transient editor material preview before preparing draw data.
 		if (m_editorMaterialColorPreview != params.editorMaterialColorPreview)
 		{

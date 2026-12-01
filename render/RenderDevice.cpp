@@ -3851,6 +3851,7 @@ namespace demo
 		};
 		context.executor = &passExecutor;
 		context.rtSchedule = m_rtSchedule;
+		context.introSchedule = m_introSchedule;
 		resetPassGpuProfileQueries(*context.commandBuffer, currentFrameIndex);
 
 		{

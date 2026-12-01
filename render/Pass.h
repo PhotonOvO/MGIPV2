@@ -15,6 +15,9 @@ namespace demo
 	struct RenderParams;
 	struct SceneUploadResult;
 	struct FeatureSchedule;
+	// Forward declared for the same reason as FeatureSchedule: PassContext carries a pointer and must
+	// not pull the whole intro pipeline header into every pass translation unit.
+	struct IntroFrameSchedule;
 	class PassExecutor;
 
 	struct PassContext
@@ -47,6 +50,11 @@ namespace demo
 		// instead of asking the renderer whether its effect is active. Null when no hybrid RT
 		// pipeline is present, which reads as "no ray-traced feature runs".
 		const FeatureSchedule* rtSchedule{nullptr};
+		// Feature 002 intro schedule. Separate from rtSchedule on purpose: rtSchedule answers "which
+		// hybrid features are on this frame" (feature 001, extracted from renderer predicates), while
+		// this answers "which RTXPT IntroSample step is active and therefore which passes must run".
+		// Merging them would put two different ownership models behind one pointer.
+		const IntroFrameSchedule* introSchedule{nullptr};
 	};
 
 	enum class ResourceAccess : uint8_t

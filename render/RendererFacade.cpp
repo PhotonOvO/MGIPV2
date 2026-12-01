@@ -486,4 +486,15 @@ namespace demo
 	{
 		return gpuDriven().isExperimentalMeshletPathEnabled();
 	}
+
+	void RendererFacade::setIntroSchedule(const IntroFrameSchedule& schedule)
+	{
+		m_gpuDrivenRenderer.setIntroSchedule(schedule);
+	}
+
+	IntroFrameSchedule RendererFacade::getIntroSchedule() const
+	{
+		return m_gpuDrivenRenderer.getIntroSchedule();
+	}
+
 } // namespace demo

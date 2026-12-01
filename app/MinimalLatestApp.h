@@ -400,6 +400,7 @@ public:
           m_renderer.supportsRayQueryInCompute();
       introInputs.desktopTarget = true;
       const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
+      m_renderer.setIntroSchedule(introSchedule);
       LOGI("[IntroSchedule] mode=%s step=%u passes=%u suppressed=0x%02X clamped=%d ref_samples=%u",
            demo::introModeName(introSchedule.mode), static_cast<unsigned>(introSchedule.activeStep),
            introSchedule.passCount(), introSchedule.suppressedSubstitutes,

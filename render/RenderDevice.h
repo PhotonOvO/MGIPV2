@@ -16,6 +16,7 @@
 #include "SceneResources.h"
 #include "CSMShadowResources.h"
 #include "DDGIConfig.h"
+#include "rt/intro/IntroHybridPipeline.h"
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
 #include "RenderTypes.h"
@@ -636,6 +637,7 @@ namespace demo
 		// GPUDrivenRenderer for the duration of one render() call; RenderDevice only forwards the
 		// pointer into PassContext so passes stop asking the renderer whether their effect is active.
 		const FeatureSchedule* m_rtSchedule{nullptr};
+		const IntroFrameSchedule* m_introSchedule{nullptr};
 		// Created during RenderDevice::init() after feature negotiation.
 		// Destroyed during RenderDevice::shutdown() after the backend device is idle.
 		// Rebuild trigger: none while device is alive; recreated only on full renderer/device re-init.

@@ -7,6 +7,7 @@
 #include "IBLResources.h"
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
+#include "rt/intro/IntroHybridPipeline.h"
 #include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
@@ -1969,10 +1970,17 @@ namespace demo
 		// Hybrid RT per-frame schedule (feature 001-hybrid-rt-gi, T022). Computed once per frame;
 		// it is the only place that decides which ray-traced features run.
 		FeatureSchedule m_rtSchedule{};
+		// Feature 002: built by the app (the single owner of CLI/settings) and published into the pass
+		// context each frame, exactly like m_rtSchedule.
+		IntroFrameSchedule m_introSchedule{};
 		uint32_t m_rtScheduleLoggedState{0xFFFFFFFFu};
 
 	public:
 		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_rtSchedule; }
+		// Feature 002: the app owns CLI/settings and builds the schedule once per settings change; the
+		// renderer only stores it and republishes it into the pass context each frame.
+		void setIntroSchedule(const IntroFrameSchedule& schedule) { m_introSchedule = schedule; }
+		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
 
 	private:
 		void updateRTSchedule();
