@@ -320,6 +320,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.ptRefSamples = static_cast<uint32_t>(std::max(1, std::atoi(std::string(value).c_str())));
 		}
+		else if(argument == "--no-sharc")
+		{
+			options.noSharc = true;
+		}
 		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
 		{
 			options.dumpFrameHdrPath = std::filesystem::path(std::string(value));
