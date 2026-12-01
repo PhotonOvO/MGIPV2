@@ -253,9 +253,26 @@ D3D12SerializeVersionedRootSignature(&rootSignatureDesc, &signature, &error);
 device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&rootSignature));
 ```
 
-## Capability Mapping
+### Compute root-signature ABI (`mscRootSignature`) parity
 
-### D3D12 Feature Level to RHI CapabilityTier
+Compute kernels that need the Metal Shader Converter layout (all hardware-RT kernels and
+the IntroSample reference tracer) mark their pipeline with
+`ComputeBindingABI::mscRootSignature`. On Metal that selects the four-table Global Root
+Signature; on D3D12 the **same** `ArgumentTable` layouts map to a versioned root signature
+with the same parameter order:
+
+```text
+root 0..3  descriptor tables: SRV (t0..tN-1), UAV (u0..uM-1), Sampler (s0..sK-1)
+root 4     root constants (CBV b0) or a uniform-buffer descriptor table
+```
+
+Table sizes are per-kernel build arguments plus reflection, so `rtgi_trace`,
+`rt_reflection_trace`, `rt_direct_light`, `rtao_trace` (`528/4/5`) and
+`intro_reference_pt` (`528/2/2`) coexist without a repository-wide ABI change. Vulkan uses
+the ordinary sequential-binding lowering for the same pipelines, so no extra shader
+variant is required.
+
+## Capability Mapping
 
 | D3D12 Feature Level | RHI Capability Tier | Features |
 |---------------------|---------------------|----------|

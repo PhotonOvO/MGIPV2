@@ -136,6 +136,41 @@ the existing material argument table into that nested argument buffer and binds
 its GPU address through the ordinary Metal 4 argument table. Renderer binding
 schemas and the Vulkan/D3D12 shader variants are unchanged.
 
+### Metal Shader Converter root-signature kernels
+
+Hardware ray tracing and the IntroSample reference tracer cannot be expressed in Slang's
+Metal target, so they go Slang -> HLSL -> DXC -> DXIL -> Metal Shader Converter. Those
+kernels are compiled by `tools/rt_kernel_compile.c` / `tools/rt_metallib_compile.c` and
+declared in `CMakeLists.txt` with per-kernel descriptor-table sizes; the sizes are build
+arguments and reflection-derived, **not** global constants.
+
+Current RT kernels:
+
+| Kernel | SRV | UAV | Sampler |
+|---|---:|---:|---:|
+| `rtgi_trace` | 528 | 4 | 5 |
+| `rt_reflection_trace` | 528 | 4 | 5 |
+| `rt_direct_light` | 528 | 4 | 5 |
+| `rtao_trace` | 528 | 4 | 5 |
+| `intro_reference_pt` | 528 | 2 | 2 |
+
+A kernel opts into this ABI with `ComputeBindingABI::mscRootSignature`. The backend then
+reserves one extra buffer index for the Global Root Signature and materializes it in
+`MetalMscDescriptorBridge` as four descriptor-table GPU pointers (SRV, UAV, Sampler, CBV):
+
+```text
+SRV   t0..t(N-1)   one entry per bound texture view, buffer, or acceleration structure
+UAV   u0..u(M-1)   storage textures and buffers written by the dispatch
+SMP   s0..s(K-1)   sampler states
+CBV   b0           root constants (<= 128 B) or an argument-table uniform buffer
+```
+
+Descriptor entries are written per dispatch from the bound `ArgumentTable`s, and every
+texture, buffer and acceleration structure a table references is tracked for residency
+and native retention, so a kernel cannot silently read a non-resident slot. Because the
+table sizes are reflection/layout derived, adding a binding to one RT kernel does not
+change another kernel's ABI.
+
 ## Copy, Blit, And Mipmaps
 
 The Metal 4 compute encoder handles copies, fills, and blits.
