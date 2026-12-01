@@ -20,6 +20,7 @@
 #if DEMO_HAS_RTGI_KERNEL
 #include "_autogen/rtgi_trace.metallib.h"
 #include "_autogen/rt_reflection_trace.metallib.h"
+#include "_autogen/intro_reference_pt.metallib.h"
 #endif
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
