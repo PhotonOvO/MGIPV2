@@ -8661,7 +8661,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.slot = kPrimaryRootConstantsSlot,
 				.kind = rhi::RootBindingKind::constants,
 				.visibility = rhi::ShaderStage::compute,
-				.size = sizeof(glm::vec4) * 2u,
+				.size = sizeof(glm::vec4) * 3u,
 				.alignment = 4u,
 			},
 		}};
@@ -8905,10 +8905,18 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 
+		// Unjitter offset in framebuffer UV so pre-TAA GBuffer debug quadrants stay steady
+		// even in Realtime modes when TAA Halton jitter is active.
+		const float jitterUvX = -m_currentTAAJitterUv.x;
+		const float jitterUvY = (getRHIDevice().getBackendInfo().type == rhi::BackendType::vulkan)
+			? -m_currentTAAJitterUv.y
+			: m_currentTAAJitterUv.y;
+
 		struct PTDebugQuadPush
 		{
 			glm::vec4 params0;
 			glm::vec4 params1;
+			glm::vec4 params2;
 		} push{
 			.params0 = glm::vec4(static_cast<float>(atlasWidth), static_cast<float>(atlasHeight),
 			                     nearPlane, std::max(m_ptDebugQuadConfig.exposure, 0.05f)),
@@ -8916,6 +8924,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[1]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[2]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[3])),
+			.params2 = glm::vec4(jitterUvX, jitterUvY, 0.0f, 0.0f),
 		};
 
 		context.commandBuffer->beginEvent("PTDebugQuad");
@@ -9250,7 +9259,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				}
 			}
 			const rhi::Extent2D temporalExtent = getSceneExtent();
-			if (gpuParams.debugOptions.enablePostProcessing
+			if (m_introSchedule.mode != IntroMode::Reference
+				&& gpuParams.debugOptions.enablePostProcessing
 				&& (gpuParams.debugOptions.enableTAA || m_metalFxTemporalActive)
 				&& temporalExtent.width > 0u && temporalExtent.height > 0u)
 			{

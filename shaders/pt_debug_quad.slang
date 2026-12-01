@@ -17,6 +17,7 @@ struct PTDebugQuadPush
 {
     float4 params0; // xy = atlasSize, z = nearPlane, w = exposure
     float4 params1; // x = TL mode, y = TR mode, z = BL mode, w = BR mode
+    float4 params2; // xy = framebuffer UV shift of current TAA jitter (subtracted to unjitter)
 };
 
 [[vk::push_constant]] ConstantBuffer<PTDebugQuadPush> debugPush;
@@ -70,6 +71,22 @@ int2 ptDebugLoadCoordF2(Texture2D<float2> tex, float2 uv)
     return clamp(int2(uv * float2(w, h)), int2(0, 0), int2(max(w, 1u) - 1u, max(h, 1u) - 1u));
 }
 
+float4 ptDebugSampleBilinear(Texture2D<float4> tex, float2 uv)
+{
+    uint w = 1u, h = 1u;
+    tex.GetDimensions(w, h);
+    const float2 f = uv * float2(w, h) - 0.5;
+    const int2 maxC = int2(max(w, 1u) - 1u, max(h, 1u) - 1u);
+    const int2 c0 = clamp(int2(floor(f)), int2(0, 0), maxC);
+    const int2 c1 = clamp(c0 + int2(1, 1), int2(0, 0), maxC);
+    const float2 wFrac = saturate(f - floor(f));
+    const float4 s00 = tex.Load(int3(c0.x, c0.y, 0));
+    const float4 s10 = tex.Load(int3(c1.x, c0.y, 0));
+    const float4 s01 = tex.Load(int3(c0.x, c1.y, 0));
+    const float4 s11 = tex.Load(int3(c1.x, c1.y, 0));
+    return lerp(lerp(s00, s10, wFrac.x), lerp(s01, s11, wFrac.x), wFrac.y);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
@@ -84,7 +101,8 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     const uint qx = tid.x >= halfSize.x ? 1u : 0u;
     const uint qy = tid.y >= halfSize.y ? 1u : 0u;
     const uint2 localCoord = tid.xy - uint2(qx * halfSize.x, qy * halfSize.y);
-    const float2 uv = (float2(localCoord) + 0.5) / float2(max(halfSize, uint2(1u, 1u)));
+    const float2 uv = saturate((float2(localCoord) + 0.5) / float2(max(halfSize, uint2(1u, 1u)))
+                               + debugPush.params2.xy);
 
     uint mode = 0u;
     if (qy == 0u && qx == 0u) mode = uint(debugPush.params1.x + 0.5);
@@ -120,7 +138,7 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     {
         if (!isSky)
         {
-            const float4 gb0 = gbuffer0.Load(int3(ptDebugLoadCoord(gbuffer0, uv), 0));
+            const float4 gb0 = ptDebugSampleBilinear(gbuffer0, uv);
             color = ptDebugLinearToSrgb(gb0.rgb);
         }
     }
@@ -128,8 +146,8 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     {
         if (!isSky)
         {
-            const float4 gb0 = gbuffer0.Load(int3(ptDebugLoadCoord(gbuffer0, uv), 0));
-            const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+            const float4 gb0 = ptDebugSampleBilinear(gbuffer0, uv);
+            const float4 gb1 = ptDebugSampleBilinear(gbuffer1, uv);
             const float rough = saturate(gb0.a);
             const float metal = saturate(gb1.b);
             // Smoothness/roughness grayscale with warm gold highlight on metallic surfaces.
@@ -138,7 +156,7 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     }
     else if (mode == 4u) // RTGI Irradiance
     {
-        const float4 gi = rtgiResolved.Load(int3(ptDebugLoadCoord(rtgiResolved, uv), 0));
+        const float4 gi = ptDebugSampleBilinear(rtgiResolved, uv);
         color = ptDebugToneMap(gi.rgb, exposure);
     }
     else if (mode == 5u) // RT Reflections
@@ -148,7 +166,7 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
     }
     else if (mode == 6u) // RT Direct Diffuse
     {
-        const float4 dir = rtDirectDiff.Load(int3(ptDebugLoadCoord(rtDirectDiff, uv), 0));
+        const float4 dir = ptDebugSampleBilinear(rtDirectDiff, uv);
         color = ptDebugToneMap(dir.rgb, exposure);
     }
     else if (mode == 7u) // Motion Vectors
