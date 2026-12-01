@@ -497,4 +497,9 @@ namespace demo
 		return m_gpuDrivenRenderer.getIntroSchedule();
 	}
 
+	void RendererFacade::setIntroReferenceTargetSamples(uint32_t samples)
+	{
+		m_gpuDrivenRenderer.setIntroReferenceTargetSamples(samples);
+	}
+
 } // namespace demo

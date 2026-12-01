@@ -1924,12 +1924,20 @@ namespace demo
 			return false;
 		}
 
+		const rhi::TextureSubresourceRange colorRange{
+			.aspect = rhi::TextureAspect::color,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		};
 		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
 			const std::array<rhi::TextureBarrier, 1> toTransferSrc{
 				rhi::TextureBarrier{
 					.texture = image,
-					.before = rhi::ResourceState::ColorAttachment,
+					.before = rhi::ResourceState::ShaderRead,
 					.after = rhi::ResourceState::TransferSrc,
+					.range = colorRange,
 				},
 			};
 			cmd.resourceBarrier(toTransferSrc, {});
@@ -1944,9 +1952,20 @@ namespace demo
 				.depth = 1u,
 			});
 			cmd.endEncoding();
+			const std::array<rhi::TextureBarrier, 1> fromTransferSrc{
+				rhi::TextureBarrier{
+					.texture = image,
+					.before = rhi::ResourceState::TransferSrc,
+					.after = rhi::ResourceState::ShaderRead,
+					.range = colorRange,
+				},
+			};
+			cmd.resourceBarrier(fromTransferSrc, {});
 		});
 
-		m_perFrame.frameScheduler.waitForAllFrames();
+		// Wait on uploadManager's own graphics ring (which recorded the copy above),
+		// not frameScheduler's ring, before mapping and destroying the staging buffer.
+		m_perFrame.uploadManager.flush(true);
 
 		const rhi::Result<rhi::MappedBufferRange> mapped =
 			m_device.device->mapBufferRange(staging, rhi::BufferMapDesc{
@@ -2005,6 +2024,7 @@ namespace demo
 			LOGW("flushPendingOutputTextureHdrDump: staging map failed");
 		}
 
+		m_device.device->destroyBuffer(staging);
 		if (!written)
 		{
 			LOGW("flushPendingOutputTextureHdrDump: write failed for %s",

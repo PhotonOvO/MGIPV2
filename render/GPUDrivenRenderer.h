@@ -1991,6 +1991,7 @@ namespace demo
 		// renderer only stores it and republishes it into the pass context each frame.
 		void setIntroSchedule(const IntroFrameSchedule& schedule) { m_introSchedule = schedule; }
 		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
+		void setIntroReferenceTargetSamples(uint32_t samples) { m_introReferenceState.targetSamples = samples; }
 
 		// Feature 002 T016: records the built-in reference path tracer for this frame. Returns false
 		// when the pass is not scheduled, converged, or its resources are not ready, so the caller can
@@ -2009,6 +2010,7 @@ namespace demo
 		rhi::ArgumentTableHandle m_introRefUavTables[3]{};
 		rhi::ArgumentTableHandle m_introRefSamplerTables[3]{};
 		ReferenceTarget m_introReferenceTarget{};
+		rhi::TextureHandle m_introReferenceInitializedImage{};
 		ReferenceAccumulatorState m_introReferenceState{};
 		IntroReferenceConstants m_introReferenceConstants{};
 
