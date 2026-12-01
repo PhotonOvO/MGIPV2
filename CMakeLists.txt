@@ -2385,6 +2385,7 @@ add_library(demo_core STATIC
   render/passes/GPUDrivenSSRPass.cpp
   render/passes/RTGITracePass.h
   render/passes/RTGITracePass.cpp
+  render/passes/UnifiedPathTracePass.cpp
   render/passes/RTGIDenoisePass.h
   render/passes/RTGIDenoisePass.cpp
   render/passes/SurfaceHistoryCapturePass.h

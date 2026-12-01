@@ -8,6 +8,8 @@
 #include "MeshletConverter.h"
 #include "rt/AccelerationStructureManager.h"
 #include "rt/intro/IntroHybridPipeline.h"
+#include "rt/intro/ReferenceConstants.h"
+#include "rt/intro/ReferenceTarget.h"
 #include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
@@ -26,6 +28,7 @@
 #include "passes/GPUDrivenAOPass.h"
 #include "passes/GPUDrivenSSRPass.h"
 #include "passes/RTGITracePass.h"
+#include "passes/UnifiedPathTracePass.h"
 #include "passes/RTGIDenoisePass.h"
 #include "passes/SurfaceHistoryCapturePass.h"
 #include "FlaxDDGIResources.h"
@@ -913,6 +916,13 @@ namespace demo
 		[[nodiscard]] bool needsRayTracingScene() const
 		{
 			if (isRTGIFurnaceEnabled())
+			{
+				return true;
+			}
+			// Feature 002: Reference mode traces its own paths, so it needs the scene acceleration
+			// structure even though every realtime substitute is suppressed (suppressed=0x1F). Without
+			// this the reference pass had no TLAS to trace against and silently never dispatched.
+			if (m_introSchedule.mode == IntroMode::Reference)
 			{
 				return true;
 			}
@@ -1982,6 +1992,28 @@ namespace demo
 		void setIntroSchedule(const IntroFrameSchedule& schedule) { m_introSchedule = schedule; }
 		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
 
+		// Feature 002 T016: records the built-in reference path tracer for this frame. Returns false
+		// when the pass is not scheduled, converged, or its resources are not ready, so the caller can
+		// report an early-out instead of silently dispatching into nothing.
+		bool recordIntroReference(const struct PassContext& context);
+
+	private:
+		bool initIntroReferenceResources();
+		bool m_introReferenceReady{false};
+		bool m_introReferenceLogged{false};
+		rhi::PipelineHandle m_introReferencePipeline{};
+		rhi::ArgumentLayoutHandle m_introRefSrvLayout{};
+		rhi::ArgumentLayoutHandle m_introRefUavLayout{};
+		rhi::ArgumentLayoutHandle m_introRefSamplerLayout{};
+		rhi::ArgumentTableHandle m_introRefSrvTables[3]{};
+		rhi::ArgumentTableHandle m_introRefUavTables[3]{};
+		rhi::ArgumentTableHandle m_introRefSamplerTables[3]{};
+		ReferenceTarget m_introReferenceTarget{};
+		ReferenceAccumulatorState m_introReferenceState{};
+		IntroReferenceConstants m_introReferenceConstants{};
+
+	public:
+
 	private:
 		void updateRTSchedule();
 		std::unique_ptr<GPUDrivenDepthPyramidPass> m_depthPyramidPass;
@@ -1996,6 +2028,7 @@ namespace demo
 		std::unique_ptr<GPUDrivenAOPass> m_aoPass;
 		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
 		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
+		std::unique_ptr<UnifiedPathTracePass> m_unifiedPathTracePass;
 		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
 		std::unique_ptr<StochasticDirectLightPass> m_stochasticDirectLightPass;
 		std::unique_ptr<RTAOPass> m_rtaoPass;

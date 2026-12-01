@@ -7198,6 +7198,7 @@ namespace demo
 		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
+		m_unifiedPathTracePass = std::make_unique<UnifiedPathTracePass>(this);
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
 		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
 		m_rtaoPass = std::make_unique<RTAOPass>(this);
@@ -7247,6 +7248,7 @@ namespace demo
 		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
 		// the freshly written irradiance; it no-ops when RTGI is disabled.
 		m_passExecutor.addPass(*m_rtgiTracePass);
+		m_passExecutor.addPass(*m_unifiedPathTracePass);
 		// Batch-6 denoise writes the resolved targets the lighting pass samples.
 		m_passExecutor.addPass(*m_rtgiDenoisePass);
 		m_passExecutor.addPass(*m_aoPass);
@@ -7382,6 +7384,7 @@ namespace demo
 		m_surfaceHistoryCapturePass.reset();
 		m_rtgiDenoisePass.reset();
 		m_rtgiTracePass.reset();
+		m_unifiedPathTracePass.reset();
 		m_ssrPass.reset();
 		m_aoPass.reset();
 		m_skyboxPass.reset();
@@ -8161,6 +8164,227 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				rtModeName(settings.mode), rtFurnaceModeName(m_rtSchedule.furnaceMode),
 				m_rtSchedule.entryCount, m_rtSchedule.suppressedSubstitutes);
 		}
+	}
+
+	bool GPUDrivenRenderer::initIntroReferenceResources()
+	{
+		rhi::Device& device = getRHIDevice();
+
+		// Binding order is fixed by the shader (see shaders/intro/intro_reference_pt.slang): the MSC
+		// root-signature ABI uses one table per resource kind, each enumerated 0..N-1 in its own space.
+		const std::array<rhi::ArgumentBinding, 4> srvBindings{{
+			{0, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
+			{1, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{3, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+		}};
+		const std::array<rhi::ArgumentBinding, 1> uavBindings{{
+			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+		}};
+		const std::array<rhi::ArgumentBinding, 1> smpBindings{{
+			{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
+		}};
+
+		m_introRefSrvLayout = device.createArgumentLayout({.bindings = srvBindings, .debugName = "IntroRef.SRV"});
+		m_introRefUavLayout = device.createArgumentLayout({.bindings = uavBindings, .debugName = "IntroRef.UAV"});
+		m_introRefSamplerLayout =
+			device.createArgumentLayout({.bindings = smpBindings, .debugName = "IntroRef.SMP"});
+		if (m_introRefSrvLayout.isNull() || m_introRefUavLayout.isNull()
+		    || m_introRefSamplerLayout.isNull())
+		{
+			return false;
+		}
+
+		for (uint32_t f = 0; f < 3u; ++f)
+		{
+			m_introRefSrvTables[f] = m_renderer.createPersistentArgumentTable(m_introRefSrvLayout, "intro-ref-srv");
+			m_introRefUavTables[f] = m_renderer.createPersistentArgumentTable(m_introRefUavLayout, "intro-ref-uav");
+			m_introRefSamplerTables[f] =
+				m_renderer.createPersistentArgumentTable(m_introRefSamplerLayout, "intro-ref-smp");
+			if (m_introRefSrvTables[f].isNull() || m_introRefUavTables[f].isNull()
+			    || m_introRefSamplerTables[f].isNull())
+			{
+				return false;
+			}
+		}
+
+		const std::array<rhi::ArgumentLayoutHandle, 3> layouts{{
+			m_introRefSrvLayout, m_introRefUavLayout, m_introRefSamplerLayout,
+		}};
+		const rhi::PipelineBindingSchemaStorage schema{
+			layouts, std::span<const rhi::RootBindingDesc>{}};
+
+		const rhi::ShaderLibraryHandle library = device.createShaderLibrary(rhi::ShaderLibraryDesc{
+			.format = rhi::ShaderIRFormat::metalLibrary,
+			.data = std::as_bytes(std::span{intro_reference_pt_metallib,
+			                                std::size(intro_reference_pt_metallib)}),
+			.debugName = "IntroRef.PathTrace",
+		});
+		if (library.isNull())
+		{
+			return false;
+		}
+
+		m_introReferencePipeline = device.createComputePipeline(rhi::ComputePipelineDesc{
+			.shaderStage = {.stage = rhi::ShaderStage::compute, .library = library,
+			                .entryPoint = "CS_ReferencePathTrace"},
+			.bindingSchema = schema.view(),
+			.threadgroupSize = {8, 8, 1},
+			.specializationVariant = 0x7021u,
+			.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
+		});
+		if (m_introReferencePipeline.isNull())
+		{
+			return false;
+		}
+		LOGI("[IntroRef] reference path trace ready (8x8 threadgroups)");
+		return true;
+	}
+
+	bool GPUDrivenRenderer::recordIntroReference(const PassContext& context)
+	{
+		if (context.commandBuffer == nullptr || context.params == nullptr
+		    || context.introSchedule == nullptr || context.params->cameraUniforms == nullptr)
+		{
+			return false;
+		}
+		// Reference mode bypasses the step table entirely; a realtime step never runs this pass.
+		if (context.introSchedule->mode != IntroMode::Reference)
+		{
+			return false;
+		}
+		if (!m_asManager.isValid())
+		{
+			return false;
+		}
+		if (!m_introReferenceReady)
+		{
+			if (!initIntroReferenceResources())
+			{
+				return false;
+			}
+			m_introReferenceReady = true;
+		}
+
+		rhi::Device& device = getRHIDevice();
+		const rhi::Extent2D extent = getSceneExtent();
+		static bool loggedGuard = false;
+		if (!m_introReferenceTarget.ensure(device, extent))
+		{
+			if (!loggedGuard) { loggedGuard = true; LOGI("[IntroRef] guard: target ensure failed (%ux%u)", extent.width, extent.height); }
+			return false;
+		}
+
+		const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
+		const DirectionalLightSettings& sun = context.params->lightSettings;
+		const glm::vec3 forward{-camera.view[0][2], -camera.view[1][2], -camera.view[2][2]};
+		const glm::vec3 right{camera.view[0][0], camera.view[1][0], camera.view[2][0]};
+
+		// A reference render must restart whenever anything that changes converged radiance changes.
+		// Hashing it here keeps the accumulator honest without threading a revision through the camera.
+		uint64_t revision = 1469598103934665603ull;
+		const auto mix = [&revision](float v)
+		{
+			revision = (revision ^ static_cast<uint64_t>(std::bit_cast<uint32_t>(v))) * 1099511628211ull;
+		};
+		mix(camera.cameraPosition.x);
+		mix(camera.cameraPosition.y);
+		mix(camera.cameraPosition.z);
+		mix(forward.x); mix(forward.y); mix(forward.z);
+		mix(sun.direction.x); mix(sun.direction.y); mix(sun.direction.z);
+		mix(sun.color.r); mix(sun.color.g); mix(sun.color.b);
+		mix(static_cast<float>(context.introSchedule->activeStep));
+
+		if (!introAdvanceReference(m_introReferenceState, revision, false))
+		{
+			if (!loggedGuard) { loggedGuard = true; LOGI("[IntroRef] guard: accumulator declined (samples=%u converged or restarted)", m_introReferenceState.accumulatedSamples); }
+			return false; // converged: keep the accumulated image, stop paying for samples
+		}
+
+		IntroReferenceInputs in{};
+		in.cameraPosition[0] = camera.cameraPosition.x;
+		in.cameraPosition[1] = camera.cameraPosition.y;
+		in.cameraPosition[2] = camera.cameraPosition.z;
+		in.cameraForward[0] = forward.x;
+		in.cameraForward[1] = forward.y;
+		in.cameraForward[2] = forward.z;
+		in.cameraRight[0] = right.x;
+		in.cameraRight[1] = right.y;
+		in.cameraRight[2] = right.z;
+		// Vertical fov is recovered from the projection matrix rather than plumbed separately.
+		in.verticalFovRadians = 2.0f * std::atan(1.0f / std::max(1e-6f, std::abs(camera.projection[1][1])));
+		in.aspect = extent.height != 0u
+			? static_cast<float>(extent.width) / static_cast<float>(extent.height) : 1.0f;
+		const glm::vec3 toLight = glm::normalize(-sun.direction);
+		in.sunToLight[0] = toLight.x;
+		in.sunToLight[1] = toLight.y;
+		in.sunToLight[2] = toLight.z;
+		in.sunIntensity = 1.0f;
+		in.sunColor[0] = sun.color.r;
+		in.sunColor[1] = sun.color.g;
+		in.sunColor[2] = sun.color.b;
+		in.environmentIntensity = 1.0f;
+		in.lightCount = static_cast<uint32_t>(context.params->sceneLights.size());
+		in.width = extent.width;
+		in.height = extent.height;
+
+		if (!introFillReferenceConstants(in, m_introReferenceState, m_introReferenceConstants))
+		{
+			LOGI("[IntroRef] invalid constants (extent/camera); pass skipped");
+			return false;
+		}
+
+		const uint32_t frameSlot = static_cast<uint32_t>(context.frameNumber % 3u);
+		const rhi::ArgumentTableHandle srvTable = m_introRefSrvTables[frameSlot];
+		const rhi::ArgumentTableHandle uavTable = m_introRefUavTables[frameSlot];
+		const rhi::ArgumentTableHandle smpTable = m_introRefSamplerTables[frameSlot];
+		const rhi::BufferHandle instances = getRTGIInstanceBuffer();
+		if (srvTable.isNull() || uavTable.isNull() || smpTable.isNull() || instances.isNull())
+		{
+			if (!loggedGuard) { loggedGuard = true; LOGI("[IntroRef] guard: handles srv=%d uav=%d smp=%d inst=%d", !srvTable.isNull(), !uavTable.isNull(), !smpTable.isNull(), !instances.isNull()); }
+			return false;
+		}
+
+		const std::array<rhi::ArgumentWrite, 4> srvWrites{{
+			{.binding = 0, .type = rhi::ArgumentType::accelerationStructure,
+			 .accelerationStructure = m_asManager.getTLAS()},
+			{.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
+			{.binding = 2, .type = rhi::ArgumentType::sampledTexture,
+			 .textureView = getIBLEnvironmentView()},
+			// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
+			{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances},
+		}};
+		const std::array<rhi::ArgumentWrite, 1> uavWrites{{
+			{.binding = 0, .type = rhi::ArgumentType::storageTexture,
+			 .textureView = m_introReferenceTarget.view()},
+		}};
+		device.updateArgumentTable(srvTable, srvWrites);
+		device.updateArgumentTable(uavTable, uavWrites);
+
+		rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
+		enc->setPipeline(m_introReferencePipeline);
+		enc->setArgumentTable(0, srvTable);
+		enc->setArgumentTable(1, uavTable);
+		enc->setArgumentTable(2, smpTable);
+		enc->setRootConstants(kPrimaryRootConstantsSlot,
+		                      std::as_bytes(std::span{&m_introReferenceConstants, 1}));
+		enc->dispatch(rhi::DispatchDesc{(extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u});
+		context.commandBuffer->endEncoding();
+		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
+		                               rhi::HazardFlags::textureWrites);
+
+		if (!m_introReferenceLogged)
+		{
+			m_introReferenceLogged = true;
+			LOGI("[IntroRef] first dispatch %ux%u bounces=%u", extent.width, extent.height,
+			     m_introReferenceState.maxBounces);
+		}
+		if (m_introReferenceState.accumulatedSamples % 32u == 0u)
+		{
+			LOGI("[IntroRef] samples=%u/%u viewport=%ux%u", m_introReferenceState.accumulatedSamples,
+			     m_introReferenceState.targetSamples, extent.width, extent.height);
+		}
+		return true;
 	}
 
 	void GPUDrivenRenderer::render(const RenderParams& params)

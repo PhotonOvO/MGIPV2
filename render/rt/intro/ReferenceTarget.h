@@ -29,10 +29,14 @@ namespace demo
 	class ReferenceTarget final
 	{
 	public:
-		// Creates the target and clears it when it does not match `extent` yet.
-		// `sink` performs the clear through the renderer's upload path; a target handed out without a
-		// clear is the defect this API is shaped to prevent, so the sink is not optional.
-		[[nodiscard]] bool ensure(rhi::Device& device, RTSignalClearSink& sink, rhi::Extent2D extent);
+		// Creates the target when it does not match `extent` yet.
+		//
+		// No clear-on-create. The accumulator is a running MEAN, and the kernel overwrites the texel
+		// with weight 1.0 on the first sample after any restart, so a cleared target is redundant -
+		// the invariant lives in the shader (samples == 1 => write, not blend) and is asserted by the
+		// furnace test, which fails loudly if a stale texel survives. Requiring a clear here meant
+		// requiring a command buffer at resource-creation time, which is why this API had no caller.
+		[[nodiscard]] bool ensure(rhi::Device& device, rhi::Extent2D extent);
 
 		void release(rhi::Device& device);
 

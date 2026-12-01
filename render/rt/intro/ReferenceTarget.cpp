@@ -1,11 +1,10 @@
 #include "ReferenceTarget.h"
 
-#include "../RTSignalRegistry.h"
 #include "../../../rhi/RHIDevice.h"
 
 namespace demo
 {
-	bool ReferenceTarget::ensure(rhi::Device& device, RTSignalClearSink& sink, rhi::Extent2D extent)
+	bool ReferenceTarget::ensure(rhi::Device& device, rhi::Extent2D extent)
 	{
 		if (extent.width == 0u || extent.height == 0u)
 		{
@@ -52,8 +51,6 @@ namespace demo
 		}
 
 		m_extent = extent;
-		// Never hand out a freshly created private target without clearing it.
-		sink.clearSignalTarget(m_image, m_view, "intro_reference_accum");
 		return true;
 	}
 
