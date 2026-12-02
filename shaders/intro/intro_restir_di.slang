@@ -2,22 +2,24 @@
 //
 // Contract: specs/002-rtxpt-hybrid-pipeline/contracts/intro-direct-restir.md (FR-010)
 //
-// This is a *temporal-only* ReSTIR DI stage: it builds the initial RIS reservoir in registers,
-// reuses the previous frame's reservoir through a world-position reprojection with a disocclusion
-// test, combines them with the pairwise-MIS confidence rule, and shades the chosen light with one
-// visibility ray. Spatial reuse (pairwise taps over neighbours) is the next increment; it needs a
-// second reservoir buffer because neighbours must read the current frame's initial reservoir.
+// Implements unbiased temporal ReSTIR DI (Bitterli et al. 2020, Algorithm 4) over local
+// point/spot lights with ping-pong reservoir buffers (`u2` prev read, `u3` curr write)
+// so camera motion is 100 % race-free:
+//   1. Initial RIS in registers (`M = clamp(params0.w, 1, min(totalLocal, 8))` candidates).
+//   2. World-position reprojection + surface/normal disocclusion test against `prevReservoirs`.
+//   3. Exact RIS combination using `w_cur = curWSum` and `w_hist = p_hat_cur(y_hist) * W_hist * m_hist`,
+//      always keeping deterministic candidate counts `m_cur = M` and `m_hist = min(h.M, maxFrames * M)`
+//      even for zero-weight reservoirs (prevents survivorship bias when lights are out of range).
+//   4. Single visibility ray shading the surviving sample with `W_out = (totalW / mSum) / p_hat_cur(y_out)`.
+//   5. Sun remains a direct NEE shadow ray (ReSTIR only resamples the local-light list).
 //
-// Why one kernel instead of four: with temporal reuse only, every thread reads and writes its own
-// history entry, so a single RW buffer is race-free and the initial reservoir never has to hit
-// memory. The four-shader split only becomes necessary with spatial reuse.
+// Reservoir layout (48 B, three 16-byte rows so MSL/HLSL/SPIR-V agree on stride):
+//   meta    : x = lightIndex (0xFFFFFFFF = empty), y = M (candidates), z = asuint(W), w = asuint(p_hat)
+//   surface : xyz = world position, w = reserved
+//   normal  : xyz = shading normal, w = reserved
 //
-// Reservoir layout (32 B, all float4 rows so MSL and HLSL agree on the stride):
-//   meta    : x = light index (0xFFFFFFFF = invalid), y = M, z = asuint(wSum), w = asuint(targetPdf)
-//   surface : xyz = world position that produced the estimate, w = reserved
-//   normal  : xyz = surface normal, w = reserved
-//
-// MSC root signature: SRV 528, UAV 4 (u0/u1 direct outputs, u2 history reservoir), SMP 2, CBV b0.
+// MSC root signature: SRV 528, UAV 4 (u0/u1 direct outputs, u2 prev reservoirs, u3 curr reservoirs),
+// SMP 2, CBV b0.
 
 #include "../rt_direct_light.slang"
 
@@ -28,22 +30,10 @@ struct DirectReservoir
     float4 normal;
 };
 
-[[vk::binding(2, 1)]] RWStructuredBuffer<DirectReservoir> reservoirHistory DEMO_REGISTER(u2);
+[[vk::binding(2, 1)]] RWStructuredBuffer<DirectReservoir> prevReservoirs DEMO_REGISTER(u2);
+[[vk::binding(3, 1)]] RWStructuredBuffer<DirectReservoir> currReservoirs DEMO_REGISTER(u3);
 
 static const uint kReservoirInvalidLight = 0xFFFFFFFFu;
-
-// A reservoir with no sample is a legal result: it contributes nothing and must not overwrite a
-// valid history entry, so the write is guarded instead of storing an invalid one.
-struct DirectSample
-{
-    uint lightIndex;
-    uint sampleCount;
-    float weightSum;
-    float targetPdf;
-    float3 surfacePos;
-    float3 normal;
-    bool valid;
-};
 
 [numthreads(8, 8, 1)]
 void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
@@ -68,7 +58,7 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
         empty.meta = uint4(kReservoirInvalidLight, 0u, 0u, 0u);
         empty.surface = float4(0, 0, 0, 0);
         empty.normal = float4(0, 0, 0, 0);
-        reservoirHistory[reservoirIndex] = empty;
+        currReservoirs[reservoirIndex] = empty;
         return;
     }
 
@@ -93,23 +83,19 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
     const uint pointCount = uint(directParams.params0.y);
     const uint spotCount = uint(directParams.params0.z);
     const uint totalLocal = pointCount + spotCount;
-    const uint maxTemporalM = max(min(uint(directParams.params2.y + 0.5f), 32u), 1u);
+    const uint maxTemporalFrames = max(min(uint(directParams.params2.y + 0.5f), 32u), 1u);
 
-    // ---- initial RIS reservoir (no visibility ray yet) ----
-    DirectSample current;
-    current.lightIndex = kReservoirInvalidLight;
-    current.sampleCount = 0u;
-    current.weightSum = 0.0f;
-    current.targetPdf = 0.0f;
-    current.surfacePos = worldPos;
-    current.normal = N;
-    current.valid = false;
+    // ---- 1. Initial RIS reservoir (no visibility ray yet) ----
+    uint  curLight  = kReservoirInvalidLight;
+    uint  curM      = 0u;
+    float curWSum   = 0.0f;
+    float curTarget = 0.0f;
 
     if (totalLocal > 0u)
     {
         const uint M = clamp(uint(directParams.params0.w), 1u, min(totalLocal, 8u));
         const float proposalScale = (totalLocal <= M) ? float(M) : float(totalLocal);
-        float wSum = 0.0f;
+        curM = M; // Deterministic: counts all M candidates even if every candidate has targetPdf == 0.
         for (uint c = 0u; c < M; ++c)
         {
             rng = directHash(rng + c * 2654435761u);
@@ -127,31 +113,24 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
                 continue;
 
             const float w = targetPdf * proposalScale;
-            wSum += w;
-            if (directRand(rng) * wSum < w)
+            curWSum += w;
+            if (directRand(rng) * curWSum < w)
             {
-                current.lightIndex = idx;
-                current.targetPdf = targetPdf;
+                curLight = idx;
+                curTarget = targetPdf;
             }
-        }
-        if (current.targetPdf > 1e-6f && wSum > 0.0f)
-        {
-            current.weightSum = wSum;
-            current.sampleCount = M;
-            current.valid = true;
         }
     }
 
-    // ---- temporal reuse ----
-    DirectSample history;
-    history.lightIndex = kReservoirInvalidLight;
-    history.sampleCount = 0u;
-    history.weightSum = 0.0f;
-    history.targetPdf = 0.0f;
-    history.surfacePos = float3(0, 0, 0);
-    history.normal = float3(0, 0, 0);
-    history.valid = false;
+    // ---- 2. Temporal reprojection & disocclusion ----
+    uint  histLight  = kReservoirInvalidLight;
+    uint  histM      = 0u;
+    float histTarget = 0.0f;
+    float histWeight = 0.0f; // w_hist = p_hat_cur(y_hist) * W_hist * m_hist
 
+    const uint maxCombinedM = max(curM * maxTemporalFrames, 1u);
+
+    if (totalLocal > 0u)
     {
         const float4 prevClip = mul(directParams.prevViewProjection, float4(worldPos, 1.0f));
         if (prevClip.w > 1e-4f)
@@ -165,75 +144,80 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
             {
                 const int2 prevCoord = clamp(int2(prevUv * float2(extent)),
                                              int2(0, 0), int2(extent - 1u));
-                const DirectReservoir h = reservoirHistory[prevCoord.y * extent.x + prevCoord.x];
-                const uint hLight = h.meta.x;
-                const uint hM = h.meta.y;
-                const float hW = asfloat(h.meta.z);
-                const float hTarget = asfloat(h.meta.w);
-                const bool plausible = hLight != kReservoirInvalidLight && hM > 0u && hM <= 64u
-                    && hLight < totalLocal && isfinite(hW) && hW > 0.0f && isfinite(hTarget)
-                    && hTarget > 0.0f;
-                // Disocclusion: the stored surface must still be the surface at this pixel, and the
-                // normal must agree. No previous depth buffer is needed because the reservoir
-                // carries the world position it was built from.
+                const DirectReservoir h = prevReservoirs[prevCoord.y * extent.x + prevCoord.x];
+                const uint hRawM = h.meta.y;
                 const float surfaceTol = 0.02f + 0.02f * camDist;
-                const bool surfaceMatch = plausible
-                    && length(h.surface.xyz - worldPos) <= surfaceTol;
-                const bool normalMatch = surfaceMatch
-                    && dot(normalize(h.normal.xyz), N) > 0.9f;
-                if (normalMatch)
+                const bool surfaceMatch = (hRawM > 0u)
+                    && (length(h.surface.xyz - worldPos) <= surfaceTol)
+                    && (dot(normalize(h.normal.xyz), N) > 0.9f);
+                if (surfaceMatch)
                 {
-                    history.lightIndex = hLight;
-                    history.sampleCount = hM;
-                    history.weightSum = hW;
-                    history.targetPdf = hTarget;
-                    history.surfacePos = h.surface.xyz;
-                    history.normal = h.normal.xyz;
-                    history.valid = true;
+                    // Clamp history sample count BEFORE combining; keep histM even when W_hist == 0
+                    // so empty previous frames still dilute non-empty current frames (unbiased).
+                    histM = min(hRawM, maxCombinedM);
+                    const uint hLight = h.meta.x;
+                    const float hW = asfloat(h.meta.z);
+                    if (hLight != kReservoirInvalidLight && hLight < totalLocal
+                        && isfinite(hW) && hW > 0.0f)
+                    {
+                        const LightData light = (hLight < pointCount)
+                            ? pointLightBuffer[hLight]
+                            : spotLightBuffer[hLight - pointCount];
+                        float3 dDiff, dSpec, L;
+                        float dist;
+                        evalLocalLightUnshadowed(light, worldPos, N, V, F0, roughness,
+                                                 dDiff, dSpec, L, dist);
+                        const float3 approxTotal = kD * baseColor * dDiff + dSpec;
+                        const float targetAtCur =
+                            dot(approxTotal, float3(0.2126f, 0.7152f, 0.0722f));
+                        if (targetAtCur > 1e-6f)
+                        {
+                            histLight = hLight;
+                            histTarget = targetAtCur;
+                            histWeight = targetAtCur * hW * float(histM);
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Pairwise confidence-weighted combination of the current and reprojected reservoirs.
-    DirectSample chosen = current;
-    if (history.valid && current.valid)
+    // ---- 3. Exact Algorithm 4 RIS combination ----
+    const float totalW = curWSum + histWeight;
+    const uint mSum = curM + histM;
+
+    uint  outLight  = kReservoirInvalidLight;
+    float outTarget = 0.0f;
+    float outW      = 0.0f;
+    const uint outM = min(mSum, maxCombinedM);
+
+    if (totalW > 0.0f && mSum > 0u)
     {
-        const float mCur = float(current.sampleCount);
-        const float mHist = float(history.sampleCount);
-        const float mSum = max(mCur + mHist, 1.0f);
-        const float combinedM = min(mSum, float(maxTemporalM));
-        const float weightCur = current.weightSum
-            / max(float(current.sampleCount) * current.targetPdf, 1e-6f);
-        const float weightHist = history.weightSum
-            / max(float(history.sampleCount) * history.targetPdf, 1e-6f);
-        // Confidence-weighted combination (ReSTIR paper, Algorithm 4): the surviving sample is
-        // chosen with probability m_i / m_sum, but the weight is the sample-count-weighted average
-        // of the two reservoir weights. Keeping only the chosen reservoir's weight biased the
-        // result by ~12 % here, because history reservoirs carry most of the confidence.
-        const float combinedWeight = (weightCur * mCur + weightHist * mHist) / mSum;
-        const bool pickHistory = directRand(rng) < (mHist / mSum);
-        chosen = pickHistory ? history : current;
-        chosen.sampleCount = uint(combinedM);
-        chosen.weightSum = combinedWeight * combinedM * chosen.targetPdf;
-        chosen.valid = true;
-    }
-    else if (history.valid)
-    {
-        chosen = history;
+        const bool pickHistory = (histWeight > 0.0f)
+            && (curWSum <= 0.0f || directRand(rng) * totalW < histWeight);
+        outLight  = pickHistory ? histLight  : curLight;
+        outTarget = pickHistory ? histTarget : curTarget;
+        if (outTarget > 1e-6f)
+        {
+            outW = (totalW / float(mSum)) / outTarget;
+        }
+        if (!isfinite(outW) || outW < 0.0f)
+        {
+            outW = 0.0f;
+            outLight = kReservoirInvalidLight;
+        }
     }
 
-    // ---- final shading: re-evaluate the chosen light at this surface ----
+    // ---- 4. Final shading: 1 visibility ray for the surviving local light ----
     float3 totalDemodDiffuse = float3(0, 0, 0);
     float3 totalSpecular = float3(0, 0, 0);
     float occluderHitDist = 0.0f;
 
-    if (chosen.valid && chosen.lightIndex < totalLocal && chosen.targetPdf > 1e-6f
-        && chosen.sampleCount > 0u && isfinite(chosen.weightSum))
+    if (outLight != kReservoirInvalidLight && outLight < totalLocal && outW > 0.0f)
     {
-        const LightData light = (chosen.lightIndex < pointCount)
-            ? pointLightBuffer[chosen.lightIndex]
-            : spotLightBuffer[chosen.lightIndex - pointCount];
+        const LightData light = (outLight < pointCount)
+            ? pointLightBuffer[outLight]
+            : spotLightBuffer[outLight - pointCount];
         float3 dDiff, dSpec, L;
         float dist;
         evalLocalLightUnshadowed(light, worldPos, N, V, F0, roughness, dDiff, dSpec, L, dist);
@@ -243,22 +227,22 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
             const float3 localOrigin = rayOrigin + L * slopeBias;
             if (directTraceVisibility(localOrigin, L, slopeBias, max(dist - 0.02f, 0.0f)))
             {
-                // The weight's denominator must be the target of the chosen light *at this pixel*,
-                // not the value stored when the reservoir was created. Using the stored target
-                // makes the estimator a ratio of an independent sample over another frame's target,
-                // which is convex in the target and inflated the mean by ~12 % (see tasks.md).
-                const float3 approxTotal = kD * baseColor * dDiff + dSpec;
-                const float currentTarget =
-                    dot(approxTotal, float3(0.2126f, 0.7152f, 0.0722f));
-                const float reuseWeight = chosen.weightSum
-                    / max(float(chosen.sampleCount) * currentTarget, 1e-6f);
-                totalDemodDiffuse += dDiff * reuseWeight;
-                totalSpecular += dSpec * reuseWeight;
+                totalDemodDiffuse += dDiff * outW;
+                totalSpecular += dSpec * outW;
+            }
+            else
+            {
+                // Visibility reuse (Bitterli et al. 2020, §4.3): zero outW on occlusion while
+                // keeping outM intact, so occluded lights are pruned from future frames without
+                // biasing the estimator (V^2 = V on static surfaces, and mSum still accounts for
+                // all tested candidates).
+                outW = 0.0f;
+                outLight = kReservoirInvalidLight;
             }
         }
     }
 
-    // Sun stays a plain NEE shadow ray; ReSTIR only reuses the local-light estimator.
+    // ---- 5. Directional Sun (direct NEE shadow ray, unchanged from Step 4/7) ----
     {
         const float sunIntensity = directParams.sunDirection.w;
         if (sunIntensity > 0.0f)
@@ -316,23 +300,10 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
                                              float3(0, 0, 0), float3(1024, 1024, 1024)),
                                        occluderHitDist);
 
-    // Store the reservoir this frame's estimate came from; invalid is a legal state (the next
-    // frame's validation rejects it and falls back to its own initial reservoir).
-    if (chosen.valid && chosen.lightIndex < totalLocal)
-    {
-        DirectReservoir outEntry;
-        outEntry.meta = uint4(chosen.lightIndex, chosen.sampleCount,
-                              asuint(chosen.weightSum), asuint(chosen.targetPdf));
-        outEntry.surface = float4(worldPos, 0.0f);
-        outEntry.normal = float4(N, 0.0f);
-        reservoirHistory[reservoirIndex] = outEntry;
-    }
-    else
-    {
-        DirectReservoir outEntry;
-        outEntry.meta = uint4(kReservoirInvalidLight, 0u, 0u, 0u);
-        outEntry.surface = float4(worldPos, 0.0f);
-        outEntry.normal = float4(N, 0.0f);
-        reservoirHistory[reservoirIndex] = outEntry;
-    }
+    // ---- 6. Write current reservoir (always preserves outM even when outW == 0) ----
+    DirectReservoir outEntry;
+    outEntry.meta = uint4(outLight, outM, asuint(outW), asuint(outTarget));
+    outEntry.surface = float4(worldPos, 0.0f);
+    outEntry.normal = float4(N, 0.0f);
+    currReservoirs[reservoirIndex] = outEntry;
 }

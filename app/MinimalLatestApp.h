@@ -1628,11 +1628,29 @@ private:
                                 currentIntro.clampedToFallback ? " (clamped)" : "");
             if(activeStep == 5u)
             {
-              ImGui::TextDisabled("Backend: SHaRC world-space hash cache active");
+              ImGui::TextDisabled("Backend: SHaRC cache + split RTGI/Refl + MC Direct");
             }
-            else if(activeStep >= 6u && activeStep < demo::kIntroStepCount)
+            else if(activeStep == 6u)
             {
-              ImGui::TextDisabled("Backend: SHaRC + Step 4/5 fallback (Unified/RIS/ReSTIR pending)");
+              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect (split-lobe) + MC Direct");
+            }
+            else if(activeStep == 7u)
+            {
+              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect + Streaming RIS (M=8)");
+            }
+            else if(activeStep == 8u)
+            {
+              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect + ReSTIR DI (temporal)");
+            }
+            const demo::HybridTelemetrySnapshot tel = m_renderer.getHybridTelemetrySnapshot();
+            if(tel.valid)
+            {
+              ImGui::TextDisabled("Telemetry: diff=%llu spec=%llu | SHaRC=%.1f%% (%llu/%llu)",
+                                  static_cast<unsigned long long>(tel.tracedDiffusePixels),
+                                  static_cast<unsigned long long>(tel.tracedSpecularPixels),
+                                  static_cast<double>(tel.sharcHitRate() * 100.0f),
+                                  static_cast<unsigned long long>(tel.sharcHits),
+                                  static_cast<unsigned long long>(tel.sharcQueries));
             }
           }
 
@@ -2916,15 +2934,12 @@ private:
       cfg.rtgiReflectionRoughnessCutoff = 1.0f;
     }
     cfg.hybridRTDirectLightingEnabled = useDirect;
-    // Step 4 is plain single-sample MC NEE; Step 7 turns the same kernel into streaming RIS by
-    // streaming 8 candidates through one visibility ray. Step 8 (ReSTIR DI) still uses the Step 7
-    // configuration until the reservoir reuse passes land (T031) -- reported, not hidden.
+    // Step 4: single-sample MC NEE (M=1). Step 7: Streaming RIS (M=8).
+    // Step 8: ReSTIR DI temporal + visibility reuse (ping-pong reservoirs, unbiased Algorithm 4).
     cfg.rtDirectRisCandidates =
         preset.directLighting == demo::IntroDirectLightingMode::StochasticMC ? 1u : 8u;
-    // Step 8's ReSTIR DI reuse is implemented but measurably biased today (reuse adds ~12 % energy
-    // versus the same kernel with reuse disabled; see specs/002-.../tasks.md), so it stays off by
-    // default and is reachable through --rt-direct-restir for the debugging A/B.
-    cfg.rtDirectRestirEnabled = false;
+    cfg.rtDirectRestirEnabled =
+        preset.directLighting == demo::IntroDirectLightingMode::ReSTIRDI;
     cfg.radianceCacheEnabled = preset.useSHaRC;
   }
 

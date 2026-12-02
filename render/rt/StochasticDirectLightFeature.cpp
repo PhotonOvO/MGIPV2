@@ -184,11 +184,12 @@ namespace demo
 		m_directUavLayout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
 			.bindings = directUavBindings, .debugName = "rt-direct-uav"});
 
-		// ReSTIR adds the reservoir history as u2 (T031).
-		const std::array<rhi::ArgumentBinding, 3> restirUavBindings{{
+		// ReSTIR adds ping-pong reservoir history buffers on u2 (prev) and u3 (curr) (T031).
+		const std::array<rhi::ArgumentBinding, 4> restirUavBindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 			{1, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 			{2, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+			{3, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 		}};
 		m_restirUavLayout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
 			.bindings = restirUavBindings, .debugName = "rt-restir-uav"});
@@ -450,6 +451,7 @@ namespace demo
 			destroyTbl(m_directUavTables[i]);
 			destroyTbl(m_directSmpTables[i]);
 			destroyTbl(m_directCbvTables[i]);
+			destroyTbl(m_restirUavTables[i]);
 			destroyTbl(m_rtaoSrvTables[i]);
 			destroyTbl(m_rtaoUavTables[i]);
 			destroyTbl(m_rtaoSmpTables[i]);
@@ -457,15 +459,19 @@ namespace demo
 		}
 		if (!m_srvLayout.isNull()) device.destroyArgumentLayout(m_srvLayout);
 		if (!m_directUavLayout.isNull()) device.destroyArgumentLayout(m_directUavLayout);
+		if (!m_restirUavLayout.isNull()) device.destroyArgumentLayout(m_restirUavLayout);
 		if (!m_rtaoUavLayout.isNull()) device.destroyArgumentLayout(m_rtaoUavLayout);
 		if (!m_samplerLayout.isNull()) device.destroyArgumentLayout(m_samplerLayout);
 		if (!m_cbvLayout.isNull()) device.destroyArgumentLayout(m_cbvLayout);
 		m_directPipeline = {};
+		m_restirPipeline = {};
 		m_rtaoPipeline = {};
 		m_directShaderLib = {};
+		m_restirShaderLib = {};
 		m_rtaoShaderLib = {};
 		m_srvLayout = {};
 		m_directUavLayout = {};
+		m_restirUavLayout = {};
 		m_rtaoUavLayout = {};
 		m_samplerLayout = {};
 		m_cbvLayout = {};
@@ -617,17 +623,21 @@ namespace demo
 			{
 				// Creation/resize/light-layout change: stale light indices must not be shaded.
 				rhi::ComputeEncoder* clear = context.commandBuffer->beginComputePass();
-				clear->fillBuffer(m_restir.getHistoryBuffer(), 0u, 0u, 0u);
+				clear->fillBuffer(m_restir.getBuffer(0u), 0u, 0u, 0u);
+				clear->fillBuffer(m_restir.getBuffer(1u), 0u, 0u, 0u);
 				context.commandBuffer->endEncoding();
 				context.commandBuffer->barrier(rhi::StageFlags::transfer, rhi::StageFlags::compute,
 				                               rhi::HazardFlags::bufferWrites);
 				m_restir.consumeClearPending();
 			}
-			const std::array<rhi::ArgumentWrite, 3> restirUavWrites{{
+			const uint64_t temporalFrame = renderer.getTemporalFrameCounter();
+			const std::array<rhi::ArgumentWrite, 4> restirUavWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_directDiffuseRawView},
 				{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
 				{.binding = 2, .type = rhi::ArgumentType::storageBuffer,
-				 .buffer = m_restir.getHistoryBuffer()},
+				 .buffer = m_restir.getReadBuffer(temporalFrame)},
+				{.binding = 3, .type = rhi::ArgumentType::storageBuffer,
+				 .buffer = m_restir.getWriteBuffer(temporalFrame)},
 			}};
 			const auto restirUavTable = m_restirUavTables[slot];
 			if (restirUavTable.isNull())

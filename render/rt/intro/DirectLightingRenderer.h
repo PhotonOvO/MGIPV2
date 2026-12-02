@@ -4,30 +4,30 @@
 //
 // Contract: specs/002-rtxpt-hybrid-pipeline/contracts/intro-direct-restir.md (C-DI-1)
 //
-// The reservoir history is the only cross-frame direct-lighting state. Its lifetime rules are the
-// ones that produce visible corruption when wrong:
-//   * a new light layout invalidates every stored sample key, so `lastLightLayoutRevision` gates a
-//     clear instead of letting stale light indices be shaded;
-//   * a resize invalidates the (x, y) -> reservoir index mapping, so the buffer is recreated and
-//     cleared;
-//   * nothing may read it before the owning submission completes, which is why the clear is
-//     recorded through the pass command buffer (never a CPU-side map).
+// Double-buffered ping-pong reservoir history (`history[2]`) so temporal reprojection
+// reads the previous frame's buffer while writing the current frame's buffer — 100%
+// race-free even under camera motion (`prevCoord != tid.xy`).
+//
+// Lifetime rules:
+//   * a new light layout invalidates every stored light index (`lastLightLayoutRevision`),
+//     scheduling a GPU-side zero fill before the next dispatch;
+//   * a resize invalidates the (x, y) -> reservoir index mapping, recreating and clearing both;
+//   * buffers are created at frame/resize boundaries (never while recording) and destroyed
+//     in shutdown().
 
 #include "../../../rhi/RHIHandles.h"
 #include "../../../rhi/RHITypes.h"
 
+#include <array>
 #include <cstdint>
 
 namespace demo
 {
 	class RenderDevice;
 
-	// DirectReservoirBuffers: the GPU-side reservoir ring. One buffer is enough for temporal-only
-	// reuse because each thread reads and writes its own entry; spatial reuse will add a second
-	// buffer for the current frame's initial reservoir.
 	struct DirectReservoirBuffers
 	{
-		rhi::BufferHandle history{};
+		std::array<rhi::BufferHandle, 2u> history{};
 		rhi::Extent2D extent{};
 		uint64_t capacity{0u};
 		uint32_t lastLightLayoutRevision{0xFFFFFFFFu};
@@ -37,24 +37,28 @@ namespace demo
 	class DirectLightingRenderer final
 	{
 	public:
-		// Creates/resizes the reservoir buffer. Returns false when the renderer or extent is not
-		// usable; the caller then falls back to the non-ReSTIR direct path.
 		bool ensure(RenderDevice& renderDevice, rhi::Extent2D extent,
 		            uint32_t lightLayoutRevision);
 		void shutdown(RenderDevice& renderDevice);
 
 		[[nodiscard]] const DirectReservoirBuffers& buffers() const noexcept { return m_buffers; }
-		[[nodiscard]] rhi::BufferHandle getHistoryBuffer() const noexcept
+		[[nodiscard]] rhi::BufferHandle getReadBuffer(uint64_t temporalFrame) const noexcept
 		{
-			return m_buffers.history;
+			return m_buffers.history[static_cast<size_t>((temporalFrame & 1u) ^ 1u)];
+		}
+		[[nodiscard]] rhi::BufferHandle getWriteBuffer(uint64_t temporalFrame) const noexcept
+		{
+			return m_buffers.history[static_cast<size_t>(temporalFrame & 1u)];
+		}
+		[[nodiscard]] rhi::BufferHandle getBuffer(uint32_t slot) const noexcept
+		{
+			return m_buffers.history[slot & 1u];
 		}
 		[[nodiscard]] bool isReady() const noexcept { return m_buffers.valid; }
 
-		// True when the buffer must be zeroed before this frame's dispatch (creation, resize or
-		// a light layout change). Cleared by consumeClearPending() once the fill is recorded.
 		[[nodiscard]] bool clearPending() const noexcept { return m_clearPending; }
 		void consumeClearPending() noexcept { m_clearPending = false; }
-		// Non-allocating revision update, safe to call while recording.
+
 		void noteLightLayoutRevision(uint32_t revision) noexcept
 		{
 			if (revision != m_buffers.lastLightLayoutRevision)
