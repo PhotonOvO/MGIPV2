@@ -243,8 +243,15 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
             const float3 localOrigin = rayOrigin + L * slopeBias;
             if (directTraceVisibility(localOrigin, L, slopeBias, max(dist - 0.02f, 0.0f)))
             {
+                // The weight's denominator must be the target of the chosen light *at this pixel*,
+                // not the value stored when the reservoir was created. Using the stored target
+                // makes the estimator a ratio of an independent sample over another frame's target,
+                // which is convex in the target and inflated the mean by ~12 % (see tasks.md).
+                const float3 approxTotal = kD * baseColor * dDiff + dSpec;
+                const float currentTarget =
+                    dot(approxTotal, float3(0.2126f, 0.7152f, 0.0722f));
                 const float reuseWeight = chosen.weightSum
-                    / max(float(chosen.sampleCount) * chosen.targetPdf, 1e-6f);
+                    / max(float(chosen.sampleCount) * currentTarget, 1e-6f);
                 totalDemodDiffuse += dDiff * reuseWeight;
                 totalSpecular += dSpec * reuseWeight;
             }
