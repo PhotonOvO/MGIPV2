@@ -47,15 +47,18 @@ def blotchiness(luminance: np.ndarray, radius: int) -> float:
 
 
 def capture(demo: str, step: int | None, out_pfm: Path, warmup: int, motion: int, hold: int,
-            extra: list[str]) -> None:
+            extra: list[str], test_lights: bool = False) -> None:
     cmd = [demo, "--backend=metal", "--automation=rt-sponza-cloister",
-           "--no-test-lights", "--no-ui", "--auto-exit",
+           "--no-ui", "--auto-exit",
            f"--warmup-frames={warmup}", f"--motion-frames={motion}", f"--hold-frames={hold}",
            f"--dump-frame-hdr={out_pfm}"]
     if step is None:
         cmd += ["--pt-reference", "--pt-ref-samples=16"]
     else:
         cmd += [f"--intro-step={step}"]
+    if not test_lights:
+        # Default off: the parity/reference captures are taken without the animated demo lights.
+        cmd.append("--no-test-lights")
     cmd += extra
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -73,6 +76,8 @@ def main(argv: list[str]) -> int:
                     help="converged Reference PFM; blotchiness is compared against it")
     ap.add_argument("--out", type=Path, default=Path("/tmp/intro_stability"))
     ap.add_argument("--extra", default="")
+    ap.add_argument("--with-test-lights", action="store_true",
+                    help="keep the animated demo point lights (SC-007 needs a multi-light scene)")
     a = ap.parse_args(argv)
 
     extra = a.extra.split() if a.extra else []
@@ -95,7 +100,8 @@ def main(argv: list[str]) -> int:
         for i in range(a.frames):
             pfm = a.out / f"step{step}_{i:03d}.pfm"
             if not pfm.exists():
-                capture(a.demo, step, pfm, a.warmup, a.motion, a.hold_start + i, extra)
+                capture(a.demo, step, pfm, a.warmup, a.motion, a.hold_start + i, extra,
+                        a.with_test_lights)
             luminances.append(luma(engine_display(load_pfm(pfm))))
         stack = np.stack(luminances)  # [frames, h, w]
 

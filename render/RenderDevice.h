@@ -631,6 +631,12 @@ namespace demo
 		[[nodiscard]] bool hasRHIDevice() const { return m_device.device != nullptr; }
 		// Monotonic per-render() frame serial. Same value the PassContext exposes as frameNumber.
 		[[nodiscard]] uint64_t getFrameNumber() const { return m_perFrame.frameCounter; }
+		// The animated demo point lights (formerly only used by LightCoarseCulling). The RT direct
+		// path needs real local lights to exercise RIS/ReSTIR; see GPUDrivenRenderer's light list.
+		[[nodiscard]] const std::vector<shaderio::LightData>& getTestPointLights() const noexcept
+		{
+			return m_testPointLights;
+		}
 		// Number of in-flight frames the scheduler rings through. Readback code uses it to decide
 		// how many frames must pass before a host-visible slot is guaranteed complete.
 		[[nodiscard]] uint32_t getFrameRingDepth() const

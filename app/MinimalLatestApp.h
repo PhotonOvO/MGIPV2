@@ -126,6 +126,9 @@ public:
     int ptDebugMode{-1};
     bool rtDirect{false};
     bool noRtDirect{false};
+    // Verification override for the direct-lighting RIS candidate count (0 = use the step preset).
+    // Exposed because SC-007's variance progression has to be measured at fixed settings.
+    uint32_t rtDirectRisCandidates{0u};
     bool rtao{false};
     // The demo spawns 128 animated random point lights purely to exercise
     // GPUDrivenClusteredLightCulling. They are unshadowed in the deferred path, move
@@ -419,6 +422,10 @@ public:
         if(m_automationOptions.noSharc)
         {
           stepConfig.radianceCacheEnabled = false;
+        }
+        if(m_automationOptions.rtDirectRisCandidates > 0u)
+        {
+          stepConfig.rtDirectRisCandidates = std::clamp(m_automationOptions.rtDirectRisCandidates, 1u, 8u);
         }
         m_renderer.setDDGIConfig(stepConfig);
       }

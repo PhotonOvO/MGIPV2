@@ -300,6 +300,11 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.rtao = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--rt-direct-ris"); !value.empty())
+		{
+			options.rtDirectRisCandidates =
+				static_cast<uint32_t>(std::max(0, std::atoi(std::string(value).c_str())));
+		}
 		else if(argument == "--no-test-lights")
 		{
 			options.noTestLights = true;

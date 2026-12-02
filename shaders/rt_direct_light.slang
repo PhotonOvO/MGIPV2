@@ -356,7 +356,9 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
     const uint totalLocal = pointCount + spotCount;
     if (totalLocal > 0u)
     {
-        const uint M = min(max(uint(directParams.params0.w), 4u), min(totalLocal, 8u));
+        // M=1 is Step 4's plain single-sample MC NEE; the old floor of 4 made the Step 4
+        // preset identical to Step 7 (T030).
+        const uint M = clamp(uint(directParams.params0.w), 1u, min(totalLocal, 8u));
         float wSum = 0.0f;
         float selTarget = 0.0f;
         float3 selDiff = float3(0, 0, 0);
