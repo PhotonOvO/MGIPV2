@@ -328,6 +328,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.ptDebugWindow = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--pt-debug-mode"); !value.empty())
+		{
+			options.ptDebugMode = std::atoi(std::string(value).c_str());
+		}
 		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
 		{
 			options.dumpFrameHdrPath = std::filesystem::path(std::string(value));

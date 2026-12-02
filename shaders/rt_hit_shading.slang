@@ -9,6 +9,7 @@
 
 #include "rt_common.slang"
 #include "rt_transport.slang"
+#include "intro/intro_sharc_common.slang"
 
 // --- Shared resource layout --------------------------------------------------
 [[vk::binding(0, 0)]]  Texture2D<float4> environmentTex   DEMO_REGISTER(t0); // equirect environment
@@ -26,6 +27,7 @@
 [[vk::binding(12, 0)]] StructuredBuffer<RTMaterialData> rtMaterials DEMO_REGISTER(t12);
 [[vk::binding(13, 0)]] StructuredBuffer<uint> activeReflectionTiles DEMO_REGISTER(t13);
 [[vk::binding(14, 0)]] StructuredBuffer<float4> radianceCacheRead DEMO_REGISTER(t14);
+[[vk::binding(15, 0)]] StructuredBuffer<uint> sharcHashEntries DEMO_REGISTER(t15);
 [[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
@@ -71,9 +73,17 @@ static const uint kRTGIFlagSkyNee        = 32u;
 static const uint kRTGIFlagSunDiagnostic = 64u;
 // Reflection kernel indirect tile-list dispatch (keeps params4.w free for radiance-cache tag).
 static const uint kRTGIFlagIndirectTileDispatch = 128u;
+// Step 5+ SHaRC logarithmic voxel hash cache active on t14 (resolved) + t15 (hashEntries).
+static const uint kRTGIFlagUseSharc = 256u;
 
 static const float kRTGITwoPi = 6.28318530718f;
 static const float kRTGIPi    = 3.14159265359f;
+
+// True when t14 holds the SHaRC resolved buffer instead of the legacy voxel radiance cache.
+bool rtUsesSharcCache()
+{
+    return (uint(rtgiParams.params3.z + 0.5f) & kRTGIFlagUseSharc) != 0u;
+}
 
 // --- Screen-space / environment helpers -------------------------------------
 float2 rtgiFramebufferUvToNdc(float2 uv)
@@ -627,6 +637,50 @@ uint rtCacheCellIndex(float3 position, float cellSize, out float3 cellBase)
     return h & (kRadianceCacheEntries - 1u);
 }
 
+// Query SHaRC logarithmic voxel hash cache (Step 5+, t14/t15) when kRTGIFlagUseSharc is set,
+// returning irradiance E = PI * L_cached; falls back to legacy voxel cache otherwise.
+bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out float3 outIrradiance)
+{
+    outIrradiance = float3(0, 0, 0);
+    if (!rtUsesSharcCache())
+    {
+        return false;
+    }
+    const float sceneScale = 1.0f;
+    const uint level = sharcComputeVoxelLevel(position, rtgiParams.cameraPosition.xyz, sceneScale);
+    const float voxel = sharcVoxelSize(level, sceneScale);
+    // Footprint guard (contract intro-sharc-indirect.md): avoid near-field corner leaking.
+    if (hitDist < voxel * 0.5f)
+    {
+        return false;
+    }
+    uint bucket, tag;
+    sharcHashSpatial(position, normal, rtgiParams.cameraPosition.xyz, sceneScale, bucket, tag);
+    [unroll]
+    for (uint probe = 0u; probe < kSharcProbeLength; ++probe)
+    {
+        const uint slot = (bucket + probe) & kSharcCapacityMask;
+        const uint stored = sharcHashEntries[slot];
+        if (stored == tag)
+        {
+            const float4 raw = radianceCacheRead[slot];
+            const uint samples = asuint(raw.w) & 0xFFFFu;
+            if (samples > 0u && all(isfinite(raw.rgb)))
+            {
+                // SHaRC stores outgoing radiance L_out; diffuse irradiance estimator expects E = PI * L.
+                outIrradiance = max(raw.rgb, float3(0.0f, 0.0f, 0.0f)) * kRTGIPi;
+                return true;
+            }
+            return false;
+        }
+        if (stored == 0u)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
 // Returns true and writes the cached irradiance when a valid entry is found.
 // Single-cell lookup: strict, used by the tracing kernel to terminate a path with the value of
 // the cell it landed in.
@@ -634,6 +688,12 @@ bool rtQueryRadianceCacheCell(float3 position, float3 normal, float cellSize, ou
 {
     outIrradiance = float3(0, 0, 0);
     if (cellSize <= 0.0f)
+    {
+        return false;
+    }
+    // t14 aliases the SHaRC resolved buffer when Step 5+ is active; its element layout and
+    // capacity differ from the legacy voxel cache, so the legacy addressing must stay off.
+    if (rtUsesSharcCache())
     {
         return false;
     }
@@ -686,7 +746,7 @@ static const int kRTProbeRadius = 1;
 bool rtQueryRadianceCache(float3 position, float3 normal, float cellSize, out float3 outIrradiance)
 {
     outIrradiance = float3(0, 0, 0);
-    if (cellSize <= 0.0f)
+    if (cellSize <= 0.0f || rtUsesSharcCache())
     {
         return false;
     }

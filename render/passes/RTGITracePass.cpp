@@ -247,11 +247,60 @@ namespace demo
 			else
 			{
 				params.params0[0] = 0.05f;
+				// All-miss furnace: no hit is ever shaded, so hit shading is irrelevant, but the
+				// kernel encodes the surface mask in .a as the mean hit distance when hit shading is
+				// on (params4.y > 0.5). With 0.05 m rays that distance is ~0.01 and the readback
+				// (which treats .a <= 0.5 as sky) saw an empty frame. Disabling hit shading keeps
+				// .a = 1 on every shaded pixel, which is the estimator identity being measured.
+				params.params4[1] = 0.0f;
 			}
 		}
 
 		context.commandBuffer->beginEvent("RTGITracePass");
 		asManager.bindResidency(*context.commandBuffer);
+
+		// Step 5+: train and resolve the SHaRC world-space logarithmic voxel hash cache
+		// before diffuse RTGI and RT reflections query it on secondary hits.
+		rhi::BufferHandle cacheReadBuffer =
+			m_renderer->getRadianceCache().getReadBuffer(static_cast<uint32_t>(context.frameNumber));
+		rhi::BufferHandle sharcHashBuffer{};
+		if (m_renderer->isSHaRCActive())
+		{
+			SHaRCRenderer& sharc = m_renderer->getSHaRCRenderer();
+			// Resources are created at the frame boundary; recording must never allocate GPU objects.
+			if (sharc.isReady())
+			{
+				SHaRCRenderer::UpdateInputs sharcIn{};
+				sharcIn.fullExtent = extent;
+				std::memcpy(sharcIn.inverseViewProjection, glm::value_ptr(inverseViewProjection),
+				            sizeof(sharcIn.inverseViewProjection));
+				sharcIn.cameraPosition[0] = camera.cameraPosition.x;
+				sharcIn.cameraPosition[1] = camera.cameraPosition.y;
+				sharcIn.cameraPosition[2] = camera.cameraPosition.z;
+				sharcIn.sunToLight[0] = sunDirection.x;
+				sharcIn.sunToLight[1] = sunDirection.y;
+				sharcIn.sunToLight[2] = sunDirection.z;
+				sharcIn.sunIntensity = 1.0f;
+				sharcIn.sunColor[0] = context.params->lightSettings.color.r;
+				sharcIn.sunColor[1] = context.params->lightSettings.color.g;
+				sharcIn.sunColor[2] = context.params->lightSettings.color.b;
+				sharcIn.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
+				sharcIn.environmentView = envView;
+				sharcIn.depthView = sceneView->sceneDepthView;
+				sharcIn.gbuffer0View = sceneView->gbufferViews[0];
+				sharcIn.gbuffer1View = sceneView->gbufferViews[1];
+				sharcIn.linearSampler = m_renderer->getLinearClampSampler();
+				sharc.recordUpdateAndResolve(
+					m_renderer->getRenderDevice(), context, asManager, geomMatDB, sharcIn);
+				if (!sharc.getResolvedBuffer().isNull() && !sharc.getHashEntriesBuffer().isNull())
+				{
+					cacheReadBuffer = sharc.getResolvedBuffer();
+					sharcHashBuffer = sharc.getHashEntriesBuffer();
+					flags |= 256u; // kRTGIFlagUseSharc
+					params.params3[2] = static_cast<float>(flags);
+				}
+			}
+		}
 
 		const auto& rayScheduler = m_renderer->getRayScheduler();
 		const auto dispatchKernel = [&](uint32_t variantIndex,
@@ -286,8 +335,9 @@ namespace demo
 				m_renderer->getRTGIPrevDepthView(),
 				geomMatDB.getMaterialBuffer(),
 				rayScheduler.getActiveTileBuffer(),
-				m_renderer->getRadianceCache().getReadBuffer(static_cast<uint32_t>(context.frameNumber)),
+				cacheReadBuffer,
 				m_renderer->getRadianceCache().getWriteBuffer(static_cast<uint32_t>(context.frameNumber)),
+				sharcHashBuffer,
 				bindlessTexViews,
 				outputView,
 				m_renderer->getLinearClampSampler(),

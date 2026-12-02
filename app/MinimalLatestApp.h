@@ -121,6 +121,9 @@ public:
     uint32_t ptRefSamples{256u};
     bool noSharc{false};
     bool ptDebugWindow{false};
+    // --pt-debug-mode=<0..12>: force all four PT Debug quadrants to one mode. Batch captures use it
+    // so a single frame proves a specific signal (e.g. 12 = SHaRC Cache) without an interactive UI.
+    int ptDebugMode{-1};
     bool rtDirect{false};
     bool noRtDirect{false};
     bool rtao{false};
@@ -1366,6 +1369,7 @@ private:
         const ImTextureID viewportTextureId =
             m_renderer.getViewportTextureID(viewportTexture);
         m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
+        applyAutomationPTDebugMode();
         m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
         if(m_showPTDebugWindow && m_renderer.getPTDebugQuadTextureId() != 0u)
         {
@@ -1605,11 +1609,11 @@ private:
                                 currentIntro.clampedToFallback ? " (clamped)" : "");
             if(activeStep == 5u)
             {
-              ImGui::TextDisabled("Backend: voxel RadianceCache (SHaRC pending Phase 5)");
+              ImGui::TextDisabled("Backend: SHaRC world-space hash cache active");
             }
             else if(activeStep >= 6u && activeStep < demo::kIntroStepCount)
             {
-              ImGui::TextDisabled("Backend: Step 4/5 fallback (Unified/RIS/ReSTIR pending)");
+              ImGui::TextDisabled("Backend: SHaRC + Step 4/5 fallback (Unified/RIS/ReSTIR pending)");
             }
           }
 
@@ -1693,7 +1697,7 @@ private:
               "Depth", "World Normal", "Albedo", "Roughness / Metallic",
               "RTGI Irradiance", "RT Reflections", "RT Direct Diffuse",
               "Motion Vectors", "Material AO", "History Length",
-              "RT Direct Specular", "Scene HDR",
+              "RT Direct Specular", "Scene HDR", "SHaRC Cache",
             };
             constexpr int kPtDebugModeCount = static_cast<int>(IM_ARRAYSIZE(kPtDebugModeNames));
             ImGui::Indent();
@@ -1722,6 +1726,7 @@ private:
             ImGui::Unindent();
           }
           m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
+          applyAutomationPTDebugMode();
           m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
         }
         ImGui::Separator();
@@ -2723,6 +2728,16 @@ private:
   demo::editor::LogicalViewportPoint m_p6NativeBlankPoint{};
 
   bool m_showPTDebugWindow{false};
+  // Automation-only override (--pt-debug-mode=<n>) forcing all four quadrants to one view.
+  void applyAutomationPTDebugMode() noexcept
+  {
+    if(m_automationOptions.ptDebugMode < 0 || !m_ptDebugQuadConfig.enabled)
+    {
+      return;
+    }
+    const uint32_t mode = static_cast<uint32_t>(std::clamp(m_automationOptions.ptDebugMode, 0, 12));
+    m_ptDebugQuadConfig.quadrantModes = {mode, mode, mode, mode};
+  }
   demo::PTDebugQuadConfig m_ptDebugQuadConfig{};
   float m_ptDebugCenterScale{0.42f};
   EditorVisualStage m_editorVisualStage{EditorVisualStage::idle};
@@ -9288,6 +9303,7 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     "History Length",
     "RT Direct Specular",
     "Scene HDR",
+    "SHaRC Cache",
   };
   constexpr int kModeCount = static_cast<int>(IM_ARRAYSIZE(kModeNames));
 
@@ -9380,7 +9396,8 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     const bool inactive =
         ((m == 4u || m == 9u) && (activeSignals & 1u) == 0u)
         || (m == 5u && (activeSignals & 2u) == 0u)
-        || ((m == 6u || m == 10u) && (activeSignals & 4u) == 0u);
+        || ((m == 6u || m == 10u) && (activeSignals & 4u) == 0u)
+        || (m == 12u && (activeSignals & 8u) == 0u);
     if(inactive)
     {
       label += " (inactive)";

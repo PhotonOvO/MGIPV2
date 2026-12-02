@@ -96,13 +96,18 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             const float3 stepNormal = stepHit.normal;
             // Second and deeper vertices already have a good irradiance estimate in the
-            // world-space cache (written by the previous frame from the fully reconstructed
-            // visible surface irradiance). Terminating the path here is equivalent to tracing
-            // many more bounces, which is the only way to fill an enclosed interior.
-            if (bounce >= 1u && rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f)
+            // world-space cache (SHaRC in Step 5+ or legacy radiance cache). Terminating
+            // here is equivalent to tracing many more bounces in enclosed interiors.
+            if (bounce >= 1u)
             {
                 float3 cachedIrradiance;
-                if (rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedIrradiance))
+                if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, cachedIrradiance))
+                {
+                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
+                    break;
+                }
+                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                    && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
                     accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
                     break;
@@ -120,13 +125,15 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 // ignored energy compensation, which is why MGIP_RTGI_ENERGY measured as inert.
                 // `throughput` already carries the albedo chain, so albedo stays 1 here.
                 float3 terminalPropagation = float3(0, 0, 0);
-                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f)
+                float3 cachedTerminal;
+                if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, cachedTerminal))
                 {
-                    float3 cachedTerminal;
-                    if (rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedTerminal))
-                    {
-                        terminalPropagation = cachedTerminal;
-                    }
+                    terminalPropagation = cachedTerminal;
+                }
+                else if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                         && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedTerminal))
+                {
+                    terminalPropagation = cachedTerminal;
                 }
                 // The environment is already sampled at every vertex by sky NEE (flag 32), so the
                 // terminal only contributes the propagation irradiance; otherwise the env term would

@@ -10,6 +10,7 @@
 #include "rt/intro/IntroHybridPipeline.h"
 #include "rt/intro/ReferenceConstants.h"
 #include "rt/intro/ReferenceTarget.h"
+#include "rt/intro/SHaRCRenderer.h"
 #include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
@@ -929,8 +930,24 @@ namespace demo
 			{
 				mask |= 4u;
 			}
+			if (isSHaRCActive() && m_sharcRenderer.isReady())
+			{
+				mask |= 8u;
+			}
 			return mask;
 		}
+		[[nodiscard]] bool isSHaRCActive() const
+		{
+			return m_introSchedule.mode != IntroMode::Reference
+				&& getDDGIConfig().radianceCacheEnabled
+				&& isRTGIEnabled()
+				&& !isRTGIFurnaceEnabled();
+		}
+		// Feature 002 T024/T026: creates the SHaRC cache buffers/pipelines. Must run at a frame boundary
+		// (no command buffer recording) because it allocates persistent GPU objects and argument tables.
+		bool ensureSHaRCResources();
+		[[nodiscard]] SHaRCRenderer& getSHaRCRenderer() { return m_sharcRenderer; }
+		[[nodiscard]] const SHaRCRenderer& getSHaRCRenderer() const { return m_sharcRenderer; }
 
 		// True when at least one active pass traces rays against the scene acceleration
 		// structure this frame (RTGI diffuse/specular, Stochastic RT direct lighting,
@@ -994,6 +1011,7 @@ namespace demo
 			rhi::BufferHandle activeReflectionTilesBuffer,
 			rhi::BufferHandle radianceCacheReadBuffer,
 			rhi::BufferHandle radianceCacheWriteBuffer,
+			rhi::BufferHandle sharcHashEntriesBuffer,
 			std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 			rhi::TextureViewHandle outputView,
 			rhi::SamplerHandle linearSampler,
@@ -2057,6 +2075,7 @@ namespace demo
 		bool m_ptDebugQuadReady{false};
 		bool m_ptDebugQuadLayoutInitialized{false};
 		ReferenceTarget m_introReferenceTarget{};
+		SHaRCRenderer m_sharcRenderer{};
 		rhi::TextureHandle m_introReferenceInitializedImage{};
 		ReferenceAccumulatorState m_introReferenceState{};
 		IntroReferenceConstants m_introReferenceConstants{};

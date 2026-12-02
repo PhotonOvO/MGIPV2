@@ -1551,8 +1551,9 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   # Header-only transport law module (feature 001-hybrid-rt-gi, T020): pure functions, no entry point,
   # included by the RT kernels. Same treatment as rt_common.slang.
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_transport.slang"
-  # Header-only shared modules for the IntroSample-style pipeline (feature 002, T007/T009/T010/T013).
+  # Header-only shared modules for the IntroSample-style pipeline (feature 002, T007/T009/T010/T013/T025).
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_common.slang"
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_sharc_common.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_material_simplified.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_hit_lighting.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_deferred_combine.slang"
@@ -1741,6 +1742,22 @@ if(USE_SLANG)
     endif()
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_INTRO_REFERENCE_KERNEL_HEADER}")
+    # SHaRC quarter-res deep multi-bounce cache update kernel (feature 002, T026).
+    compile_slang_metal_rt_kernel(
+      NAME intro_sharc_update
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_sharc_update.slang"
+      ENTRY CS_SharcUpdate
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_INTRO_SHARC_KERNEL_HEADER
+      AVAILABLE_VAR DEMO_INTRO_SHARC_KERNEL_AVAILABLE
+      SRV 528
+      UAV 4
+      SMP 2)
+    if(DEMO_INTRO_SHARC_KERNEL_AVAILABLE)
+      add_compile_definitions(DEMO_HAS_INTRO_SHARC_KERNEL=1)
+    endif()
+    list(APPEND GENERATED_SHADER_METAL_HEADERS
+      "${DEMO_INTRO_SHARC_KERNEL_HEADER}")
     compile_slang_metal_rt_kernel(
       NAME rtao_trace
       SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/rtao_trace.slang"
@@ -2515,6 +2532,8 @@ add_library(demo_core STATIC
   render/rt/intro/ReferenceTarget.cpp
   render/rt/intro/ReferenceConstants.h
   render/rt/intro/ReferenceConstants.cpp
+  render/rt/intro/SHaRCRenderer.h
+  render/rt/intro/SHaRCRenderer.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h

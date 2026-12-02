@@ -1,0 +1,88 @@
+// intro_sharc_resolve.slang - SHaRC temporal blend, stale eviction, and accum clear (T026).
+//
+// Contract: specs/002-rtxpt-hybrid-pipeline/contracts/intro-sharc-indirect.md (FR-008)
+// Standard portable compute shader ([numthreads(256,1,1)] over kSharcCapacity = 262144).
+#include "shader_io.h"
+#include "intro/intro_sharc_common.slang"
+
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint>               sharcHashEntries DEMO_REGISTER(u0);
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint>               sharcAccumBuffer DEMO_REGISTER(u1);
+[[vk::binding(2, 0)]] RWStructuredBuffer<SharcResolvedEntry> sharcResolved    DEMO_REGISTER(u2);
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint>               sharcStats       DEMO_REGISTER(u3);
+
+struct SharcResolvePush
+{
+    float4 params0; // x = capacity, y = accumFrames (12), z = staleFrames (64), w = frameIndex
+};
+[[vk::push_constant]] ConstantBuffer<SharcResolvePush> resolvePush;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
+{
+    const uint idx = tid.x;
+    const uint capacity = uint(resolvePush.params0.x + 0.5f);
+    if (idx >= capacity)
+    {
+        return;
+    }
+
+    const uint key = sharcHashEntries[idx];
+    const uint base = idx * 4u;
+    const uint4 accum = uint4(sharcAccumBuffer[base + 0u],
+                              sharcAccumBuffer[base + 1u],
+                              sharcAccumBuffer[base + 2u],
+                              sharcAccumBuffer[base + 3u]);
+    // Always clear accumulation buffer for next frame.
+    sharcAccumBuffer[base + 0u] = 0u;
+    sharcAccumBuffer[base + 1u] = 0u;
+    sharcAccumBuffer[base + 2u] = 0u;
+    sharcAccumBuffer[base + 3u] = 0u;
+
+    if (key == 0u)
+    {
+        return;
+    }
+
+    const uint maxAccumFrames = max(uint(resolvePush.params0.y + 0.5f), 1u);
+    const uint maxStaleFrames = max(uint(resolvePush.params0.z + 0.5f), 1u);
+
+    SharcResolvedEntry entry = sharcResolved[idx];
+    uint prevSamples = entry.sampleAndAge & 0xFFFFu;
+    uint prevAge = (entry.sampleAndAge >> 16u) & 0xFFFFu;
+
+    if (accum.w > 0u)
+    {
+        const float invSamples = 1.0f / (float(accum.w) * kSharcFixedPointScale);
+        const float3 newRad = float3(accum.x, accum.y, accum.z) * invSamples;
+        const uint nextSamples = min(prevSamples + 1u, maxAccumFrames);
+        const float alpha = (prevSamples == 0u) ? 1.0f : (1.0f / float(nextSamples));
+        entry.radiance = (prevSamples == 0u) ? newRad : lerp(entry.radiance, newRad, alpha);
+        if (!all(isfinite(entry.radiance)))
+        {
+            entry.radiance = float3(0.0f, 0.0f, 0.0f);
+        }
+        entry.sampleAndAge = nextSamples & 0xFFFFu; // age reset to 0
+        sharcResolved[idx] = entry;
+    }
+    else
+    {
+        const uint nextAge = prevAge + 1u;
+        if (nextAge > maxStaleFrames)
+        {
+            // Evict stale voxel entry.
+            sharcHashEntries[idx] = 0u;
+            SharcResolvedEntry emptyEntry;
+            emptyEntry.radiance = float3(0.0f, 0.0f, 0.0f);
+            emptyEntry.sampleAndAge = 0u;
+            sharcResolved[idx] = emptyEntry;
+            uint dummy;
+            InterlockedAdd(sharcStats[2u], 1u, dummy); // evictions
+        }
+        else
+        {
+            entry.sampleAndAge = (prevSamples & 0xFFFFu) | ((nextAge & 0xFFFFu) << 16u);
+            sharcResolved[idx] = entry;
+        }
+    }
+}

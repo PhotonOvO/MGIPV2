@@ -3,23 +3,27 @@
 // Each quadrant renders one selectable G-Buffer or RT signal into a 1280x720 rgba8Unorm atlas
 // sampled by ImGui, while the center inset displays the live Path Trace / Final Color output.
 #include "shader_io.h"
+#include "intro/intro_sharc_common.slang"
 
-[[vk::binding(0, 0)]] RWTexture2D<float4> outAtlas       DEMO_REGISTER(u0);
-[[vk::binding(1, 0)]] Texture2D<float>    sceneDepth     DEMO_REGISTER(t0);
-[[vk::binding(2, 0)]] Texture2D<float4>   gbuffer0       DEMO_REGISTER(t1);
-[[vk::binding(3, 0)]] Texture2D<float4>   gbuffer1       DEMO_REGISTER(t2);
-[[vk::binding(4, 0)]] Texture2D<float4>   rtgiResolved   DEMO_REGISTER(t3);
-[[vk::binding(5, 0)]] Texture2D<float4>   rtReflResolved DEMO_REGISTER(t4);
-[[vk::binding(6, 0)]] Texture2D<float4>   rtDirectDiff   DEMO_REGISTER(t5);
-[[vk::binding(7, 0)]] Texture2D<float2>   velocityTex    DEMO_REGISTER(t6);
-[[vk::binding(8, 0)]] Texture2D<float4>   rtDirectSpec   DEMO_REGISTER(t7);
-[[vk::binding(9, 0)]] Texture2D<float4>   sceneHdrColor  DEMO_REGISTER(t8);
+[[vk::binding(0, 0)]]  RWTexture2D<float4>                  outAtlas         DEMO_REGISTER(u0);
+[[vk::binding(1, 0)]]  Texture2D<float>                     sceneDepth       DEMO_REGISTER(t0);
+[[vk::binding(2, 0)]]  Texture2D<float4>                    gbuffer0         DEMO_REGISTER(t1);
+[[vk::binding(3, 0)]]  Texture2D<float4>                    gbuffer1         DEMO_REGISTER(t2);
+[[vk::binding(4, 0)]]  Texture2D<float4>                    rtgiResolved     DEMO_REGISTER(t3);
+[[vk::binding(5, 0)]]  Texture2D<float4>                    rtReflResolved   DEMO_REGISTER(t4);
+[[vk::binding(6, 0)]]  Texture2D<float4>                    rtDirectDiff     DEMO_REGISTER(t5);
+[[vk::binding(7, 0)]]  Texture2D<float2>                    velocityTex      DEMO_REGISTER(t6);
+[[vk::binding(8, 0)]]  Texture2D<float4>                    rtDirectSpec     DEMO_REGISTER(t7);
+[[vk::binding(9, 0)]]  Texture2D<float4>                    sceneHdrColor    DEMO_REGISTER(t8);
+[[vk::binding(10, 0)]] StructuredBuffer<uint>               sharcHashEntries DEMO_REGISTER(t9);
+[[vk::binding(11, 0)]] StructuredBuffer<SharcResolvedEntry> sharcResolved    DEMO_REGISTER(t10);
+[[vk::binding(12, 0)]] ConstantBuffer<CameraUniforms>       debugCamera      DEMO_REGISTER(b0);
 
 struct PTDebugQuadPush
 {
     float4 params0; // xy = atlasSize, z = nearPlane, w = exposure
     float4 params1; // x = TL mode, y = TR mode, z = BL mode, w = BR mode
-    float4 params2; // xy = framebuffer UV shift of current TAA jitter, z = activeSignalMask (b0=RTGI, b1=Refl, b2=Direct)
+    float4 params2; // xy = framebuffer UV shift of current TAA jitter, z = activeSignalMask (b0=RTGI, b1=Refl, b2=Direct, b3=SHaRC), w = SHaRC sceneScale
 };
 
 [[vk::push_constant]] ConstantBuffer<PTDebugQuadPush> debugPush;
@@ -234,10 +238,41 @@ void CS_PTDebugQuad(uint3 tid : SV_DispatchThreadID)
             color = inactiveColor;
         }
     }
-    else // Scene HDR (linear, post-lighting / post-reference-composite)
+    else if (mode == 11u) // Scene HDR (linear, post-lighting / post-reference-composite)
     {
         const float4 hdr = ptDebugSampleBilinear(sceneHdrColor, uv);
         color = ptDebugToneMap(hdr.rgb, exposure);
+    }
+    else // mode == 12: SHaRC Cache world-space hash visualization
+    {
+        if ((activeSignals & 8u) != 0u)
+        {
+            if (!isSky)
+            {
+                // sceneScale must match the value the SHaRC update pass trained with, otherwise
+                // the viz hashes a different voxel grid and reports false misses.
+                const float sceneScale = max(debugPush.params2.w, 0.05);
+                const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+                const float4 wp = mul(debugCamera.inverseViewProjection, float4(ndc, depth, 1.0));
+                const float3 worldPos = wp.xyz / wp.w;
+                const float4 gb1 = gbuffer1.Load(int3(ptDebugLoadCoord(gbuffer1, uv), 0));
+                const float3 n = ptDebugDecodeNormalOct(gb1.rg);
+                float3 cachedRad;
+                if (sharcQueryCache(worldPos, n, debugCamera.cameraPosition, sceneScale,
+                                    sharcHashEntries, sharcResolved, cachedRad))
+                {
+                    color = ptDebugToneMap(cachedRad, exposure);
+                }
+                else
+                {
+                    color = float3(0.08, 0.02, 0.06); // cache miss tint
+                }
+            }
+        }
+        else
+        {
+            color = inactiveColor;
+        }
     }
 
     outAtlas[tid.xy] = float4(saturate(color), 1.0);

@@ -151,10 +151,16 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             }
 
             const float3 stepNormal = hit.normal;
-            if (bounce >= 1u && rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f)
+            if (bounce >= 1u)
             {
                 float3 cachedIrradiance;
-                if (rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedIrradiance))
+                if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, cachedIrradiance))
+                {
+                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
+                    break;
+                }
+                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                    && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
                     accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
                     break;
@@ -164,13 +170,15 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             if (bounce + 1u >= bounceCount)
             {
                 float3 terminalPropagation = float3(0, 0, 0);
-                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f)
+                float3 cachedTerminal;
+                if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, cachedTerminal))
                 {
-                    float3 cachedTerminal;
-                    if (rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedTerminal))
-                    {
-                        terminalPropagation = cachedTerminal;
-                    }
+                    terminalPropagation = cachedTerminal;
+                }
+                else if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                         && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedTerminal))
+                {
+                    terminalPropagation = cachedTerminal;
                 }
                 const bool skyNeeActive = (uint(rtgiParams.params3.z + 0.5f) & kRTGIFlagSkyNee) != 0u;
                 accumulated += throughput * rtTransportTerminal(

@@ -7346,6 +7346,7 @@ namespace demo
 		shutdownTransparentVisibilityPatchResources();
 		shutdownPhase7Resources();
 		shutdownPTDebugQuadResources();
+		m_sharcRenderer.shutdown(m_renderer);
 		clearDDGIMeshSDF();
 		shutdownDDGIResources();
 		if (m_renderer.hasRHIDevice())
@@ -8208,6 +8209,22 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					false, "acceleration structure");
 			}
 		}
+		(void)ensureSHaRCResources();
+	}
+
+	bool GPUDrivenRenderer::ensureSHaRCResources()
+	{
+		if (!m_renderer.hasRHIDevice() || !isSHaRCActive())
+		{
+			return false;
+		}
+		if (m_sharcRenderer.isReady())
+		{
+			return true;
+		}
+		// Creating GPU objects while a command buffer is recording is a lifecycle violation, so the
+		// cache is created here (settings changes / frame start) and only awaited inside the pass.
+		return m_sharcRenderer.init(m_renderer);
 	}
 
 	void GPUDrivenRenderer::setIntroReferenceTargetSamples(uint32_t samples)
@@ -8625,17 +8642,20 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		rhi::Device& device = getRHIDevice();
 
-		const std::array<rhi::ArgumentBinding, 10> bindings{{
-			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
-			{1, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{2, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{3, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{4, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{5, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{6, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{7, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{8, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
-			{9, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+		const std::array<rhi::ArgumentBinding, 13> bindings{{
+			{0,  rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+			{1,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{2,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{3,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{4,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{5,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{6,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{7,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{8,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{9,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{10, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+			{11, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+			{12, rhi::ArgumentType::uniformBuffer,  rhi::ShaderStage::compute, 1},
 		}};
 		m_ptDebugQuadLayout = device.createArgumentLayout({
 			.bindings = bindings,
@@ -8883,7 +8903,23 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const rhi::TextureViewHandle sceneHdrView = !sceneView->sceneColorHdrView.isNull()
 			? sceneView->sceneColorHdrView : fallbackColor;
 
-		const std::array<rhi::ArgumentWrite, 10> writes{{
+		if (context.transientAllocator == nullptr || !context.cameraAllocValid)
+		{
+			return;
+		}
+		// SHaRC Cache viz (feature 002 T028): bind the live cache buffers when the cache exists.
+		// When it does not (Reference mode / SHaRC disabled) the quadrant reports "inactive" via
+		// the signal mask, so the tables still need *some* valid storage buffer to stay legal.
+		const rhi::BufferHandle fallbackBuf = context.transientAllocator->getBufferHandle();
+		const bool sharcVizReady = m_sharcRenderer.isReady();
+		const rhi::BufferHandle sharcHashBuf = sharcVizReady
+			? m_sharcRenderer.getHashEntriesBuffer() : fallbackBuf;
+		const rhi::BufferHandle sharcResolvedBuf = sharcVizReady
+			? m_sharcRenderer.getResolvedBuffer() : fallbackBuf;
+		const float sharcSceneScale = sharcVizReady
+			? std::max(m_sharcRenderer.state().sceneScale, 0.05f) : 1.0f;
+
+		const std::array<rhi::ArgumentWrite, 13> writes{{
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_ptDebugQuadView},
 			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView},
 			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]},
@@ -8903,7 +8939,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			// Scene HDR is restored to ShaderRead by the Reference composite / lighting pass, so it is a
 			// plain sampled read here.
-			{.binding = 9, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneHdrView},
+			{.binding = 9,  .type = rhi::ArgumentType::sampledTexture, .textureView = sceneHdrView},
+			{.binding = 10, .type = rhi::ArgumentType::storageBuffer,  .buffer = sharcHashBuf},
+			{.binding = 11, .type = rhi::ArgumentType::storageBuffer,  .buffer = sharcResolvedBuf},
+			{.binding = 12, .type = rhi::ArgumentType::uniformBuffer,
+			 .buffer = context.transientAllocator->getBufferHandle(),
+			 .offset = context.cameraAlloc.offset,
+			 .size = sizeof(shaderio::CameraUniforms)},
 		}};
 		getRHIDevice().updateArgumentTable(table, writes);
 
@@ -8938,7 +8980,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[2]),
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[3])),
 			.params2 = glm::vec4(jitterUvX, jitterUvY,
-			                     static_cast<float>(getActivePTDebugSignalMask()), 0.0f),
+			                     static_cast<float>(getActivePTDebugSignalMask()),
+			                     // w = SHaRC scene scale so the viz hashes the same voxel grid the
+			                     // update pass trained (see shaders/pt_debug_quad.slang mode 12).
+			                     sharcSceneScale),
 		};
 
 		context.commandBuffer->beginEvent("PTDebugQuad");
@@ -8957,6 +9002,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Render");
 		updateRTSchedule();
+		// Frame boundary: safe place to allocate persistent RT resources (SHaRC cache pipelines/buffers)
+		// before any command buffer starts recording.
+		(void)ensureSHaRCResources();
 		// Forward into the pass context so passes consult the schedule rather than the renderer.
 		getRenderDevice().m_rtSchedule = &m_rtSchedule;
 		getRenderDevice().m_introSchedule = &m_introSchedule;
@@ -13972,7 +14020,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
 		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			const std::array<rhi::ArgumentBinding, 16> srvBindings{{
+			const std::array<rhi::ArgumentBinding, 17> srvBindings{{
 				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -13988,6 +14036,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{12, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{13, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{14, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+				{15, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
@@ -14332,6 +14381,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::BufferHandle activeReflectionTilesBuffer,
 		rhi::BufferHandle radianceCacheReadBuffer,
 		rhi::BufferHandle radianceCacheWriteBuffer,
+		rhi::BufferHandle sharcHashEntriesBuffer,
 		std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 		rhi::TextureViewHandle outputView,
 		rhi::SamplerHandle linearSampler,
@@ -14380,6 +14430,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		addBuf(12, materialBuffer);
 		addBuf(13, activeReflectionTilesBuffer);
 		addBuf(14, radianceCacheReadBuffer);
+		addBuf(15, !sharcHashEntriesBuffer.isNull() ? sharcHashEntriesBuffer : radianceCacheReadBuffer);
 		const uint32_t texLimit = static_cast<uint32_t>(std::min<size_t>(
 			bindlessMaterialTextures.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures));
 		for (uint32_t i = 0; i < texLimit; ++i)
