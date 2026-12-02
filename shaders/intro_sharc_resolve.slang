@@ -48,8 +48,9 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
     const uint maxStaleFrames = max(uint(resolvePush.params0.z + 0.5f), 1u);
 
     SharcResolvedEntry entry = sharcResolved[idx];
-    uint prevSamples = entry.sampleAndAge & 0xFFFFu;
-    uint prevAge = (entry.sampleAndAge >> 16u) & 0xFFFFu;
+    const uint packedAge = asuint(entry.radianceAndSamples.w);
+    const uint prevSamples = packedAge & 0xFFFFu;
+    const uint prevAge = (packedAge >> 16u) & 0xFFFFu;
 
     if (accum.w > 0u)
     {
@@ -57,12 +58,15 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
         const float3 newRad = float3(accum.x, accum.y, accum.z) * invSamples;
         const uint nextSamples = min(prevSamples + 1u, maxAccumFrames);
         const float alpha = (prevSamples == 0u) ? 1.0f : (1.0f / float(nextSamples));
-        entry.radiance = (prevSamples == 0u) ? newRad : lerp(entry.radiance, newRad, alpha);
-        if (!all(isfinite(entry.radiance)))
+        float3 blended = (prevSamples == 0u)
+            ? newRad
+            : lerp(entry.radianceAndSamples.xyz, newRad, alpha);
+        if (!all(isfinite(blended)))
         {
-            entry.radiance = float3(0.0f, 0.0f, 0.0f);
+            blended = float3(0.0f, 0.0f, 0.0f);
         }
-        entry.sampleAndAge = nextSamples & 0xFFFFu; // age reset to 0
+        // Age resets to 0 for a refreshed voxel.
+        entry = sharcMakeResolvedEntry(blended, nextSamples & 0xFFFFu);
         sharcResolved[idx] = entry;
     }
     else
@@ -72,16 +76,14 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
         {
             // Evict stale voxel entry.
             sharcHashEntries[idx] = 0u;
-            SharcResolvedEntry emptyEntry;
-            emptyEntry.radiance = float3(0.0f, 0.0f, 0.0f);
-            emptyEntry.sampleAndAge = 0u;
-            sharcResolved[idx] = emptyEntry;
+            sharcResolved[idx] = sharcMakeResolvedEntry(float3(0.0f, 0.0f, 0.0f), 0u);
             uint dummy;
             InterlockedAdd(sharcStats[2u], 1u, dummy); // evictions
         }
         else
         {
-            entry.sampleAndAge = (prevSamples & 0xFFFFu) | ((nextAge & 0xFFFFu) << 16u);
+            entry = sharcMakeResolvedEntry(entry.radianceAndSamples.xyz,
+                                           (prevSamples & 0xFFFFu) | ((nextAge & 0xFFFFu) << 16u));
             sharcResolved[idx] = entry;
         }
     }

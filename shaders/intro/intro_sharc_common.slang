@@ -15,11 +15,32 @@ static const uint kSharcCapacityMask     = kSharcCapacity - 1u;
 static const uint kSharcProbeLength      = 4u;      // 4-slot linear probing
 static const float kSharcFixedPointScale = 1024.0f; // 10-bit fractional fixed point
 
+// Resolved entry: exactly 16 bytes so the Metal/Slang struct stride matches the buffer size
+// (capacity * 16 B) and the float4 view used by the tracing kernels. A `float3 radiance; uint
+// sampleAndAge;` struct is 32 bytes in MSL because float3 is 16-byte aligned, which overran the
+// buffer by 2x and wedged the GPU on the first resolved hit.
 struct SharcResolvedEntry
 {
-    float3 radiance;      // resolved linear radiance (or irradiance / PI)
-    uint   sampleAndAge;  // low 16 bits = accumulated sample count, high 16 bits = stale age (frames)
+    float4 radianceAndSamples; // xyz = resolved linear radiance (or irradiance / PI), w = packed
+                               // low 16 bits accumulated samples, high 16 bits stale age (frames)
 };
+
+uint sharcEntrySampleCount(SharcResolvedEntry entry)
+{
+    return asuint(entry.radianceAndSamples.w) & 0xFFFFu;
+}
+
+float3 sharcEntryRadiance(SharcResolvedEntry entry)
+{
+    return entry.radianceAndSamples.xyz;
+}
+
+SharcResolvedEntry sharcMakeResolvedEntry(float3 radiance, uint sampleAndAge)
+{
+    SharcResolvedEntry entry;
+    entry.radianceAndSamples = float4(radiance, asfloat(sampleAndAge));
+    return entry;
+}
 
 // 128-byte aligned constant block shared by update & resolve (CBV b0 / root constants).
 struct SharcParams
@@ -93,10 +114,10 @@ bool sharcQueryCache(float3 worldPos, float3 normal, float3 cameraPos, float sce
         if (stored == tag)
         {
             const SharcResolvedEntry e = resolvedEntries[slot];
-            const uint samples = e.sampleAndAge & 0xFFFFu;
-            if (samples > 0u && all(isfinite(e.radiance)))
+            const uint samples = sharcEntrySampleCount(e);
+            if (samples > 0u && all(isfinite(sharcEntryRadiance(e))))
             {
-                outRadiance = max(e.radiance, float3(0.0f, 0.0f, 0.0f));
+                outRadiance = max(sharcEntryRadiance(e), float3(0.0f, 0.0f, 0.0f));
                 return true;
             }
             return false;
