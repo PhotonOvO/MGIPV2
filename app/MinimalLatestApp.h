@@ -129,6 +129,8 @@ public:
     // Verification override for the direct-lighting RIS candidate count (0 = use the step preset).
     // Exposed because SC-007's variance progression has to be measured at fixed settings.
     uint32_t rtDirectRisCandidates{0u};
+    // Opt-in for the ReSTIR DI reuse path while its combination bias is being fixed.
+    bool rtDirectRestir{false};
     bool rtao{false};
     // The demo spawns 128 animated random point lights purely to exercise
     // GPUDrivenClusteredLightCulling. They are unshadowed in the deferred path, move
@@ -432,6 +434,10 @@ public:
         if(m_automationOptions.rtDirectRisCandidates > 0u)
         {
           stepConfig.rtDirectRisCandidates = std::clamp(m_automationOptions.rtDirectRisCandidates, 1u, 8u);
+        }
+        if(m_automationOptions.rtDirectRestir)
+        {
+          stepConfig.rtDirectRestirEnabled = true;
         }
         m_renderer.setDDGIConfig(stepConfig);
       }
@@ -2915,6 +2921,10 @@ private:
     // configuration until the reservoir reuse passes land (T031) -- reported, not hidden.
     cfg.rtDirectRisCandidates =
         preset.directLighting == demo::IntroDirectLightingMode::StochasticMC ? 1u : 8u;
+    // Step 8's ReSTIR DI reuse is implemented but measurably biased today (reuse adds ~12 % energy
+    // versus the same kernel with reuse disabled; see specs/002-.../tasks.md), so it stays off by
+    // default and is reachable through --rt-direct-restir for the debugging A/B.
+    cfg.rtDirectRestirEnabled = false;
     cfg.radianceCacheEnabled = preset.useSHaRC;
   }
 

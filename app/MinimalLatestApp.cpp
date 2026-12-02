@@ -300,6 +300,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.rtao = true;
 		}
+		else if(argument == "--rt-direct-restir")
+		{
+			options.rtDirectRestir = true;
+		}
 		else if(const std::string_view value = optionValue(argument, "--rt-direct-ris"); !value.empty())
 		{
 			options.rtDirectRisCandidates =

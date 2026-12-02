@@ -3,6 +3,7 @@
 #include "../Pass.h"
 #include "../RenderDevice.h"
 #include "../../rhi/RHIHandles.h"
+#include "intro/DirectLightingRenderer.h"
 
 #include <cstdint>
 
@@ -26,10 +27,14 @@ namespace demo
 		                      executeUpload);
 		void shutdown(RenderDevice& renderDevice);
 
-		void executeDirectLight(GPUDrivenRenderer& renderer, const PassContext& context) const;
+		void executeDirectLight(GPUDrivenRenderer& renderer, const PassContext& context);
 		void executeRTAO(GPUDrivenRenderer& renderer, const PassContext& context) const;
 
 		[[nodiscard]] bool isDirectLightReady() const { return !m_directPipeline.isNull(); }
+		[[nodiscard]] bool isRestirReady() const { return !m_restirPipeline.isNull() && m_restir.isReady(); }
+		// ReSTIR DI reservoir ownership (T029): buffer + layout-revision invalidation.
+		[[nodiscard]] DirectLightingRenderer& getRestir() noexcept { return m_restir; }
+		[[nodiscard]] const DirectLightingRenderer& getRestir() const noexcept { return m_restir; }
 		[[nodiscard]] bool isRTAOReady() const { return !m_rtaoPipeline.isNull(); }
 
 		[[nodiscard]] rhi::TextureViewHandle getDirectDiffuseResolvedView() const { return m_directDiffuseResolvedView; }
@@ -43,6 +48,8 @@ namespace demo
 
 		rhi::ArgumentLayoutHandle m_srvLayout{};
 		rhi::ArgumentLayoutHandle m_directUavLayout{};
+		// ReSTIR DI (T031): direct outputs + the reservoir history, so it needs its own UAV layout.
+		rhi::ArgumentLayoutHandle m_restirUavLayout{};
 		rhi::ArgumentLayoutHandle m_rtaoUavLayout{};
 		rhi::ArgumentLayoutHandle m_samplerLayout{};
 		rhi::ArgumentLayoutHandle m_cbvLayout{};
@@ -51,6 +58,7 @@ namespace demo
 		rhi::ArgumentTableHandle m_directUavTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_directSmpTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_directCbvTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_restirUavTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoSrvTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoUavTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoSmpTables[kFrameSlots]{};
@@ -59,6 +67,9 @@ namespace demo
 		rhi::ShaderLibraryHandle m_directShaderLib{};
 		rhi::ShaderLibraryHandle m_rtaoShaderLib{};
 		PipelineHandle m_directPipeline{};
+		PipelineHandle m_restirPipeline{};
+		rhi::ShaderLibraryHandle m_restirShaderLib{};
+		DirectLightingRenderer m_restir{};
 		PipelineHandle m_rtaoPipeline{};
 
 		rhi::Extent2D m_extent{};

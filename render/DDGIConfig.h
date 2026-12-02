@@ -156,6 +156,9 @@ namespace demo
 		// single-sample MC NEE, 8 = Step 7's streaming RIS. Both are the same kernel; only the
 		// candidate count changes, which is what makes the step progression measurable.
 		uint32_t rtDirectRisCandidates{8u};
+		// Step 8: ReSTIR DI temporal reuse of the direct-lighting reservoir (T031).
+		bool rtDirectRestirEnabled{false};
+		uint32_t rtDirectRestirMaxTemporalM{20u};
 		bool rtaoEnabled{false};
 		float rtaoRadius{2.5f};
 		uint32_t rtaoRaysPerPixel{2u};

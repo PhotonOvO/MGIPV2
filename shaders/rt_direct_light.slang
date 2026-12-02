@@ -36,6 +36,9 @@ struct RTDirectParams
     float4 extentAndInvExtent;  // xy = extent, zw = 1/extent
     float4 params0;             // x = frameIndex, y = pointLightCount, z = spotLightCount, w = maxRisCandidates
     float4 params1;             // x = normalBias, y = alphaTestEnabled, z = bindlessTexCount, w = sunSamples
+    // ReSTIR DI (feature 002, T031). Previously unused by the legacy entry.
+    float4x4 prevViewProjection; // reprojects a world position into the previous frame
+    float4 params2;              // x = light layout revision, y = max temporal M, z/w reserved
 };
 [[vk::push_constant]] ConstantBuffer<RTDirectParams> directParams;
 

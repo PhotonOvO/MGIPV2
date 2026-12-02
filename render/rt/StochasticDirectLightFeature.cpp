@@ -13,6 +13,9 @@
 #if defined(DEMO_HAS_RTAO_KERNEL) && DEMO_HAS_RTAO_KERNEL
 #include "_autogen/rtao_trace.metallib.h"
 #endif
+#if defined(DEMO_HAS_INTRO_RESTIR_KERNEL) && DEMO_HAS_INTRO_RESTIR_KERNEL
+#include "_autogen/intro_restir_di.metallib.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,6 +39,9 @@ namespace demo
 			float extentAndInvExtent[4];
 			float params0[4];
 			float params1[4];
+			// ReSTIR DI (T031).
+			float prevViewProjection[16];
+			float params2[4];
 		};
 
 		struct alignas(16) RTAOParamsCBV
@@ -46,6 +52,16 @@ namespace demo
 			float params0[4];
 			float params1[4];
 		};
+
+		// A reservoir stores a light index, so any change to the point/spot layout invalidates
+		// every stored sample (contract C-DI-1). Counts are enough: the direct kernel re-reads the
+		// light buffers every dispatch and the sample is re-evaluated at the receiver.
+		uint32_t directLightLayoutRevision(uint32_t pointCount, uint32_t spotCount)
+		{
+			uint32_t h = pointCount * 73856093u ^ spotCount * 19349663u;
+			h ^= h >> 13u;
+			return h == 0u ? 1u : h;
+		}
 
 		void clearTargetToBlack(
 			const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload,
@@ -152,6 +168,15 @@ namespace demo
 		m_directUavLayout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
 			.bindings = directUavBindings, .debugName = "rt-direct-uav"});
 
+		// ReSTIR adds the reservoir history as u2 (T031).
+		const std::array<rhi::ArgumentBinding, 3> restirUavBindings{{
+			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+			{1, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
+			{2, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+		}};
+		m_restirUavLayout = device.createArgumentLayout(rhi::ArgumentLayoutDesc{
+			.bindings = restirUavBindings, .debugName = "rt-restir-uav"});
+
 		const std::array<rhi::ArgumentBinding, 1> rtaoUavBindings{{
 			{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 		}};
@@ -176,6 +201,7 @@ namespace demo
 			m_directUavTables[i] = renderDevice.createPersistentArgumentTable(m_directUavLayout, "rt-direct-uav");
 			m_directSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rt-direct-smp");
 			m_directCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rt-direct-cbv");
+			m_restirUavTables[i] = renderDevice.createPersistentArgumentTable(m_restirUavLayout, "rt-restir-uav");
 			m_rtaoSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rtao-srv");
 			m_rtaoUavTables[i] = renderDevice.createPersistentArgumentTable(m_rtaoUavLayout, "rtao-uav");
 			m_rtaoSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rtao-smp");
@@ -198,6 +224,31 @@ namespace demo
 					.shaderStage = {.stage = rhi::ShaderStage::compute,
 					                .library = m_directShaderLib,
 					                .entryPoint = "CS_StochasticDirectLight"},
+					.bindingSchema = schema.view(),
+					.threadgroupSize = {8u, 8u, 1u},
+					.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
+				});
+			}
+		}
+#endif
+
+#if defined(DEMO_HAS_INTRO_RESTIR_KERNEL) && DEMO_HAS_INTRO_RESTIR_KERNEL
+		{
+			const std::array<rhi::ArgumentLayoutHandle, 4> layouts{
+				m_srvLayout, m_restirUavLayout, m_samplerLayout, m_cbvLayout};
+			const rhi::PipelineBindingSchemaStorage schema{layouts, {}};
+			m_restirShaderLib = device.createShaderLibrary(rhi::ShaderLibraryDesc{
+				.format = rhi::ShaderIRFormat::metalLibrary,
+				.data = std::as_bytes(std::span{intro_restir_di_metallib,
+				                                std::size(intro_restir_di_metallib)}),
+				.debugName = "rt-restir-di-lib",
+			});
+			if (!m_restirShaderLib.isNull())
+			{
+				m_restirPipeline = device.createComputePipeline(rhi::ComputePipelineDesc{
+					.shaderStage = {.stage = rhi::ShaderStage::compute,
+					                .library = m_restirShaderLib,
+					                .entryPoint = "CS_ReSTIRDIReuse"},
 					.bindingSchema = schema.view(),
 					.threadgroupSize = {8u, 8u, 1u},
 					.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
@@ -268,6 +319,9 @@ namespace demo
 		{
 			clearTargetToBlack(executeUpload, image);
 		}
+		// ReSTIR DI reservoir history (T029). Allocated here, never during recording, and it keeps
+		// its last light-layout revision so a layout change only schedules a clear.
+		m_restir.ensure(renderDevice, extent, m_restir.getLightLayoutRevision());
 		m_extent = extent;
 	}
 
@@ -296,8 +350,11 @@ namespace demo
 		destroyTargets(renderDevice);
 		rhi::Device& device = renderDevice.getRHIDevice();
 		if (!m_directPipeline.isNull()) device.destroyPipeline(m_directPipeline);
+		if (!m_restirPipeline.isNull()) device.destroyPipeline(m_restirPipeline);
 		if (!m_rtaoPipeline.isNull()) device.destroyPipeline(m_rtaoPipeline);
 		if (!m_directShaderLib.isNull()) device.destroyShaderLibrary(m_directShaderLib);
+		if (!m_restirShaderLib.isNull()) device.destroyShaderLibrary(m_restirShaderLib);
+		m_restir.shutdown(renderDevice);
 		if (!m_rtaoShaderLib.isNull()) device.destroyShaderLibrary(m_rtaoShaderLib);
 		for (uint32_t i = 0; i < kFrameSlots; ++i)
 		{
@@ -332,7 +389,7 @@ namespace demo
 	}
 
 	void StochasticDirectLightFeature::executeDirectLight(GPUDrivenRenderer& renderer,
-	                                                      const PassContext& context) const
+	                                                      const PassContext& context)
 	{
 		if (!isDirectLightReady() || context.commandBuffer == nullptr || context.params == nullptr
 			|| context.params->cameraUniforms == nullptr || context.transientAllocator == nullptr
@@ -387,6 +444,17 @@ namespace demo
 		params.params1[1] = (!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f;
 		params.params1[2] = static_cast<float>(bindlessTexViews.size());
 		params.params1[3] = static_cast<float>(std::clamp(cfg.rtDirectShadowRaysPerPixel, 1u, 4u));
+
+		// ReSTIR DI (T031): previous-frame reprojection and the layout-revision gate.
+		std::memcpy(params.prevViewProjection,
+		            glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
+		const uint32_t lightLayoutRevision = directLightLayoutRevision(
+			static_cast<uint32_t>(params.params0[1]), static_cast<uint32_t>(params.params0[2]));
+		m_restir.noteLightLayoutRevision(lightLayoutRevision);
+		params.params2[0] = static_cast<float>(lightLayoutRevision);
+		params.params2[1] = static_cast<float>(std::clamp(cfg.rtDirectRestirMaxTemporalM, 1u, 32u));
+		params.params2[2] = 0.0f;
+		params.params2[3] = 0.0f;
 
 		const TransientAllocator::Allocation cbvAlloc =
 			context.transientAllocator->allocate(sizeof(RTDirectParamsCBV), 256u);
@@ -454,18 +522,56 @@ namespace demo
 		dev.updateArgumentTable(smpTable, smpWrites);
 		dev.updateArgumentTable(cbvTable, cbvWrites);
 
+		// Step 8: ReSTIR DI temporal reuse when the preset asks for it and the reservoir ring exists.
+		const bool useRestir = cfg.rtDirectRestirEnabled && isRestirReady();
 		context.commandBuffer->beginEvent("StochasticDirectLightPass");
 		asManager.bindResidency(*context.commandBuffer);
 		const uint32_t gx = (m_extent.width + 7u) / 8u;
 		const uint32_t gy = (m_extent.height + 7u) / 8u;
-		rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
-		enc->setPipeline(m_directPipeline);
-		enc->setArgumentTable(0, srvTable);
-		enc->setArgumentTable(1, uavTable);
-		enc->setArgumentTable(2, smpTable);
-		enc->setArgumentTable(3, cbvTable);
-		enc->dispatch(rhi::DispatchDesc{gx, gy, 1u});
-		context.commandBuffer->endEncoding();
+		if (useRestir)
+		{
+			if (m_restir.clearPending())
+			{
+				// Creation/resize/light-layout change: stale light indices must not be shaded.
+				rhi::ComputeEncoder* clear = context.commandBuffer->beginComputePass();
+				clear->fillBuffer(m_restir.getHistoryBuffer(), 0u, 0u, 0u);
+				context.commandBuffer->endEncoding();
+				context.commandBuffer->barrier(rhi::StageFlags::transfer, rhi::StageFlags::compute,
+				                               rhi::HazardFlags::bufferWrites);
+				m_restir.consumeClearPending();
+			}
+			const std::array<rhi::ArgumentWrite, 3> restirUavWrites{{
+				{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_directDiffuseRawView},
+				{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
+				{.binding = 2, .type = rhi::ArgumentType::storageBuffer,
+				 .buffer = m_restir.getHistoryBuffer()},
+			}};
+			const auto restirUavTable = m_restirUavTables[slot];
+			if (restirUavTable.isNull())
+			{
+				return;
+			}
+			dev.updateArgumentTable(restirUavTable, restirUavWrites);
+			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
+			enc->setPipeline(m_restirPipeline);
+			enc->setArgumentTable(0, srvTable);
+			enc->setArgumentTable(1, restirUavTable);
+			enc->setArgumentTable(2, smpTable);
+			enc->setArgumentTable(3, cbvTable);
+			enc->dispatch(rhi::DispatchDesc{gx, gy, 1u});
+			context.commandBuffer->endEncoding();
+		}
+		else
+		{
+			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
+			enc->setPipeline(m_directPipeline);
+			enc->setArgumentTable(0, srvTable);
+			enc->setArgumentTable(1, uavTable);
+			enc->setArgumentTable(2, smpTable);
+			enc->setArgumentTable(3, cbvTable);
+			enc->dispatch(rhi::DispatchDesc{gx, gy, 1u});
+			context.commandBuffer->endEncoding();
+		}
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 		                               rhi::HazardFlags::textureWrites);
 
