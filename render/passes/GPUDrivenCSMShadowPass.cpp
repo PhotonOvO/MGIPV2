@@ -75,8 +75,10 @@ namespace demo
 		// active (T022): a pass either appears in FeatureSchedule or it does not run.
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
+			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::csmShadow);
 			return;
 		}
+		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::csmShadow);
 
 		CSMShadowResources& csm = m_renderer->getCSMShadowResources();
 		const uint32_t cascadeCount = csm.getCascadeCount();

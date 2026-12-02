@@ -1320,7 +1320,11 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   // RTGI and Reference PT fully replace Flax DDGI; skip the pass when either is active.
   if ((context.rtSchedule != nullptr && context.rtSchedule->entryCount > 0u)
       || (context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference))
+  {
+    m_renderer->noteSubstituteSuppressed(RTSubstituteWork::flaxDDGI);
     return;
+  }
+  m_renderer->noteSubstituteExecuted(RTSubstituteWork::flaxDDGI);
 
   const DDGIConfig& ddgiConfig = m_renderer->getDDGIConfig();
   const DebugPassOptions defaultDebugOptions{};

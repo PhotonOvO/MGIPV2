@@ -6054,6 +6054,7 @@ inline void MinimalLatestApp::beginAutomationMetricsWindow()
   }
 
   m_renderer.resetRhiHotPathCounters();
+  m_renderer.resetSubstituteCounters();
   m_automationCpuFrameMs.clear();
   m_automationGpuFrameMs.clear();
   m_automationPassNames.clear();
@@ -6275,7 +6276,19 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
            << "      " << std::quoted("reuse_rate") << ": 0.0\n"
            << "    }," << std::endl
            << "    " << std::quoted("descriptor_allocations") << ": "
-           << counters.descriptorAllocations << std::endl
+           << counters.descriptorAllocations << ',' << std::endl
+           << "    " << std::quoted("substitute_work") << ": {" << std::endl;
+    const demo::RTSubstituteCounters& substitutes = m_renderer.getSubstituteCounters();
+    for(uint32_t i = 0u; i < static_cast<uint32_t>(demo::RTSubstituteWork::Count); ++i)
+    {
+      const auto substitute = static_cast<demo::RTSubstituteWork>(i);
+      output << "      " << std::quoted(demo::rtSubstituteName(substitute)) << ": {"
+             << std::quoted("executed") << ": " << substitutes.executed[i]
+             << ", " << std::quoted("suppressed") << ": " << substitutes.suppressed[i] << "}"
+             << (i + 1u < static_cast<uint32_t>(demo::RTSubstituteWork::Count) ? "," : "")
+             << std::endl;
+    }
+    output << "    }" << std::endl
            << "  }" << (m_p6NativeEnabled ? "," : "") << std::endl;
     LOGI("[IntroTelemetry] valid=%d traced_diffuse=%llu traced_specular=%llu "
          "sharc_queries=%llu sharc_hits=%llu sharc_hit_rate=%.3f sharc_evictions=%llu",

@@ -37,7 +37,11 @@ namespace demo
 			return;
 		// RTAO replaces the raster AO; the schedule says so, not the renderer (T022).
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::GroundTruthAO))
+		{
+			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::groundTruthAO);
 			return;
+		}
+		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::groundTruthAO);
 
 		const PipelineHandle aoTracePipeline = m_renderer->getAOTracePipelineHandle();
 		const PipelineHandle aoDenoisePipeline = m_renderer->getAODenoisePipelineHandle();

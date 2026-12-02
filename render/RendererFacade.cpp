@@ -462,6 +462,16 @@ namespace demo
 		return m_gpuDrivenRenderer.getHybridTelemetry().snapshot();
 	}
 
+	const RTSubstituteCounters& RendererFacade::getSubstituteCounters() const noexcept
+	{
+		return m_gpuDrivenRenderer.getSubstituteCounters();
+	}
+
+	void RendererFacade::resetSubstituteCounters() noexcept
+	{
+		m_gpuDrivenRenderer.resetSubstituteCounters();
+	}
+
 	void RendererFacade::resetRhiHotPathCounters() noexcept
 	{
 		gpuDriven().resetRhiHotPathCounters();

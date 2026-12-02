@@ -12,6 +12,7 @@
 #include "rt/intro/ReferenceTarget.h"
 #include "rt/intro/SHaRCRenderer.h"
 #include "rt/RTHybridTelemetry.h"
+#include "rt/RTSubstituteCounters.h"
 #include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
@@ -949,6 +950,25 @@ namespace demo
 		// Feature 002 T024/T026: creates the SHaRC cache buffers/pipelines. Must run at a frame boundary
 		// (no command buffer recording) because it allocates persistent GPU objects and argument tables.
 		bool ensureSHaRCResources();
+		// Substitute accounting (SC-007 / SC-009): passes report whether the frame schedule let
+		// them record. Cumulative for the session; the metrics window diffs nothing because the
+		// question ("does Step N run the raster shadow pass at all?") is answered by 0 vs non-zero.
+		void noteSubstituteExecuted(RTSubstituteWork substitute) noexcept
+		{
+			++m_substituteCounters.executed[static_cast<uint32_t>(substitute)];
+		}
+		void noteSubstituteSuppressed(RTSubstituteWork substitute) noexcept
+		{
+			++m_substituteCounters.suppressed[static_cast<uint32_t>(substitute)];
+		}
+		[[nodiscard]] const RTSubstituteCounters& getSubstituteCounters() const noexcept
+		{
+			return m_substituteCounters;
+		}
+		// The metrics window reports work done *inside the window*, not including the startup
+		// frame that is recorded before the automation schedule is applied.
+		void resetSubstituteCounters() noexcept { m_substituteCounters = {}; }
+
 		[[nodiscard]] RTHybridTelemetry& getHybridTelemetry() noexcept { return m_hybridTelemetry; }
 		[[nodiscard]] const RTHybridTelemetry& getHybridTelemetry() const noexcept
 		{
@@ -2086,6 +2106,7 @@ namespace demo
 		SHaRCRenderer m_sharcRenderer{};
 		// T035: GPU counters + non-stalling readback. Created at the frame boundary alongside SHaRC.
 		RTHybridTelemetry m_hybridTelemetry{};
+		RTSubstituteCounters m_substituteCounters{};
 		rhi::TextureHandle m_introReferenceInitializedImage{};
 		ReferenceAccumulatorState m_introReferenceState{};
 		IntroReferenceConstants m_introReferenceConstants{};

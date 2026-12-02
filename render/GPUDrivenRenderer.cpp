@@ -8166,6 +8166,29 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		m_rtSchedule = rtBuildSchedule(settings, furnace, m_asManager.isValid());
 
+		// Feature 002: the IntroSample schedule is the authority for which substitutes a step
+		// replaces, but the passes consult this feature-001 schedule. Fold the intro suppression in
+		// here instead of teaching every pass a second schedule (Reference mode is the case that
+		// mattered: it replaces shadows but never builds a HybridRT feature schedule).
+		{
+			const uint32_t intro = m_introSchedule.suppressedSubstitutes;
+			uint32_t suppressed = m_rtSchedule.suppressedSubstitutes;
+			if ((intro & static_cast<uint32_t>(IntroSubstitute::CSMShadow)) != 0u
+			    || (intro & static_cast<uint32_t>(IntroSubstitute::ShadowAtlas)) != 0u)
+			{
+				suppressed |= static_cast<uint32_t>(RTSubstitute::ShadowMap);
+			}
+			if ((intro & static_cast<uint32_t>(IntroSubstitute::SSR)) != 0u)
+			{
+				suppressed |= static_cast<uint32_t>(RTSubstitute::ScreenSpaceReflection);
+			}
+			if ((intro & static_cast<uint32_t>(IntroSubstitute::GTAO)) != 0u)
+			{
+				suppressed |= static_cast<uint32_t>(RTSubstitute::GroundTruthAO);
+			}
+			m_rtSchedule.suppressedSubstitutes = suppressed;
+		}
+
 		// Log once per shape change so a capture states which features were scheduled.
 		const uint32_t state = (static_cast<uint32_t>(m_rtSchedule.entryCount) << 8)
 			| (m_rtSchedule.suppressedSubstitutes & 0xFFu)

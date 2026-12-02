@@ -40,8 +40,10 @@ namespace demo
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
 			m_renderer->setShadowAtlasAllocatedTiles(0u);
+			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::shadowAtlas);
 			return;
 		}
+		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::shadowAtlas);
 		m_renderer->setShadowAtlasAllocatedTiles(0u);
 		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		if (context.params == nullptr || context.transientAllocator == nullptr || context.commandBuffer == nullptr

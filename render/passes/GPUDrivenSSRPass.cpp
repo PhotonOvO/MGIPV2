@@ -59,14 +59,19 @@ namespace demo
 		const rhi::BufferHandle cameraBuffer = context.transientAllocator->getBufferHandle();
 		const uint32_t cameraOffset = context.cameraAlloc.offset;
 		// Ray-traced reflection replaces SSR specular; the schedule says so, not the renderer (T022).
+		if (context.rtSchedule != nullptr
+			&& context.rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
+		{
+			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::screenSpaceReflection);
+			return;
+		}
 		if (!context.params->debugOptions.enableSSR
-			|| (context.rtSchedule != nullptr
-				&& context.rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
 			|| m_renderer->getSSRTracePipelineHandle().isNull()
 			|| m_renderer->getSSRRawImageHandle().isNull() || cameraBuffer.isNull())
 		{
 			return;
 		}
+		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::screenSpaceReflection);
 
 		const PipelineHandle ssrPipeline = m_renderer->getSSRTracePipelineHandle();
 		// Build this frame's SSR descriptor set (gbuffer/depth/history + ssrRaw + camera) as a

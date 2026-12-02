@@ -157,6 +157,9 @@ namespace demo
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept;
 		// T035 GPU telemetry snapshot (hybrid RT counters, last completed readback slot).
 		[[nodiscard]] HybridTelemetrySnapshot getHybridTelemetrySnapshot() const noexcept;
+		// SC-007/SC-009 substitute accounting (did the raster substitute pass record work?).
+		[[nodiscard]] const RTSubstituteCounters& getSubstituteCounters() const noexcept;
+		void resetSubstituteCounters() noexcept;
 		void resetRhiHotPathCounters() noexcept;
 		[[nodiscard]] shaderio::ShadowUniforms* getShadowUniformsData();
 		[[nodiscard]] CSMShadowResources& getCSMShadowResources();
