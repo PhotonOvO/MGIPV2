@@ -88,6 +88,21 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
 
             const RTHit stepHit = fetchHit(stepRes, pathDir, 1.0f);
+            // SHaRC stores the voxel's outgoing radiance L_out (direct + indirect), so a cache hit
+            // must *replace* this vertex's shading. Query before shading: otherwise the vertex
+            // direct term is counted twice and the cached value is scaled by one extra albedo,
+            // which measured as a 5-11 pp over-brightening against the reference.
+            const float3 stepNormal = stepHit.normal;
+            if (bounce >= 1u)
+            {
+                float3 sharcRadiance;
+                if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, sharcRadiance))
+                {
+                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance;
+                    break;
+                }
+            }
+
             accumulated += throughput * shadeHitDirect(stepHit, stepPos, pathDir, vertexSeed);
 
             const float3 stepAlbedo = max(stepHit.albedo, float3(0, 0, 0));
@@ -97,18 +112,11 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 break;
             }
 
-            const float3 stepNormal = stepHit.normal;
-            // Second and deeper vertices already have a good irradiance estimate in the
-            // world-space cache (SHaRC in Step 5+ or legacy radiance cache). Terminating
-            // here is equivalent to tracing many more bounces in enclosed interiors.
+            // The legacy voxel cache stores *incoming* irradiance E, so it composes with the
+            // already-shaded vertex and needs the albedo-multiplied throughput.
             if (bounce >= 1u)
             {
                 float3 cachedIrradiance;
-                if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, cachedIrradiance))
-                {
-                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
-                    break;
-                }
                 if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
                     && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
@@ -127,14 +135,12 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 // (so an enclosed interior could never receive energy from nearby lit geometry) and
                 // ignored energy compensation, which is why MGIP_RTGI_ENERGY measured as inert.
                 // `throughput` already carries the albedo chain, so albedo stays 1 here.
+                // A SHaRC hit already broke out above; only the legacy *incoming* irradiance
+                // cache can still contribute propagation here.
                 float3 terminalPropagation = float3(0, 0, 0);
                 float3 cachedTerminal;
-                if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, cachedTerminal))
-                {
-                    terminalPropagation = cachedTerminal;
-                }
-                else if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
-                         && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedTerminal))
+                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                    && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedTerminal))
                 {
                     terminalPropagation = cachedTerminal;
                 }

@@ -144,6 +144,19 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             }
 
             const RTHit hit = fetchHit(hitRes, pathDir, bounce == 0u ? perceptualRoughness : 1.0f);
+            // SHaRC stores L_out (direct + indirect): a cache hit replaces this vertex's shading,
+            // so it must be queried before `shadeHitDirect` and before the albedo multiply.
+            const float3 stepNormal = hit.normal;
+            if (bounce >= 1u)
+            {
+                float3 sharcRadiance;
+                if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, sharcRadiance))
+                {
+                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance;
+                    break;
+                }
+            }
+
             accumulated += throughput * shadeHitDirect(hit, hitPosition, pathDir, vertexSeed);
 
             const float3 stepAlbedo = max(hit.albedo, float3(0, 0, 0));
@@ -153,15 +166,10 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
                 break;
             }
 
-            const float3 stepNormal = hit.normal;
+            // Legacy voxel cache stores incoming irradiance E, so it composes with the shaded vertex.
             if (bounce >= 1u)
             {
                 float3 cachedIrradiance;
-                if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, cachedIrradiance))
-                {
-                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
-                    break;
-                }
                 if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
                     && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
@@ -172,14 +180,12 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
 
             if (bounce + 1u >= bounceCount)
             {
+                // SHaRC hits already terminated above; only the legacy incoming-irradiance cache
+                // can still contribute propagation here.
                 float3 terminalPropagation = float3(0, 0, 0);
                 float3 cachedTerminal;
-                if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, cachedTerminal))
-                {
-                    terminalPropagation = cachedTerminal;
-                }
-                else if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
-                         && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedTerminal))
+                if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
+                    && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedTerminal))
                 {
                     terminalPropagation = cachedTerminal;
                 }
