@@ -9,6 +9,8 @@
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint>               sharcAccumBuffer DEMO_REGISTER(u1);
 [[vk::binding(2, 0)]] RWStructuredBuffer<SharcResolvedEntry> sharcResolved    DEMO_REGISTER(u2);
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint>               sharcStats       DEMO_REGISTER(u3);
+// Hybrid telemetry (T035): word indices mirror render/rt/RTHybridTelemetry.h.
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint>               hybridTelemetry  DEMO_REGISTER(u4);
 
 struct SharcResolvePush
 {
@@ -78,7 +80,8 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
             sharcHashEntries[idx] = 0u;
             sharcResolved[idx] = sharcMakeResolvedEntry(float3(0.0f, 0.0f, 0.0f), 0u);
             uint dummy;
-            InterlockedAdd(sharcStats[2u], 1u, dummy); // evictions
+            InterlockedAdd(sharcStats[2u], 1u, dummy);   // evictions (cache-local stats)
+            InterlockedAdd(hybridTelemetry[6u], 1u, dummy); // evictions (T035 telemetry block)
         }
         else
         {

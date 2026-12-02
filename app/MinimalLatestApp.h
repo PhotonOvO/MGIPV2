@@ -6240,8 +6240,53 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
          << counters.commandRecordingNativeObjectCreations << std::endl
          << "  }," << std::endl
          << "  " << std::quoted("stable_recording_budget_met") << ": "
-         << (counters.stableRecordingBudgetMet() ? "true" : "false")
-         << (m_p6NativeEnabled ? "," : "") << std::endl;
+         << (counters.stableRecordingBudgetMet() ? "true" : "false") << ',' << std::endl;
+  {
+    // Feature 002 T035: hybrid RT telemetry, straight from the GPU counters (no CPU estimate).
+    const demo::IntroFrameSchedule introSchedule = m_renderer.getIntroSchedule();
+    const demo::HybridTelemetrySnapshot telemetry = m_renderer.getHybridTelemetrySnapshot();
+    output << "  " << std::quoted("intro_hybrid") << ": {" << std::endl
+           << "    " << std::quoted("mode") << ": "
+           << std::quoted(demo::introModeName(introSchedule.mode)) << ',' << std::endl
+           << "    " << std::quoted("active_step") << ": "
+           << static_cast<unsigned>(introSchedule.activeStep) << ',' << std::endl
+           << "    " << std::quoted("pass_count") << ": " << introSchedule.passCount() << ',' << std::endl
+           << "    " << std::quoted("suppressed_substitutes") << ": "
+           << introSchedule.suppressedSubstitutes << ',' << std::endl
+           << "    " << std::quoted("telemetry_valid") << ": "
+           << (telemetry.valid ? "true" : "false") << ',' << std::endl
+           << "    " << std::quoted("traced_diffuse_pixels") << ": "
+           << telemetry.tracedDiffusePixels << ',' << std::endl
+           << "    " << std::quoted("traced_specular_pixels") << ": "
+           << telemetry.tracedSpecularPixels << ',' << std::endl
+           << "    " << std::quoted("stage_recorded") << ": " << telemetry.stageRecorded
+           << ',' << std::endl
+           << "    " << std::quoted("stage_early_out") << ": " << telemetry.stageEarlyOut
+           << ',' << std::endl
+           << "    " << std::quoted("sharc") << ": {" << std::endl
+           << "      " << std::quoted("queries") << ": " << telemetry.sharcQueries << ',' << std::endl
+           << "      " << std::quoted("hits") << ": " << telemetry.sharcHits << ',' << std::endl
+           << "      " << std::quoted("hit_rate") << ": " << telemetry.sharcHitRate() << ',' << std::endl
+           << "      " << std::quoted("evictions") << ": " << telemetry.sharcEvictions << std::endl
+           << "    }," << std::endl
+           // ReSTIR reuse is not implemented yet (Steps 7/8 still route through the legacy
+           // direct-lighting path), so the field is reported as 0 rather than guessed.
+           << "    " << std::quoted("restir") << ": {\n"
+           << "      " << std::quoted("reuse_rate") << ": 0.0\n"
+           << "    }," << std::endl
+           << "    " << std::quoted("descriptor_allocations") << ": "
+           << counters.descriptorAllocations << std::endl
+           << "  }" << (m_p6NativeEnabled ? "," : "") << std::endl;
+    LOGI("[IntroTelemetry] valid=%d traced_diffuse=%llu traced_specular=%llu "
+         "sharc_queries=%llu sharc_hits=%llu sharc_hit_rate=%.3f sharc_evictions=%llu",
+         telemetry.valid ? 1 : 0,
+         static_cast<unsigned long long>(telemetry.tracedDiffusePixels),
+         static_cast<unsigned long long>(telemetry.tracedSpecularPixels),
+         static_cast<unsigned long long>(telemetry.sharcQueries),
+         static_cast<unsigned long long>(telemetry.sharcHits),
+         static_cast<double>(telemetry.sharcHitRate()),
+         static_cast<unsigned long long>(telemetry.sharcEvictions));
+  }
   if(m_p6NativeEnabled)
   {
     const auto completionName = [](demo::editor::PickCompletion completion) {

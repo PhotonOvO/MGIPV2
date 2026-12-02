@@ -33,6 +33,23 @@
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
 [[vk::binding(0, 1)]] RWTexture2D<float4> rtgiOut         DEMO_REGISTER(u0);
 [[vk::binding(1, 1)]] RWStructuredBuffer<float4> radianceCacheWrite DEMO_REGISTER(u1);
+// Hybrid telemetry (feature 002 T035): one 16-word counter block shared by both trace kernels.
+// Word indices mirror render/rt/RTHybridTelemetry.h (HybridTelemetryCounter).
+[[vk::binding(2, 1)]] RWStructuredBuffer<uint> hybridTelemetry DEMO_REGISTER(u2);
+
+static const uint kRTTelTracedDiffuse  = 0u;
+static const uint kRTTelTracedSpecular = 1u;
+static const uint kRTTelSharcQueries   = 2u;
+static const uint kRTTelSharcHits      = 3u;
+static const uint kRTTelStageRecorded  = 4u;
+static const uint kRTTelStageEarlyOut  = 5u;
+static const uint kRTTelSharcEvictions = 6u;
+
+void rtTelemetryAdd(uint index, uint value)
+{
+    uint previous;
+    InterlockedAdd(hybridTelemetry[index], value, previous);
+}
 
 struct RTGIParams
 {
@@ -646,6 +663,7 @@ bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out f
     {
         return false;
     }
+    rtTelemetryAdd(kRTTelSharcQueries, 1u);
     const float sceneScale = 1.0f;
     const uint level = sharcComputeVoxelLevel(position, rtgiParams.cameraPosition.xyz, sceneScale);
     const float voxel = sharcVoxelSize(level, sceneScale);
@@ -669,6 +687,7 @@ bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out f
             {
                 // SHaRC stores outgoing radiance L_out; diffuse irradiance estimator expects E = PI * L.
                 outIrradiance = max(raw.rgb, float3(0.0f, 0.0f, 0.0f)) * kRTGIPi;
+                rtTelemetryAdd(kRTTelSharcHits, 1u);
                 return true;
             }
             return false;

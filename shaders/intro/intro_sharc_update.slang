@@ -25,6 +25,9 @@
 [[vk::binding(0, 1)]]  RWStructuredBuffer<uint>        sharcHashEntries DEMO_REGISTER(u0);
 [[vk::binding(1, 1)]]  RWStructuredBuffer<uint>        sharcAccumBuffer DEMO_REGISTER(u1);
 [[vk::binding(2, 1)]]  RWStructuredBuffer<uint>        sharcResolvedUints DEMO_REGISTER(u2);
+// Hybrid telemetry (T035): word 6 = cache evictions (replace + stale), mirroring
+// render/rt/RTHybridTelemetry.h.
+[[vk::binding(3, 1)]]  RWStructuredBuffer<uint>        hybridTelemetry  DEMO_REGISTER(u3);
 
 [[vk::binding(0, 2)]]  SamplerState                    sharcSampler     DEMO_REGISTER(s0);
 
@@ -259,6 +262,8 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
         if (evictedPrimary)
         {
             sharcInvalidateResolved(winSlot[0], sharcResolvedUints);
+            uint telPrev;
+            InterlockedAdd(hybridTelemetry[6u], 1u, telPrev);
         }
         winWeight[0] = curAlbedo;
         winRad[0] = directPrimary;
@@ -324,6 +329,8 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
         if (evicted)
         {
             sharcInvalidateResolved(winSlot[newIdx], sharcResolvedUints);
+            uint telPrev;
+            InterlockedAdd(hybridTelemetry[6u], 1u, telPrev);
         }
         winWeight[newIdx] = h.albedo;
         winRad[newIdx] = localRad;

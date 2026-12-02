@@ -49,17 +49,18 @@ namespace demo
 		static_assert(sizeof(SharcResolvePush) == 16u);
 	} // namespace
 
-	bool SHaRCRenderer::init(RenderDevice& renderDevice)
+	bool SHaRCRenderer::init(RenderDevice& renderDevice, rhi::BufferHandle telemetryBuffer)
 	{
 		if (m_ready)
 		{
 			return true;
 		}
 #if defined(USE_SLANG) && defined(DEMO_HAS_INTRO_SHARC_KERNEL) && DEMO_HAS_INTRO_SHARC_KERNEL
-		if (!renderDevice.hasRHIDevice())
+		if (!renderDevice.hasRHIDevice() || telemetryBuffer.isNull())
 		{
 			return false;
 		}
+		m_telemetryBuffer = telemetryBuffer;
 		rhi::Device& device = renderDevice.getRHIDevice();
 
 		const uint64_t cap = m_state.capacity;
@@ -109,10 +110,12 @@ namespace demo
 			{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 			 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 		}};
-		const std::array<rhi::ArgumentBinding, 3> uavBindings{{
+		const std::array<rhi::ArgumentBinding, 4> uavBindings{{
 			{0, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{1, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+			// u3 = T035 telemetry (eviction counter).
+			{3, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 		}};
 		const std::array<rhi::ArgumentBinding, 1> smpBindings{{
 			{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
@@ -138,10 +141,11 @@ namespace demo
 				shutdown(renderDevice);
 				return false;
 			}
-			const std::array<rhi::ArgumentWrite, 3> uavWrites{{
+			const std::array<rhi::ArgumentWrite, 4> uavWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::storageBuffer, .buffer = m_hashEntriesBuffer},
 				{.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = m_accumulationBuffer},
 				{.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = m_resolvedBuffer},
+				{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = m_telemetryBuffer},
 			}};
 			device.updateArgumentTable(m_updateUavTables[i], uavWrites);
 		}
@@ -185,11 +189,12 @@ namespace demo
 		}
 
 		// Resolve pipeline (portable Slang compute shader)
-		const std::array<rhi::ArgumentBinding, 4> resolveBindings{{
+		const std::array<rhi::ArgumentBinding, 5> resolveBindings{{
 			{0, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{1, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 			{3, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
+			{4, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1},
 		}};
 		m_resolveLayout = device.createArgumentLayout({.bindings = resolveBindings, .debugName = "SHaRC.Resolve.Layout"});
 		if (m_resolveLayout.isNull())
@@ -203,11 +208,15 @@ namespace demo
 			shutdown(renderDevice);
 			return false;
 		}
-		const std::array<rhi::ArgumentWrite, 4> resolveWrites{{
+		// The telemetry block is bound at pipeline creation time; a null handle would leave the
+		// table invalid, so the cache refuses to initialize until telemetry exists (the renderer
+		// creates both at the same frame boundary).
+		const std::array<rhi::ArgumentWrite, 5> resolveWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::storageBuffer, .buffer = m_hashEntriesBuffer},
 			{.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = m_accumulationBuffer},
 			{.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = m_resolvedBuffer},
 			{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = m_statsBuffer},
+			{.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = m_telemetryBuffer},
 		}};
 		device.updateArgumentTable(m_resolveTable, resolveWrites);
 
@@ -253,6 +262,7 @@ namespace demo
 		return true;
 #else
 		(void)renderDevice;
+		(void)telemetryBuffer;
 		return false;
 #endif
 	}
@@ -294,6 +304,7 @@ namespace demo
 		destroyBuf(m_accumulationBuffer);
 		destroyBuf(m_resolvedBuffer);
 		destroyBuf(m_statsBuffer);
+		m_telemetryBuffer = {};
 	}
 
 	void SHaRCRenderer::recordUpdateAndResolve(RenderDevice& renderDevice,

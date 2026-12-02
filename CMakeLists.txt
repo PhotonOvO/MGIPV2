@@ -2517,6 +2517,8 @@ add_library(demo_core STATIC
   render/rt/RTDiagnostics.cpp
   render/rt/RTSignalRegistry.h
   render/rt/RTSignalRegistry.cpp
+  render/rt/RTHybridTelemetry.h
+  render/rt/RTHybridTelemetry.cpp
   render/rt/RTPipeline.h
   render/rt/RTPipeline.cpp
   render/rt/intro/IntroStepPresets.h

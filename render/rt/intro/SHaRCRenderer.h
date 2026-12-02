@@ -53,7 +53,9 @@ namespace demo
 			rhi::SamplerHandle linearSampler{};
 		};
 
-		bool init(RenderDevice& renderDevice);
+		// `telemetryBuffer` is the T035 counter block (render/rt/RTHybridTelemetry.h); the
+		// resolve pass reports stale evictions into it and the tracer reads the same block.
+		bool init(RenderDevice& renderDevice, rhi::BufferHandle telemetryBuffer);
 		void shutdown(RenderDevice& renderDevice);
 
 		void recordUpdateAndResolve(RenderDevice& renderDevice,
@@ -77,6 +79,7 @@ namespace demo
 		rhi::BufferHandle m_accumulationBuffer{};
 		rhi::BufferHandle m_resolvedBuffer{};
 		rhi::BufferHandle m_statsBuffer{};
+		rhi::BufferHandle m_telemetryBuffer{};
 		bool m_buffersCleared{false};
 
 		// CS_SharcUpdate (MSC 4-table RT kernel)

@@ -24,8 +24,11 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (depth <= 0.0001f)
     {
         rtgiOut[dispatchThreadId.xy] = float4(0, 0, 0, 0);
+        rtTelemetryAdd(kRTTelStageEarlyOut, 1u);
         return;
     }
+    rtTelemetryAdd(kRTTelStageRecorded, 1u);
+    rtTelemetryAdd(kRTTelTracedDiffuse, 1u);
 
     const float3 worldPos = rtgiReconstructWorldPosition(uv, depth);
     const float3 normal = rtgiDecodeNormalOct(gbufferPacked.SampleLevel(linearSampler, uv, 0.0f).rg);

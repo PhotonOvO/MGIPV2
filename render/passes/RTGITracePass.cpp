@@ -256,6 +256,11 @@ namespace demo
 			}
 		}
 
+		// T035: snapshot the cumulative GPU counters before this frame's dispatches. The copy runs
+		// first, so a mapped slot holds totals through the previous frame; the telemetry ring only
+		// maps it once the frame ring has completed that submission.
+		m_renderer->getHybridTelemetry().recordCopy(*context.commandBuffer, context.frameNumber);
+
 		context.commandBuffer->beginEvent("RTGITracePass");
 		asManager.bindResidency(*context.commandBuffer);
 

@@ -11,6 +11,7 @@
 #include "rt/intro/ReferenceConstants.h"
 #include "rt/intro/ReferenceTarget.h"
 #include "rt/intro/SHaRCRenderer.h"
+#include "rt/RTHybridTelemetry.h"
 #include "rt/RTPipeline.h"
 #include "rt/RadianceCache.h"
 #include "rt/RayScheduler.h"
@@ -946,6 +947,11 @@ namespace demo
 		// Feature 002 T024/T026: creates the SHaRC cache buffers/pipelines. Must run at a frame boundary
 		// (no command buffer recording) because it allocates persistent GPU objects and argument tables.
 		bool ensureSHaRCResources();
+		[[nodiscard]] RTHybridTelemetry& getHybridTelemetry() noexcept { return m_hybridTelemetry; }
+		[[nodiscard]] const RTHybridTelemetry& getHybridTelemetry() const noexcept
+		{
+			return m_hybridTelemetry;
+		}
 		[[nodiscard]] SHaRCRenderer& getSHaRCRenderer() { return m_sharcRenderer; }
 		[[nodiscard]] const SHaRCRenderer& getSHaRCRenderer() const { return m_sharcRenderer; }
 
@@ -2076,6 +2082,8 @@ namespace demo
 		bool m_ptDebugQuadLayoutInitialized{false};
 		ReferenceTarget m_introReferenceTarget{};
 		SHaRCRenderer m_sharcRenderer{};
+		// T035: GPU counters + non-stalling readback. Created at the frame boundary alongside SHaRC.
+		RTHybridTelemetry m_hybridTelemetry{};
 		rhi::TextureHandle m_introReferenceInitializedImage{};
 		ReferenceAccumulatorState m_introReferenceState{};
 		IntroReferenceConstants m_introReferenceConstants{};

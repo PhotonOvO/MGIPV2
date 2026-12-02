@@ -60,6 +60,7 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
     if (depth <= 0.0001f)
     {
         rtgiOut[dispatchThreadId.xy] = float4(0, 0, 0, -1);
+        rtTelemetryAdd(kRTTelStageEarlyOut, 1u);
         return;
     }
 
@@ -70,8 +71,10 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
     if (perceptualRoughness > rtgiParams.params3.x)
     {
         rtgiOut[dispatchThreadId.xy] = float4(0, 0, 0, -1);
+        rtTelemetryAdd(kRTTelStageEarlyOut, 1u);
         return;
     }
+    rtTelemetryAdd(kRTTelTracedSpecular, 1u);
 
     const float3 V = normalize(rtgiParams.cameraPosition.xyz - worldPos);
     const float alpha = max(perceptualRoughness * perceptualRoughness, 0.001f);

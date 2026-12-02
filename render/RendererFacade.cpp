@@ -457,6 +457,11 @@ namespace demo
 		return gpuDriven().getRhiHotPathCounters();
 	}
 
+	HybridTelemetrySnapshot RendererFacade::getHybridTelemetrySnapshot() const noexcept
+	{
+		return m_gpuDrivenRenderer.getHybridTelemetry().snapshot();
+	}
+
 	void RendererFacade::resetRhiHotPathCounters() noexcept
 	{
 		gpuDriven().resetRhiHotPathCounters();

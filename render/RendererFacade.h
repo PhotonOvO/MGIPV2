@@ -155,6 +155,8 @@ namespace demo
 		bool flushPendingOutputTextureDump() { return gpuDriven().flushPendingOutputTextureDump(); }
 		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept;
+		// T035 GPU telemetry snapshot (hybrid RT counters, last completed readback slot).
+		[[nodiscard]] HybridTelemetrySnapshot getHybridTelemetrySnapshot() const noexcept;
 		void resetRhiHotPathCounters() noexcept;
 		[[nodiscard]] shaderio::ShadowUniforms* getShadowUniformsData();
 		[[nodiscard]] CSMShadowResources& getCSMShadowResources();

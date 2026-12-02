@@ -18,6 +18,7 @@
 #include "../../render/rt/intro/IntroGuideBuffers.h"
 #include "../../render/rt/intro/ReferencePathTracer.h"
 #include "../../render/rt/intro/ReferenceConstants.h"
+#include "../../render/rt/RTHybridTelemetry.h"
 
 #include <cmath>
 #include <cstdio>
@@ -348,6 +349,34 @@ namespace
 		bad = in;
 		bad.cameraPosition[0] = std::nanf("");
 		check(!demo::introFillReferenceConstants(bad, st, c), "non-finite camera rejected");
+	}
+
+	void testHybridTelemetryContract()
+	{
+		// T035: the GPU counter block and the shader word indices must agree, because a mismatch
+		// silently reports the wrong number (both sides are plain uint offsets).
+		using demo::HybridTelemetryCounter;
+		check(demo::kHybridTelemetryWordCount == 16u, "telemetry block is 16 words");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::tracedDiffusePixels) == 0u,
+		      "telemetry word 0 = traced diffuse pixels");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::tracedSpecularPixels) == 1u,
+		      "telemetry word 1 = traced specular pixels");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::sharcQueries) == 2u,
+		      "telemetry word 2 = SHaRC queries");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::sharcHits) == 3u,
+		      "telemetry word 3 = SHaRC hits");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::stageRecorded) == 4u,
+		      "telemetry word 4 = recorded stages");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::stageEarlyOut) == 5u,
+		      "telemetry word 5 = early-out stages");
+		check(static_cast<uint32_t>(HybridTelemetryCounter::sharcEvictions) == 6u,
+		      "telemetry word 6 = cache evictions");
+		demo::HybridTelemetrySnapshot empty;
+		check(empty.sharcHitRate() == 0.0f, "hit rate of an unread snapshot is 0, not NaN");
+		demo::HybridTelemetrySnapshot half;
+		half.sharcQueries = 200u;
+		half.sharcHits = 150u;
+		check(std::abs(half.sharcHitRate() - 0.75f) < 1e-6f, "hit rate = hits / queries");
 	}
 
 	void testNames()

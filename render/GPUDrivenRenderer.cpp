@@ -7347,6 +7347,7 @@ namespace demo
 		shutdownPhase7Resources();
 		shutdownPTDebugQuadResources();
 		m_sharcRenderer.shutdown(m_renderer);
+		m_hybridTelemetry.shutdown(m_renderer);
 		clearDDGIMeshSDF();
 		shutdownDDGIResources();
 		if (m_renderer.hasRHIDevice())
@@ -8214,7 +8215,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	bool GPUDrivenRenderer::ensureSHaRCResources()
 	{
-		if (!m_renderer.hasRHIDevice() || !isSHaRCActive())
+		if (!m_renderer.hasRHIDevice())
+		{
+			return false;
+		}
+		// The telemetry block exists even when the cache is off: the diffuse/specular trace
+		// counters are useful for every step, not only Step 5+.
+		if (!m_hybridTelemetry.isReady())
+		{
+			(void)m_hybridTelemetry.init(m_renderer);
+		}
+		if (!isSHaRCActive())
 		{
 			return false;
 		}
@@ -8224,7 +8235,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		// Creating GPU objects while a command buffer is recording is a lifecycle violation, so the
 		// cache is created here (settings changes / frame start) and only awaited inside the pass.
-		return m_sharcRenderer.init(m_renderer);
+		return m_sharcRenderer.init(m_renderer, m_hybridTelemetry.getCounterBuffer());
 	}
 
 	void GPUDrivenRenderer::setIntroReferenceTargetSamples(uint32_t samples)
@@ -9005,6 +9016,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Frame boundary: safe place to allocate persistent RT resources (SHaRC cache pipelines/buffers)
 		// before any command buffer starts recording.
 		(void)ensureSHaRCResources();
+		// T035: map a counter slot only once the frame ring has completed the frame that wrote it.
+		m_hybridTelemetry.collect(getRHIDevice(), getRenderDevice().getFrameNumber(),
+		                          getRenderDevice().getFrameRingDepth());
 		// Forward into the pass context so passes consult the schedule rather than the renderer.
 		getRenderDevice().m_rtSchedule = &m_rtSchedule;
 		getRenderDevice().m_introSchedule = &m_introSchedule;
@@ -14040,9 +14054,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
-			const std::array<rhi::ArgumentBinding, 2> uavBindings{{
+			const std::array<rhi::ArgumentBinding, 3> uavBindings{{
 				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 				{1, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+				// T035 hybrid telemetry block (u2): traced pixels + SHaRC queries/hits.
+				{2, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 			}};
 			const std::array<rhi::ArgumentBinding, 1> smpBindings{{
 				{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
@@ -14392,7 +14408,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		RTGITraceTables result{};
 		if (m_rtgiSrvLayout.isNull() || m_rtgiUavLayout.isNull() || m_rtgiSamplerLayout.isNull()
 			|| m_rtgiCbvLayout.isNull() || tlas.isNull() || outputView.isNull()
-			|| linearSampler.isNull() || cbvBuffer.isNull())
+			|| linearSampler.isNull() || cbvBuffer.isNull()
+			// u2 is the telemetry block; without it the table would be invalid and the kernels
+			// would read a stale descriptor. Telemetry is created at the frame boundary, so this
+			// only trips if its creation failed.
+			|| m_hybridTelemetry.getCounterBuffer().isNull())
 		{
 			return result;
 		}
@@ -14446,10 +14466,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 
-		std::array<rhi::ArgumentWrite, 2> uavWrites{{
+		std::array<rhi::ArgumentWrite, 3> uavWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
 			rhi::ArgumentWrite{.binding = 1, .type = rhi::ArgumentType::storageBuffer,
 			                   .buffer = radianceCacheWriteBuffer},
+			rhi::ArgumentWrite{.binding = 2, .type = rhi::ArgumentType::storageBuffer,
+			                   .buffer = m_hybridTelemetry.getCounterBuffer()},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = linearSampler},
