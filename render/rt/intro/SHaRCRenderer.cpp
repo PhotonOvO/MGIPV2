@@ -307,11 +307,11 @@ namespace demo
 		m_telemetryBuffer = {};
 	}
 
-	void SHaRCRenderer::recordUpdateAndResolve(RenderDevice& renderDevice,
-	                                           const PassContext& context,
-	                                           const AccelerationStructureManager& asManager,
-	                                           const GPUGeometryMaterialDB& geomMatDB,
-	                                           const UpdateInputs& inputs)
+	void SHaRCRenderer::recordUpdate(RenderDevice& renderDevice,
+	                                 const PassContext& context,
+	                                 const AccelerationStructureManager& asManager,
+	                                 const GPUGeometryMaterialDB& geomMatDB,
+	                                 const UpdateInputs& inputs)
 	{
 		if (!m_ready || context.commandBuffer == nullptr || context.transientAllocator == nullptr
 		    || !asManager.isValid() || inputs.fullExtent.width == 0u || inputs.fullExtent.height == 0u
@@ -438,7 +438,14 @@ namespace demo
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 		                               rhi::HazardFlags::bufferWrites | rhi::HazardFlags::storageBufferReadWrite);
 		context.commandBuffer->endEvent();
+	}
 
+	void SHaRCRenderer::recordResolve(RenderDevice& renderDevice, const PassContext& context)
+	{
+		if (!m_ready || context.commandBuffer == nullptr)
+		{
+			return;
+		}
 		// Stage 2: CS_SharcResolve (temporal blend + stale eviction + accum clear)
 		context.commandBuffer->beginEvent("SHaRCResolve");
 		SharcResolvePush resolvePush{};

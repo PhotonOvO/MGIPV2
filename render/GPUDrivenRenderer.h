@@ -30,6 +30,8 @@
 #include "passes/GPUDrivenAOPass.h"
 #include "passes/GPUDrivenSSRPass.h"
 #include "passes/RTGITracePass.h"
+#include "passes/SHaRCUpdatePass.h"
+#include "passes/SHaRCResolvePass.h"
 #include "passes/UnifiedPathTracePass.h"
 #include "passes/RTGIDenoisePass.h"
 #include "passes/SurfaceHistoryCapturePass.h"
@@ -2103,6 +2105,8 @@ namespace demo
 		std::unique_ptr<GPUDrivenSkyboxPass> m_skyboxPass;
 		std::unique_ptr<GPUDrivenAOPass> m_aoPass;
 		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
+		std::unique_ptr<SHaRCUpdatePass> m_sharcUpdatePass;
+		std::unique_ptr<SHaRCResolvePass> m_sharcResolvePass;
 		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
 		std::unique_ptr<UnifiedPathTracePass> m_unifiedPathTracePass;
 		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;

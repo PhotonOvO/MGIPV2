@@ -102,6 +102,13 @@ namespace demo
 		{
 			return;
 		}
+		// Several passes may ask for the snapshot in one frame (the SHaRC update pass and the trace
+		// pass, whichever runs first). Capture once: re-recording would reset nothing but would add
+		// a second copy and a second reset of the same slot.
+		if (m_slotWritten[slot] && m_writtenFrame[slot] == frameNumber)
+		{
+			return;
+		}
 		// Zero the counters once, before the first copy, so cumulative totals start from 0
 		// rather than from whatever the allocation happened to contain.
 		if (!m_countersCleared)

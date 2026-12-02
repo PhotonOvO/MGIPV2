@@ -58,11 +58,14 @@ namespace demo
 		bool init(RenderDevice& renderDevice, rhi::BufferHandle telemetryBuffer);
 		void shutdown(RenderDevice& renderDevice);
 
-		void recordUpdateAndResolve(RenderDevice& renderDevice,
-		                            const PassContext& context,
-		                            const AccelerationStructureManager& asManager,
-		                            const GPUGeometryMaterialDB& geomMatDB,
-		                            const UpdateInputs& inputs);
+		// Split so each stage is its own pass-graph node and therefore gets its own GPU
+		// timestamp pair from the pass profiler (SC-006 clause 3).
+		void recordUpdate(RenderDevice& renderDevice,
+		                  const PassContext& context,
+		                  const AccelerationStructureManager& asManager,
+		                  const GPUGeometryMaterialDB& geomMatDB,
+		                  const UpdateInputs& inputs);
+		void recordResolve(RenderDevice& renderDevice, const PassContext& context);
 
 		[[nodiscard]] bool isReady() const noexcept { return m_ready; }
 		[[nodiscard]] const SharcCacheState& state() const noexcept { return m_state; }

@@ -7198,6 +7198,8 @@ namespace demo
 		m_skyboxPass = std::make_unique<GPUDrivenSkyboxPass>(this);
 		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
+		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
+		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>(this);
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
 		m_unifiedPathTracePass = std::make_unique<UnifiedPathTracePass>(this);
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
@@ -7248,6 +7250,8 @@ namespace demo
 		m_passExecutor.addPass(*m_rtaoPass);
 		// RTGI trace (T1.1) runs right after the gbuffer so AO/SSR/lighting all see
 		// the freshly written irradiance; it no-ops when RTGI is disabled.
+		m_passExecutor.addPass(*m_sharcUpdatePass);
+		m_passExecutor.addPass(*m_sharcResolvePass);
 		m_passExecutor.addPass(*m_rtgiTracePass);
 		// Batch-6 denoise writes the resolved targets the lighting pass samples.
 		m_passExecutor.addPass(*m_rtgiDenoisePass);

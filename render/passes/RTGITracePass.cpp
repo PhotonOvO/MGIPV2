@@ -264,46 +264,22 @@ namespace demo
 		context.commandBuffer->beginEvent("RTGITracePass");
 		asManager.bindResidency(*context.commandBuffer);
 
-		// Step 5+: train and resolve the SHaRC world-space logarithmic voxel hash cache
-		// before diffuse RTGI and RT reflections query it on secondary hits.
+		// Step 5+: the cache was trained and resolved by SHaRCUpdatePass / SHaRCResolvePass
+		// (registered immediately before this pass). Here we only bind its buffers and tell the
+		// kernels to prefer it over the legacy voxel cache.
 		rhi::BufferHandle cacheReadBuffer =
 			m_renderer->getRadianceCache().getReadBuffer(static_cast<uint32_t>(context.frameNumber));
 		rhi::BufferHandle sharcHashBuffer{};
 		if (m_renderer->isSHaRCActive())
 		{
 			SHaRCRenderer& sharc = m_renderer->getSHaRCRenderer();
-			// Resources are created at the frame boundary; recording must never allocate GPU objects.
-			if (sharc.isReady())
+			if (sharc.isReady() && !sharc.getResolvedBuffer().isNull()
+			    && !sharc.getHashEntriesBuffer().isNull())
 			{
-				SHaRCRenderer::UpdateInputs sharcIn{};
-				sharcIn.fullExtent = extent;
-				std::memcpy(sharcIn.inverseViewProjection, glm::value_ptr(inverseViewProjection),
-				            sizeof(sharcIn.inverseViewProjection));
-				sharcIn.cameraPosition[0] = camera.cameraPosition.x;
-				sharcIn.cameraPosition[1] = camera.cameraPosition.y;
-				sharcIn.cameraPosition[2] = camera.cameraPosition.z;
-				sharcIn.sunToLight[0] = sunDirection.x;
-				sharcIn.sunToLight[1] = sunDirection.y;
-				sharcIn.sunToLight[2] = sunDirection.z;
-				sharcIn.sunIntensity = 1.0f;
-				sharcIn.sunColor[0] = context.params->lightSettings.color.r;
-				sharcIn.sunColor[1] = context.params->lightSettings.color.g;
-				sharcIn.sunColor[2] = context.params->lightSettings.color.b;
-				sharcIn.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
-				sharcIn.environmentView = envView;
-				sharcIn.depthView = sceneView->sceneDepthView;
-				sharcIn.gbuffer0View = sceneView->gbufferViews[0];
-				sharcIn.gbuffer1View = sceneView->gbufferViews[1];
-				sharcIn.linearSampler = m_renderer->getLinearClampSampler();
-				sharc.recordUpdateAndResolve(
-					m_renderer->getRenderDevice(), context, asManager, geomMatDB, sharcIn);
-				if (!sharc.getResolvedBuffer().isNull() && !sharc.getHashEntriesBuffer().isNull())
-				{
-					cacheReadBuffer = sharc.getResolvedBuffer();
-					sharcHashBuffer = sharc.getHashEntriesBuffer();
-					flags |= 256u; // kRTGIFlagUseSharc
-					params.params3[2] = static_cast<float>(flags);
-				}
+				cacheReadBuffer = sharc.getResolvedBuffer();
+				sharcHashBuffer = sharc.getHashEntriesBuffer();
+				flags |= 256u; // kRTGIFlagUseSharc
+				params.params3[2] = static_cast<float>(flags);
 			}
 		}
 
