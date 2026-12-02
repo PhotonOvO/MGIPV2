@@ -847,6 +847,10 @@ function(compile_slang_metal_rt_kernel)
     OUTPUT "${_hlsl}"
     COMMAND "${Slang_SLANGC_EXECUTABLE}" -lang slang -target hlsl
       -entry "${K_ENTRY}" -stage compute -profile cs_6_5
+      # MSC RT kernels run on Metal (uv.y = 0 at top -> ndc.y = +1 up), matching
+      # shader.light.slang and rtgi_temporal/spatial, while keeping HLSL : register(...)
+      # annotations that -DDEMO_METAL=1 would strip.
+      -DDEMO_FRAMEBUFFER_Y_FLIP=1
       -I"${_project_root}" -I"${_project_root}/shaders"
       ${K_EXTRA_FLAGS} -o "${_hlsl}" "${K_SHADER_FILE}"
     MAIN_DEPENDENCY "${K_SHADER_FILE}"

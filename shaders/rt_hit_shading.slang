@@ -545,7 +545,7 @@ float3 rtSampleSunCone(float3 dir, float radius, uint seed)
 // Direct terms only (emissive + shadowed sun + local lights) for one path vertex.
 // The sky/environment is contributed by the caller when its continuation ray misses,
 // so chaining vertices must NOT add an environment term per vertex.
-float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
+float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool allowSkyNee = true)
 {
     const float3 N = hit.normal;
     const float3 albedo = max(hit.albedo, float3(0, 0, 0));
@@ -607,9 +607,10 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed)
     if ((flags & kRTGIFlagLocalLights) != 0u)
         Lo += shadeLocalLightsRIS(hitPos, N, albedo, seed);
 
-    // Sky NEE: one cosine-weighted environment sample with a visibility ray. Unbiased estimator of
-    // albedo * E[L] for the diffuse term (albedo/PI * integral(L cos)).
-    if ((flags & kRTGIFlagSkyNee) != 0u)
+    // Sky NEE: one cosine-weighted environment sample with a visibility ray. Only valid at a
+    // terminal vertex where no continuation ray is shot; running it at an intermediate bounce
+    // double-counts the sky whenever the continuation ray misses.
+    if (allowSkyNee && (flags & kRTGIFlagSkyNee) != 0u)
     {
         const float u1 = rtgiRadicalInverse(rtgiHash(seed ^ 0x6D2B79F5u));
         const float u2 = rtgiRadicalInverse(rtgiHash(seed ^ 0x2545F491u));

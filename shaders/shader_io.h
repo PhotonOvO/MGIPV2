@@ -1,10 +1,12 @@
 #ifndef HOST_DEVICE_H
 #define HOST_DEVICE_H
 
+#ifndef DEMO_FRAMEBUFFER_Y_FLIP
 #if defined(DEMO_D3D12) || defined(DEMO_METAL)
 #define DEMO_FRAMEBUFFER_Y_FLIP 1
 #else
 #define DEMO_FRAMEBUFFER_Y_FLIP 0
+#endif
 #endif
 
 #ifdef DEMO_D3D12

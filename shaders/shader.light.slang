@@ -818,7 +818,9 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
             Lspec = Rrt.rgb;
         }
         const vec2 envBRDFrtgi = approximateEnvironmentBRDF(NdotVrtgi, roughness);
-        const vec3 rtgiSpecular = Lspec * (Frtgi * envBRDFrtgi.x + envBRDFrtgi.y);
+        // Split-sum environment BRDF takes F0 (envBRDF.y already encodes the Schlick grazing
+        // term); using Frtgi here double-counted Fresnel on grazing walls and floors.
+        const vec3 rtgiSpecular = Lspec * (F0rtgi * envBRDFrtgi.x + envBRDFrtgi.y);
         return rtgiDiffuse + rtgiSpecular;
     }
 

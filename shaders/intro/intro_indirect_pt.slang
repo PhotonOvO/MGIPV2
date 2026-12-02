@@ -74,7 +74,8 @@ float3 introIndirectTracePath(float3 origin, float3 normal, float3 dir, uint pix
             }
         }
 
-        accumulated += throughput * shadeHitDirect(stepHit, stepPos, pathDir, vertexSeed);
+        accumulated += throughput * shadeHitDirect(
+            stepHit, stepPos, pathDir, vertexSeed, bounce + 1u >= bounceCount);
 
         const float3 stepAlbedo = max(stepHit.albedo, float3(0, 0, 0));
         throughput *= stepAlbedo;

@@ -103,7 +103,8 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 }
             }
 
-            accumulated += throughput * shadeHitDirect(stepHit, stepPos, pathDir, vertexSeed);
+            accumulated += throughput * shadeHitDirect(
+                stepHit, stepPos, pathDir, vertexSeed, bounce + 1u >= bounceCount);
 
             const float3 stepAlbedo = max(stepHit.albedo, float3(0, 0, 0));
             throughput *= stepAlbedo;
