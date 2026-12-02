@@ -2895,9 +2895,21 @@ namespace demo
 		m_passGpuProfile.currentCpuPassStartNs.assign(passExecutor.getPassCount(), 0ull);
 
 		m_passGpuProfile.frames.resize(m_perFrame.frameUserData.size());
+		// Metal-backed Vulkan drivers (KosmicKrisp) report timestampValidBits = 0, which
+		// makes vkCmdWriteTimestamp2 invalid on that queue. The pass profile then stays
+		// CPU-only instead of recording timestamps the device cannot execute.
+		const bool queueSupportsTimestamps =
+			m_perFrame.frameScheduler.queue().info().capabilities.supportsTimestamps;
+		if (!queueSupportsTimestamps)
+		{
+			LOGI("Pass GPU profiling disabled: the graphics queue reports no timestamp support");
+		}
 		for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
 		{
-			frame.queryPool = m_device.device->createQueryPool(m_passGpuProfile.queryCount);
+			if (queueSupportsTimestamps)
+			{
+				frame.queryPool = m_device.device->createQueryPool(m_passGpuProfile.queryCount);
+			}
 			frame.cpuPassDurationsMs.assign(passExecutor.getPassCount(), 0.0);
 			frame.passDurationsMs.assign(passExecutor.getPassCount(), 0.0);
 			frame.valid = false;
