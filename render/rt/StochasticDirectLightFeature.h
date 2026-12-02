@@ -4,6 +4,7 @@
 #include "../RenderDevice.h"
 #include "../../rhi/RHIHandles.h"
 #include "intro/DirectLightingRenderer.h"
+#include "RTSignalRegistry.h"
 
 #include <cstdint>
 
@@ -43,6 +44,10 @@ namespace demo
 
 	private:
 		void destroyTargets(RenderDevice& renderDevice);
+		// Cached views of the registry-owned triples (T033).
+		[[nodiscard]] SignalPolicy directSignalPolicy() const;
+		void cacheSignalTargets();
+		void clearCachedSignalTargets();
 
 		static constexpr uint32_t kFrameSlots = 3u;
 
@@ -75,6 +80,14 @@ namespace demo
 		rhi::Extent2D m_extent{};
 
 		// Direct Diffuse targets (demodulated irradiance)
+		// Feature 002 T033: the raw/history/resolved triples are owned by one registry so
+		// clear-on-create and generation checks live in a single place. The handles below are cached
+		// views of registry-owned textures; the registry destroys them.
+		RTSignalRegistry m_signalRegistry{};
+		RTSignalHandle m_directDiffuseSignal{};
+		RTSignalHandle m_directSpecularSignal{};
+		RTSignalHandle m_rtaoSignal{};
+
 		rhi::TextureHandle m_directDiffuseRaw{};
 		rhi::TextureViewHandle m_directDiffuseRawView{};
 		rhi::TextureHandle m_directDiffuseHistory[2]{};

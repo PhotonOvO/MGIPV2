@@ -99,6 +99,29 @@ namespace demo
 			});
 		}
 
+		// Clear-on-create sink: the registry asks for it inside create(), before any caller can see
+		// the target (contract C-S-1), so no code path can forget to clear.
+		class UploadClearSink final : public RTSignalClearSink
+		{
+		public:
+			explicit UploadClearSink(
+				const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload)
+				: m_executeUpload(executeUpload)
+			{
+			}
+
+			void clearSignalTarget(rhi::TextureHandle image, rhi::TextureViewHandle view,
+			                       std::string_view debugName) override
+			{
+				(void)view;
+				(void)debugName;
+				clearTargetToBlack(m_executeUpload, image);
+			}
+
+		private:
+			const std::function<void(std::function<void(rhi::CommandBuffer&)>)> m_executeUpload;
+		};
+
 		void createColorTarget(rhi::Device& device, rhi::Extent2D extent, const char* name,
 		                       rhi::TextureHandle& outImg, rhi::TextureViewHandle& outView)
 		{
@@ -126,13 +149,6 @@ namespace demo
 			}
 		}
 
-		void destroyColorTarget(rhi::Device& device, rhi::TextureHandle& img, rhi::TextureViewHandle& view)
-		{
-			if (!view.isNull()) device.destroyTextureView(view);
-			if (!img.isNull()) device.destroyTexture(img);
-			view = {};
-			img = {};
-		}
 	} // namespace
 
 	bool StochasticDirectLightFeature::initialize(RenderDevice& renderDevice)
@@ -296,28 +312,28 @@ namespace demo
 		}
 		destroyTargets(renderDevice);
 		rhi::Device& device = renderDevice.getRHIDevice();
-		createColorTarget(device, extent, "RTDirectDiffuseRaw", m_directDiffuseRaw, m_directDiffuseRawView);
-		createColorTarget(device, extent, "RTDirectDiffuseHist0", m_directDiffuseHistory[0], m_directDiffuseHistoryView[0]);
-		createColorTarget(device, extent, "RTDirectDiffuseHist1", m_directDiffuseHistory[1], m_directDiffuseHistoryView[1]);
-		createColorTarget(device, extent, "RTDirectDiffuseResolved", m_directDiffuseResolved, m_directDiffuseResolvedView);
 
-		createColorTarget(device, extent, "RTDirectSpecularRaw", m_directSpecularRaw, m_directSpecularRawView);
-		createColorTarget(device, extent, "RTDirectSpecularHist0", m_directSpecularHistory[0], m_directSpecularHistoryView[0]);
-		createColorTarget(device, extent, "RTDirectSpecularHist1", m_directSpecularHistory[1], m_directSpecularHistoryView[1]);
-		createColorTarget(device, extent, "RTDirectSpecularResolved", m_directSpecularResolved, m_directSpecularResolvedView);
-
-		createColorTarget(device, extent, "RTAORaw", m_rtaoRaw, m_rtaoRawView);
-		createColorTarget(device, extent, "RTAOHist0", m_rtaoHistory[0], m_rtaoHistoryView[0]);
-		createColorTarget(device, extent, "RTAOHist1", m_rtaoHistory[1], m_rtaoHistoryView[1]);
-		createColorTarget(device, extent, "RTAOResolved", m_rtaoResolved, m_rtaoResolvedView);
-		for (rhi::TextureHandle image : {m_directDiffuseRaw, m_directDiffuseHistory[0],
-		                                 m_directDiffuseHistory[1], m_directDiffuseResolved,
-		                                 m_directSpecularRaw, m_directSpecularHistory[0],
-		                                 m_directSpecularHistory[1], m_directSpecularResolved,
-		                                 m_rtaoRaw, m_rtaoHistory[0], m_rtaoHistory[1],
-		                                 m_rtaoResolved})
+		// T033: one registry owns the three demodulated triples. create() clears every target
+		// through the sink before returning (C-S-1), so the local clear loop is gone.
+		UploadClearSink clearSink(executeUpload);
+		SignalPolicy policy{};
+		policy.denoiseIterations = 3u;
+		policy.depthTolerance = 0.10f; // single linear depth space (T034)
+		policy.maxHistoryLength = 8u;
+		m_signalRegistry.release(device);
+		m_directDiffuseSignal = m_signalRegistry.create(
+			device, clearSink, RTSignalKind::DirectDiffuse, "RTDirectDiffuse", extent, 1.0f, policy);
+		m_directSpecularSignal = m_signalRegistry.create(
+			device, clearSink, RTSignalKind::DirectSpecular, "RTDirectSpecular", extent, 1.0f, policy);
+		m_rtaoSignal = m_signalRegistry.create(
+			device, clearSink, RTSignalKind::AmbientOcclusion, "RTAO", extent, 1.0f, policy);
+		cacheSignalTargets();
+		if (m_directDiffuseRaw.isNull() || m_directSpecularRaw.isNull() || m_rtaoRaw.isNull())
 		{
-			clearTargetToBlack(executeUpload, image);
+			// A failed create leaves the feature with no targets; the callers already treat that as
+			// "direct lighting unavailable" instead of binding null views.
+			m_extent = {};
+			return;
 		}
 		// ReSTIR DI reservoir history (T029). Allocated here, never during recording, and it keeps
 		// its last light-layout revision so a layout change only schedules a clear.
@@ -328,21 +344,88 @@ namespace demo
 	void StochasticDirectLightFeature::destroyTargets(RenderDevice& renderDevice)
 	{
 		rhi::Device& device = renderDevice.getRHIDevice();
-		destroyColorTarget(device, m_directDiffuseRaw, m_directDiffuseRawView);
-		destroyColorTarget(device, m_directDiffuseHistory[0], m_directDiffuseHistoryView[0]);
-		destroyColorTarget(device, m_directDiffuseHistory[1], m_directDiffuseHistoryView[1]);
-		destroyColorTarget(device, m_directDiffuseResolved, m_directDiffuseResolvedView);
-
-		destroyColorTarget(device, m_directSpecularRaw, m_directSpecularRawView);
-		destroyColorTarget(device, m_directSpecularHistory[0], m_directSpecularHistoryView[0]);
-		destroyColorTarget(device, m_directSpecularHistory[1], m_directSpecularHistoryView[1]);
-		destroyColorTarget(device, m_directSpecularResolved, m_directSpecularResolvedView);
-
-		destroyColorTarget(device, m_rtaoRaw, m_rtaoRawView);
-		destroyColorTarget(device, m_rtaoHistory[0], m_rtaoHistoryView[0]);
-		destroyColorTarget(device, m_rtaoHistory[1], m_rtaoHistoryView[1]);
-		destroyColorTarget(device, m_rtaoResolved, m_rtaoResolvedView);
+		// The registry owns the textures; dropping its signals is the release (T033).
+		m_signalRegistry.release(device);
+		m_directDiffuseSignal = {};
+		m_directSpecularSignal = {};
+		m_rtaoSignal = {};
+		clearCachedSignalTargets();
 		m_extent = {};
+	}
+
+	SignalPolicy StochasticDirectLightFeature::directSignalPolicy() const
+	{
+		const RTSignal* signal = m_signalRegistry.resolve(m_directDiffuseSignal);
+		return signal != nullptr ? signal->policy : SignalPolicy{};
+	}
+
+	void StochasticDirectLightFeature::cacheSignalTargets()
+	{
+		clearCachedSignalTargets();
+		const RTSignal* diffuse = m_signalRegistry.resolve(m_directDiffuseSignal);
+		const RTSignal* specular = m_signalRegistry.resolve(m_directSpecularSignal);
+		const RTSignal* rtao = m_signalRegistry.resolve(m_rtaoSignal);
+		if (diffuse != nullptr)
+		{
+			m_directDiffuseRaw = diffuse->raw;
+			m_directDiffuseRawView = diffuse->rawView;
+			m_directDiffuseHistory[0] = diffuse->history[0];
+			m_directDiffuseHistoryView[0] = diffuse->historyView[0];
+			m_directDiffuseHistory[1] = diffuse->history[1];
+			m_directDiffuseHistoryView[1] = diffuse->historyView[1];
+			m_directDiffuseResolved = diffuse->resolved;
+			m_directDiffuseResolvedView = diffuse->resolvedView;
+		}
+		if (specular != nullptr)
+		{
+			m_directSpecularRaw = specular->raw;
+			m_directSpecularRawView = specular->rawView;
+			m_directSpecularHistory[0] = specular->history[0];
+			m_directSpecularHistoryView[0] = specular->historyView[0];
+			m_directSpecularHistory[1] = specular->history[1];
+			m_directSpecularHistoryView[1] = specular->historyView[1];
+			m_directSpecularResolved = specular->resolved;
+			m_directSpecularResolvedView = specular->resolvedView;
+		}
+		if (rtao != nullptr)
+		{
+			m_rtaoRaw = rtao->raw;
+			m_rtaoRawView = rtao->rawView;
+			m_rtaoHistory[0] = rtao->history[0];
+			m_rtaoHistoryView[0] = rtao->historyView[0];
+			m_rtaoHistory[1] = rtao->history[1];
+			m_rtaoHistoryView[1] = rtao->historyView[1];
+			m_rtaoResolved = rtao->resolved;
+			m_rtaoResolvedView = rtao->resolvedView;
+		}
+	}
+
+	void StochasticDirectLightFeature::clearCachedSignalTargets()
+	{
+		m_directDiffuseRaw = {};
+		m_directDiffuseRawView = {};
+		m_directDiffuseHistory[0] = {};
+		m_directDiffuseHistoryView[0] = {};
+		m_directDiffuseHistory[1] = {};
+		m_directDiffuseHistoryView[1] = {};
+		m_directDiffuseResolved = {};
+		m_directDiffuseResolvedView = {};
+		m_directSpecularRaw = {};
+		m_directSpecularRawView = {};
+		m_directSpecularHistory[0] = {};
+		m_directSpecularHistoryView[0] = {};
+		m_directSpecularHistory[1] = {};
+		m_directSpecularHistoryView[1] = {};
+		m_directSpecularResolved = {};
+		m_directSpecularResolvedView = {};
+		m_rtaoRaw = {};
+		m_rtaoRawView = {};
+		m_rtaoHistory[0] = {};
+		m_rtaoHistoryView[0] = {};
+		m_rtaoHistory[1] = {};
+		m_rtaoHistoryView[1] = {};
+		m_rtaoResolved = {};
+		m_rtaoResolvedView = {};
 	}
 
 	void StochasticDirectLightFeature::shutdown(RenderDevice& renderDevice)
@@ -596,7 +679,11 @@ namespace demo
 		base.cameraOffset = context.cameraAlloc.offset;
 		base.temporalEnabled = true;
 		base.spatialEnabled = true;
-		base.maxHistoryFrames = 8u;
+		// Single source for the reconstruction policy (T033): the registry owns the triple's
+		// history length / depth tolerance, so the request cannot drift from it.
+		const SignalPolicy policy = directSignalPolicy();
+		base.maxHistoryFrames = policy.maxHistoryLength;
+		base.depthTolerance = policy.depthTolerance;
 		base.fastHistoryMaxFrames = 2u;
 		base.spatialIterations = 1u;
 		base.varianceClampSigma = 1.75f;

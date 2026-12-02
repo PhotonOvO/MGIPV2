@@ -109,6 +109,31 @@ namespace demo
 		return const_cast<RTSignal*>(resolve(handle));
 	}
 
+	void RTSignalRegistry::release(rhi::Device& device)
+	{
+		for (RTSignal& signal : m_signals)
+		{
+			auto destroy = [&device](rhi::TextureHandle& image) {
+				if (!image.isNull())
+				{
+					device.destroyTexture(image);
+					image = {};
+				}
+			};
+			destroy(signal.raw);
+			destroy(signal.history[0]);
+			destroy(signal.history[1]);
+			destroy(signal.resolved);
+			signal.rawView = {};
+			signal.historyView[0] = {};
+			signal.historyView[1] = {};
+			signal.resolvedView = {};
+		}
+		m_signals.clear();
+		m_pending.clear();
+		m_stalledHistorySlots = 0u;
+	}
+
 	void RTSignalRegistry::retireHistorySlot(RTSignalHandle handle, uint32_t slot,
 	                                         uint64_t submissionToken)
 	{

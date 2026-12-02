@@ -88,6 +88,10 @@ namespace demo
 		                      std::string_view name, rhi::Extent2D renderExtent, float resolutionScale,
 		                      SignalPolicy policy);
 
+		// Destroys every target this registry created and drops the signals. The registry owns the
+		// textures, so this is the only place they are released (feature 002, T033 wiring).
+		void release(rhi::Device& device);
+
 		// Bumps the generation and invalidates both history slots (C-S-3).
 		void invalidate(RTSignalHandle handle);
 
