@@ -674,6 +674,9 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 	  m_traceRaysPipeline = createPipeline(ddgi_flax_trace_rays_slang, std::size(ddgi_flax_trace_rays_slang), "CS_TraceRays", m_traceRaysLayout, sizeof(FlaxDDGICascadePush), {64, 1, 1}, 0x1004u);
 	  // Hardware-RT variant: MSC inline-RayQuery kernel. The backend hook binds the
 	  // GRS at index 2 and supplies the cascade push via a CBV (no root constants).
+	  // Metal-only: other backends compile empty metallib stubs, and the GPU-driven
+	  // dispatch below is already null-pipeline gated.
+	  if(device.getBackendInfo().type == rhi::BackendType::metal)
 	  {
 		  std::vector<rhi::ArgumentBinding> rtBindings;
 		  rtBindings.push_back({2, rhi::ArgumentType::storageBuffer, rhi::ShaderStage::compute, 1});

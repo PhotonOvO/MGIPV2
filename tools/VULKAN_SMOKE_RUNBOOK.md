@@ -578,3 +578,127 @@ summary.json
 ```
 
 不要把不同 Demo SHA、不同构建或不同运行时生成的日志合并到同一证据目录。报告结果时必须同时给出证据目录、`Demo.exe` 绝对路径、完整 SHA-256、五组结果和任何失败正则命中。
+
+## 10. macOS + KosmicKrisp（Vulkan-on-Metal）
+
+上面 1-9 节只定义 Windows 流程。macOS 上 Vulkan 参考后端跑在 Metal 之上，当前可用的
+驱动是 Mesa 的 KosmicKrisp（`VK_DRIVER_ID_MESA_KOSMICKRISP`）。它报告 **Vulkan 1.3**，
+不是 1.4；后端的 `selectPhysicalDevice()` 因此只要求 1.3，`maintenance5/6` 走
+`VK_KHR_maintenance5/6` 扩展而不是 `VkPhysicalDeviceVulkan14Features`。
+
+### 10.1 构建与后端选择
+
+```bash
+cmake -S . -B build-macos-vulkan-ninja -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DDEMO_ENABLE_VULKAN=ON -DDEMO_ENABLE_METAL4=OFF -DUSE_SLANG=ON
+cmake --build build-macos-vulkan-ninja --target Demo
+```
+
+Vulkan 与 Metal 同时打开时默认后端是 Vulkan；显式选择用 `--backend=vulkan`。
+
+### 10.2 必须显式指定 ICD
+
+`/usr/local/share/vulkan/icd.d/` 里通常同时装有 `MoltenVK_icd.json` 和
+`libkosmickrisp_icd.json`，loader 默认把 MoltenVK 枚举成 GPU0。后端选择第一个
+非 `DISCRETE_GPU` 设备，所以默认会落到 MoltenVK，并在 `drawIndirectCount` 缺失处
+拒绝设备。要跑 KosmicKrisp 必须锁定 ICD：
+
+```bash
+export VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/libkosmickrisp_icd.json
+vulkaninfo --summary   # 期望 driverName = KosmicKrisp, apiVersion 1.3.x
+```
+
+`VK_DRIVER_FILES`（旧名 `VK_ICD_FILENAMES`）只影响本进程；也可以写成脚本/`direnv`。
+启动日志会用一行确认实际驱动，跑证据前先核对这行：
+
+```text
+VulkanDevice: device="Apple M3 Ultra" driver="KosmicKrisp" (Mesa 26.2.0-devel ...) driverId=28 apiVersion=1.3.350 ...
+```
+
+不设置 ICD 时该行会显示 `driver="MoltenVK"`，随后因缺 `drawIndirectCount` 直接拒绝设备。
+
+### 10.3 自动化命令
+
+```bash
+cd build-macos-vulkan-ninja
+VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/libkosmickrisp_icd.json \
+MGIF_ENABLE_VALIDATION=1 \
+./Demo --backend=vulkan --no-ui --auto-exit \
+       --automation=csm-rotate-stop --fixed-dt=0.0166666667 \
+       --warmup-frames=8 --motion-frames=24 --hold-frames=8 --taa --no-ddgi
+```
+
+`MGIF_ENABLE_VALIDATION=1` 在非 `_DEBUG` 的 CMake Ninja Debug 树里也会打开
+`VK_LAYER_KHRONOS_validation`。帧 dump 用 `--dump-frame=PATH`，跨后端比较用
+`python tools/compare_frames.py <metal.png> <vulkan.png> --max-diff-pct 3`。
+
+### 10.4 validation 状态与已知限制
+
+固定参数 `--fixed-dt=0.0166666667 --warmup-frames=8 --motion-frames=24 --hold-frames=8`，
+`MGIF_ENABLE_VALIDATION=1`（需要时再加 `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` 和
+`VK_KHRONOS_VALIDATION_SYNCVAL_SUBMIT_TIME_VALIDATION=true`）。以下组合实测 `exit 0`、
+`Validation Error` 计数为 `0`、`marker=complete` 出现一次：
+
+```text
+01 translate + --no-post --no-ddgi
+02 rotate    + --no-post --no-ddgi
+03 translate + --taa --no-ddgi
+04 rotate    + --taa --no-ddgi
+05 rotate    + --taa          (DDGI)
+06 rotate    (默认后处理 + DDGI)
+07 translate + --taa --ssr    (DDGI)
+08 rotate    + --taa          (保留 UI / ImGui)
+09 --viewer   + rotate
+long run: rotate + --taa，8 + 60 + 12 帧
+--editor-scene=resources/GLTF_Sponza/sponza.gltf --no-ui --auto-exit
+--editor-empty --no-ui（交互式，跑 120 秒无 validation 输出）
+P5: rotate + --taa + --editor-transaction-dir（见 10.4 的临时目录要求）
+```
+
+`--dump-frame` 的 settled 帧在没有 post 的路径上与 Metal 后端差异约 0.26%（阈值 3%）；
+TAA/DDGI 路径的 dump 在 descriptor 替换前后**字节相同**，说明替换表不改变采样内容。
+
+以下限制是当前实现（不是 KosmicKrisp 专有）：
+
+- 队列族报告 `timestampValidBits = 0`，`vkCmdWriteTimestamp2` 非法。后端因此上报
+  `QueueCapabilities::supportsTimestamps = false`，渲染器跳过 pass GPU timestamp
+  profile（日志：`Pass GPU profiling disabled: the graphics queue reports no timestamp support`），
+  该设备的 pass GPU profile 面板没有 GPU 时间。
+- bindless 表里同一张图不能既是采样源又是本 pass 的颜色附件。当前每个会渲染进
+  lighting-input 表的 pass 都用自己的替换表：lighting 用
+  `getLightingOpaqueInputArgumentTable()`、bloom prefilter 用
+  `getBloomPrefilterInputArgumentTable()`、TAA resolve 用
+  `getTAAResolveInputArgumentTable()`、bloom downsample/upsample 每个 step 用
+  `getBloomStepInputArgumentTable()`。新增 pass 或新增被渲染的纹理槽位时必须沿用该模式，
+  否则会命中 `VUID-vkCmdDraw-imageLayout-00344` / `VUID-VkImageMemoryBarrier2-oldLayout-01197`。
+- P5 编辑器事务自动化在 macOS 上可跑通，但注意两点：
+  1. 进程临时根目录不能有 symlink 祖先（macOS 的 `/var` 是符号链接），否则会报
+     `configured temporary root ancestor cannot be a symlink or reparse point`。用一个真实
+     目录，例如 `ROOT=/Users/<user>/tmp-p5 && mkdir -p $ROOT/case/save`，并以
+     `TMPDIR=$ROOT` 启动。
+  2. `advanceEditorTransaction()` 必须在帧末（本帧发布、相机、渲染之后、
+     `onAutomationFrameRendered()` 之前）调用：`scene-ready` 只在上一帧末观测到，相机
+     automation 的 frame 0 `start` marker 也只能在下一帧产生，事务 smoke 期望的
+     mutation/undo/redo 分别在 automation frame 1/2/3 被渲染器接受。实测
+     `--editor-transaction-dir` + `--taa` 在 KosmicKrisp 上 `exit 0`、validation 0 错误，
+     marker 顺序为
+     `start -> automation-start -> undo-observed -> redo-observed -> save-complete ->
+     last-moving -> first-still -> settled -> complete -> frame-budget-complete ->
+     automation-complete`，同一命令在 Metal 后端也通过。
+- `--editor-visual-case=V01..V07` 需要 `tests/fixtures/gltf_editor/*.gltf`，当前 checkout
+  不含 `tests/`，因此 macOS 上无法执行 editor-visual / resize 自动化。
+
+### 10.5 KosmicKrisp 自身的可选环境变量
+
+驱动由 Mesa 实现，调试/缓存开关都用 `MESA_*`（`strings /usr/local/lib/libvulkan_kosmickrisp.dylib`
+可看到全部键）：
+
+| 变量 | 用途 |
+|---|---|
+| `MESA_KK_DEBUG` | KosmicKrisp 内部调试输出 |
+| `MESA_KK_DISABLE_WORKAROUNDS` | 关掉驱动的 workaround，用于判断问题是否由 workaround 引入 |
+| `MESA_KK_GPU_CAPTURE=1` + `MESA_KK_GPU_CAPTURE_DIRECTORY=<dir>` | 驱动侧 GPU capture（Metal 工具链） |
+| `MESA_LOG_LEVEL` / `MESA_LOG_FILE` | Mesa 日志级别与落盘 |
+| `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` / `MESA_SHADER_CACHE_DISABLE` | 着色器缓存目录、上限、禁用 |
+
+这些都不影响正确性判断，属于诊断手段；报告证据时要写清用了哪一个，并说明它是否改变时序或帧率。

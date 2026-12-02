@@ -1017,8 +1017,11 @@ private:
         return;
       }
 
-      framePhase = "EditorTransactionAutomation";
-      advanceEditorTransaction();
+      // Editor transaction automation runs later in this frame, after the automation
+      // camera pose is applied (see the updateCameraInput() call below): scene-ready is
+      // only observed at the end of the previous frame, so the camera automation start
+      // and its frame-0 marker cannot happen before this frame, and the enqueued
+      // mutation must be accepted by the next frame's publication.
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
       framePhase = "EditorLiveReplay";
       if(m_editorLiveEmptyStart)
@@ -2049,6 +2052,13 @@ private:
       {
         LOGI("GPU smoke: 10 frames rendered");
       }
+      // Editor transaction automation reads the accepted publication and enqueues its
+      // mutation, undo and redo through the typed controller. It runs at the very end of a
+      // frame, after this frame's publications, camera pose and render, so the renderer
+      // accepts each step on the following frame - the 0/1/2/3 automation-frame
+      // progression the transaction smoke documents.
+      framePhase = "EditorTransactionAutomation";
+      advanceEditorTransaction();
       onAutomationFrameRendered();
       onViewerDumpFrameRendered();
 
