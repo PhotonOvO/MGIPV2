@@ -71,3 +71,6 @@ tsconfig.json
 /doc/
 /docs/
 /examples/
+
+# Loader-generated scene cache (regenerable, 200+ MB)
+/Cache/
