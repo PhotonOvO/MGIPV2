@@ -78,9 +78,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--extra", default="")
     ap.add_argument("--with-test-lights", action="store_true",
                     help="keep the animated demo point lights (SC-007 needs a multi-light scene)")
+    ap.add_argument("--static-lights", action="store_true",
+                    help="freeze the demo point lights (ReSTIR temporal reuse prerequisite)")
     a = ap.parse_args(argv)
 
     extra = a.extra.split() if a.extra else []
+    if a.static_lights:
+        extra.append("--static-test-lights")
     a.out.mkdir(parents=True, exist_ok=True)
     report: dict = {"frames": a.frames, "blur_px": a.blur_px, "steps": []}
 

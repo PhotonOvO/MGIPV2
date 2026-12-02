@@ -135,6 +135,8 @@ public:
     // every frame, and dominate the interior lighting, so any physically based GI
     // comparison (or reproducible capture) must be able to switch them off.
     bool noTestLights{false};
+    // Verification only: keep the demo point lights static so ReSTIR temporal reuse can be measured.
+    bool staticTestLights{false};
     bool noIbl{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
@@ -387,6 +389,10 @@ public:
     if(m_automationOptions.noTestLights)
     {
       m_debugOptions.enablePointLights = false;
+    }
+    if(m_automationOptions.staticTestLights)
+    {
+      m_debugOptions.freezeTestPointLights = true;
     }
 
     if(m_automationOptions.noIbl)

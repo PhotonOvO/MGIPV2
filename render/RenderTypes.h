@@ -66,6 +66,10 @@ namespace demo
 		bool showLightDirection{true};
 		bool showPointLights{true};
 		bool enablePointLights{true};
+		// Verification only: freeze the demo point lights at their spawn pose. ReSTIR DI's temporal
+		// reuse is only meaningful with a stable light layout, and the default demo lights move
+		// every frame (so `lastLightLayoutRevision` would reset every frame by design).
+		bool freezeTestPointLights{false};
 		bool showViewportAxis{true};
 		bool showLightCoarseCullingHeatmap{false};
 		bool enableClusteredLighting{true};

@@ -4175,7 +4175,7 @@ namespace demo
 			LOGI("Generated %zu animated random point lights for LightCoarseCulling", m_testPointLights.size());
 		}
 
-		const float time = params.timeSeconds;
+		const float time = params.debugOptions.freezeTestPointLights ? 0.0f : params.timeSeconds;
 		const float maxRadius = std::max(0.1f, params.debugOptions.pointLightMaxRadius);
 		const float minRadius = std::min(maxRadius, std::max(0.25f, maxRadius * 0.35f));
 		const float intensityScale = std::max(0.0f, params.debugOptions.pointLightIntensityScale);

@@ -309,6 +309,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noTestLights = true;
 		}
+		else if(argument == "--static-test-lights")
+		{
+			options.staticTestLights = true;
+		}
 		else if(argument == "--hidden-window")
 		{
 			options.hiddenWindow = true;
