@@ -70,6 +70,9 @@ namespace demo
 			float variancePhiL{4.0f};
 			float roughnessEdgeWeight{0.0f};
 			float hitDistAdaptiveStrength{1.0f};
+			// Single linear depth-space tolerance for the history reprojection (T034). The shader
+			// clamps this to [0.01, 0.15]; >0.2 is a regression guard (contract C-S-5).
+			float depthTolerance{0.10f};
 			float sunTanAngularRadius{0.0f};
 		};
 

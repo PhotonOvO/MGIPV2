@@ -3862,6 +3862,10 @@ namespace demo
 			cameraData.prevUnjitteredViewProjection = cameraData.viewProjection;
 			cameraData.prevJitteredViewProjection = cameraData.viewProjection;
 		}
+		// Derived here so every pass sees the same previous-frame inverse: the denoiser needs it to
+		// reproject a previous depth texel into world space (T034).
+		cameraData.prevUnjitteredInverseViewProjection =
+			glm::inverse(cameraData.prevUnjitteredViewProjection);
 		std::memcpy(cameraAlloc.cpuPtr, &cameraData, sizeof(cameraData));
 		frameUserData.transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 

@@ -431,7 +431,8 @@ namespace demo
 					                     static_cast<float>(kindIdx)),
 					.params1 = glm::vec4(req.planeDistScale, req.normalEdgePower,
 					                     req.variancePhiL, req.roughnessEdgeWeight),
-					.params2 = glm::vec4(req.hitDistAdaptiveStrength, req.sunTanAngularRadius, 0.0f, 0.0f),
+					.params2 = glm::vec4(req.hitDistAdaptiveStrength, req.sunTanAngularRadius,
+					                     std::clamp(req.depthTolerance, 0.01f, 0.15f), 0.0f),
 				};
 				rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 				enc->setPipeline(m_spatialPipeline);

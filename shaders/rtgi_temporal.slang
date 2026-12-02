@@ -87,18 +87,6 @@ float3 temporalReconstructWorld(float2 uv, float depth)
     return w.xyz / w.w;
 }
 
-float temporalLinearize(float ndcDepth)
-{
-    const float a = camera.projection[2][2];
-    const float b = camera.projection[2][3];
-    if(abs(camera.projection[3][3] - 1.0) < 1.0e-5)
-    {
-        return abs(a) > 1.0e-5 ? abs((b - ndcDepth) / a) : 0.0;
-    }
-    const float near = abs(a + 1.0) > 1.0e-5 ? abs(b / (a + 1.0)) : 0.1;
-    return near / max(ndcDepth, 1.0e-7);
-}
-
 float temporalLuminance(float3 c)
 {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -163,7 +151,6 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const float3 worldPos = temporalReconstructWorld(uv, depth);
     const float4 prevClip = mul(camera.prevUnjitteredViewProjection, float4(worldPos, 1.0));
-    const float expectedPrevViewZ = prevClip.w > 1.0e-4 ? prevClip.w : temporalLinearize(depth);
 
     const float rawHitDist = rawHasHitDist ? max(raw.a, 0.0) : 0.0;
 
@@ -205,14 +192,14 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         float wsum = 0.0;
         float lenAcc = 0.0;
         float4 auxAcc = float4(0, 0, 0, 0);
-        // Depth reprojection tolerance, as a fraction of the expected view distance. It has
-        // to double as a surface-thickness bound: `prevClip.w` (view-space Z from the previous
-        // unjittered matrix) and `near/ndcDepth` (the linearization of the reversed-Z depth
-        // target) disagree by a systematic scale factor, so a tight 5% band rejected ~95% of
-        // all history taps every frame. That silently reduced the temporal pass to a no-op
-        // (temporal-only was 5% smoother than raw) and was the root cause of the GI flicker.
-        // Measured history acceptance at 0.05 was 4.8%, at 0.30 it is ~90%.
-        const float depthTol = lerp(0.30, 0.45, parallaxFactor);
+        // Single linear depth space (feature 002, T034): the tap's previous-frame depth texel is
+        // turned back into a world position with the previous inverse view-projection and compared
+        // with THIS surface's world position, normalised by the expected view distance. Both sides
+        // are therefore the same physical quantity; the old code compared `prevClip.w` against
+        // `near/ndcDepth`, two different parameterisations whose systematic scale factor forced a
+        // 0.30..0.45 tolerance (and silently turned the pass into a no-op at 0.05).
+        const float expectedViewDist = max(prevClip.w, 1.0e-4);
+        const float depthTol = clamp(temporalPush.params2.z, 0.01, 0.15);
         const float normalTol = lerp(0.85, 0.70, parallaxFactor);
         [unroll]
         for(int j = 0; j <= 1; ++j)
@@ -225,11 +212,15 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                 const float2 tapUv = (float2(tap) + 0.5) / float2(size);
                 const int2 tapFull = clamp(int2(tapUv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
                 const float prevDepth = temporalPrevDepth.Load(int3(tapFull, 0));
-                const float prevViewZ = temporalLinearize(prevDepth);
-                const float relErr = abs(prevViewZ - expectedPrevViewZ) / max(expectedPrevViewZ, 1.0e-4);
                 const float3 prevN = temporalDecodeNormalOct(temporalPrevNormal.Load(int3(tapFull, 0)));
                 const float nDot = dot(currNormal, prevN);
-                if(prevDepth > 0.0001 && relErr < depthTol && nDot > normalTol)
+                const float2 tapUvNdc = temporalFbUvToNdc(tapUv);
+                const float4 prevWorldClip =
+                    mul(camera.prevUnjitteredInverseViewProjection, float4(tapUvNdc, prevDepth, 1.0));
+                const float3 prevWorld =
+                    prevWorldClip.xyz / max(abs(prevWorldClip.w), 1.0e-6);
+                const float worldErr = length(prevWorld - worldPos) / expectedViewDist;
+                if(prevDepth > 0.0001 && isfinite(worldErr) && worldErr < depthTol && nDot > normalTol)
                 {
                     float4 h = temporalHistory.Load(int3(tap, 0));
                     if(h.a > 0.0 && isfinite(h.a) && h.a <= 65504.0 && all(isfinite(h.rgb)))

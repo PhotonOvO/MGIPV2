@@ -186,6 +186,10 @@ struct CameraUniforms
   mat4 unjitteredViewProjection;
   mat4 unjitteredInverseViewProjection;
   mat4 prevUnjitteredViewProjection;
+  // Inverse of the line above. Cached so the denoiser can turn a previous-frame depth texel back
+  // into a world position and compare it with the current surface in ONE linear space, instead of
+  // comparing two different depth parameterisations (feature 002, T034).
+  mat4 prevUnjitteredInverseViewProjection;
   mat4 prevJitteredViewProjection;
   vec3 cameraPosition;
   float shadowConstantBias;
