@@ -35,6 +35,29 @@
 #include <csignal>
 #endif
 
+// A driver exposes maintenance5/6 in one of two ways: a Vulkan 1.4 device through
+// VkPhysicalDeviceVulkan14Features, or a Vulkan 1.3 device through the
+// VK_KHR_maintenance5/6 extensions. The two feature structs must never share a pNext
+// chain, so the choice is made at runtime from the physical device version
+// (KosmicKrisp, Mesa's Metal-backed driver, reports 1.3).
+// Note: VK_STRUCTURE_TYPE_* are enum values (not macros), so header support is tested
+// with the VK_API_VERSION_1_4 and VK_KHR_maintenance5/6 preprocessor guards instead.
+#if defined(VK_API_VERSION_1_4)
+#define MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES 1
+#else
+#define MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES 0
+#endif
+#if defined(VK_KHR_maintenance5)
+#define MGIF_VK_HEADERS_HAVE_MAINTENANCE_5 1
+#else
+#define MGIF_VK_HEADERS_HAVE_MAINTENANCE_5 0
+#endif
+#if defined(VK_KHR_maintenance6)
+#define MGIF_VK_HEADERS_HAVE_MAINTENANCE_6 1
+#else
+#define MGIF_VK_HEADERS_HAVE_MAINTENANCE_6 0
+#endif
+
 namespace demo::rhi::vulkan
 {
 	namespace
@@ -220,7 +243,10 @@ namespace demo::rhi::vulkan
 				.physicalDevice = m_physicalDevice,
 				.device = m_device,
 				.instance = m_instance,
-				.vulkanApiVersion = m_apiVersion,
+				// VMA picks its core-function paths from this version. Use the device
+				// version, not the loader version: a 1.4 loader can host a 1.3 device
+				// (KosmicKrisp), and VMA must not assume 1.4-only entry points there.
+				.vulkanApiVersion = m_physicalDeviceInfo.nativeApiVersion,
 			};
 			allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 			allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT;
@@ -292,6 +318,7 @@ namespace demo::rhi::vulkan
 		m_transferQueue = {};
 		m_apiVersion = 0;
 		m_physicalDeviceInfo = {};
+		m_driverProperties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
 		m_featureInfo = {};
 		m_capabilities = {};
 		m_capabilityError = RHICapabilityError::None;
@@ -306,10 +333,14 @@ namespace demo::rhi::vulkan
 		m_features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
 		m_features12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
 		m_features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
+		m_useVulkan14Features = false;
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
 		m_features14 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
-#else
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_5
 		m_maintenance5Features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_6
 		m_maintenance6Features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
 #endif
 		m_meshShaderFeatures = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
@@ -739,7 +770,7 @@ namespace demo::rhi::vulkan
 		return QueueInfo{
 			.queueClass = QueueClass::graphics,
 			.capabilities = {
-				.supportsTimestamps = true,
+				.supportsTimestamps = timestampValidBits > 0,
 				.supportsPresent = true,
 				.supportsSparseBinding = false,
 			},
@@ -853,6 +884,18 @@ namespace demo::rhi::vulkan
 		initDebugMessenger();
 	}
 
+	bool VulkanDevice::supportsVulkan14Core() const
+	{
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
+		// The device version is bounded by the instance version, so both must be 1.4
+		// before VkPhysicalDeviceVulkan14Features may be chained.
+		return m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0) &&
+			m_apiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0);
+#else
+		return false;
+#endif
+	}
+
 	void VulkanDevice::selectPhysicalDevice()
 	{
 		ensure(m_instance != VK_NULL_HANDLE, "VulkanDevice::selectPhysicalDevice called with null instance");
@@ -880,6 +923,9 @@ namespace demo::rhi::vulkan
 		}
 
 		m_physicalDevice = physicalDevices[selectedIndex];
+		m_driverProperties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+		m_vkProperties2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+		m_vkProperties2.pNext = &m_driverProperties;
 		vkGetPhysicalDeviceProperties2(m_physicalDevice, &m_vkProperties2);
 
 		m_physicalDeviceInfo.deviceName = m_vkProperties2.properties.deviceName;
@@ -889,13 +935,25 @@ namespace demo::rhi::vulkan
 		m_physicalDeviceInfo.deviceId = m_vkProperties2.properties.deviceID;
 		m_physicalDeviceInfo.deviceType = static_cast<uint32_t>(m_vkProperties2.properties.deviceType);
 
-#ifdef VK_API_VERSION_1_4
-		ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0),
-		       "Require Vulkan 1.4 physical device");
-#else
+		// Vulkan 1.3 is the floor: 1.3 core (dynamic rendering, synchronization2,
+		// timeline semaphores) plus drawIndirectCount is what the GPU-driven renderer
+		// needs. Maintenance5/6 come from VK_KHR_maintenance5/6 on a 1.3 driver such as
+		// KosmicKrisp and from Vulkan 1.4 core on newer drivers; both paths are chained
+		// in initLogicalDevice().
 		ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0),
 		       "Require Vulkan 1.3 physical device");
-#endif
+
+		// Startup identity record: which ICD the loader gave us, which driver implements it
+		// and which Vulkan version it exposes. Metal-backed drivers report "MoltenVK" or
+		// "KosmicKrisp" here, so a run's log states the driver it was measured on.
+		LOGI("VulkanDevice: device=\"%s\" driver=\"%s\" (%s) driverId=%u apiVersion=%u.%u.%u "
+		     "driverVersion=0x%08x deviceType=%u",
+		     m_physicalDeviceInfo.deviceName.c_str(), m_driverProperties.driverName,
+		     m_driverProperties.driverInfo, static_cast<unsigned>(m_driverProperties.driverID),
+		     VK_API_VERSION_MAJOR(m_physicalDeviceInfo.nativeApiVersion),
+		     VK_API_VERSION_MINOR(m_physicalDeviceInfo.nativeApiVersion),
+		     VK_API_VERSION_PATCH(m_physicalDeviceInfo.nativeApiVersion),
+		     m_physicalDeviceInfo.driverVersion, m_physicalDeviceInfo.deviceType);
 
 		queryDeviceExtensions();
 		queryMemoryProperties();
@@ -938,30 +996,50 @@ namespace demo::rhi::vulkan
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
 		};
 		m_features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
 		m_features14 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
-#else
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_5
 		m_maintenance5Features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_6
 		m_maintenance6Features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
 #endif
 
 		m_enabledDeviceExtensions.clear();
 
-		VkBaseOutStructure* featureChain = nullptr;
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
-		appendFeatureNode(featureChain, &m_features14);
-#else
-		if (extensionAvailable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, m_availableDeviceExtensions))
-		{
-			pushUnique(m_enabledDeviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-			appendFeatureNode(featureChain, &m_maintenance5Features);
-		}
-		if (extensionAvailable(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, m_availableDeviceExtensions))
-		{
-			pushUnique(m_enabledDeviceExtensions, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
-			appendFeatureNode(featureChain, &m_maintenance6Features);
-		}
+		// Vulkan 1.4 feature structs may only be chained on a 1.4 device. Drivers that stop
+		// at 1.3 (KosmicKrisp, Mesa's Metal-backed Vulkan driver) expose maintenance5/6
+		// through the KHR extensions instead, chained just below.
+		m_useVulkan14Features = false;
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
+		m_useVulkan14Features = supportsVulkan14Core();
 #endif
+
+		VkBaseOutStructure* featureChain = nullptr;
+		if (m_useVulkan14Features)
+		{
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
+			appendFeatureNode(featureChain, &m_features14);
+#endif
+		}
+		else
+		{
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_5
+			if (extensionAvailable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, m_availableDeviceExtensions))
+			{
+				pushUnique(m_enabledDeviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+				appendFeatureNode(featureChain, &m_maintenance5Features);
+			}
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_6
+			if (extensionAvailable(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, m_availableDeviceExtensions))
+			{
+				pushUnique(m_enabledDeviceExtensions, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+				appendFeatureNode(featureChain, &m_maintenance6Features);
+			}
+#endif
+		}
 		appendFeatureNode(featureChain, &m_features13);
 		appendFeatureNode(featureChain, &supportedFeatures12);
 		appendFeatureNode(featureChain, &m_features11);
@@ -988,18 +1066,27 @@ namespace demo::rhi::vulkan
 		m_features12 = supportedFeatures12;
 
 		featureChain = nullptr;
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
-		appendFeatureNode(featureChain, &m_features14);
-#else
-		if (extensionAvailable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, m_availableDeviceExtensions))
+		if (m_useVulkan14Features)
 		{
-			appendFeatureNode(featureChain, &m_maintenance5Features);
-		}
-		if (extensionAvailable(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, m_availableDeviceExtensions))
-		{
-			appendFeatureNode(featureChain, &m_maintenance6Features);
-		}
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
+			appendFeatureNode(featureChain, &m_features14);
 #endif
+		}
+		else
+		{
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_5
+			if (extensionAvailable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, m_availableDeviceExtensions))
+			{
+				appendFeatureNode(featureChain, &m_maintenance5Features);
+			}
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_6
+			if (extensionAvailable(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, m_availableDeviceExtensions))
+			{
+				appendFeatureNode(featureChain, &m_maintenance6Features);
+			}
+#endif
+		}
 		appendFeatureNode(featureChain, &m_features13);
 		appendFeatureNode(featureChain, &m_features12);
 		appendFeatureNode(featureChain, &m_features11);
@@ -1025,13 +1112,22 @@ namespace demo::rhi::vulkan
 		m_featureInfo.synchronization2 = m_features13.synchronization2 == VK_TRUE;
 		m_featureInfo.dynamicRendering = m_features13.dynamicRendering == VK_TRUE;
 		m_featureInfo.drawIndirectCount = m_features12.drawIndirectCount == VK_TRUE;
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
-		m_featureInfo.maintenance5 = m_features14.maintenance5 == VK_TRUE;
-		m_featureInfo.maintenance6 = m_features14.maintenance6 == VK_TRUE;
-#else
-		m_featureInfo.maintenance5 = m_maintenance5Features.maintenance5 == VK_TRUE;
-		m_featureInfo.maintenance6 = m_maintenance6Features.maintenance6 == VK_TRUE;
+		if (m_useVulkan14Features)
+		{
+#if MGIF_VK_HEADERS_HAVE_CORE_1_4_FEATURES
+			m_featureInfo.maintenance5 = m_features14.maintenance5 == VK_TRUE;
+			m_featureInfo.maintenance6 = m_features14.maintenance6 == VK_TRUE;
 #endif
+		}
+		else
+		{
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_5
+			m_featureInfo.maintenance5 = m_maintenance5Features.maintenance5 == VK_TRUE;
+#endif
+#if MGIF_VK_HEADERS_HAVE_MAINTENANCE_6
+			m_featureInfo.maintenance6 = m_maintenance6Features.maintenance6 == VK_TRUE;
+#endif
+		}
 
 		// The GPU-driven renderer always submits count-driven indirect draws. Report the
 		// limitation instead of trapping later inside a render pass: MoltenVK (Vulkan on
@@ -1058,6 +1154,11 @@ namespace demo::rhi::vulkan
 
 		checkVk(vkCreateDevice(m_physicalDevice, &deviceCreateInfo, nullptr, &m_device),
 		        "Failed to create logical device");
+
+		// Object names are only emitted when the debug-utils entry points are loaded, but
+		// they are what makes validation errors, RenderDoc and gfxreconstruct identify an
+		// image by its RHI debugName instead of a raw handle.
+		utils::DebugUtil::getInstance().init(m_device);
 
 		if (m_graphicsQueue.familyIndex != ~0u)
 		{
@@ -1208,6 +1309,10 @@ namespace demo::rhi::vulkan
 		m_transferQueue.familyIndex = transferFallback;
 		m_transferQueue.queueCount = queueFamilies[transferFallback].queueCount;
 		m_transferQueue.queueIndex = 0;
+
+		m_graphicsQueue.timestampValidBits = queueFamilies[graphicsFamily].timestampValidBits;
+		m_computeQueue.timestampValidBits = queueFamilies[computeFallback].timestampValidBits;
+		m_transferQueue.timestampValidBits = queueFamilies[transferFallback].timestampValidBits;
 	}
 
 	void VulkanDevice::detectCapabilities()

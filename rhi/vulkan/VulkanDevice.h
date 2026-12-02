@@ -133,12 +133,20 @@ private:
     uint32_t  familyIndex{~0u};
     uint32_t  queueIndex{0};
     uint32_t  queueCount{0};
+    // Queue-family timestampValidBits. Metal-backed drivers (KosmicKrisp) report 0,
+    // which makes vkCmdWriteTimestamp2 invalid on that family.
+    uint32_t  timestampValidBits{0};
     QueueInfo toRhi() const;
   };
 
   void initInstance();
   void selectPhysicalDevice();
   void initLogicalDevice();
+  // True when both the instance and the selected physical device expose Vulkan 1.4
+  // core, which is the only condition under which the Vulkan 1.4 feature structs
+  // (maintenance5/maintenance6 included) may be chained. Vulkan 1.3 drivers such as
+  // KosmicKrisp expose the same features through VK_KHR_maintenance5/6 instead.
+  [[nodiscard]] bool supportsVulkan14Core() const;
   void initDebugMessenger();
   void destroyDebugMessenger();
 
@@ -192,15 +200,24 @@ private:
   MemoryProperties   m_memoryProperties{};
 
   VkPhysicalDeviceProperties2      m_vkProperties2{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  // Chained into m_vkProperties2 so the startup log names the driver (MoltenVK,
+  // KosmicKrisp, Mesa RADV, NVIDIA, ...) instead of only the device.
+  VkPhysicalDeviceDriverProperties m_driverProperties{
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
   VkPhysicalDeviceMemoryProperties m_vkMemoryProperties{};
   VkPhysicalDeviceFeatures2        m_deviceFeatures{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   VkPhysicalDeviceVulkan11Features m_features11{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
   VkPhysicalDeviceVulkan12Features m_features12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceVulkan13Features m_features13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
+  // Chained only when supportsVulkan14Core(): a Vulkan 1.3 device must not see it.
+  bool m_useVulkan14Features{false};
+#ifdef VK_API_VERSION_1_4
   VkPhysicalDeviceVulkan14Features m_features14{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
-#else
+#endif
+#ifdef VK_KHR_maintenance5
   VkPhysicalDeviceMaintenance5FeaturesKHR m_maintenance5Features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+#endif
+#ifdef VK_KHR_maintenance6
   VkPhysicalDeviceMaintenance6FeaturesKHR m_maintenance6Features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
 #endif
   VkPhysicalDeviceMeshShaderFeaturesEXT m_meshShaderFeatures{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
