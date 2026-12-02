@@ -14,28 +14,7 @@
 #include "rt_hit_shading.slang"
 #include "rt_transport.slang"
 
-// Sampling the visible normals of an isotropic GGX distribution (Heitz 2018,
-// "Sampling the GGX Distribution of Visible Normals"). Ve is the view direction
-// in the local hemisphere frame (macroscopic normal = +z), alpha the GGX width.
-float3 rtgiSampleGGXVNDF(float3 Ve, float alpha, float u1, float u2)
-{
-    // Transform view direction to the hemisphere configuration.
-    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
-    // Orthonormal basis around Vh.
-    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
-    float3 T1 = lensq > 0.0f ? float3(-Vh.y, Vh.x, 0.0f) * rsqrt(lensq) : float3(1, 0, 0);
-    float3 T2 = cross(Vh, T1);
-    // Parameterization of the projected area of the hemisphere.
-    float r = sqrt(u1);
-    float phi = kRTGITwoPi * u2;
-    float t1 = r * cos(phi);
-    float t2 = r * sin(phi);
-    float s = 0.5f * (1.0f + Vh.z);
-    t2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - t1 * t1)) + s * t2;
-    // Reproject onto the hemisphere and transform back to the ellipsoid config.
-    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0f, 1.0f - t1 * t1 - t2 * t2)) * Vh;
-    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0f, Nh.z)));
-}
+// GGX VNDF sampling lives in rt_hit_shading.slang (shared with the unified indirect kernel).
 
 [numthreads(8, 8, 1)]
 void CS_TraceRTReflection(uint3 groupId : SV_GroupID,

@@ -1742,6 +1742,22 @@ if(USE_SLANG)
     endif()
     list(APPEND GENERATED_SHADER_METAL_HEADERS
       "${DEMO_INTRO_REFERENCE_KERNEL_HEADER}")
+    # Unified diffuse+specular indirect pass for Step 6 (feature 002, T027).
+    compile_slang_metal_rt_kernel(
+      NAME intro_indirect_pt
+      SHADER_FILE "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_indirect_pt.slang"
+      ENTRY CS_IntroIndirectPT
+      OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
+      HEADER_VAR DEMO_INTRO_INDIRECT_KERNEL_HEADER
+      AVAILABLE_VAR DEMO_INTRO_INDIRECT_KERNEL_AVAILABLE
+      SRV 528
+      UAV 4
+      SMP 2)
+    if(DEMO_INTRO_INDIRECT_KERNEL_AVAILABLE)
+      add_compile_definitions(DEMO_HAS_INTRO_INDIRECT_KERNEL=1)
+    endif()
+    list(APPEND GENERATED_SHADER_METAL_HEADERS
+      "${DEMO_INTRO_INDIRECT_KERNEL_HEADER}")
     # SHaRC quarter-res deep multi-bounce cache update kernel (feature 002, T026).
     compile_slang_metal_rt_kernel(
       NAME intro_sharc_update

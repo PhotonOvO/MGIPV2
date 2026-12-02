@@ -876,6 +876,11 @@ namespace demo
 		[[nodiscard]] rhi::Extent2D getRTGITraceExtent() const { return m_rtgiTraceExtent; }
 		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
 		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_rtReflectionPipeline; }
+		// Step 6 unified indirect (T027). Null when the offline MSC kernel was not built.
+		[[nodiscard]] PipelineHandle getIntroIndirectPipelineHandle() const
+		{
+			return m_introIndirectPipeline;
+		}
 		[[nodiscard]] rhi::TextureViewHandle getRTReflectionRawView() const { return m_rtReflectionRawView; }
 		[[nodiscard]] TemporalSurfaceHistory& getTemporalSurfaceHistory() { return m_temporalSurfaceHistory; }
 		[[nodiscard]] const TemporalSurfaceHistory& getTemporalSurfaceHistory() const { return m_temporalSurfaceHistory; }
@@ -1042,6 +1047,9 @@ namespace demo
 			rhi::BufferHandle sharcHashEntriesBuffer,
 			std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 			rhi::TextureViewHandle outputView,
+			// u3: the unified indirect kernel's specular output (T027). The legacy kernels ignore it,
+			// but the shared UAV layout needs a valid binding.
+			rhi::TextureViewHandle specularOutputView,
 			rhi::SamplerHandle linearSampler,
 			rhi::BufferHandle cbvBuffer,
 			uint64_t cbvOffset,
@@ -2324,6 +2332,8 @@ namespace demo
 		rhi::ArgumentTableHandle m_rtgiCbvTables[3][2]{};
 		PipelineHandle m_rtgiPipeline{};
 		PipelineHandle m_rtReflectionPipeline{};
+		// Step 6 unified indirect (T027).
+		PipelineHandle m_introIndirectPipeline{};
 		uint32_t m_rtgiInstanceCount{0u};
 		// White-furnace test resources (only created when MGIP_RTGI_FURNACE=1).
 		rhi::TextureHandle m_rtgiFurnaceEnvImage{};

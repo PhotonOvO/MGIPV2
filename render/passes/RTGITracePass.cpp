@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "RTGITracePass.h"
 #include "../rt/RTPipeline.h"
+#include "../rt/intro/IntroHybridPipeline.h"
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
@@ -32,8 +33,10 @@ namespace demo
 			float params2[4]{};
 			float params3[4]{};
 			float params4[4]{};
+			// Unified indirect (T027): x/y = diffuse/specular rays per pixel.
+			float params5[4]{};
 		};
-		static_assert(sizeof(RTGIParamsCBV) == 336u);
+		static_assert(sizeof(RTGIParamsCBV) == 352u);
 	} // namespace
 
 	RTGITracePass::RTGITracePass(GPUDrivenRenderer* renderer)
@@ -225,6 +228,12 @@ namespace demo
 		// Radiance cache tag: an entry is valid only when written by the previous frame.
 		params.params4[3] = (rtgiConfig.radianceCacheEnabled && !cacheForcedOff)
 			? static_cast<float>(static_cast<uint32_t>(context.frameNumber) ^ 1u) : -1.0f;
+		// Unified indirect (T027): one path per lobe. A stochastic single-lobe variant would go in
+		// params5.z/w once the reconstruction carries per-lobe sample counts (T034).
+		params.params5[0] = static_cast<float>(std::max(rtgiConfig.rtgiRaysPerPixel, 1u));
+		params.params5[1] = static_cast<float>(std::max(rtgiConfig.rtgiReflectionRaysPerPixel, 1u));
+		params.params5[2] = 0.0f;
+		params.params5[3] = 0.0f;
 
 		if (furnaceEnabled && !m_renderer->isRTGIFurnaceNormalMode())
 		{
@@ -321,6 +330,8 @@ namespace demo
 				sharcHashBuffer,
 				bindlessTexViews,
 				outputView,
+				!m_renderer->getRTReflectionRawView().isNull()
+					? m_renderer->getRTReflectionRawView() : outputView,
 				m_renderer->getLinearClampSampler(),
 				context.transientAllocator->getBufferHandle(),
 				cbvAlloc.offset,
@@ -353,9 +364,28 @@ namespace demo
 			context.commandBuffer->endEncoding();
 		};
 
-		dispatchKernel(0u, m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
+		// Step 6: one pass traces both lobes (T027). The legacy two-dispatch path stays for every
+		// other step so a regression in the unified kernel cannot silently change Steps 1-5.
+		const bool unifiedIndirect =
+			context.introSchedule != nullptr
+			&& context.introSchedule->mode == IntroMode::Realtime
+			&& context.introSchedule->runs(IntroPass::UnifiedIndirect)
+			&& !m_renderer->getIntroIndirectPipelineHandle().isNull()
+			&& !m_renderer->getRTReflectionRawView().isNull();
+		if (unifiedIndirect)
+		{
+			context.commandBuffer->beginEvent("IntroIndirectPT");
+			dispatchKernel(0u, m_renderer->getIntroIndirectPipelineHandle(), m_renderer->getRTGIView(),
+			               params, {});
+			context.commandBuffer->endEvent();
+		}
+		else
+		{
+			dispatchKernel(0u, m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
+		}
 
-		if (rtgiConfig.rtgiReflectionsEnabled && !m_renderer->getRTReflectionPipelineHandle().isNull()
+		if (!unifiedIndirect && rtgiConfig.rtgiReflectionsEnabled
+			&& !m_renderer->getRTReflectionPipelineHandle().isNull()
 			&& !m_renderer->getRTReflectionRawView().isNull()
 			&& (!furnaceEnabled || m_renderer->isRTGIFurnaceNormalMode()))
 		{

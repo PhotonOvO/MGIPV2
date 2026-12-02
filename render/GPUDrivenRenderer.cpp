@@ -22,6 +22,9 @@
 #include "_autogen/rtgi_trace.metallib.h"
 #include "_autogen/rt_reflection_trace.metallib.h"
 #include "_autogen/intro_reference_pt.metallib.h"
+#if defined(DEMO_HAS_INTRO_INDIRECT_KERNEL) && DEMO_HAS_INTRO_INDIRECT_KERNEL
+#include "_autogen/intro_indirect_pt.metallib.h"
+#endif
 #endif
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
@@ -14081,11 +14084,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 			}};
-			const std::array<rhi::ArgumentBinding, 3> uavBindings{{
+			const std::array<rhi::ArgumentBinding, 4> uavBindings{{
 				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 				{1, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 				// T035 hybrid telemetry block (u2): traced pixels + SHaRC queries/hits.
 				{2, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+				// T027 unified indirect specular output (u3).
+				{3, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 			}};
 			const std::array<rhi::ArgumentBinding, 1> smpBindings{{
 				{0, rhi::ArgumentType::sampler, rhi::ShaderStage::compute, 1},
@@ -14144,6 +14149,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.specializationVariant = 0x7002u,
 				.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
 			});
+#if defined(DEMO_HAS_INTRO_INDIRECT_KERNEL) && DEMO_HAS_INTRO_INDIRECT_KERNEL
+			// Step 6 unified indirect (T027): same four-table ABI and CBV layout as the legacy
+			// kernels, so the pass can swap the dispatch without touching the argument tables.
+			const rhi::ShaderLibraryHandle introIndirectLibrary = getRHIDevice().createShaderLibrary(
+				rhi::ShaderLibraryDesc{
+					.format = rhi::ShaderIRFormat::metalLibrary,
+					.data = std::as_bytes(std::span{intro_indirect_pt_metallib,
+					                                std::size(intro_indirect_pt_metallib)}),
+					.debugName = "IntroIndirect.PT",
+				});
+			m_introIndirectPipeline = getRHIDevice().createComputePipeline(rhi::ComputePipelineDesc{
+				.shaderStage = {.stage = rhi::ShaderStage::compute, .library = introIndirectLibrary,
+				                .entryPoint = "CS_IntroIndirectPT"},
+				.bindingSchema = rtgiSchema.view(),
+				.threadgroupSize = {8, 8, 1},
+				.specializationVariant = 0x7003u,
+				.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
+			});
+			getRHIDevice().destroyShaderLibrary(introIndirectLibrary);
+#endif
 		}
 #endif
 #endif
@@ -14159,6 +14184,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_rtgiPipeline = {};
 		getRHIDevice().destroyPipeline(m_rtReflectionPipeline);
 		m_rtReflectionPipeline = {};
+		getRHIDevice().destroyPipeline(m_introIndirectPipeline);
+		m_introIndirectPipeline = {};
 		for (uint32_t f = 0; f < 3u; ++f)
 		{
 			for (uint32_t v = 0; v < 2u; ++v)
@@ -14427,6 +14454,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::BufferHandle sharcHashEntriesBuffer,
 		std::span<const rhi::TextureViewHandle> bindlessMaterialTextures,
 		rhi::TextureViewHandle outputView,
+		rhi::TextureViewHandle specularOutputView,
 		rhi::SamplerHandle linearSampler,
 		rhi::BufferHandle cbvBuffer,
 		uint64_t cbvOffset,
@@ -14435,6 +14463,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		RTGITraceTables result{};
 		if (m_rtgiSrvLayout.isNull() || m_rtgiUavLayout.isNull() || m_rtgiSamplerLayout.isNull()
 			|| m_rtgiCbvLayout.isNull() || tlas.isNull() || outputView.isNull()
+			|| specularOutputView.isNull()
 			|| linearSampler.isNull() || cbvBuffer.isNull()
 			// u2 is the telemetry block; without it the table would be invalid and the kernels
 			// would read a stale descriptor. Telemetry is created at the frame boundary, so this
@@ -14493,12 +14522,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 
-		std::array<rhi::ArgumentWrite, 3> uavWrites{{
+		std::array<rhi::ArgumentWrite, 4> uavWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = outputView},
 			rhi::ArgumentWrite{.binding = 1, .type = rhi::ArgumentType::storageBuffer,
 			                   .buffer = radianceCacheWriteBuffer},
 			rhi::ArgumentWrite{.binding = 2, .type = rhi::ArgumentType::storageBuffer,
 			                   .buffer = m_hybridTelemetry.getCounterBuffer()},
+			rhi::ArgumentWrite{.binding = 3, .type = rhi::ArgumentType::storageTexture,
+			                   .textureView = specularOutputView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
 			rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = linearSampler},

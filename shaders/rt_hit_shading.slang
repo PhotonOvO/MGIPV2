@@ -65,6 +65,9 @@ struct RTGIParams
     float4 params2;            // x = instanceCount, y = pointLightCount, z = spotLightCount, w = maxLocalLights
     float4 params3;            // x = reflectionRoughnessCutoff, y = multiBounceIntensity, z = flags, w = resolutionScale
     float4 params4;            // x = near plane, y = texturedHitShadingEnabled (1=on, 0=furnace override), z = bindlessTexCount, w = radiance cache frame tag
+    // Unified indirect (feature 002, T027). x = diffuse rays/px, y = specular rays/px,
+    // z/w reserved so a stochastic-lobe variant needs no further ABI change.
+    float4 params5;
 };
 [[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
 
@@ -154,6 +157,26 @@ float3 rtgiReconstructWorldPosition(float2 uv, float depth)
     float4 clipPos = float4(rtgiFramebufferUvToNdc(uv), depth, 1.0);
     float4 worldPos = mul(rtgiParams.inverseViewProjection, clipPos);
     return worldPos.xyz / worldPos.w;
+}
+
+// Sampling the visible normals of an isotropic GGX distribution (Heitz 2018,
+// "Sampling the GGX Distribution of Visible Normals"). Ve is the view direction
+// in the local hemisphere frame (macroscopic normal = +z), alpha the GGX width.
+// Shared by rt_reflection_trace.slang and intro_indirect_pt.slang (T027).
+float3 rtgiSampleGGXVNDF(float3 Ve, float alpha, float u1, float u2)
+{
+    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = lensq > 0.0f ? float3(-Vh.y, Vh.x, 0.0f) * rsqrt(lensq) : float3(1, 0, 0);
+    float3 T2 = cross(Vh, T1);
+    float r = sqrt(u1);
+    float phi = kRTGITwoPi * u2;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5f * (1.0f + Vh.z);
+    t2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - t1 * t1)) + s * t2;
+    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0f, 1.0f - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0f, Nh.z)));
 }
 
 void rtgiBranchlessONB(float3 n, out float3 b1, out float3 b2)
