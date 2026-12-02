@@ -13,7 +13,10 @@
 static const uint kSharcCapacity         = 262144u; // 2^18 entries
 static const uint kSharcCapacityMask     = kSharcCapacity - 1u;
 static const uint kSharcProbeLength      = 4u;      // 4-slot linear probing
-static const float kSharcFixedPointScale = 1024.0f; // 10-bit fractional fixed point
+// 1024 works for bright voxels (>0.01) but quantizes dim interior voxels (<0.005) heavily;
+// 8192 (13-bit fractional) resolves down to ~1.2e-4 while allowing ~8000 deposits/voxel/frame
+// at radiance 64 without uint32 overflow (64 * 8192 = 524,288; 2^32 / 524,288 = 8192).
+static const float kSharcFixedPointScale = 8192.0f;
 
 // Resolved entry: exactly 16 bytes so the Metal/Slang struct stride matches the buffer size
 // (capacity * 16 B) and the float4 view used by the tracing kernels. A `float3 radiance; uint

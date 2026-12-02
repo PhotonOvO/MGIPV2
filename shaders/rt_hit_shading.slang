@@ -397,12 +397,15 @@ RTHit fetchHit(RTHitResult hitRes, float3 rayDir, float rayConeRoughness)
             hit.albedo = mat.baseColorFactor.rgb;
         }
 
+        const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
+        hit.metallic = (workflow == 1u) ? 0.0f : saturate(mat.pbrFactors.x);
+        hit.roughness = clamp((workflow == 1u) ? (1.0f - mat.pbrFactors.y) : mat.pbrFactors.y, 0.045f, 1.0f);
+
         const int mrTex = mat.textureIndices0.z;
         if (mrTex >= 0 && uint(mrTex) < texCount && uint(mrTex) < kRTBindlessMaterialTextureCapacity)
         {
             const float4 mr = rtBindlessTextures[NonUniformResourceIndex(uint(mrTex))]
                                   .SampleLevel(linearSampler, uv, mip);
-            const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
             if (workflow == 1u)
             {
                 hit.metallic = 0.0f;
@@ -548,7 +551,9 @@ float3 rtSampleSunCone(float3 dir, float radius, uint seed)
 float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool allowSkyNee = true)
 {
     const float3 N = hit.normal;
-    const float3 albedo = max(hit.albedo, float3(0, 0, 0));
+    // Secondary hits shade the Lambertian diffuse bounce: metallic surfaces have no diffuse lobe
+    // (matches shader.gbuffer.slang / intro_reference_pt.slang; furnace forces metallic = 0).
+    const float3 albedo = max(hit.albedo, float3(0, 0, 0)) * (1.0f - saturate(hit.metallic));
     const uint flags = uint(rtgiParams.params3.z);
     // Depth reconstruction error grows with distance, so a constant metric bias under-corrects far
     // surfaces and they self-occlude. Measured: a 10x larger bias lifted sun visibility on

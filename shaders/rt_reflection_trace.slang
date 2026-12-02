@@ -139,7 +139,8 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             accumulated += throughput * shadeHitDirect(
                 hit, hitPosition, pathDir, vertexSeed, bounce + 1u >= bounceCount);
 
-            const float3 stepAlbedo = max(hit.albedo, float3(0, 0, 0));
+            const float3 stepAlbedo =
+                max(hit.albedo, float3(0, 0, 0)) * (1.0f - saturate(hit.metallic));
             throughput *= stepAlbedo;
             if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
             {

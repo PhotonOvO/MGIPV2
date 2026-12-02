@@ -236,12 +236,17 @@ IntroHit introTraceClosest(float3 origin, float3 dir, uint bounce)
             h.albedo = saturate(mat.baseColorFactor.rgb);
         }
 
+        const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
+        // Match shader.gbuffer.slang exactly even when metallicRoughnessTextureIndex < 0:
+        // specular-glossiness materials (workflow == 1) have metallic = 0 and roughness = 1 - gloss.
+        h.metallic = (workflow == 1u) ? 0.0f : saturate(mat.pbrFactors.x);
+        h.roughness = clamp((workflow == 1u) ? (1.0f - mat.pbrFactors.y) : mat.pbrFactors.y, 0.045f, 1.0f);
+
         const int mrTex = mat.textureIndices0.z;
         if (mrTex >= 0 && uint(mrTex) < texCount && uint(mrTex) < kRTBindlessMaterialTextureCapacity)
         {
             const float4 mr = introBindlessTextures[NonUniformResourceIndex(uint(mrTex))]
                                   .SampleLevel(introLinear, uv, mip);
-            const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
             if (workflow == 1u)
             {
                 h.metallic = 0.0f;
@@ -308,6 +313,8 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
     float3 rayDir = dir;
     uint diffuseBounces = 0u;
 
+    const bool furnaceActive = uint(max(introConst.cameraPosition.w, 0.0f) + 0.5f) >= 1u;
+
     for (uint bounce = 0u; bounce < policy.maxBounces; ++bounce)
     {
         const IntroHit h = introTraceClosest(rayOrigin, rayDir, bounce);
@@ -317,44 +324,126 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
             break;
         }
 
-        // Sun NEE with one visibility ray, divided by its selection probability (1 for the sun).
+        const float3 V = -rayDir;
+        const float3 N = h.shadingNormal;
+        const float NdotV = max(dot(N, V), 1e-4f);
+        const float3 F0 = furnaceActive
+            ? float3(0.0f, 0.0f, 0.0f)
+            : lerp(float3(0.04f, 0.04f, 0.04f), h.albedo, h.metallic);
+        const float alpha = max(h.roughness * h.roughness, 0.002f);
+
+        // Sun NEE with one visibility ray: full PBR (Lambertian + GGX microfacet specular)
+        // matching shader.light.slang / rt_direct_light.slang.
         const float3 sunDir = normalize(introConst.sunDirection.xyz);
-        const float ndotl = saturate(dot(h.shadingNormal, sunDir));
-        if (ndotl > 0.0 && dot(h.geoNormal, sunDir) > 0.0 && introConst.sunDirection.w > 0.0)
+        const float ndotl = saturate(dot(N, sunDir));
+        if (ndotl > 0.0f && dot(h.geoNormal, sunDir) > 0.0f && introConst.sunDirection.w > 0.0f)
         {
             const float3 shadowOrigin = introOffsetRay(h.position, h.geoNormal);
-            if (introTraceVisibility(shadowOrigin, sunDir, 1e-4, 1.0e4))
+            if (introTraceVisibility(shadowOrigin, sunDir, 1e-4f, 1.0e4f))
             {
-                radiance += throughput * h.albedo * (1.0 / kIntroPi) * introConst.sunColor.rgb
+                const float3 H = normalize(V + sunDir);
+                const float NdotH = saturate(dot(N, H));
+                const float VdotH = saturate(dot(V, H));
+                const float3 F = furnaceActive ? float3(0.0f, 0.0f, 0.0f) : introSchlickFresnel(F0, VdotH);
+                const float3 kD = (float3(1.0f, 1.0f, 1.0f) - F) * (1.0f - h.metallic);
+                const float3 diffBrdf = kD * h.albedo * (1.0f / kIntroPi);
+
+                float3 specBrdf = float3(0.0f, 0.0f, 0.0f);
+                if (!furnaceActive)
+                {
+                    const float a2 = alpha * alpha;
+                    const float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+                    const float D = a2 / max(kIntroPi * denom * denom, 1e-6f);
+                    const float G = introSmithGGXG2(alpha, NdotV, ndotl);
+                    specBrdf = (D * G * F) / max(4.0f * NdotV * ndotl, 1e-4f);
+                }
+
+                radiance += throughput * (diffBrdf + specBrdf) * introConst.sunColor.rgb
                     * (introConst.sunDirection.w * ndotl);
             }
         }
 
         radiance += throughput * h.emissive;
 
-        // Cosine-weighted continuation around the shading normal, kept strictly above the
-        // geometric plane so rays cannot plunge back into the triangle they just hit.
-        throughput *= h.albedo;
+        // Continuation: furnace mode stays pure Lambertian for the exact E = pi identity;
+        // normal rendering selects specular (VNDF GGX) vs diffuse (cosine) via Fresnel-weighted
+        // lobe probability matching the realtime PBR material model.
         rayOrigin = introOffsetRay(h.position, h.geoNormal);
         const float2 bounceU = introRngNext2(rng);
-        rayDir = introCosineHemisphere(bounceU, h.shadingNormal);
-        if (dot(rayDir, h.geoNormal) <= 0.0)
+
+        if (furnaceActive)
         {
-            rayDir = introCosineHemisphere(bounceU, h.geoNormal);
+            throughput *= h.albedo;
+            rayDir = introCosineHemisphere(bounceU, N);
+            if (dot(rayDir, h.geoNormal) <= 0.0f)
+            {
+                rayDir = introCosineHemisphere(bounceU, h.geoNormal);
+            }
+            ++diffuseBounces;
         }
-        ++diffuseBounces;
+        else
+        {
+            const float3 Fview = introSchlickFresnel(F0, NdotV);
+            const float3 diffReflect = h.albedo * (1.0f - h.metallic) * (float3(1.0f, 1.0f, 1.0f) - Fview);
+            const float specWeight = max(Fview.r, max(Fview.g, Fview.b));
+            const float diffWeight = max(diffReflect.r, max(diffReflect.g, diffReflect.b));
+            const float totalWeight = specWeight + diffWeight;
+            if (totalWeight <= 1e-6f)
+            {
+                break;
+            }
+            const float specProb = (diffWeight <= 1e-5f)
+                ? 1.0f
+                : clamp(specWeight / totalWeight, 0.05f, 0.95f);
+
+            const float uLobe = introRngNext(rng);
+            if (uLobe < specProb)
+            {
+                float3 T, B;
+                introBranchlessONB(N, T, B);
+                const float3 Ve = float3(dot(V, T), dot(V, B), NdotV);
+                const float3 Hlocal = introSampleVNDF(bounceU, Ve, N, alpha);
+                const float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+                const float3 L = 2.0f * dot(V, H) * H - V;
+                const float NdotL = dot(N, L);
+                if (NdotL <= 1e-4f || dot(h.geoNormal, L) <= 1e-4f)
+                {
+                    break;
+                }
+                const float VdotH = saturate(dot(V, H));
+                const float3 Fs = introSchlickFresnel(F0, VdotH);
+                const float g2OverG1 = introSmithGGXG2OverG1v(alpha, NdotV, NdotL);
+                throughput *= (Fs * g2OverG1) / specProb;
+                rayDir = L;
+            }
+            else
+            {
+                float3 L = introCosineHemisphere(bounceU, N);
+                if (dot(L, h.geoNormal) <= 0.0f)
+                {
+                    L = introCosineHemisphere(bounceU, h.geoNormal);
+                }
+                const float3 H = normalize(V + L);
+                const float VdotH = saturate(dot(V, H));
+                const float3 Fd = introSchlickFresnel(F0, VdotH);
+                throughput *= (h.albedo * (1.0f - h.metallic) * (float3(1.0f, 1.0f, 1.0f) - Fd))
+                    / max(1.0f - specProb, 1e-4f);
+                rayDir = L;
+                ++diffuseBounces;
+            }
+        }
 
         if (introPathFinished(bounce + 1u, diffuseBounces, policy))
         {
             // Analytic 1-vertex furnace closure (SC-003): only active when furnaceMode != 0.
             // Normal rendering must never add unoccluded sky on max-bounce termination.
-            if (uint(max(introConst.cameraPosition.w, 0.0f) + 0.5f) >= 1u)
+            if (furnaceActive)
             {
                 radiance += throughput * introEnvironmentRadiance(rayDir);
             }
             break;
         }
-        if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01)
+        if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
         {
             break;
         }

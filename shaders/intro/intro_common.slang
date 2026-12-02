@@ -116,19 +116,24 @@ float3 introCosineHemisphere(float2 u, float3 n)
 // ---------------------------------------------------------------------------------------------
 // VNDF GGX (Heitz 2018) and the G2/G1 visibility weight the IntroSample path tracer uses.
 // ---------------------------------------------------------------------------------------------
+// VNDF GGX (Heitz 2018): expects `viewDir` in local tangent space (macroscopic normal = +Z)
+// and returns the sampled microfacet half-vector in the same local space.
 float3 introSampleVNDF(float2 u, float3 viewDir, float3 n, float alpha)
 {
     const float3 vh = normalize(float3(alpha * viewDir.x, alpha * viewDir.y, viewDir.z));
-    float3 b1, b2;
-    introBranchlessONB(vh, b1, b2);
+    // T1 MUST lie in the XY plane orthogonal to vh so that the elevation shear on t2 projects
+    // onto the visible hemisphere (Heitz 2018, Listing 1).
+    const float lensq = vh.x * vh.x + vh.y * vh.y;
+    const float3 T1 = lensq > 0.0f ? float3(-vh.y, vh.x, 0.0f) * rsqrt(lensq) : float3(1.0f, 0.0f, 0.0f);
+    const float3 T2 = cross(vh, T1);
     const float r = sqrt(u.x);
-    const float phi = 2.0 * kIntroPi * u.y;
+    const float phi = 2.0f * kIntroPi * u.y;
     const float t1 = r * cos(phi);
     float t2 = r * sin(phi);
-    const float s = 0.5 * (1.0 + vh.z);
-    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
-    const float3 nh = t1 * b1 + t2 * b2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * vh;
-    return normalize(float3(alpha * nh.x, alpha * nh.y, max(1e-6, nh.z)));
+    const float s = 0.5f * (1.0f + vh.z);
+    t2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - t1 * t1)) + s * t2;
+    const float3 nh = t1 * T1 + t2 * T2 + sqrt(max(0.0f, 1.0f - t1 * t1 - t2 * t2)) * vh;
+    return normalize(float3(alpha * nh.x, alpha * nh.y, max(1e-6f, nh.z)));
 }
 
 float introSmithGGXG1(float NdotX, float alpha)
@@ -137,15 +142,22 @@ float introSmithGGXG1(float NdotX, float alpha)
     return 2.0 * NdotX / max(NdotX + sqrt(a2 + (1.0 - a2) * NdotX * NdotX), 1e-6);
 }
 
-// G2 / G1(v): the weight that turns a VNDF half-vector sample into the correct throughput.
+// Height-correlated Smith G2(V, L) and G2 / G1(V) (Heitz 2014/2018).
+// G2 / G1(V) is the exact weight that turns a VNDF half-vector sample into the specular throughput.
+float introSmithGGXG2(float alpha, float NdotV, float NdotL)
+{
+    const float nv = max(NdotV, 1e-4);
+    const float nl = max(NdotL, 1e-4);
+    const float a2 = alpha * alpha;
+    const float lambdaV = nl * sqrt(a2 + (1.0 - a2) * nv * nv);
+    const float lambdaL = nv * sqrt(a2 + (1.0 - a2) * nl * nl);
+    return 2.0 * nv * nl / max(lambdaV + lambdaL, 1e-6);
+}
+
 float introSmithGGXG2OverG1v(float alpha, float NdotV, float NdotL)
 {
     const float g1v = introSmithGGXG1(max(NdotV, 1e-4), alpha);
-    const float g1l = introSmithGGXG1(max(NdotL, 1e-4), alpha);
-    const float a2 = alpha * alpha;
-    const float lambdaV = NdotL * sqrt(a2 + (1.0 - a2) * NdotV * NdotV);
-    const float lambdaL = NdotV * sqrt(a2 + (1.0 - a2) * NdotL * NdotL);
-    const float g2 = 2.0 * NdotV * NdotL / max(NdotV * lambdaV + NdotL * lambdaL, 1e-6);
+    const float g2 = introSmithGGXG2(alpha, NdotV, NdotL);
     return g2 / max(g1v, 1e-6);
 }
 

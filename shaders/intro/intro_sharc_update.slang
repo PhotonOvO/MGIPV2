@@ -183,6 +183,17 @@ SharcHit sharcTraceClosest(float3 origin, float3 dir)
         {
             h.albedo = saturate(mat.baseColorFactor.rgb);
         }
+        const uint workflow = uint(mat.alphaAndWorkflow.z + 0.5f);
+        float metallic = (workflow == 1u) ? 0.0f : saturate(mat.pbrFactors.x);
+        const int mrTex = mat.textureIndices0.z;
+        if (mrTex >= 0 && uint(mrTex) < texCount && uint(mrTex) < kRTBindlessMaterialTextureCapacity)
+        {
+            const float4 mr = sharcBindless[NonUniformResourceIndex(uint(mrTex))]
+                                  .SampleLevel(sharcSampler, uv, mip);
+            metallic = (workflow == 1u) ? 0.0f : saturate(mr.b * mat.pbrFactors.x);
+        }
+        // Cache stores diffuse bounce radiance: metallic surfaces have no Lambertian diffuse lobe.
+        h.albedo *= (1.0f - metallic);
         const int emTex = mat.textureIndices1.x;
         if (emTex >= 0 && uint(emTex) < texCount && uint(emTex) < kRTBindlessMaterialTextureCapacity)
         {
@@ -229,7 +240,7 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
     const float4 gb0 = sharcGBuffer0.Load(int3(pixel, 0));
     const float4 gb1 = sharcGBuffer1.Load(int3(pixel, 0));
     const float3 primaryNormal = sharcDecodeNormalOct(gb1.rg);
-    const float3 primaryAlbedo = saturate(gb0.rgb);
+    const float3 primaryAlbedo = saturate(gb0.rgb) * (1.0f - saturate(gb1.b));
 
     IntroRng rng;
     introRngInit(rng, pixel, frameIndex, 7u);
@@ -240,41 +251,26 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
     float3 winRad[4]    = { float3(0,0,0), float3(0,0,0), float3(0,0,0), float3(0,0,0) };
     uint winCount = 0u;
 
-    // Seed vertex 0 with the primary surface so nearby cache queries see direct + bounced energy.
+    // Do NOT deposit the primary (bounce 0) surface into the cache with raw G-Buffer normal:
+    // G-Buffer normals are normal-mapped (tilted at brick bevels) and dark shadowed pixels
+    // at 1/4 res produce massive redundant deposits into the same few near-camera voxels
+    // (causing uint32 fixed-point wraparound and normal-octant mismatch against secondary hits).
+    // Seed the propagation window starting from the first traced secondary hit instead, matching
+    // NVIDIA SHaRC's update pass (which trains cache voxels along secondary vertices).
     float3 curPos = primaryPos;
     float3 curNormal = primaryNormal;
     float3 curAlbedo = primaryAlbedo;
 
-    // Direct sun at primary vertex + push into window.
-    {
-        float3 directPrimary = float3(0, 0, 0);
-        const float ndotl = saturate(dot(curNormal, sunDir));
-        if (ndotl > 0.0f && sunIntensity > 0.0f)
-        {
-            if (sharcTraceVisibility(introOffsetRay(curPos, curNormal), sunDir, 1.0e4f))
-            {
-                directPrimary = curAlbedo * (1.0f / kIntroPi) * sunColor * (sunIntensity * ndotl);
-            }
-        }
-        bool evictedPrimary = false;
-        winSlot[0] = sharcFindOrInsertSlot(
-            curPos, curNormal, cameraPos, sceneScale, sharcHashEntries, evictedPrimary);
-        if (evictedPrimary)
-        {
-            sharcInvalidateResolved(winSlot[0], sharcResolvedUints);
-            uint telPrev;
-            InterlockedAdd(hybridTelemetry[6u], 1u, telPrev);
-        }
-        winWeight[0] = curAlbedo;
-        winRad[0] = directPrimary;
-        winCount = 1u;
-    }
-
     // Deep multi-bounce path (Russian Roulette DISABLED per contract).
     for (uint bounce = 0u; bounce < maxBounces; ++bounce)
     {
-        const float3 rayOrigin = introOffsetRay(curPos, curNormal);
+        // Bounce 0 starts from G-Buffer reconstructed depth + normal-mapped shading normal,
+        // where `introOffsetRay` (ULP scale ~1e-4) self-intersects tilted normal-map bevels.
+        // Use a small metric normal offset on bounce 0, and ULP offset on ray-hit vertices.
         const float3 rayDir = introCosineHemisphere(introRngNext2(rng), curNormal);
+        const float3 rayOrigin = (bounce == 0u)
+            ? (curPos + curNormal * 0.02f)
+            : introOffsetRay(curPos, curNormal);
         const SharcHit h = sharcTraceClosest(rayOrigin, rayDir);
 
         if (!h.hit)
@@ -296,9 +292,47 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
         const float ndotl = saturate(dot(h.normal, sunDir));
         if (ndotl > 0.0f && sunIntensity > 0.0f)
         {
-            if (sharcTraceVisibility(introOffsetRay(h.position, h.normal), sunDir, 1.0e4f))
+            // Match rt_hit_shading.slang's bias against grazing interpolated-normal self-shadowing.
+            const float sunBias = 0.005f * (1.0f + length(h.position - cameraPos) * 0.02f);
+            if (sharcTraceVisibility(h.position + h.normal * sunBias, sunDir, 1.0e4f))
             {
                 localRad += h.albedo * (1.0f / kIntroPi) * sunColor * (sunIntensity * ndotl);
+            }
+        }
+
+        // At the terminal bounce, bootstrap from the previous frame's resolved SHaRC cache
+        // (NVIDIA SHaRC temporal multi-bounce feedback) BEFORE propagating into the window so
+        // `h`'s direct light is never double-counted.
+        float3 termRad = localRad;
+        if (bounce + 1u >= maxBounces)
+        {
+            uint prevBucket, prevTag;
+            sharcHashSpatial(h.position, h.normal, cameraPos, sceneScale, prevBucket, prevTag);
+            [unroll]
+            for (uint probe = 0u; probe < kSharcProbeLength; ++probe)
+            {
+                const uint slot = (prevBucket + probe) & kSharcCapacityMask;
+                const uint stored = sharcHashEntries[slot];
+                if (stored == prevTag)
+                {
+                    const uint base = slot * 4u;
+                    const uint packed = sharcResolvedUints[base + 3u];
+                    if ((packed & 0xFFFFu) > 0u)
+                    {
+                        const float3 prevRad = float3(asfloat(sharcResolvedUints[base + 0u]),
+                                                      asfloat(sharcResolvedUints[base + 1u]),
+                                                      asfloat(sharcResolvedUints[base + 2u]));
+                        if (all(isfinite(prevRad)))
+                        {
+                            termRad = max(prevRad, float3(0.0f, 0.0f, 0.0f));
+                        }
+                    }
+                    break;
+                }
+                if (stored == 0u)
+                {
+                    break;
+                }
             }
         }
 
@@ -308,37 +342,41 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
         {
             if (w < winCount)
             {
-                winRad[w] += winWeight[w] * localRad;
+                winRad[w] += winWeight[w] * termRad;
                 winWeight[w] *= h.albedo;
             }
         }
 
-        // Flush oldest vertex if window is full, then shift and append current hit vertex.
-        if (winCount == 4u)
+        // Push intermediate hit vertices into the 4-vertex propagation window.
+        // The terminal vertex is NOT pushed because it has no further continuation bounces.
+        if (bounce + 1u < maxBounces)
         {
-            sharcDepositRadiance(winSlot[0], winRad[0], sharcAccumBuffer);
-            winSlot[0] = winSlot[1]; winWeight[0] = winWeight[1]; winRad[0] = winRad[1];
-            winSlot[1] = winSlot[2]; winWeight[1] = winWeight[2]; winRad[1] = winRad[2];
-            winSlot[2] = winSlot[3]; winWeight[2] = winWeight[3]; winRad[2] = winRad[3];
-            winCount = 3u;
-        }
-        const uint newIdx = winCount;
-        bool evicted = false;
-        winSlot[newIdx] = sharcFindOrInsertSlot(
-            h.position, h.normal, cameraPos, sceneScale, sharcHashEntries, evicted);
-        if (evicted)
-        {
-            sharcInvalidateResolved(winSlot[newIdx], sharcResolvedUints);
-            uint telPrev;
-            InterlockedAdd(hybridTelemetry[6u], 1u, telPrev);
-        }
-        winWeight[newIdx] = h.albedo;
-        winRad[newIdx] = localRad;
-        winCount += 1u;
+            if (winCount == 4u)
+            {
+                sharcDepositRadiance(winSlot[0], winRad[0], sharcAccumBuffer);
+                winSlot[0] = winSlot[1]; winWeight[0] = winWeight[1]; winRad[0] = winRad[1];
+                winSlot[1] = winSlot[2]; winWeight[1] = winWeight[2]; winRad[1] = winRad[2];
+                winSlot[2] = winSlot[3]; winWeight[2] = winWeight[3]; winRad[2] = winRad[3];
+                winCount = 3u;
+            }
+            const uint newIdx = winCount;
+            bool evicted = false;
+            winSlot[newIdx] = sharcFindOrInsertSlot(
+                h.position, h.normal, cameraPos, sceneScale, sharcHashEntries, evicted);
+            if (evicted)
+            {
+                sharcInvalidateResolved(winSlot[newIdx], sharcResolvedUints);
+                uint telPrev;
+                InterlockedAdd(hybridTelemetry[6u], 1u, telPrev);
+            }
+            winWeight[newIdx] = h.albedo;
+            winRad[newIdx] = localRad;
+            winCount += 1u;
 
-        curPos = h.position;
-        curNormal = h.normal;
-        curAlbedo = h.albedo;
+            curPos = h.position;
+            curNormal = h.normal;
+            curAlbedo = h.albedo;
+        }
     }
 
     // Flush remaining window vertices.
