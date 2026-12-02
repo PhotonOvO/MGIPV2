@@ -2897,6 +2897,11 @@ private:
       cfg.rtgiReflectionRoughnessCutoff = 1.0f;
     }
     cfg.hybridRTDirectLightingEnabled = useDirect;
+    // Step 4 is plain single-sample MC NEE; Step 7 turns the same kernel into streaming RIS by
+    // streaming 8 candidates through one visibility ray. Step 8 (ReSTIR DI) still uses the Step 7
+    // configuration until the reservoir reuse passes land (T031) -- reported, not hidden.
+    cfg.rtDirectRisCandidates =
+        preset.directLighting == demo::IntroDirectLightingMode::StochasticMC ? 1u : 8u;
     cfg.radianceCacheEnabled = preset.useSHaRC;
   }
 

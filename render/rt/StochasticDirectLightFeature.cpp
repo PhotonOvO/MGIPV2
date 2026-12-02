@@ -379,7 +379,9 @@ namespace demo
 		params.params0[0] = static_cast<float>(renderer.getTemporalFrameCounter());
 		params.params0[1] = static_cast<float>(renderer.getActivePointLightCount());
 		params.params0[2] = static_cast<float>(renderer.getActiveSpotLightCount());
-		params.params0[3] = 8.0f; // RIS candidates
+		// 1 = single-sample MC NEE (Step 4), 8 = streaming RIS (Step 7). Same kernel and the same
+		// one visibility ray per pixel either way; only the candidate stream length changes.
+		params.params0[3] = static_cast<float>(std::clamp(cfg.rtDirectRisCandidates, 1u, 8u));
 
 		params.params1[0] = 0.035f; // normalBias (prevents grazing normal-map self-shadowing)
 		params.params1[1] = (!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f;

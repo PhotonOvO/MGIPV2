@@ -152,6 +152,10 @@ namespace demo
 		bool hybridRTDirectLightingEnabled{false};
 		float rtSunAngularRadius{0.012f};
 		uint32_t rtDirectShadowRaysPerPixel{1u};
+		// RIS streaming candidates for the direct pass (feature 002 T030). 1 = Step 4's plain
+		// single-sample MC NEE, 8 = Step 7's streaming RIS. Both are the same kernel; only the
+		// candidate count changes, which is what makes the step progression measurable.
+		uint32_t rtDirectRisCandidates{8u};
 		bool rtaoEnabled{false};
 		float rtaoRadius{2.5f};
 		uint32_t rtaoRaysPerPixel{2u};
