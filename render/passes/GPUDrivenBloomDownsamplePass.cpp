@@ -63,6 +63,7 @@ namespace demo
 			rhi::Extent2D sourceExtent{};
 			TextureHandle handle{};
 			PipelineHandle pipeline{};
+			GPUDrivenRenderer::BloomChainTarget target{GPUDrivenRenderer::BloomChainTarget::quarter};
 			uint32_t sourceIndex{0u};
 			uint32_t lowerIndex{0u};
 			float radius{1.0f};
@@ -76,33 +77,37 @@ namespace demo
 			BloomStep{
 				m_renderer->getBloomQuarterImage(), m_renderer->getBloomQuarterView(),
 				m_renderer->getBloomQuarterExtent(), m_renderer->getBloomHalfExtent(),
-				kPassBloomQuarterHandle, downsamplePipeline, 5u, 0u, 1.0f
+				kPassBloomQuarterHandle, downsamplePipeline,
+				GPUDrivenRenderer::BloomChainTarget::quarter, 5u, 0u, 1.0f
 			},
 			BloomStep{
 				m_renderer->getBloomEighthImage(), m_renderer->getBloomEighthView(),
 				m_renderer->getBloomEighthExtent(), m_renderer->getBloomQuarterExtent(),
-				kPassBloomEighthHandle, downsamplePipeline, 6u, 0u, 1.0f
+				kPassBloomEighthHandle, downsamplePipeline,
+				GPUDrivenRenderer::BloomChainTarget::eighth, 6u, 0u, 1.0f
 			},
 			BloomStep{
 				m_renderer->getBloomUpsampleQuarterImage(), m_renderer->getBloomUpsampleQuarterView(),
 				m_renderer->getBloomUpsampleQuarterExtent(), m_renderer->getBloomEighthExtent(),
-				kPassBloomUpsampleQuarterHandle, upsamplePipeline, 6u, 13u, 1.0f
+				kPassBloomUpsampleQuarterHandle, upsamplePipeline,
+				GPUDrivenRenderer::BloomChainTarget::upsampleQuarter, 6u, 13u, 1.0f
 			},
 			BloomStep{
 				m_renderer->getBloomOutputImage(), m_renderer->getBloomOutputView(),
 				m_renderer->getBloomOutputExtent(), m_renderer->getBloomUpsampleQuarterExtent(),
-				kPassBloomOutputHandle, upsamplePipeline, 5u, 18u, 1.0f
+				kPassBloomOutputHandle, upsamplePipeline,
+				GPUDrivenRenderer::BloomChainTarget::output, 5u, 18u, 1.0f
 			},
 		};
 
 		// Every step samples bloom slots (source / lower level). The opaque lighting table
 		// substitutes those slots with the G-buffer base colour, which fed jittered,
-		// render-resolution albedo into the bloom chain, so bind the table with the real views.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
+		// render-resolution albedo into the bloom chain, so each step binds the table variant
+		// that keeps its sampled siblings real and only the written mip substituted.
 		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
 		const rhi::Extent2D bloomHalfExtent = m_renderer->getBloomHalfExtent();
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()
-			&& !inputTable.isNull() && !sceneTable.isNull()
+			&& !sceneTable.isNull()
 			&& !m_renderer->getBloomHalfImage().isNull() && !m_renderer->getBloomHalfView().isNull()
 			&& bloomHalfExtent.width > 0u && bloomHalfExtent.height > 0u
 			&& !context.executor->getTextureRHIHandle(kPassBloomHalfHandle).isNull();
@@ -113,6 +118,7 @@ namespace demo
 				&& step.extent.width > 0u && step.extent.height > 0u
 				&& step.sourceExtent.width > 0u && step.sourceExtent.height > 0u
 				&& !step.pipeline.isNull()
+				&& !m_renderer->getBloomStepInputArgumentTable(context.frameIndex, step.target).isNull()
 				&& !context.executor->getTextureRHIHandle(step.handle).isNull();
 		}
 		if (!bloomWritesAllLevelsThisFrame)
@@ -160,7 +166,8 @@ namespace demo
 			});
 			enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 			enc->setPipeline(step.pipeline);
-			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
+			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
+			                      m_renderer->getBloomStepInputArgumentTable(context.frameIndex, step.target));
 
 			const shaderio::PostProcessUniforms postProcessUniforms{
 				.params0 = glm::vec4(context.params->debugOptions.postExposure,

@@ -1439,6 +1439,43 @@ namespace demo
 			       ? m_finalColorInputArgumentTables[frameIndex]
 			       : getLightingInputArgumentTable(frameIndex);
 		}
+
+		// Lighting-input set for the TAA resolve pass. Its colour target (history write) and
+		// the not-yet-written bloom mips are substituted with read-only views, because the
+		// resolve samples scene colour, depth, velocity and the history read image but not
+		// those slots. Binding them would alias the live colour attachment (imageLayout-00344)
+		// and pin the bloom chain to a sampled layout before its first barrier.
+		[[nodiscard]] rhi::ArgumentTableHandle getTAAResolveInputArgumentTable(uint32_t frameIndex) const
+		{
+			return frameIndex < m_taaResolveInputArgumentTables.size()
+			       ? m_taaResolveInputArgumentTables[frameIndex]
+			       : getLightingInputArgumentTable(frameIndex);
+		}
+
+		// Bloom-chain render targets. Each step of the downsample/upsample pass writes one
+		// mip and samples the others, so the written slot needs its own read-only substitute
+		// table variant.
+		enum class BloomChainTarget : uint32_t
+		{
+			quarter = 0,
+			eighth = 1,
+			upsampleQuarter = 2,
+			output = 3,
+			count = 4,
+		};
+
+		[[nodiscard]] rhi::ArgumentTableHandle getBloomStepInputArgumentTable(
+			uint32_t frameIndex, BloomChainTarget target) const
+		{
+			const auto slot = static_cast<size_t>(target);
+			if (frameIndex < m_bloomStepArgumentTables.size()
+				&& slot < m_bloomStepArgumentTables[frameIndex].size()
+				&& !m_bloomStepArgumentTables[frameIndex][slot].isNull())
+			{
+				return m_bloomStepArgumentTables[frameIndex][slot];
+			}
+			return getBloomPrefilterInputArgumentTable(frameIndex);
+		}
 		// rhi-typed render targets for the fullscreen screen-space passes (skybox, etc.),
 		// so passes consume only public RHI handles from m_sceneView.
 		struct ScreenPassTargets
@@ -2052,6 +2089,13 @@ namespace demo
 		std::vector<rhi::ArgumentTableHandle> m_lightingInputArgumentTables;
 		std::vector<rhi::ArgumentTableHandle> m_lightOpaqueInputArgumentTables;
 		std::vector<rhi::ArgumentTableHandle> m_bloomPrefilterArgumentTables;
+		// Same layout again, with the TAA resolve pass' own colour target (history write) and
+		// the bloom slots substituted. The resolve renders into the history write image and
+		// runs before the bloom chain, so neither may appear as a sampled descriptor there.
+		std::vector<rhi::ArgumentTableHandle> m_taaResolveInputArgumentTables;
+		// One variant per bloom-chain step target (see BloomChainTarget).
+		std::vector<std::array<rhi::ArgumentTableHandle, static_cast<size_t>(BloomChainTarget::count)>>
+			m_bloomStepArgumentTables;
 		rhi::ArgumentLayoutHandle m_finalColorInputArgumentLayout{};
 		std::vector<rhi::ArgumentTableHandle> m_finalColorInputArgumentTables;
 		rhi::SamplerHandle m_linearClampSamplerHandle{};

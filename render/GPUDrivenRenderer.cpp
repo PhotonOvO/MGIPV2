@@ -11887,6 +11887,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_lightingInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_lightOpaqueInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_bloomPrefilterArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
+		m_taaResolveInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
+		m_bloomStepArgumentTables.assign(frameCount, {});
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_lightingInputArgumentTables[i] =
@@ -11897,6 +11899,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_bloomPrefilterArgumentTables[i] =
 				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
                                         "gpu-driven-lighting-bloom-prefilter-input");
+			m_taaResolveInputArgumentTables[i] =
+				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+                                        "gpu-driven-lighting-taa-resolve-input");
+			constexpr std::array<const char*, static_cast<size_t>(BloomChainTarget::count)> kBloomStepTableNames{{
+				"gpu-driven-bloom-quarter-input",
+				"gpu-driven-bloom-eighth-input",
+				"gpu-driven-bloom-upsample-quarter-input",
+				"gpu-driven-bloom-output-input",
+			}};
+			for (size_t slot = 0; slot < m_bloomStepArgumentTables[i].size(); ++slot)
+			{
+				m_bloomStepArgumentTables[i][slot] =
+					m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+					                                        kBloomStepTableNames[slot]);
+			}
 
 			// Buffer bindings 2-8 come from stable light-resource buffers; register + write once.
 			const std::array<rhi::BufferHandle, 7> inputBuffers{
@@ -11939,6 +11956,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                               static_cast<uint32_t>(inputWrites.size()));
 			m_renderer.updateArgumentTable(m_bloomPrefilterArgumentTables[i], inputWrites.data(),
 			                               static_cast<uint32_t>(inputWrites.size()));
+			m_renderer.updateArgumentTable(m_taaResolveInputArgumentTables[i], inputWrites.data(),
+			                               static_cast<uint32_t>(inputWrites.size()));
+			for (rhi::ArgumentTableHandle& stepTable : m_bloomStepArgumentTables[i])
+			{
+				m_renderer.updateArgumentTable(stepTable, inputWrites.data(),
+				                               static_cast<uint32_t>(inputWrites.size()));
+			}
 		}
 
 		// Owned RHI ArgumentTables for the coarse-culling set (point/spot + clustered). The 9
@@ -12047,6 +12071,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_lightingInputArgumentTables.clear();
 		m_lightOpaqueInputArgumentTables.clear();
 		m_bloomPrefilterArgumentTables.clear();
+		m_taaResolveInputArgumentTables.clear();
+		m_bloomStepArgumentTables.clear();
 		m_finalColorInputArgumentTables.clear();
 		m_lightingArgumentLayout = {};
 		m_finalColorInputArgumentLayout = {};
@@ -14210,6 +14236,66 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				}
 				m_renderer.updateArgumentTable(m_bloomPrefilterArgumentTables[frameIndex], bloomWrites.data(),
 				                               static_cast<uint32_t>(bloomWrites.size()));
+			}
+
+			// Variant C: the TAA resolve samples scene colour, depth, velocity and the history
+			// read image, but renders into the history write image. It also runs before the bloom
+			// chain, so the bloom views still carry their frame-start layout and must not appear
+			// as sampled descriptors here: validation records the descriptor layout as an image's
+			// used layout at draw time (VUID-VkImageMemoryBarrier2-oldLayout-01197).
+			if (frameIndex < m_taaResolveInputArgumentTables.size()
+				&& !m_taaResolveInputArgumentTables[frameIndex].isNull())
+			{
+				std::vector<rhi::ArgumentWrite> taaWrites = writes;
+				for (rhi::ArgumentWrite& write : taaWrites)
+				{
+					if (write.binding != static_cast<uint32_t>(shaderio::LBindTextures))
+					{
+						continue;
+					}
+					if (write.arrayElement == kGPUDrivenLightPassHistoryWriteIndex
+						|| isBloomSlot(write.arrayElement))
+					{
+						write.textureView = fallbackColor;
+					}
+				}
+				m_renderer.updateArgumentTable(m_taaResolveInputArgumentTables[frameIndex], taaWrites.data(),
+				                               static_cast<uint32_t>(taaWrites.size()));
+			}
+
+			// Variant D: one table per bloom-chain step target. The downsample/upsample pass
+			// renders into a different mip per step and the bindless table is indexed
+			// dynamically, so every bloom view bound there counts as used: the step's own
+			// target slot must be a read-only substitute (VUID-vkCmdDraw-imageLayout-00344).
+			if (frameIndex < m_bloomStepArgumentTables.size())
+			{
+				constexpr std::array<std::pair<BloomChainTarget, uint32_t>,
+				                     static_cast<size_t>(BloomChainTarget::count)> kBloomStepSlots{{
+					{BloomChainTarget::quarter, kGPUDrivenLightPassBloomQuarterIndex},
+					{BloomChainTarget::eighth, kGPUDrivenLightPassBloomEighthIndex},
+					{BloomChainTarget::upsampleQuarter, kGPUDrivenLightPassBloomUpsampleQuarterIndex},
+					{BloomChainTarget::output, kGPUDrivenLightPassBloomOutputIndex},
+				}};
+				for (const auto& [target, slotIndex] : kBloomStepSlots)
+				{
+					rhi::ArgumentTableHandle& stepTable =
+						m_bloomStepArgumentTables[frameIndex][static_cast<size_t>(target)];
+					if (stepTable.isNull())
+					{
+						continue;
+					}
+					std::vector<rhi::ArgumentWrite> stepWrites = writes;
+					for (rhi::ArgumentWrite& write : stepWrites)
+					{
+						if (write.binding == static_cast<uint32_t>(shaderio::LBindTextures)
+							&& write.arrayElement == slotIndex)
+						{
+							write.textureView = fallbackColor;
+						}
+					}
+					m_renderer.updateArgumentTable(stepTable, stepWrites.data(),
+					                               static_cast<uint32_t>(stepWrites.size()));
+				}
 			}
 		}
 
