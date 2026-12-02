@@ -7339,6 +7339,22 @@ namespace demo
 		m_sceneTransactionRendererState.store(nullptr, std::memory_order_release);
 		m_sceneTransactionRendererStateGeneration = 0u;
 		m_sceneTransactionAppliedRegistryGeneration = 0u;
+		if (m_renderer.hasRHIDevice())
+		{
+			rhi::Device& device = getRHIDevice();
+			if (!m_transactionShadowPackedStorage.shadowPackedVertexBuffer.buffer.isNull())
+			{
+				device.destroyBuffer(m_transactionShadowPackedStorage.shadowPackedVertexBuffer.buffer);
+				m_transactionShadowPackedStorage.shadowPackedVertexBuffer = {};
+			}
+			if (!m_transactionShadowPackedStorage.shadowPackedIndexBuffer.buffer.isNull())
+			{
+				device.destroyBuffer(m_transactionShadowPackedStorage.shadowPackedIndexBuffer.buffer);
+				m_transactionShadowPackedStorage.shadowPackedIndexBuffer = {};
+			}
+		}
+		m_transactionShadowPackedStorage.shadowPackedMeshes.clear();
+		m_transactionShadowPackedGeneration = 0u;
 #endif
 
 #if !defined(__ANDROID__)
@@ -8188,6 +8204,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			if ((intro & static_cast<uint32_t>(IntroSubstitute::GTAO)) != 0u)
 			{
 				suppressed |= static_cast<uint32_t>(RTSubstitute::GroundTruthAO);
+			}
+			// Shadow maps are only replaced when RT Direct or Reference PT owns direct lighting.
+			// feature-001's rtBuildSchedule suppresses ShadowMap for any HybridRT mode, which
+			// otherwise leaves Steps 2-3 (RTGI on, RT Direct off) sampling an unrendered CSM.
+			if (!isHybridRTDirectLightingActive() && m_introSchedule.mode != IntroMode::Reference)
+			{
+				suppressed &= ~static_cast<uint32_t>(RTSubstitute::ShadowMap);
 			}
 			m_rtSchedule.suppressedSubstitutes = suppressed;
 		}
@@ -12269,6 +12292,36 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			meshletViewActive = true;
 		}
+		// Build the packed shadow-caster vertex/index buffers once per published scene-transaction
+		// generation. GPUDrivenSceneTransactionBridge populates `upload.shadowCasterDrawIndices`
+		// but never invokes `rebuildShadowPackedBuffers`, so GPUDrivenCSMShadowPass previously saw
+		// zero shadow casters and cleared every cascade to 0 (unshadowed sun in Steps 0-3).
+		if (transactionState != nullptr && transactionState->meshletSourceAsset != nullptr
+			&& transactionState->generation != m_transactionShadowPackedGeneration)
+		{
+			m_transactionShadowPackedStorage.meshes = transactionState->upload.meshes;
+			m_transactionShadowPackedStorage.textures = transactionState->upload.textures;
+			m_transactionShadowPackedStorage.drawRecords = transactionState->upload.drawRecords;
+			m_transactionShadowPackedStorage.shadowCasterDrawIndices =
+				transactionState->upload.shadowCasterDrawIndices;
+			m_transactionShadowPackedStorage.shadowCasterIndices =
+				transactionState->upload.shadowCasterIndices;
+			m_renderer.waitForIdle();
+			executeUploadCommand([&](rhi::CommandBuffer& cmd)
+			{
+				m_renderer.rebuildShadowPackedBuffers(
+					*transactionState->meshletSourceAsset,
+					m_transactionShadowPackedStorage,
+					cmd);
+			});
+			m_transactionShadowPackedStorage.meshes.clear();
+			m_transactionShadowPackedStorage.textures.clear();
+			m_transactionShadowPackedStorage.drawRecords.clear();
+			m_transactionShadowPackedStorage.shadowCasterDrawIndices.clear();
+			m_transactionShadowPackedStorage.shadowCasterIndices.clear();
+			m_transactionShadowPackedGeneration = transactionState->generation;
+			++m_shadowContentVersion;
+		}
 #endif
 		const std::span<const shaderio::GPUCullObject> overlayObjects =
 			transactionState != nullptr
@@ -12333,25 +12386,34 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_activeUploadResult != nullptr
 				? static_cast<uint32_t>(m_activeUploadResult->shadowCasterIndices.size())
 				: 0;
+		const SceneUploadResult* shadowPackedSource = m_activeUploadResult;
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		if (transactionState != nullptr
+			&& transactionState->generation == m_transactionShadowPackedGeneration
+			&& !m_transactionShadowPackedStorage.shadowPackedMeshes.empty())
+		{
+			shadowPackedSource = &m_transactionShadowPackedStorage;
+		}
+#endif
 		m_sceneView.shadowPackedVertexBuffer =
-			m_activeUploadResult != nullptr ? m_activeUploadResult->shadowPackedVertexBuffer.buffer : rhi::BufferHandle{};
+			shadowPackedSource != nullptr ? shadowPackedSource->shadowPackedVertexBuffer.buffer : rhi::BufferHandle{};
 		m_sceneView.shadowPackedIndexBuffer =
-			m_activeUploadResult != nullptr ? m_activeUploadResult->shadowPackedIndexBuffer.buffer : rhi::BufferHandle{};
+			shadowPackedSource != nullptr ? shadowPackedSource->shadowPackedIndexBuffer.buffer : rhi::BufferHandle{};
 		m_shadowPackedVertexBufferRHI =
-			m_activeUploadResult != nullptr
-				? m_activeUploadResult->shadowPackedVertexBuffer.buffer
+			shadowPackedSource != nullptr
+				? shadowPackedSource->shadowPackedVertexBuffer.buffer
 				: rhi::BufferHandle{};
 		m_shadowPackedIndexBufferRHI =
-			m_activeUploadResult != nullptr
-				? m_activeUploadResult->shadowPackedIndexBuffer.buffer
+			shadowPackedSource != nullptr
+				? shadowPackedSource->shadowPackedIndexBuffer.buffer
 				: rhi::BufferHandle{};
 		m_sceneView.shadowPackedMeshes =
-			m_activeUploadResult != nullptr && !m_activeUploadResult->shadowPackedMeshes.empty()
-				? m_activeUploadResult->shadowPackedMeshes.data()
+			shadowPackedSource != nullptr && !shadowPackedSource->shadowPackedMeshes.empty()
+				? shadowPackedSource->shadowPackedMeshes.data()
 				: nullptr;
 		m_sceneView.shadowPackedMeshCount =
-			m_activeUploadResult != nullptr
-				? static_cast<uint32_t>(m_activeUploadResult->shadowPackedMeshes.size())
+			shadowPackedSource != nullptr
+				? static_cast<uint32_t>(shadowPackedSource->shadowPackedMeshes.size())
 				: 0;
 		m_sceneView.shadowContentVersion = m_shadowContentVersion;
 		m_sceneView.sceneBoundsMin = glm::vec3(0.0f);

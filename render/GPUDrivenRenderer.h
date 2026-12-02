@@ -2395,6 +2395,11 @@ namespace demo
 		// Generation whose meshlet payloads currently back m_meshletBuffer. The GPU buffer is
 		// single-instance, so a new published snapshot has to rebuild it.
 		uint64_t m_meshletSourceGeneration{0};
+		// Transaction-path shadow-packed geometry (CSM / ShadowAtlas). Built once per published
+		// generation from the snapshot's SceneAsset so GPUDrivenCSMShadowPass actually has casters
+		// on the scene-transaction load path (fixes missing sun shadows in Steps 0-3 / SC-004).
+		uint64_t m_transactionShadowPackedGeneration{0};
+		SceneUploadResult m_transactionShadowPackedStorage{};
 		uint64_t m_shadowContentVersion{1};
 		bool m_enableExperimentalMeshletPath{false};
 		bool m_suspendSceneRendering{false};

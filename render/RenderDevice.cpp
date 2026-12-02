@@ -8125,7 +8125,14 @@ namespace demo
 					continue;
 				}
 
-				const MeshRecord* meshRecord = m_meshPool.tryGet(drawRecord.meshHandle);
+				const MeshRecord* meshRecord = nullptr;
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+				meshRecord = tryGetSceneTransactionMesh(drawRecord.meshHandle);
+#endif
+				if (meshRecord == nullptr)
+				{
+					meshRecord = m_meshPool.tryGet(drawRecord.meshHandle);
+				}
 				if (meshRecord == nullptr)
 				{
 					continue;
@@ -8134,10 +8141,18 @@ namespace demo
 				const glm::vec4 boundsSphere = drawRecord.boundsSphere.w > 0.0f
 					                               ? drawRecord.boundsSphere
 					                               : computeBoundsSphere(*meshRecord, drawRecord.worldTransform);
+				shaderio::DrawUniforms shadowDrawData = buildShadowDrawUniforms(*meshRecord, drawRecord);
+				if (!drawRecord.materialHandle.isNull())
+				{
+					const MaterialTextureIndices matTex =
+						getMaterialTextureIndices(drawRecord.materialHandle, &result);
+					shadowDrawData.baseColorTextureIndex = matTex.baseColor;
+					shadowDrawData.baseColorFactor = getMaterialBaseColorFactor(drawRecord.materialHandle);
+				}
 				appendPackedMesh(
 					drawRecord.meshIndex,
 					static_cast<uint32_t>(drawRecordIndex),
-					boundsSphere, buildShadowDrawUniforms(*meshRecord, drawRecord));
+					boundsSphere, shadowDrawData);
 			}
 		}
 		else
