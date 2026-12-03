@@ -16,6 +16,9 @@
 #if defined(DEMO_HAS_INTRO_RESTIR_KERNEL) && DEMO_HAS_INTRO_RESTIR_KERNEL
 #include "_autogen/intro_restir_di.metallib.h"
 #endif
+#if defined(DEMO_HAS_INTRO_RESTIR_SPATIAL_KERNEL) && DEMO_HAS_INTRO_RESTIR_SPATIAL_KERNEL
+#include "_autogen/intro_restir_di_spatial.metallib.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -219,6 +222,7 @@ namespace demo
 			m_directSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rt-direct-smp");
 			m_directCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rt-direct-cbv");
 			m_restirUavTables[i] = renderDevice.createPersistentArgumentTable(m_restirUavLayout, "rt-restir-uav");
+			m_restirSpatialUavTables[i] = renderDevice.createPersistentArgumentTable(m_restirUavLayout, "rt-restir-spatial-uav");
 			m_rtaoSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rtao-srv");
 			m_rtaoUavTables[i] = renderDevice.createPersistentArgumentTable(m_rtaoUavLayout, "rtao-uav");
 			m_rtaoSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rtao-smp");
@@ -266,6 +270,31 @@ namespace demo
 					.shaderStage = {.stage = rhi::ShaderStage::compute,
 					                .library = m_restirShaderLib,
 					                .entryPoint = "CS_ReSTIRDIReuse"},
+					.bindingSchema = schema.view(),
+					.threadgroupSize = {8u, 8u, 1u},
+					.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
+				});
+			}
+		}
+#endif
+
+#if defined(DEMO_HAS_INTRO_RESTIR_SPATIAL_KERNEL) && DEMO_HAS_INTRO_RESTIR_SPATIAL_KERNEL
+		{
+			const std::array<rhi::ArgumentLayoutHandle, 4> layouts{
+				m_srvLayout, m_restirUavLayout, m_samplerLayout, m_cbvLayout};
+			const rhi::PipelineBindingSchemaStorage schema{layouts, {}};
+			m_restirSpatialShaderLib = device.createShaderLibrary(rhi::ShaderLibraryDesc{
+				.format = rhi::ShaderIRFormat::metalLibrary,
+				.data = std::as_bytes(std::span{intro_restir_di_spatial_metallib,
+				                                std::size(intro_restir_di_spatial_metallib)}),
+				.debugName = "rt-restir-di-spatial-lib",
+			});
+			if (!m_restirSpatialShaderLib.isNull())
+			{
+				m_restirSpatialPipeline = device.createComputePipeline(rhi::ComputePipelineDesc{
+					.shaderStage = {.stage = rhi::ShaderStage::compute,
+					                .library = m_restirSpatialShaderLib,
+					                .entryPoint = "CS_ReSTIRDISpatial"},
 					.bindingSchema = schema.view(),
 					.threadgroupSize = {8u, 8u, 1u},
 					.bindingABI = rhi::ComputeBindingABI::mscRootSignature,
@@ -435,9 +464,11 @@ namespace demo
 		rhi::Device& device = renderDevice.getRHIDevice();
 		if (!m_directPipeline.isNull()) device.destroyPipeline(m_directPipeline);
 		if (!m_restirPipeline.isNull()) device.destroyPipeline(m_restirPipeline);
+		if (!m_restirSpatialPipeline.isNull()) device.destroyPipeline(m_restirSpatialPipeline);
 		if (!m_rtaoPipeline.isNull()) device.destroyPipeline(m_rtaoPipeline);
 		if (!m_directShaderLib.isNull()) device.destroyShaderLibrary(m_directShaderLib);
 		if (!m_restirShaderLib.isNull()) device.destroyShaderLibrary(m_restirShaderLib);
+		if (!m_restirSpatialShaderLib.isNull()) device.destroyShaderLibrary(m_restirSpatialShaderLib);
 		m_restir.shutdown(renderDevice);
 		if (!m_rtaoShaderLib.isNull()) device.destroyShaderLibrary(m_rtaoShaderLib);
 		for (uint32_t i = 0; i < kFrameSlots; ++i)
@@ -452,6 +483,7 @@ namespace demo
 			destroyTbl(m_directSmpTables[i]);
 			destroyTbl(m_directCbvTables[i]);
 			destroyTbl(m_restirUavTables[i]);
+			destroyTbl(m_restirSpatialUavTables[i]);
 			destroyTbl(m_rtaoSrvTables[i]);
 			destroyTbl(m_rtaoUavTables[i]);
 			destroyTbl(m_rtaoSmpTables[i]);
@@ -465,9 +497,11 @@ namespace demo
 		if (!m_cbvLayout.isNull()) device.destroyArgumentLayout(m_cbvLayout);
 		m_directPipeline = {};
 		m_restirPipeline = {};
+		m_restirSpatialPipeline = {};
 		m_rtaoPipeline = {};
 		m_directShaderLib = {};
 		m_restirShaderLib = {};
+		m_restirSpatialShaderLib = {};
 		m_rtaoShaderLib = {};
 		m_srvLayout = {};
 		m_directUavLayout = {};
@@ -538,13 +572,20 @@ namespace demo
 		// reservoir history lookups land on the exact pixel under TAA / MetalFX jitter.
 		std::memcpy(params.prevViewProjection,
 		            glm::value_ptr(camera.prevJitteredViewProjection), sizeof(params.prevViewProjection));
+		const uint32_t totalLocalLights =
+			static_cast<uint32_t>(params.params0[1]) + static_cast<uint32_t>(params.params0[2]);
 		const uint32_t lightLayoutRevision = directLightLayoutRevision(
 			static_cast<uint32_t>(params.params0[1]), static_cast<uint32_t>(params.params0[2]));
 		m_restir.noteLightLayoutRevision(lightLayoutRevision);
+		const bool useRestir = cfg.rtDirectRestirEnabled && isRestirReady();
+		const bool useRestirSpatial = useRestir && isRestirSpatialReady()
+			&& cfg.rtDirectRestirSpatialNeighbors > 0u && totalLocalLights > 0u;
 		params.params2[0] = static_cast<float>(lightLayoutRevision);
 		params.params2[1] = static_cast<float>(std::clamp(cfg.rtDirectRestirMaxTemporalM, 1u, 32u));
-		params.params2[2] = 0.0f;
-		params.params2[3] = 0.0f;
+		params.params2[2] = useRestirSpatial
+			? static_cast<float>(std::clamp(cfg.rtDirectRestirSpatialNeighbors, 1u, 8u))
+			: 0.0f;
+		params.params2[3] = std::clamp(cfg.rtDirectRestirSpatialRadiusPx, 2.0f, 48.0f);
 
 		const TransientAllocator::Allocation cbvAlloc =
 			context.transientAllocator->allocate(sizeof(RTDirectParamsCBV), 256u);
@@ -612,8 +653,7 @@ namespace demo
 		dev.updateArgumentTable(smpTable, smpWrites);
 		dev.updateArgumentTable(cbvTable, cbvWrites);
 
-		// Step 8: ReSTIR DI temporal reuse when the preset asks for it and the reservoir ring exists.
-		const bool useRestir = cfg.rtDirectRestirEnabled && isRestirReady();
+		// Step 8: ReSTIR DI temporal + pairwise-MIS spatial reuse when enabled and reservoirs exist.
 		context.commandBuffer->beginEvent("StochasticDirectLightPass");
 		asManager.bindResidency(*context.commandBuffer);
 		const uint32_t gx = (m_extent.width + 7u) / 8u;
@@ -632,13 +672,13 @@ namespace demo
 				m_restir.consumeClearPending();
 			}
 			const uint64_t temporalFrame = renderer.getTemporalFrameCounter();
+			const rhi::BufferHandle prevReservoirBuf = m_restir.getReadBuffer(temporalFrame);
+			const rhi::BufferHandle currReservoirBuf = m_restir.getWriteBuffer(temporalFrame);
 			const std::array<rhi::ArgumentWrite, 4> restirUavWrites{{
 				{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_directDiffuseRawView},
 				{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
-				{.binding = 2, .type = rhi::ArgumentType::storageBuffer,
-				 .buffer = m_restir.getReadBuffer(temporalFrame)},
-				{.binding = 3, .type = rhi::ArgumentType::storageBuffer,
-				 .buffer = m_restir.getWriteBuffer(temporalFrame)},
+				{.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = prevReservoirBuf},
+				{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = currReservoirBuf},
 			}};
 			const auto restirUavTable = m_restirUavTables[slot];
 			if (restirUavTable.isNull())
@@ -654,6 +694,33 @@ namespace demo
 			enc->setArgumentTable(3, cbvTable);
 			enc->dispatch(rhi::DispatchDesc{gx, gy, 1u});
 			context.commandBuffer->endEncoding();
+
+			if (useRestirSpatial)
+			{
+				context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
+				                               rhi::HazardFlags::bufferWrites);
+				// Spatial reuse reads post-temporal currReservoirBuf on u2 (read-only across all threads)
+				// via its own persistent ArgumentTable so Metal 4 never mutates the table used above.
+				const std::array<rhi::ArgumentWrite, 4> spatialUavWrites{{
+					{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_directDiffuseRawView},
+					{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
+					{.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = currReservoirBuf},
+					{.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = prevReservoirBuf},
+				}};
+				const auto spatialUavTable = m_restirSpatialUavTables[slot];
+				if (!spatialUavTable.isNull())
+				{
+					dev.updateArgumentTable(spatialUavTable, spatialUavWrites);
+					rhi::ComputeEncoder* spatialEnc = context.commandBuffer->beginComputePass();
+					spatialEnc->setPipeline(m_restirSpatialPipeline);
+					spatialEnc->setArgumentTable(0, srvTable);
+					spatialEnc->setArgumentTable(1, spatialUavTable);
+					spatialEnc->setArgumentTable(2, smpTable);
+					spatialEnc->setArgumentTable(3, cbvTable);
+					spatialEnc->dispatch(rhi::DispatchDesc{gx, gy, 1u});
+					context.commandBuffer->endEncoding();
+				}
+			}
 		}
 		else
 		{

@@ -208,7 +208,8 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // ---- 4. Final shading: 1 visibility ray for the surviving local light ----
+    // ---- 4. Visibility reuse (and final shading when no spatial pass follows) ----
+    const bool spatialFollows = (directParams.params2.z >= 0.5f);
     float3 totalDemodDiffuse = float3(0, 0, 0);
     float3 totalSpecular = float3(0, 0, 0);
     float occluderHitDist = 0.0f;
@@ -227,8 +228,11 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
             const float3 localOrigin = rayOrigin + L * slopeBias;
             if (directTraceVisibility(localOrigin, L, slopeBias, max(dist - 0.02f, 0.0f)))
             {
-                totalDemodDiffuse += dDiff * outW;
-                totalSpecular += dSpec * outW;
+                if (!spatialFollows)
+                {
+                    totalDemodDiffuse += dDiff * outW;
+                    totalSpecular += dSpec * outW;
+                }
             }
             else
             {
@@ -242,7 +246,19 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // ---- 5. Directional Sun (direct NEE shadow ray, unchanged from Step 4/7) ----
+    // ---- 5. Write post-temporal reservoir (always preserves outM even when outW == 0) ----
+    DirectReservoir outEntry;
+    outEntry.meta = uint4(outLight, outM, asuint(outW), asuint(outTarget));
+    outEntry.surface = float4(worldPos, 0.0f);
+    outEntry.normal = float4(N, 0.0f);
+    currReservoirs[reservoirIndex] = outEntry;
+
+    if (spatialFollows)
+    {
+        return;
+    }
+
+    // ---- 6. Directional Sun (direct NEE shadow ray when single-pass) ----
     {
         const float sunIntensity = directParams.sunDirection.w;
         if (sunIntensity > 0.0f)
@@ -299,11 +315,4 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
     directSpecularOut[tid.xy] = float4(clamp(max(totalSpecular, float3(0, 0, 0)),
                                              float3(0, 0, 0), float3(1024, 1024, 1024)),
                                        occluderHitDist);
-
-    // ---- 6. Write current reservoir (always preserves outM even when outW == 0) ----
-    DirectReservoir outEntry;
-    outEntry.meta = uint4(outLight, outM, asuint(outW), asuint(outTarget));
-    outEntry.surface = float4(worldPos, 0.0f);
-    outEntry.normal = float4(N, 0.0f);
-    currReservoirs[reservoirIndex] = outEntry;
 }

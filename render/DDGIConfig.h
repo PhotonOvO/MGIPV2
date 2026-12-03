@@ -159,6 +159,8 @@ namespace demo
 		// Step 8: ReSTIR DI temporal reuse of the direct-lighting reservoir (T031).
 		bool rtDirectRestirEnabled{false};
 		uint32_t rtDirectRestirMaxTemporalM{20u};
+		uint32_t rtDirectRestirSpatialNeighbors{4u};
+		float rtDirectRestirSpatialRadiusPx{16.0f};
 		bool rtaoEnabled{false};
 		float rtaoRadius{2.5f};
 		uint32_t rtaoRaysPerPixel{2u};

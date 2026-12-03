@@ -33,6 +33,7 @@ namespace demo
 
 		[[nodiscard]] bool isDirectLightReady() const { return !m_directPipeline.isNull(); }
 		[[nodiscard]] bool isRestirReady() const { return !m_restirPipeline.isNull() && m_restir.isReady(); }
+		[[nodiscard]] bool isRestirSpatialReady() const { return !m_restirSpatialPipeline.isNull() && m_restir.isReady(); }
 		// ReSTIR DI reservoir ownership (T029): buffer + layout-revision invalidation.
 		[[nodiscard]] DirectLightingRenderer& getRestir() noexcept { return m_restir; }
 		[[nodiscard]] const DirectLightingRenderer& getRestir() const noexcept { return m_restir; }
@@ -64,6 +65,7 @@ namespace demo
 		rhi::ArgumentTableHandle m_directSmpTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_directCbvTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_restirUavTables[kFrameSlots]{};
+		rhi::ArgumentTableHandle m_restirSpatialUavTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoSrvTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoUavTables[kFrameSlots]{};
 		rhi::ArgumentTableHandle m_rtaoSmpTables[kFrameSlots]{};
@@ -74,6 +76,8 @@ namespace demo
 		PipelineHandle m_directPipeline{};
 		PipelineHandle m_restirPipeline{};
 		rhi::ShaderLibraryHandle m_restirShaderLib{};
+		PipelineHandle m_restirSpatialPipeline{};
+		rhi::ShaderLibraryHandle m_restirSpatialShaderLib{};
 		DirectLightingRenderer m_restir{};
 		PipelineHandle m_rtaoPipeline{};
 
