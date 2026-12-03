@@ -534,9 +534,10 @@ namespace demo
 		params.params1[2] = static_cast<float>(bindlessTexViews.size());
 		params.params1[3] = static_cast<float>(std::clamp(cfg.rtDirectShadowRaysPerPixel, 1u, 4u));
 
-		// ReSTIR DI (T031): previous-frame reprojection and the layout-revision gate.
+		// ReSTIR DI (T031): reproject into the previous frame's actual (jittered) clip space so
+		// reservoir history lookups land on the exact pixel under TAA / MetalFX jitter.
 		std::memcpy(params.prevViewProjection,
-		            glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
+		            glm::value_ptr(camera.prevJitteredViewProjection), sizeof(params.prevViewProjection));
 		const uint32_t lightLayoutRevision = directLightLayoutRevision(
 			static_cast<uint32_t>(params.params0[1]), static_cast<uint32_t>(params.params0[2]));
 		m_restir.noteLightLayoutRevision(lightLayoutRevision);

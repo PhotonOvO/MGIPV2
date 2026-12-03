@@ -313,6 +313,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noTestLights = true;
 		}
+		else if(argument == "--with-test-lights")
+		{
+			options.withTestLights = true;
+		}
 		else if(argument == "--static-test-lights")
 		{
 			options.staticTestLights = true;

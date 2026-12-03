@@ -147,10 +147,15 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 currNormal = temporalDecodeNormalOct(temporalNormal.Load(int3(fullCoord, 0)).rg);
     const float roughness = saturate(temporalGBuffer0.Load(int3(fullCoord, 0)).a);
     const float2 velocity = temporalVelocity.Load(int3(fullCoord, 0));
-    const float2 surfacePrevUv = uv - velocity;
 
     const float3 worldPos = temporalReconstructWorld(uv, depth);
-    const float4 prevClip = mul(camera.prevUnjitteredViewProjection, float4(worldPos, 1.0));
+    // Project into the previous frame's *rendered* (jittered) clip space when TAA/MetalFX jitter
+    // is active so the bilinear tap lands on the exact texel that rendered `worldPos`, rather than
+    // being shifted by the Halton jitter delta between frames.
+    const float4 prevClip = mul(camera.prevJitteredViewProjection, float4(worldPos, 1.0));
+    const float2 surfacePrevUv = (prevClip.w > 1.0e-4)
+        ? temporalNdcToFbUv(prevClip.xy / prevClip.w)
+        : (uv - velocity);
 
     const float rawHitDist = rawHasHitDist ? max(raw.a, 0.0) : 0.0;
 
@@ -219,8 +224,15 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                     mul(camera.prevUnjitteredInverseViewProjection, float4(tapUvNdc, prevDepth, 1.0));
                 const float3 prevWorld =
                     prevWorldClip.xyz / max(abs(prevWorldClip.w), 1.0e-6);
+                // Compare depth along the surface normal (plane distance) AND radial distance,
+                // because bilinear neighbours on a grazing wall/floor have large tangential
+                // separation `length(prevWorld - worldPos)` even on a static camera, which
+                // falsely rejected valid taps under tight depthTol.
+                const float planeErr = abs(dot(prevWorld - worldPos, currNormal)) / expectedViewDist;
                 const float worldErr = length(prevWorld - worldPos) / expectedViewDist;
-                if(prevDepth > 0.0001 && isfinite(worldErr) && worldErr < depthTol && nDot > normalTol)
+                const bool geomMatch = isfinite(planeErr) && isfinite(worldErr)
+                    && planeErr < depthTol && worldErr < max(depthTol * 3.0, 0.25);
+                if(prevDepth > 0.0001 && geomMatch && nDot > normalTol)
                 {
                     float4 h = temporalHistory.Load(int3(tap, 0));
                     if(h.a > 0.0 && isfinite(h.a) && h.a <= 65504.0 && all(isfinite(h.rgb)))

@@ -59,6 +59,8 @@ def capture(demo: str, step: int | None, out_pfm: Path, warmup: int, motion: int
     if not test_lights:
         # Default off: the parity/reference captures are taken without the animated demo lights.
         cmd.append("--no-test-lights")
+    else:
+        cmd.append("--with-test-lights")
     cmd += extra
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

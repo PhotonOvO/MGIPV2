@@ -137,6 +137,7 @@ public:
     // every frame, and dominate the interior lighting, so any physically based GI
     // comparison (or reproducible capture) must be able to switch them off.
     bool noTestLights{false};
+    bool withTestLights{false};
     // Verification only: keep the demo point lights static so ReSTIR temporal reuse can be measured.
     bool staticTestLights{false};
     bool noIbl{false};
@@ -391,6 +392,12 @@ public:
     if(m_automationOptions.noTestLights)
     {
       m_debugOptions.enablePointLights = false;
+      m_debugOptions.enableTestPointLights = false;
+    }
+    if(m_automationOptions.withTestLights || m_automationOptions.staticTestLights)
+    {
+      m_debugOptions.enablePointLights = true;
+      m_debugOptions.enableTestPointLights = true;
     }
     if(m_automationOptions.staticTestLights)
     {
@@ -1786,6 +1793,12 @@ private:
           ImGui::Checkbox("Shadow Frustum", &m_debugOptions.showShadowFrustum);
           ImGui::Checkbox("Light Travel Direction", &m_debugOptions.showLightDirection);
           ImGui::Checkbox("glTF Local Lights", &m_debugOptions.enablePointLights);
+          ImGui::Checkbox("128 Test Point Lights (Stress)", &m_debugOptions.enableTestPointLights);
+          if(m_debugOptions.enableTestPointLights)
+          {
+            ImGui::SameLine();
+            ImGui::Checkbox("Freeze", &m_debugOptions.freezeTestPointLights);
+          }
           ImGui::Checkbox("Local Light Overlay", &m_debugOptions.showPointLights);
           ImGui::Checkbox("Coarse Cull Heatmap", &m_debugOptions.showLightCoarseCullingHeatmap);
           ImGui::Checkbox("Clustered Lighting", &m_debugOptions.enableClusteredLighting);

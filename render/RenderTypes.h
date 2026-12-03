@@ -66,6 +66,11 @@ namespace demo
 		bool showLightDirection{true};
 		bool showPointLights{true};
 		bool enablePointLights{true};
+		// Synthetic 128 animated random point lights for clustered-culling / multi-light stress tests.
+		// Default OFF so interactive launches only shade real glTF scene lights (preventing 128
+		// chaotic moving point lights from causing full-screen stochastic flicker); opt in via
+		// `--with-test-lights` or the Settings checkbox.
+		bool enableTestPointLights{false};
 		// Verification only: freeze the demo point lights at their spawn pose. ReSTIR DI's temporal
 		// reuse is only meaningful with a stable light layout, and the default demo lights move
 		// every frame (so `lastLightLayoutRevision` would reset every frame by design).

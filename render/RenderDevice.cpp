@@ -3757,7 +3757,7 @@ namespace demo
 			}
 
 			m_frameLightingState = buildFrameLightingState(params);
-			if (params.debugOptions.enablePointLights)
+			if (params.debugOptions.enablePointLights && params.debugOptions.enableTestPointLights)
 			{
 				ensureTestPointLights(params);
 			}
@@ -3862,10 +3862,12 @@ namespace demo
 			cameraData.prevUnjitteredViewProjection = cameraData.viewProjection;
 			cameraData.prevJitteredViewProjection = cameraData.viewProjection;
 		}
-		// Derived here so every pass sees the same previous-frame inverse: the denoiser needs it to
-		// reproject a previous depth texel into world space (T034).
+		// Derived here so every pass sees the inverse of the previous frame's *rendered* (jittered)
+		// projection: `temporalPrevDepth` was rendered with `prevJitteredViewProjection`, so using
+		// `prevUnjitteredViewProjection` under TAA / MetalFX introduced sub-pixel parallax error on
+		// every grazing/beveled edge and collapsed temporal history length.
 		cameraData.prevUnjitteredInverseViewProjection =
-			glm::inverse(cameraData.prevUnjitteredViewProjection);
+			glm::inverse(cameraData.prevJitteredViewProjection);
 		std::memcpy(cameraAlloc.cpuPtr, &cameraData, sizeof(cameraData));
 		frameUserData.transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 

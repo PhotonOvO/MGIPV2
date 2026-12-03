@@ -14759,17 +14759,18 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					m_gpuDrivenPointLights.push_back(light);
 				}
 			}
-			// The demo's animated point lights used to feed only LightCoarseCulling, so the RT direct
-			// kernel (RIS in rt_direct_light.slang, ReSTIR in Step 8) had no local lights to sample and
-			// the multi-light part of SoA-010 was never exercised. They are real lights; put them in
-			// the same list the direct kernel reads.
-			for (const shaderio::LightData& light : m_renderer.getTestPointLights())
+			if (params.debugOptions.enableTestPointLights)
 			{
-				if (m_gpuDrivenPointLights.size() >= m_lightResources.getMaxPointLights())
+				// Synthetic 128 point lights for clustered-culling / multi-light stress tests
+				// (opt-in via `--with-test-lights` or the UI checkbox).
+				for (const shaderio::LightData& light : m_renderer.getTestPointLights())
 				{
-					break;
+					if (m_gpuDrivenPointLights.size() >= m_lightResources.getMaxPointLights())
+					{
+						break;
+					}
+					m_gpuDrivenPointLights.push_back(light);
 				}
-				m_gpuDrivenPointLights.push_back(light);
 			}
 		}
 		rebuildFlaxRadianceSources();

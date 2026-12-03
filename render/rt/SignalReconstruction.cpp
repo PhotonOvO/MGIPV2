@@ -377,7 +377,8 @@ namespace demo
 					                     req.antiLagStrength,
 					                     static_cast<float>(std::max(1u, req.fastHistoryMaxFrames)),
 					                     req.rawHasHitDistance ? 1.0f : 0.0f),
-					.params2 = glm::vec4(req.sunTanAngularRadius, 0.0f, 0.0f, 0.0f),
+					.params2 = glm::vec4(req.sunTanAngularRadius, 0.0f,
+					                     std::clamp(req.depthTolerance, 0.01f, 0.15f), 0.0f),
 				};
 				rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 				enc->setPipeline(m_temporalPipeline);
