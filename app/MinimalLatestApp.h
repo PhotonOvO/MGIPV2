@@ -33,6 +33,7 @@
 #endif
 #include "../render/RendererFacade.h"
 #include "../render/RenderThread.h"
+#include "../render/rt/ui/IntroHybridUI.h"
 #include "../rhi/RHISurface.h"
 #include "../render/Camera.h"
 #ifndef GLM_ENABLE_EXPERIMENTAL
@@ -433,7 +434,7 @@ public:
       {
         const demo::IntroStepPreset& preset = demo::introPreset(introSchedule.activeStep);
         demo::DDGIConfig stepConfig = m_renderer.getDDGIConfig();
-        applyIntroStepToConfig(preset, stepConfig);
+        demo::introApplyStepPresetToConfig(preset, stepConfig);
         if(m_automationOptions.noSharc)
         {
           stepConfig.radianceCacheEnabled = false;
@@ -1481,296 +1482,46 @@ private:
         ImGui::Separator();
         ImGui::Text("Global Illumination");
         {
-          // T6.1: single GI mode selector. DDGI (probe GI), RTGI (hardware RT), and
-          // Reference PT (unbiased progressive path tracer) are mutually exclusive peers.
+          // Feature 002 T036: IntroSample-style GI / Hybrid Step / Reference PT / Telemetry / Debug UI.
           demo::DDGIConfig giConfig = m_renderer.getDDGIConfig();
-          bool giChanged = false;
-          const bool rtAvailable = m_renderer.isRTGIAvailable();
-          const bool refAvailable = m_renderer.isIntroReferenceAvailable();
-          const demo::IntroFrameSchedule currentIntro = m_renderer.getIntroSchedule();
-          const bool refActive = currentIntro.mode == demo::IntroMode::Reference;
+          demo::IntroHybridUIContext uiCtx{};
+          uiCtx.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
+          uiCtx.referenceAvailable = m_renderer.isIntroReferenceAvailable();
+          uiCtx.currentSchedule = m_renderer.getIntroSchedule();
+          uiCtx.referenceState = m_renderer.getIntroReferenceState();
+          uiCtx.telemetry = m_renderer.getHybridTelemetrySnapshot();
+          uiCtx.drawAdvancedRTGIControls = [this](demo::DDGIConfig& cfg, bool& changed)
+          {
+            drawRTGIConfigUI(cfg, changed);
+          };
 
-          const auto deferIntroStep = [&](demo::IntroMode mode, uint8_t step)
+          demo::IntroHybridUIActions uiActions{};
+          demo::drawIntroHybridUI(uiCtx, giConfig, m_ptDebugQuadConfig, m_showPTDebugWindow,
+                                  m_ptDebugCenterScale, uiActions);
+          if(uiActions.scheduleChanged)
           {
             demo::IntroScheduleInputs introInputs{};
-            introInputs.mode = mode;
-            introInputs.step = std::min(step, demo::kIntroCustomStep);
-            introInputs.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
+            introInputs.mode = uiActions.requestedMode;
+            introInputs.step = uiActions.requestedStep;
+            introInputs.rayTracingAvailable = uiCtx.rayTracingAvailable;
             introInputs.desktopTarget = true;
             m_pendingIntroSchedule.defer(demo::introBuildSchedule(introInputs));
-          };
-
-          bool stepPresetApplied = false;
-          const auto selectRealtimeStep = [&](uint8_t step)
-          {
-            const uint8_t clamped = std::min(step, static_cast<uint8_t>(demo::kIntroStepCount - 1u));
-            const demo::IntroStepPreset& preset = demo::introPreset(clamped);
-            applyIntroStepToConfig(preset, giConfig);
-            giChanged = true;
-            stepPresetApplied = true;
-            deferIntroStep(demo::IntroMode::Realtime, clamped);
-          };
-
-          const int giMode = refActive ? 2 : (giConfig.rtgiEnabled ? 1 : 0);
-          if(ImGui::RadioButton("DDGI (probe GI)", giMode == 0))
-          {
-            if(giConfig.rtgiEnabled || refActive || currentIntro.activeStep != demo::kIntroFallbackStep)
-            {
-              selectRealtimeStep(demo::kIntroFallbackStep);
-            }
           }
-          ImGui::SameLine();
-          if(!rtAvailable) ImGui::BeginDisabled();
-          if(ImGui::RadioButton("RTGI (hardware RT)", giMode == 1))
-          {
-            if(!giConfig.rtgiEnabled)
-            {
-              giConfig.rtgiEnabled = true;
-              giChanged = true;
-            }
-            if(refActive || currentIntro.activeStep < 2u)
-            {
-              const uint8_t targetStep = (currentIntro.activeStep >= 2u
-                                          && currentIntro.activeStep < demo::kIntroStepCount)
-                                             ? currentIntro.activeStep
-                                             : 4u;
-              selectRealtimeStep(targetStep);
-            }
-          }
-          if(!rtAvailable)
-          {
-            ImGui::EndDisabled();
-          }
-          ImGui::SameLine();
-          if(!refAvailable) ImGui::BeginDisabled();
-          if(ImGui::RadioButton("Reference PT", giMode == 2))
-          {
-            if(giConfig.rtgiEnabled || giConfig.rtaoEnabled
-               || giConfig.rtgiReflectionsEnabled || giConfig.hybridRTDirectLightingEnabled)
-            {
-              giConfig.rtgiEnabled = false;
-              giConfig.rtaoEnabled = false;
-              giConfig.rtgiReflectionsEnabled = false;
-              giConfig.hybridRTDirectLightingEnabled = false;
-              giChanged = true;
-            }
-            if(!refActive)
-            {
-              stepPresetApplied = true;
-              deferIntroStep(demo::IntroMode::Reference, demo::kIntroCustomStep);
-            }
-          }
-          if(!refAvailable)
-          {
-            ImGui::EndDisabled();
-          }
-          if(!rtAvailable && !refAvailable)
-          {
-            ImGui::TextDisabled("(RT kernels unavailable)");
-          }
-
-          if(giMode != 2)
-          {
-            // IntroSample-style Step 0..8 + Custom preset switcher.
-            const uint8_t activeStep = std::min(currentIntro.activeStep, demo::kIntroCustomStep);
-            const demo::IntroStepPreset& activePreset = demo::introPreset(activeStep);
-            const std::string previewLabel(activePreset.label);
-            const float buttonWidth = ImGui::GetFrameHeight();
-            const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-            ImGui::SetNextItemWidth(std::max(140.0f, ImGui::CalcItemWidth() - 2.0f * (buttonWidth + spacing)));
-            if(ImGui::BeginCombo("##IntroStepCombo", previewLabel.c_str()))
-            {
-              for(uint8_t step = 0u; step <= demo::kIntroCustomStep; ++step)
-              {
-                const bool isCustom = (step == demo::kIntroCustomStep);
-                const bool stepNeedsRt = !isCustom && step > 0u;
-                const bool disabled = isCustom || (stepNeedsRt && !rtAvailable);
-                if(disabled) ImGui::BeginDisabled();
-                const std::string label(demo::introPreset(step).label);
-                const bool selected = (step == activeStep);
-                if(ImGui::Selectable(label.c_str(), selected) && !isCustom)
-                {
-                  selectRealtimeStep(step);
-                }
-                if(selected) ImGui::SetItemDefaultFocus();
-                if(disabled) ImGui::EndDisabled();
-              }
-              ImGui::EndCombo();
-            }
-            ImGui::SameLine(0.0f, spacing);
-            const uint8_t maxNamedStep = rtAvailable ? static_cast<uint8_t>(demo::kIntroStepCount - 1u) : 0u;
-            const bool canPrev = activeStep > 0u && activeStep < demo::kIntroStepCount;
-            const bool canNext = activeStep < maxNamedStep;
-            if(!canPrev) ImGui::BeginDisabled();
-            if(ImGui::Button("<##IntroStepPrev", ImVec2(buttonWidth, 0.0f)))
-            {
-              selectRealtimeStep(static_cast<uint8_t>(activeStep - 1u));
-            }
-            if(!canPrev) ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, spacing);
-            if(!canNext) ImGui::BeginDisabled();
-            if(ImGui::Button(">##IntroStepNext", ImVec2(buttonWidth, 0.0f)))
-            {
-              selectRealtimeStep(static_cast<uint8_t>(activeStep + 1u));
-            }
-            if(!canNext) ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, spacing);
-            ImGui::TextUnformatted("Hybrid Step");
-
-            std::string suppressed;
-            const auto appendSup = [&](demo::IntroSubstitute sub, const char* name)
-            {
-              if(currentIntro.suppresses(sub))
-              {
-                if(!suppressed.empty()) suppressed += ',';
-                suppressed += name;
-              }
-            };
-            appendSup(demo::IntroSubstitute::CSMShadow, "CSM");
-            appendSup(demo::IntroSubstitute::ShadowAtlas, "Atlas");
-            appendSup(demo::IntroSubstitute::SSR, "SSR");
-            appendSup(demo::IntroSubstitute::GTAO, "GTAO");
-            appendSup(demo::IntroSubstitute::FlaxDDGI, "DDGI");
-            if(suppressed.empty()) suppressed = "none";
-            ImGui::TextDisabled("Schedule: passes=%u | suppressed=%s%s",
-                                currentIntro.passCount(),
-                                suppressed.c_str(),
-                                currentIntro.clampedToFallback ? " (clamped)" : "");
-            if(activeStep == 5u)
-            {
-              ImGui::TextDisabled("Backend: SHaRC cache + split RTGI/Refl + MC Direct");
-            }
-            else if(activeStep == 6u)
-            {
-              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect (split-lobe) + MC Direct");
-            }
-            else if(activeStep == 7u)
-            {
-              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect + Streaming RIS (M=8)");
-            }
-            else if(activeStep == 8u)
-            {
-              ImGui::TextDisabled("Backend: SHaRC + Unified Indirect + ReSTIR DI (temporal)");
-            }
-            const demo::HybridTelemetrySnapshot tel = m_renderer.getHybridTelemetrySnapshot();
-            if(tel.valid)
-            {
-              ImGui::TextDisabled("Telemetry: diff=%llu spec=%llu | SHaRC=%.1f%% (%llu/%llu)",
-                                  static_cast<unsigned long long>(tel.tracedDiffusePixels),
-                                  static_cast<unsigned long long>(tel.tracedSpecularPixels),
-                                  static_cast<double>(tel.sharcHitRate() * 100.0f),
-                                  static_cast<unsigned long long>(tel.sharcHits),
-                                  static_cast<unsigned long long>(tel.sharcQueries));
-            }
-          }
-
-          const bool giChangedBeforeManualControls = giChanged;
-          if(giMode == 2)
-          {
-            const demo::ReferenceAccumulatorState refState = m_renderer.getIntroReferenceState();
-            if(refState.targetSamples == 0u)
-            {
-              ImGui::Text("Samples: %u (unbounded)", refState.accumulatedSamples);
-            }
-            else
-            {
-              ImGui::Text("Samples: %u / %u%s",
-                          refState.accumulatedSamples,
-                          refState.targetSamples,
-                          refState.converged() ? " (converged)" : "");
-            }
-            int targetSamples = static_cast<int>(refState.targetSamples);
-            if(ImGui::SliderInt("Target Samples (0=inf)", &targetSamples, 0, 1024))
-            {
-              m_renderer.setIntroReferenceTargetSamples(static_cast<uint32_t>(std::max(targetSamples, 0)));
-            }
-            int maxBounces = static_cast<int>(refState.maxBounces);
-            if(ImGui::SliderInt("Max Bounces", &maxBounces, 1, 16))
-            {
-              m_renderer.setIntroReferenceMaxBounces(static_cast<uint32_t>(std::clamp(maxBounces, 1, 16)));
-            }
-            if(ImGui::Button("Restart Accumulation"))
-            {
-              m_renderer.resetIntroReferenceAccumulation();
-            }
-          }
-          else if(giMode == 1)
-          {
-            drawRTGIConfigUI(giConfig, giChanged);
-          }
-          else
-          {
-            giChanged |= ImGui::Checkbox("Enable GI", &giConfig.enabled);
-            if(rtAvailable)
-            {
-              ImGui::SeparatorText("Hybrid RT Direct & AO (non-RTGI mode)");
-              giChanged |= ImGui::Checkbox("Stochastic RT Direct Lighting", &giConfig.hybridRTDirectLightingEnabled);
-              if(giConfig.hybridRTDirectLightingEnabled)
-              {
-                float sunDeg = glm::degrees(giConfig.rtSunAngularRadius);
-                if(ImGui::SliderFloat("Sun Angular Radius (deg)", &sunDeg, 0.0f, 3.0f, "%.2f"))
-                {
-                  giConfig.rtSunAngularRadius = glm::radians(sunDeg);
-                  giChanged = true;
-                }
-              }
-              giChanged |= ImGui::Checkbox("Enable RTAO (replaces GTAO)", &giConfig.rtaoEnabled);
-              if(giConfig.rtaoEnabled)
-              {
-                giChanged |= ImGui::SliderFloat("RTAO Radius (m)", &giConfig.rtaoRadius, 0.5f, 10.0f, "%.1f");
-                int rtaoRays = static_cast<int>(giConfig.rtaoRaysPerPixel);
-                if(ImGui::SliderInt("RTAO Rays / Pixel", &rtaoRays, 1, 4))
-                {
-                  giConfig.rtaoRaysPerPixel = static_cast<uint32_t>(std::max(rtaoRays, 1));
-                  giChanged = true;
-                }
-              }
-            }
-          }
-          // Manual toggle edits auto-flip the named step preset to Custom (contracts/intro-diagnostics-ui.md).
-          if(!stepPresetApplied && giChanged && !giChangedBeforeManualControls && giMode != 2
-             && currentIntro.activeStep != demo::kIntroCustomStep)
-          {
-            deferIntroStep(demo::IntroMode::Realtime, demo::kIntroCustomStep);
-          }
-          if(giChanged)
+          if(uiActions.ddgiConfigChanged)
           {
             m_pendingDDGIConfig.defer(giConfig);
           }
-          ImGui::Checkbox("PT Debug 5-Viewport Split", &m_showPTDebugWindow);
-          if(m_showPTDebugWindow)
+          if(uiActions.referenceTargetSamplesChanged)
           {
-            static constexpr const char* kPtDebugModeNames[] = {
-              "Depth", "World Normal", "Albedo", "Roughness / Metallic",
-              "RTGI Irradiance", "RT Reflections", "RT Direct Diffuse",
-              "Motion Vectors", "Material AO", "History Length",
-              "RT Direct Specular", "Scene HDR", "SHaRC Cache",
-            };
-            constexpr int kPtDebugModeCount = static_cast<int>(IM_ARRAYSIZE(kPtDebugModeNames));
-            ImGui::Indent();
-            if(ImGui::Button("G-Buffer 4-Up"))
-            {
-              m_ptDebugQuadConfig.quadrantModes = {0u, 1u, 2u, 3u};
-            }
-            ImGui::SameLine();
-            if(ImGui::Button("RT Signals 4-Up"))
-            {
-              m_ptDebugQuadConfig.quadrantModes = {6u, 4u, 5u, 0u};
-            }
-            const char* cornerLabels[4] = {"Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"};
-            for(int i = 0; i < 4; ++i)
-            {
-              int mode = static_cast<int>(std::min<uint32_t>(m_ptDebugQuadConfig.quadrantModes[i],
-                                                             static_cast<uint32_t>(kPtDebugModeCount - 1)));
-              std::string comboLabel = std::string(cornerLabels[i]) + "##PTDebugQ" + std::to_string(i);
-              if(ImGui::Combo(comboLabel.c_str(), &mode, kPtDebugModeNames, kPtDebugModeCount))
-              {
-                m_ptDebugQuadConfig.quadrantModes[i] = static_cast<uint32_t>(std::clamp(mode, 0, kPtDebugModeCount - 1));
-              }
-            }
-            ImGui::SliderFloat("Center PT Size", &m_ptDebugCenterScale, 0.25f, 0.65f, "%.2f");
-            ImGui::SliderFloat("Debug Exposure", &m_ptDebugQuadConfig.exposure, 0.2f, 4.0f, "%.2f");
-            ImGui::Unindent();
+            m_renderer.setIntroReferenceTargetSamples(uiActions.newReferenceTargetSamples);
+          }
+          if(uiActions.referenceMaxBouncesChanged)
+          {
+            m_renderer.setIntroReferenceMaxBounces(uiActions.newReferenceMaxBounces);
+          }
+          if(uiActions.restartReferenceAccumulation)
+          {
+            m_renderer.resetIntroReferenceAccumulation();
           }
           m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
           applyAutomationPTDebugMode();
@@ -2936,28 +2687,6 @@ private:
   [[nodiscard]] demo::editor::ui::RuntimeActionResult handleEditorCameraRequest(
       const demo::editor::ui::CameraRequest& request);
   void resetPublishedEditorScene() noexcept;
-  static void applyIntroStepToConfig(const demo::IntroStepPreset& preset, demo::DDGIConfig& cfg)
-  {
-    const bool useGi = preset.useRTGI || preset.useUnifiedIndirect;
-    const bool useRefl = preset.useRTReflections || preset.useUnifiedIndirect;
-    const bool useDirect = preset.directLighting != demo::IntroDirectLightingMode::RasterUnshadowed;
-    cfg.rtaoEnabled = preset.useRTAO && !useGi;
-    cfg.rtgiEnabled = useGi;
-    cfg.rtgiReflectionsEnabled = useRefl;
-    if(useRefl)
-    {
-      // Step 3+ traces reflections across all roughnesses (no artificial 0.6 skip cutoff).
-      cfg.rtgiReflectionRoughnessCutoff = 1.0f;
-    }
-    cfg.hybridRTDirectLightingEnabled = useDirect;
-    // Step 4: single-sample MC NEE (M=1). Step 7: Streaming RIS (M=8).
-    // Step 8: ReSTIR DI temporal + visibility reuse (ping-pong reservoirs, unbiased Algorithm 4).
-    cfg.rtDirectRisCandidates =
-        preset.directLighting == demo::IntroDirectLightingMode::StochasticMC ? 1u : 8u;
-    cfg.rtDirectRestirEnabled =
-        preset.directLighting == demo::IntroDirectLightingMode::ReSTIRDI;
-    cfg.radianceCacheEnabled = preset.useSHaRC;
-  }
 
   void drawFlaxDebugUI();
   void drawPTDebugSplitViewport(ImDrawList* drawList, const ImVec2& viewportMin,

@@ -2591,6 +2591,8 @@ add_library(demo_core STATIC
   render/rt/intro/DirectLightingRenderer.cpp
   render/rt/intro/SHaRCRenderer.h
   render/rt/intro/SHaRCRenderer.cpp
+  render/rt/ui/IntroHybridUI.h
+  render/rt/ui/IntroHybridUI.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
