@@ -129,7 +129,8 @@ float2 rtgiDirectionToEquirectUV(float3 direction)
     float3 d = normalize(direction);
     float u = atan2(d.z, d.x) / kRTGITwoPi + 0.5f;
     float v = asin(clamp(d.y, -1.0f, 1.0f)) / kRTGIPi + 0.5f;
-    return float2(u, 1.0f - v);
+    // Clamp V away from 0/1 so a repeat sampler wraps longitude U seamlessly without pole wrap.
+    return float2(u, clamp(1.0f - v, 0.0005f, 0.9995f));
 }
 
 float3 rtgiSampleEnvironment(float3 direction)
@@ -572,7 +573,9 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool a
             const float2 prevUv = rtgiNdcToFramebufferUv(prevClip.xy / prevClip.w);
             if (all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
             {
-                const float prevDepth = prevDepthTex.SampleLevel(linearSampler, prevUv, 0.0f).r;
+                // Keep screen-space taps strictly inside [0, 1] when linearSampler uses repeat wrap.
+                const float2 safePrevUv = clamp(prevUv, float2(0.001f, 0.001f), float2(0.999f, 0.999f));
+                const float prevDepth = prevDepthTex.SampleLevel(linearSampler, safePrevUv, 0.0f).r;
                 // Reject unwritten / stale history: an uninitialised depth texel is NaN or
                 // zero, which would otherwise compare arbitrarily against prevClip.w.
                 const float prevLinear = rtgiParams.params4.x / max(prevDepth, 1e-7f);
@@ -580,7 +583,7 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool a
                     && isfinite(prevLinear) && prevLinear > 1.0e-3f && prevLinear < 1.0e6f;
                 if (historySane && abs(prevLinear - prevClip.w) < 0.05f * prevClip.w)
                 {
-                    float3 feedback = prevHDRTex.SampleLevel(linearSampler, prevUv, 0.0f).rgb;
+                    float3 feedback = prevHDRTex.SampleLevel(linearSampler, safePrevUv, 0.0f).rgb;
                     feedback = clamp(feedback, float3(0, 0, 0), float3(64, 64, 64));
                     return feedback * max(rtgiParams.params3.y, 0.0f);
                 }

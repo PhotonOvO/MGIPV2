@@ -332,7 +332,7 @@ namespace demo
 				outputView,
 				!m_renderer->getRTReflectionRawView().isNull()
 					? m_renderer->getRTReflectionRawView() : outputView,
-				m_renderer->getLinearClampSampler(),
+				m_renderer->getLinearRepeatSampler(),
 				context.transientAllocator->getBufferHandle(),
 				cbvAlloc.offset,
 				sizeof(RTGIParamsCBV));

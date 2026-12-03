@@ -8576,7 +8576,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				 .textureView = m_introReferenceTarget.view()},
 			}};
 			const std::array<rhi::ArgumentWrite, 1> smpWrites{{
-				{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = m_linearClampSamplerHandle},
+				{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = m_linearRepeatSamplerHandle},
 			}};
 			device.updateArgumentTable(srvTable, srvWrites);
 			device.updateArgumentTable(uavTable, uavWrites);
@@ -12656,6 +12656,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.addressModeW = rhi::AddressMode::clampToEdge,
 			.debugName = "GPUDriven.linearClampSampler",
 		});
+		// Tiling repeat sampler for glTF bindless material textures in RT/PT kernels
+		// (matches RenderDevice's raster MaterialSampler so UV > 1 / < 0 wrap instead of streaking).
+		m_linearRepeatSamplerHandle = getRHIDevice().createSampler(rhi::SamplerDesc{
+			.magFilter = rhi::Filter::linear,
+			.minFilter = rhi::Filter::linear,
+			.mipmapMode = rhi::MipmapMode::linear,
+			.addressModeU = rhi::AddressMode::repeat,
+			.addressModeV = rhi::AddressMode::repeat,
+			.addressModeW = rhi::AddressMode::repeat,
+			.debugName = "GPUDriven.linearRepeatSampler",
+		});
 		// Manual PCF must compare individual depth texels. Filtering depth first and then
 		// comparing is not PCF and makes the result depend on sub-texel sampling phase.
 		m_shadowPointClampSamplerHandle = getRHIDevice().createSampler(rhi::SamplerDesc{
@@ -12995,6 +13006,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			getRHIDevice().destroySampler(m_linearClampSamplerHandle);
 		}
+		if (!m_linearRepeatSamplerHandle.isNull())
+		{
+			getRHIDevice().destroySampler(m_linearRepeatSamplerHandle);
+		}
 		if (!m_shadowPointClampSamplerHandle.isNull())
 		{
 			getRHIDevice().destroySampler(m_shadowPointClampSamplerHandle);
@@ -13009,6 +13024,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_finalColorInputArgumentLayout = {};
 		m_lightingSceneArgumentLayout = {};
 		m_linearClampSamplerHandle = {};
+		m_linearRepeatSamplerHandle = {};
 		m_shadowPointClampSamplerHandle = {};
 		m_iblCubeSamplerHandle = {};
 		m_iblLutSamplerHandle = {};

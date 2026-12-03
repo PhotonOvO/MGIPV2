@@ -1017,6 +1017,7 @@ namespace demo
 		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseResolvedImage() const { return m_rtgiDiffuseResolved; }
 		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_rtReflectionResolved; }
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
+		[[nodiscard]] rhi::SamplerHandle getLinearRepeatSampler() const { return m_linearRepeatSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
 		struct RTGITraceTables
 		{
@@ -2233,6 +2234,7 @@ namespace demo
 		rhi::ArgumentLayoutHandle m_finalColorInputArgumentLayout{};
 		std::vector<rhi::ArgumentTableHandle> m_finalColorInputArgumentTables;
 		rhi::SamplerHandle m_linearClampSamplerHandle{};
+		rhi::SamplerHandle m_linearRepeatSamplerHandle{};
 		rhi::SamplerHandle m_shadowPointClampSamplerHandle{};
 		rhi::SamplerHandle m_iblCubeSamplerHandle{};
 		rhi::SamplerHandle m_iblLutSamplerHandle{};

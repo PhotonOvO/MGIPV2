@@ -90,7 +90,7 @@ namespace demo
 		inputs.depthView = sceneView->sceneDepthView;
 		inputs.gbuffer0View = sceneView->gbufferViews[0];
 		inputs.gbuffer1View = sceneView->gbufferViews[1];
-		inputs.linearSampler = m_renderer->getLinearClampSampler();
+		inputs.linearSampler = m_renderer->getLinearRepeatSampler();
 
 		sharc.recordUpdate(m_renderer->getRenderDevice(), context, asManager,
 		                   m_renderer->getGeometryMaterialDB(), inputs);

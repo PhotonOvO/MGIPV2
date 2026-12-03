@@ -56,7 +56,8 @@ float2 introDirectionToEquirect(float3 d)
     d = normalize(d);
     const float u = atan2(d.z, d.x) / (2.0 * kIntroPi) + 0.5;
     const float v = asin(clamp(d.y, -1.0, 1.0)) / kIntroPi + 0.5;
-    return float2(u, 1.0 - v);
+    // Clamp V away from 0/1 so a repeat sampler wraps longitude U seamlessly without pole wrap.
+    return float2(u, clamp(1.0 - v, 0.0005, 0.9995));
 }
 
 float3 introEnvironmentRadiance(float3 d)

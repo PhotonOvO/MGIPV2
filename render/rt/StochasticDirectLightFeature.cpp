@@ -591,7 +591,7 @@ namespace demo
 			{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
-			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearClampSampler()},
+			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearRepeatSampler()},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> cbvWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::uniformBuffer,
@@ -812,7 +812,7 @@ namespace demo
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_rtaoRawView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
-			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearClampSampler()},
+			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearRepeatSampler()},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> cbvWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::uniformBuffer,
