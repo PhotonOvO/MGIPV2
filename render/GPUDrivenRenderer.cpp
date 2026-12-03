@@ -9428,9 +9428,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				// wants previous->current pixel displacement => negate, scale by full extent.
 				fgDesc.motionScaleX = -static_cast<float>(temporalExtent.width);
 				fgDesc.motionScaleY = -static_cast<float>(temporalExtent.height);
-				fgDesc.jitterX = m_currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
-				// Framebuffer Y-down vs NDC Y-up: negate the Y pixel jitter.
-				fgDesc.jitterY = -m_currentTAAJitterUv.y * static_cast<float>(temporalExtent.height);
+				fgDesc.jitterX = -m_currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
+				// Match MetalFXTemporalUpscale's jitter sign convention:
+				// projection[2][0/1] += jitterNdc shifts NDC by -jitterNdc -> fb X shift is
+				// -jitterUv.x * W, fb Y shift is +jitterUv.y * H (Y-flip cancels the minus).
+				fgDesc.jitterY = m_currentTAAJitterUv.y * static_cast<float>(temporalExtent.height);
 				const glm::mat4& proj = params.cameraUniforms->projection;
 				fgDesc.fovRadians = 2.0f * std::atan(1.0f / proj[1][1]);
 				// Reversed-Z [0,1] perspective depth row: near = B/(1+A), far = B/A.

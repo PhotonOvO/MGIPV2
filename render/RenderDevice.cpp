@@ -2095,9 +2095,10 @@ namespace demo
 			cmd.endEncoding();
 		});
 
-		// execute() retires its slot before reuse but does not block on this submission, so wait
-		// for the graphics queue to drain before mapping the staging buffer.
-		m_perFrame.frameScheduler.waitForAllFrames();
+		// execute() submits on the upload manager's own token (outside frameScheduler's ring), so
+		// waitForAllFrames() alone did not wait for the copy submission to finish — causing torn/
+		// black top scanlines in PNG dumps when the CPU mapped staging ahead of the GPU blit.
+		m_device.device->waitIdle();
 
 		const rhi::Result<rhi::MappedBufferRange> mapped =
 			m_device.device->mapBufferRange(staging, rhi::BufferMapDesc{

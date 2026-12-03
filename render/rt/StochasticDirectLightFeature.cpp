@@ -318,9 +318,9 @@ namespace demo
 		// through the sink before returning (C-S-1), so the local clear loop is gone.
 		UploadClearSink clearSink(executeUpload);
 		SignalPolicy policy{};
-		policy.denoiseIterations = 3u;
+		policy.denoiseIterations = 2u;
 		policy.depthTolerance = 0.10f; // single linear depth space (T034)
-		policy.maxHistoryLength = 8u;
+		policy.maxHistoryLength = 20u; // 1-ray soft sun penumbra needs >=16 frames to stop boiling on edges
 		m_signalRegistry.release(device);
 		m_directDiffuseSignal = m_signalRegistry.create(
 			device, clearSink, RTSignalKind::DirectDiffuse, "RTDirectDiffuse", extent, 1.0f, policy);
@@ -695,9 +695,9 @@ namespace demo
 		const SignalPolicy policy = directSignalPolicy();
 		base.maxHistoryFrames = policy.maxHistoryLength;
 		base.depthTolerance = policy.depthTolerance;
-		base.fastHistoryMaxFrames = 2u;
-		base.spatialIterations = 1u;
-		base.varianceClampSigma = 1.75f;
+		base.fastHistoryMaxFrames = 3u;
+		base.spatialIterations = policy.denoiseIterations;
+		base.varianceClampSigma = 2.0f;
 		base.antiLagStrength = 1.0f;
 		base.rawHasHitDistance = true;
 		base.hitDistAdaptiveStrength = 1.0f;
