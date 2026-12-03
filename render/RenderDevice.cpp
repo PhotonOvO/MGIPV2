@@ -165,11 +165,15 @@ namespace demo
 
 		[[nodiscard]] rhi::TextureFormat findPortableDepthFormat(rhi::Device& device)
 		{
+			// Reversed-Z [0,1] (near=0.1, far=100) requires floating-point depth: D16_UNORM
+			// quantizes world-space depth to 1.5–10 cm beyond 10 m, causing depth-prepass/GBuffer
+			// Z-fighting, CSM shadow acne, RT ray self-intersection flickering, and pixel-format
+			// mismatches with MetalFX (Depth32Float).
 			for (rhi::TextureFormat fmt : {
-					 rhi::TextureFormat::d16Unorm,
 					 rhi::TextureFormat::d32Sfloat,
 					 rhi::TextureFormat::d32SfloatS8,
 					 rhi::TextureFormat::d24UnormS8,
+					 rhi::TextureFormat::d16Unorm,
 				 })
 			{
 				if (device.isFormatSupported(fmt, rhi::FormatFeatureFlag::depthStencilAttachment)

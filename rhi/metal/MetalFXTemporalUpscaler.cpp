@@ -53,14 +53,18 @@ void MetalFXTemporalUpscaler::releaseOutput()
 
 void MetalFXTemporalUpscaler::resize(uint32_t inputWidth, uint32_t inputHeight,
                                      uint32_t outputWidth, uint32_t outputHeight,
-                                     bool depthReversed)
+                                     bool depthReversed,
+                                     MTL::PixelFormat depthFormat)
 {
   if(!m_supported || inputWidth == 0 || inputHeight == 0 ||
      outputWidth == 0 || outputHeight == 0)
     return;
+  if(depthFormat == MTL::PixelFormatInvalid)
+    depthFormat = MTL::PixelFormatDepth32Float;
   if(inputWidth == m_inputWidth && inputHeight == m_inputHeight &&
      outputWidth == m_outputWidth && outputHeight == m_outputHeight &&
-     depthReversed == m_depthReversed && m_scaler != nullptr)
+     depthReversed == m_depthReversed && depthFormat == m_depthFormat &&
+     m_scaler != nullptr)
     return;
 
   if(m_scaler != nullptr)
@@ -76,7 +80,7 @@ void MetalFXTemporalUpscaler::resize(uint32_t inputWidth, uint32_t inputHeight,
   desc->setOutputWidth(outputWidth);
   desc->setOutputHeight(outputHeight);
   desc->setColorTextureFormat(MTL::PixelFormatRGBA16Float);
-  desc->setDepthTextureFormat(MTL::PixelFormatDepth32Float);
+  desc->setDepthTextureFormat(depthFormat);
   desc->setMotionTextureFormat(MTL::PixelFormatRG16Float);
   desc->setOutputTextureFormat(MTL::PixelFormatRGBA16Float);
   m_scaler = desc->newTemporalScaler(m_device, m_compiler);
@@ -110,6 +114,7 @@ void MetalFXTemporalUpscaler::resize(uint32_t inputWidth, uint32_t inputHeight,
   m_outputWidth = outputWidth;
   m_outputHeight = outputHeight;
   m_depthReversed = depthReversed;
+  m_depthFormat = depthFormat;
 }
 
 void MetalFXTemporalUpscaler::encode(MTL4::CommandBuffer* commandBuffer,

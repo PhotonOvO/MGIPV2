@@ -165,7 +165,8 @@ namespace demo
 			return;
 		}
 
-		const rhi::Extent2D extent = m_renderer->getSceneExtent();
+		const rhi::Extent2D renderExtent = m_renderer->getSceneExtent();
+		const rhi::Extent2D displayExtent = m_renderer->getDisplayExtent();
 		const PipelineHandle pipelineHandle = m_renderer->getTAAResolveExecutionPipelineHandle();
 		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
 		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
@@ -175,7 +176,8 @@ namespace demo
 			&& !sceneView->velocityImage.isNull() && !sceneView->velocityView.isNull()
 			&& !sceneView->sceneColorHistoryReadImage.isNull() && !sceneView->sceneColorHistoryReadView.isNull()
 			&& !sceneView->sceneColorHistoryWriteImage.isNull() && !sceneView->sceneColorHistoryWriteView.isNull()
-			&& extent.width > 0u && extent.height > 0u
+			&& renderExtent.width > 0u && renderExtent.height > 0u
+			&& displayExtent.width > 0u && displayExtent.height > 0u
 			&& !pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull()
 			&& !context.executor->getTextureRHIHandle(kPassSceneColorHdrHandle).isNull()
 			&& !context.executor->getTextureRHIHandle(kPassVelocityHandle).isNull()
@@ -196,14 +198,14 @@ namespace demo
 			.clearColor = {0.0f, 0.0f, 0.0f, 1.0f},
 		};
 		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(rhi::RenderPassDesc{
-			.renderArea = {{0, 0}, extent},
+			.renderArea = {{0, 0}, displayExtent},
 			.colorTargets = std::span{&colorTarget, 1},
 			.depthTarget = nullptr,
 		});
 		enc->setViewport(rhi::Viewport{
-			0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f
+			0.0f, 0.0f, static_cast<float>(displayExtent.width), static_cast<float>(displayExtent.height), 0.0f, 1.0f
 		});
-		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
+		enc->setScissor(rhi::Rect2D{{0, 0}, displayExtent});
 		enc->setPipeline(pipelineHandle);
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
@@ -213,13 +215,14 @@ namespace demo
 			                     options.bloomIntensity,
 			                     options.bloomThreshold,
 			                     options.enableBloom ? 1.0f : 0.0f),
-			.params1 = glm::vec4(1.0f / static_cast<float>(std::max(1u, extent.width)),
-			                     1.0f / static_cast<float>(std::max(1u, extent.height)),
-			                     1.0f / static_cast<float>(std::max(1u, extent.width)),
-			                     1.0f / static_cast<float>(std::max(1u, extent.height))),
-			// params2.xy = 当前帧 jitter（像素单位），filterInput 的 Lanczos 核中心
-			.params2 = glm::vec4(m_renderer->getCurrentTAAJitterUv().x * static_cast<float>(extent.width),
-			                     m_renderer->getCurrentTAAJitterUv().y * static_cast<float>(extent.height),
+			// params1.xy = render-res input texel; params1.zw = display-res history texel.
+			.params1 = glm::vec4(1.0f / static_cast<float>(std::max(1u, renderExtent.width)),
+			                     1.0f / static_cast<float>(std::max(1u, renderExtent.height)),
+			                     1.0f / static_cast<float>(std::max(1u, displayExtent.width)),
+			                     1.0f / static_cast<float>(std::max(1u, displayExtent.height))),
+			// params2.xy = 当前帧 jitter（render-res 像素单位），filterInput 的 Lanczos 核中心
+			.params2 = glm::vec4(m_renderer->getCurrentTAAJitterUv().x * static_cast<float>(renderExtent.width),
+			                     m_renderer->getCurrentTAAJitterUv().y * static_cast<float>(renderExtent.height),
 			                     0.0f, 0.0f),
 			.params3 = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
 			// params4 = TAA 特性开关：filterInput / varianceBox / lottes / catmullRom

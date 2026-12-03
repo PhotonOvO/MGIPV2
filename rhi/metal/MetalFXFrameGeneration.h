@@ -76,7 +76,8 @@ public:
 private:
   void presentThreadFunction();
   void pacingThreadFunction();
-  void ensureInterpolator(uint32_t inputWidth, uint32_t inputHeight);
+  void ensureInterpolator(uint32_t inputWidth, uint32_t inputHeight,
+                          MTL::PixelFormat depthFormat = MTL::PixelFormatDepth32Float);
   void releaseTargets();
   void copyTexture(MTL4::CommandBuffer* commandBuffer, MTL::Texture* dest,
                    MTL::Texture* src);
@@ -109,6 +110,7 @@ private:
   uint32_t m_height{0};
   uint32_t m_inputWidth{0};
   uint32_t m_inputHeight{0};
+  MTL::PixelFormat m_depthFormat{MTL::PixelFormatDepth32Float};
   uint32_t m_bufferIndex{0};
   float m_minDuration{0.0f};
 

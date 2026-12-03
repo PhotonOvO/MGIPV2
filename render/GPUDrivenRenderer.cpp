@@ -9424,10 +9424,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				rhi::Swapchain::FrameGenerationDesc fgDesc{};
 				fgDesc.depth = getSceneDepthImage();
 				fgDesc.motion = getVelocityImage();
-				// Engine velocity is (currentUv - previousUv) in framebuffer UV; MetalFX
-				// wants previous->current pixel displacement => negate, scale by full extent.
+				// Match MetalFXTemporalUpscaler: velocity is (currentUv - previousUv) in
+				// framebuffer UV (Y-down), so X negates and Y keeps +height.
 				fgDesc.motionScaleX = -static_cast<float>(temporalExtent.width);
-				fgDesc.motionScaleY = -static_cast<float>(temporalExtent.height);
+				fgDesc.motionScaleY = static_cast<float>(temporalExtent.height);
 				fgDesc.jitterX = -m_currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
 				// Match MetalFXTemporalUpscale's jitter sign convention:
 				// projection[2][0/1] += jitterNdc shifts NDC by -jitterNdc -> fb X shift is

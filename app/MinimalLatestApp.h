@@ -386,7 +386,7 @@ public:
       m_debugOptions.enableTAA = false;
       m_debugOptions.upscalingMode = 3; // MetalFX temporal
       m_debugOptions.renderScale = 0.5f;
-      m_debugOptions.frameGeneration = true;
+      m_debugOptions.frameGeneration = !m_automationOptions.noFrameGeneration;
     }
 
     if(m_automationOptions.noTestLights)

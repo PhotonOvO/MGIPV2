@@ -1475,7 +1475,8 @@ TextureHandle MetalDevice::encodeTemporalUpscale(
     return {};
 
   m_temporalUpscaler.resize(desc.inputWidth, desc.inputHeight,
-                            desc.outputWidth, desc.outputHeight, desc.depthReversed);
+                            desc.outputWidth, desc.outputHeight, desc.depthReversed,
+                            depth->nativeTexture->pixelFormat());
 
   // Prefer an external output (e.g. the TAA history texture the post chain already
   // reads); otherwise the backend owns and registers a display-res output.

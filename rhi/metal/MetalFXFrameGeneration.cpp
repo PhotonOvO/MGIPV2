@@ -180,12 +180,16 @@ void MetalFXFrameGeneration::releaseTargets()
   }
 }
 
-void MetalFXFrameGeneration::ensureInterpolator(uint32_t inputWidth, uint32_t inputHeight)
+void MetalFXFrameGeneration::ensureInterpolator(uint32_t inputWidth, uint32_t inputHeight,
+                                                MTL::PixelFormat depthFormat)
 {
   if(!m_supported || m_device == nullptr || m_compiler == nullptr ||
      m_width == 0 || m_height == 0 || inputWidth == 0 || inputHeight == 0)
     return;
-  if(m_interpolator != nullptr && m_inputWidth == inputWidth && m_inputHeight == inputHeight)
+  if(depthFormat == MTL::PixelFormatInvalid)
+    depthFormat = MTL::PixelFormatDepth32Float;
+  if(m_interpolator != nullptr && m_inputWidth == inputWidth && m_inputHeight == inputHeight
+     && m_depthFormat == depthFormat)
     return;
   if(m_interpolator != nullptr)
   {
@@ -200,12 +204,13 @@ void MetalFXFrameGeneration::ensureInterpolator(uint32_t inputWidth, uint32_t in
   desc->setOutputHeight(m_height);
   desc->setColorTextureFormat(MTL::PixelFormatBGRA8Unorm);
   desc->setOutputTextureFormat(MTL::PixelFormatBGRA8Unorm);
-  desc->setDepthTextureFormat(MTL::PixelFormatDepth32Float);
+  desc->setDepthTextureFormat(depthFormat);
   desc->setMotionTextureFormat(MTL::PixelFormatRG16Float);
   m_interpolator = desc->newFrameInterpolator(m_device, m_compiler);
   desc->release();
   m_inputWidth = inputWidth;
   m_inputHeight = inputHeight;
+  m_depthFormat = depthFormat;
 }
 
 void MetalFXFrameGeneration::resize(uint32_t width, uint32_t height)
@@ -308,6 +313,8 @@ void MetalFXFrameGeneration::encodeBackBufferCopy(MTL4::CommandBuffer* commandBu
   encoder->barrierAfterQueueStages(MTL::StageAll, MTL::StageBlit,
                                    MTL4::VisibilityOptionDevice);
   encoder->copyFromTexture(source, dest);
+  encoder->barrierAfterStages(MTL::StageBlit, MTL::StageAll,
+                              MTL4::VisibilityOptionDevice);
   encoder->endEncoding();
 }
 
@@ -324,7 +331,10 @@ void MetalFXFrameGeneration::encodeInterpolation(
   const uint32_t inH = (motion != nullptr)
     ? static_cast<uint32_t>(motion->height())
     : ((depth != nullptr) ? static_cast<uint32_t>(depth->height()) : m_height);
-  ensureInterpolator(inW, inH);
+  const MTL::PixelFormat depthFmt = (depth != nullptr)
+    ? depth->pixelFormat()
+    : MTL::PixelFormatDepth32Float;
+  ensureInterpolator(inW, inH, depthFmt);
   if(m_interpolator == nullptr)
     return;
   if(m_fgResidencySet != nullptr)
@@ -336,11 +346,13 @@ void MetalFXFrameGeneration::encodeInterpolation(
   m_interpolator->setDepthTexture(depth);
   m_interpolator->setMotionTexture(motion);
   m_interpolator->setOutputTexture(m_interpolationOutputs[current]);
+  m_interpolator->setDepthReversed(true);
   m_interpolator->setMotionVectorScaleX(motionScaleX);
   m_interpolator->setMotionVectorScaleY(motionScaleY);
   m_interpolator->setJitterOffsetX(jitterX);
   m_interpolator->setJitterOffsetY(jitterY);
-  m_interpolator->setFieldOfView(fovRadians);
+  // MTLFXFrameInterpolator.fieldOfView is vertical FOV in degrees.
+  m_interpolator->setFieldOfView(fovRadians * 57.29577951308232f);
   m_interpolator->setNearPlane(nearZ);
   m_interpolator->setFarPlane(farZ);
   m_interpolator->setAspectRatio(aspect);

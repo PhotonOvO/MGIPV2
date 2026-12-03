@@ -29,10 +29,11 @@ public:
   [[nodiscard]] bool supported() const noexcept { return m_supported; }
 
   // (Re)create the scaler and the display-resolution output texture. No-op when
-  // the dimensions are unchanged. Zero dimensions are ignored (pre-layout).
+  // the dimensions and depth format are unchanged. Zero dimensions are ignored (pre-layout).
   void resize(uint32_t inputWidth, uint32_t inputHeight,
               uint32_t outputWidth, uint32_t outputHeight,
-              bool depthReversed);
+              bool depthReversed,
+              MTL::PixelFormat depthFormat = MTL::PixelFormatDepth32Float);
 
   // Encode one temporal-upscale pass onto the frame's Metal 4 command buffer.
   // color/depth/motion are input-resolution textures; jitter is the raw Halton
@@ -61,5 +62,6 @@ private:
   uint32_t m_outputWidth{0};
   uint32_t m_outputHeight{0};
   bool m_depthReversed{true};
+  MTL::PixelFormat m_depthFormat{MTL::PixelFormatDepth32Float};
 };
 } // namespace demo::rhi::metal

@@ -1591,8 +1591,9 @@ float4 fragmentTAAResolveMain(VSOutput input) : SV_Target
     const bool useLottes      = postProcess.params4.z > 0.5;
     const bool useCatmullRom  = postProcess.params4.w > 0.5;
     const float2 jitterPx     = postProcess.params2.xy;
-    const float2 texel        = postProcess.params1.zw;
-    const float2 jitterUv     = jitterPx * texel;
+    const float2 inputTexel   = postProcess.params1.xy;
+    const float2 historyTexel = postProcess.params1.zw;
+    const float2 jitterUv     = jitterPx * inputTexel;
 
     // --- 1. velocity 重投影 ---
     // filterInput=true 时 resolve 重建未抖动像素中心，velocity 需在当前抖动覆盖位置采样；
@@ -1602,9 +1603,9 @@ float4 fragmentTAAResolveMain(VSOutput input) : SV_Target
     float2 historyUv = targetCurrentUv - velocity;
 
     // --- 2. 历史采样（Catmull-Rom 5-tap 或双线性）---
-    float2 texSize = 1.0 / texel;
+    float2 historyTexSize = 1.0 / historyTexel;
     float3 historyRgb = useCatmullRom
-        ? sampleCatmullRom5Tap(kSceneColorHistoryReadIndex, historyUv, texSize)
+        ? sampleCatmullRom5Tap(kSceneColorHistoryReadIndex, historyUv, historyTexSize)
         : getBindlessTexture(kSceneColorHistoryReadIndex).SampleLevel(historyUv, 0).rgb;
     const float historyAlpha =
         getBindlessTexture(kSceneColorHistoryReadIndex).SampleLevel(historyUv, 0.0).a;
@@ -1618,22 +1619,22 @@ float4 fragmentTAAResolveMain(VSOutput input) : SV_Target
     // --- 2.5 运动感知门控：velocity 转像素单位，用于降低运动像素的历史权重并禁用静态假设启发式 ---
     // 相机/物体运动使像素覆盖不同表面，此时 (a) 防火花上限不应以旧表面亮度为基准，
     // (b) Lottes 不应在亮度差时锁死历史，(c) 应降低 blendWeight 加速收敛到当前帧。
-    const float2 velocityPixels = velocity * texSize;
+    const float2 velocityPixels = velocity * historyTexSize;
     const float  motionPixels   = length(velocityPixels);
     const float  motionFactor   = smoothstep(0.25, 2.0, motionPixels);
 
     // --- 3. 3x3 邻域采样（保留 RGB，供输入滤波与 clamp 盒共用）---
     // 顺序：[-1,-1][0,-1][1,-1][-1,0][0,0][1,0][-1,1][0,1][1,1]
     float3 rgbS[9];
-    rgbS[0] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-texel.x, -texel.y), 0).rgb;
-    rgbS[1] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( 0.0,     -texel.y), 0).rgb;
-    rgbS[2] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( texel.x, -texel.y), 0).rgb;
-    rgbS[3] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-texel.x,  0.0    ), 0).rgb;
+    rgbS[0] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-inputTexel.x, -inputTexel.y), 0).rgb;
+    rgbS[1] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( 0.0,          -inputTexel.y), 0).rgb;
+    rgbS[2] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( inputTexel.x, -inputTexel.y), 0).rgb;
+    rgbS[3] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-inputTexel.x,  0.0         ), 0).rgb;
     rgbS[4] = currentColor;
-    rgbS[5] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( texel.x,  0.0    ), 0).rgb;
-    rgbS[6] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-texel.x,  texel.y), 0).rgb;
-    rgbS[7] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( 0.0,      texel.y), 0).rgb;
-    rgbS[8] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( texel.x,  texel.y), 0).rgb;
+    rgbS[5] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( inputTexel.x,  0.0         ), 0).rgb;
+    rgbS[6] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2(-inputTexel.x,  inputTexel.y), 0).rgb;
+    rgbS[7] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( 0.0,           inputTexel.y), 0).rgb;
+    rgbS[8] = getBindlessTexture(kSceneColorHdrIndex).SampleLevel(input.uv + float2( inputTexel.x,  inputTexel.y), 0).rgb;
 
     // --- 4. filterInput：以 jitter 为中心的 Lanczos 核重建像素中心的“未抖动”当前值 ---
     // 本引擎 jitter 经 projection[2][0/1] 加偏移后，渲染图 R(p) = 真实场景 S(p + jitterPx)，
