@@ -506,6 +506,7 @@ public:
       rtgiConfig.rtgiTemporalEnabled = on;
       rtgiConfig.rtgiSpatialEnabled = on;
       m_renderer.setDDGIConfig(rtgiConfig);
+      LOGW("[RTGI] MGIP_RTGI_DENOISE=%s overrides temporal=%d spatial=%d", denoiseEnv, on ? 1 : 0, on ? 1 : 0);
     }
 
     // MGIP_RTGI_TEMPORAL=0 / MGIP_RTGI_SPATIAL=0 isolate the two reconstruction stages
@@ -516,12 +517,14 @@ public:
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
       rtgiConfig.rtgiTemporalEnabled = std::strtof(tEnv, nullptr) != 0.0f;
       m_renderer.setDDGIConfig(rtgiConfig);
+      LOGW("[RTGI] MGIP_RTGI_TEMPORAL=%s overrides temporal=%d", tEnv, rtgiConfig.rtgiTemporalEnabled ? 1 : 0);
     }
     if(const char* sEnv = std::getenv("MGIP_RTGI_SPATIAL"); sEnv != nullptr)
     {
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
       rtgiConfig.rtgiSpatialEnabled = std::strtof(sEnv, nullptr) != 0.0f;
       m_renderer.setDDGIConfig(rtgiConfig);
+      LOGW("[RTGI] MGIP_RTGI_SPATIAL=%s overrides spatial=%d", sEnv, rtgiConfig.rtgiSpatialEnabled ? 1 : 0);
     }
 
     // MGIP_RTGI_SCALE=<0.5..1.0> overrides the RTGI trace/denoise resolution scale so the
