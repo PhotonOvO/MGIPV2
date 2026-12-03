@@ -54,7 +54,7 @@ float3 introIndirectTracePath(float3 origin, float3 normal, float3 dir, uint pix
             break;
         }
 
-        const float3 stepPos = pathOrigin + pathDir * stepRes.rayT;
+        const float3 stepPos = pathOriginBiased + pathDir * stepRes.rayT;
         if (bounce == 0u)
         {
             firstHitDistance = stepRes.rayT;

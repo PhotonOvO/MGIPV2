@@ -116,7 +116,7 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
                 break;
             }
 
-            const float3 hitPosition = pathOrigin + pathDir * hitRes.rayT;
+            const float3 hitPosition = pathOriginBiased + pathDir * hitRes.rayT;
             if (bounce == 0u)
             {
                 distanceSum += hitRes.rayT;

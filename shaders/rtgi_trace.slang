@@ -57,6 +57,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
         const uint bounceCount = max(uint(rtgiParams.params1.w + 0.5f), 1u);
         float3 throughput = float3(1, 1, 1);
         float3 pathOrigin = radianceOffset;
+        float3 pathNormal = normal;
         float3 pathDir = rayDir;
         uint vertexSeed = pixelHash + rayIndex * 2654435761u;
 
@@ -68,7 +69,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             // which is why it passed while the interior stayed dark.
             float pathTMin = 0.0f;
             const float3 pathOriginBiased =
-                rtTransportVisibilityOrigin(pathOrigin, normal, pathDir, rtgiParams.params1.x, pathTMin);
+                rtTransportVisibilityOrigin(pathOrigin, pathNormal, pathDir, rtgiParams.params1.x, pathTMin);
             const RTHitResult stepRes =
                 rtTraceClosestHitRay(pathOriginBiased, pathDir, pathTMin, maxDistance);
             if (!stepRes.hit)
@@ -81,7 +82,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 break;
             }
 
-            const float3 stepPos = pathOrigin + pathDir * stepRes.rayT;
+            const float3 stepPos = pathOriginBiased + pathDir * stepRes.rayT;
             if (bounce == 0u)
             {
                 hitDistSum += stepRes.rayT;
@@ -160,6 +161,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             // Continue from the vertex with a cosine-weighted direction.
             vertexSeed = rtgiHash(vertexSeed ^ 0x9E3779B9u);
             pathOrigin = stepPos + stepNormal * max(rtgiParams.params1.y, 0.0f);
+            pathNormal = stepNormal;
             pathDir = rtgiCosineHemisphere(
                 float2(frac(rtgiRadicalInverse(vertexSeed) + jitter),
                        rtgiRadicalInverse(vertexSeed * 2246822519u)),

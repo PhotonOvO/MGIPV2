@@ -302,10 +302,13 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
 
         // At the terminal bounce, bootstrap from the previous frame's resolved SHaRC cache
         // (NVIDIA SHaRC temporal multi-bounce feedback) BEFORE propagating into the window so
-        // `h`'s direct light is never double-counted.
+        // `h`'s direct light is never double-counted. If the cache misses at the terminal bounce,
+        // shoot one cosine Sky NEE visibility ray (matching rt_hit_shading.slang) so exterior
+        // skylight still reaches the last vertex instead of truncating to zero.
         float3 termRad = localRad;
         if (bounce + 1u >= maxBounces)
         {
+            bool bootstrapped = false;
             uint prevBucket, prevTag;
             sharcHashSpatial(h.position, h.normal, cameraPos, sceneScale, prevBucket, prevTag);
             [unroll]
@@ -325,6 +328,7 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
                         if (all(isfinite(prevRad)))
                         {
                             termRad = max(prevRad, float3(0.0f, 0.0f, 0.0f));
+                            bootstrapped = true;
                         }
                     }
                     break;
@@ -332,6 +336,15 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
                 if (stored == 0u)
                 {
                     break;
+                }
+            }
+            if (!bootstrapped)
+            {
+                const float3 skyDir = introCosineHemisphere(introRngNext2(rng), h.normal);
+                const float skyBias = 0.005f * (1.0f + length(h.position - cameraPos) * 0.02f);
+                if (sharcTraceVisibility(h.position + h.normal * skyBias, skyDir, 1.0e4f))
+                {
+                    termRad += h.albedo * sharcSampleEnv(skyDir);
                 }
             }
         }
