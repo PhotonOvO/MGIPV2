@@ -185,7 +185,7 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 historyColor = float3(0, 0, 0);
     float historyLen = 0.0;
     float prevFastLuma = 0.0;
-    float prevMoment2 = 0.0;
+    float prevTemporalStd = 0.0;
     float prevHitDist = rawHitDist;
 
     if(prevClip.w > 0.0 && all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
@@ -255,8 +255,8 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
             historyColor = acc / wsum;
             historyLen = lenAcc / wsum;
             const float4 prevAux = auxAcc / wsum;
-            prevFastLuma = prevAux.r;
-            prevMoment2 = max(prevAux.g, 0.0);
+            prevFastLuma = clamp(prevAux.r, 0.0, 1024.0);
+            prevTemporalStd = clamp(prevAux.g, 0.0, 1024.0);
             prevHitDist = max(prevAux.b, 0.0);
             historyLen = clamp(historyLen, 0.0, maxSlowFrames);
         }
@@ -276,7 +276,12 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
             for(int nx = -1; nx <= 1; ++nx)
             {
                 const int2 sc = clamp(coord + int2(nx, ny), int2(0, 0), int2(size) - int2(1, 1));
-                const float3 c = temporalRaw.Load(int3(sc, 0)).rgb;
+                float3 c = temporalRaw.Load(int3(sc, 0)).rgb;
+                if(!all(isfinite(c)))
+                {
+                    c = float3(0, 0, 0);
+                }
+                c = clamp(max(c, float3(0, 0, 0)), float3(0, 0, 0), float3(1024, 1024, 1024));
                 m1 += c;
                 m2 += c * c;
             }
@@ -285,15 +290,18 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         neighStd = sqrt(max(m2 * (1.0 / 9.0) - neighMean * neighMean, float3(0, 0, 0)));
     }
 
-    const float rawLuma = temporalLuminance(max(raw.rgb, float3(0, 0, 0)));
-    const float neighLuma = temporalLuminance(max(neighMean, float3(0, 0, 0)));
+    const float rawLuma = min(temporalLuminance(max(raw.rgb, float3(0, 0, 0))), 1024.0);
+    const float neighLuma = min(temporalLuminance(max(neighMean, float3(0, 0, 0))), 1024.0);
 
     // --- NRD ReBLUR Fast / Slow Dual-History Anti-Lag ---
     const float fastLen = min(historyLen + 1.0, maxFastFrames);
     const float fastAlpha = 1.0 / fastLen;
     // Feed neighborhood-smoothed luminance into fast history to resist single-sample Monte Carlo noise
-    // while still reacting within 2-3 frames to real shadow / light / disocclusion changes.
-    const float fastInputLuma = (antiLagStrength > 0.0) ? lerp(rawLuma, neighLuma, 0.5) : rawLuma;
+    // while preventing a single adjacent specular firefly from poisoning a dark pixel's fast history.
+    const float safeNeighLuma = (historyLen > 0.0)
+        ? min(neighLuma, max(rawLuma, prevFastLuma) * 2.0 + 0.5)
+        : neighLuma;
+    const float fastInputLuma = (antiLagStrength > 0.0) ? lerp(rawLuma, safeNeighLuma, 0.5) : rawLuma;
     const float newFastLuma = (historyLen > 0.0) ? lerp(prevFastLuma, fastInputLuma, fastAlpha) : fastInputLuma;
 
     float effectiveHistoryLen = historyLen;
@@ -306,7 +314,7 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         // wobble produced a 0.2-0.4 relative ratio, the anti-lag latched on every frame
         // and `historyLen` never grew past ~8 -- which is exactly the permanent GI
         // flicker. The 0.25 luminance floor keeps the ratio small at low radiance.
-        const float noiseEstimate = max(temporalLuminance(neighStd) * 2.5, 0.01);
+        const float noiseEstimate = max(max(temporalLuminance(neighStd), prevTemporalStd) * 2.5, 0.01);
         const float absDiff = abs(newFastLuma - slowLuma);
         const float relDiff = absDiff / max(newFastLuma + slowLuma + noiseEstimate, 0.25);
         const float antiLag = smoothstep(0.35, 0.90, relDiff) * antiLagStrength
@@ -315,23 +323,20 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     // Optional neighbourhood variance clamping (disabled when sigma == 0 for exact white furnace).
-    // The box half-width MUST be derived from the *temporal* variance, not from the spatial
-    // spread of the 3x3 raw neighbourhood: in a smooth GI field that spatial sigma is ~0.002
-    // while a single 8spp sample fluctuates by ~0.02, so clamping to mean +/- 2*spatialSigma
-    // snapped the accumulated history back onto the current noisy frame every frame. That made
-    // historyLen never grow (temporal-only was only 5% smoother than raw bypass) and produced
-    // the persistent GI flicker. E[L^2] - E[L]^2 is the estimator variance we actually want.
+    // Combine temporal standard deviation with per-channel spatial std:
+    // - In smooth GI fields (neighStd ~ 0.002), temporalStd dominates so history converges smoothly.
+    // - Next to a single specular highlight/firefly (neighStd >> neighMean), spatial std widens
+    //   the box so `boxMin = neighMean - softSigma` drops to 0 instead of pulling dark neighbors
+    //   UP into bright 3x3 blocks, and `boxMax` does not clip legitimate 1-pixel highlights down.
     if(effectiveHistoryLen > 0.0 && varianceClampSigma > 0.0)
     {
-        const float slowLumaClamp = temporalLuminance(max(historyColor, float3(0, 0, 0)));
-        const float temporalVariance = max(prevMoment2 - slowLumaClamp * slowLumaClamp, 0.0);
-        const float temporalSigma = sqrt(temporalVariance);
-        // Relative floor: even a converged estimator keeps ~1/sqrt(spp * historyLen) noise.
         const float relativeFloor =
             max(temporalLuminance(neighMean), 0.02) * 0.35 / sqrt(max(effectiveHistoryLen, 1.0));
-        const float softSigma = max(temporalSigma * varianceClampSigma, relativeFloor);
-        const float3 boxMin = max(neighMean - softSigma, float3(0, 0, 0));
-        const float3 boxMax = neighMean + softSigma;
+        const float3 softSigma =
+            max(max(float3(prevTemporalStd, prevTemporalStd, prevTemporalStd), neighStd) * varianceClampSigma,
+                float3(relativeFloor, relativeFloor, relativeFloor));
+        const float3 boxMin = max(min(neighMean - softSigma, raw.rgb), float3(0, 0, 0));
+        const float3 boxMax = max(neighMean + softSigma, raw.rgb);
         historyColor = clamp(historyColor, boxMin, boxMax);
     }
 
@@ -344,10 +349,16 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     const float3 clampedOut = clamp(max(blended, float3(0, 0, 0)), float3(0, 0, 0), float3(1024, 1024, 1024));
 
-    // Temporal 2nd moment E[L^2] for variance-guided A-Trous spatial filtering.
-    const float newMoment2 = (effectiveHistoryLen > 0.0)
-        ? lerp(prevMoment2, rawLuma * rawLuma, alpha)
-        : (rawLuma * rawLuma + dot(neighStd, neighStd));
+    // Running temporal standard deviation (stored directly in FP16 aux.g instead of E[L^2]).
+    // Storing rawLuma^2 in RGBA16F overflowed to +INF whenever rawLuma > 255 (sunlit highlights),
+    // which poisoned spatial edge-stopping and reset anti-lag on every bright specular pixel.
+    const float slowOutLuma = min(temporalLuminance(clampedOut), 1024.0);
+    const float devLuma = abs(rawLuma - slowOutLuma);
+    const float initStd = min(temporalLuminance(neighStd), 1024.0);
+    const float newVar = (effectiveHistoryLen > 0.0)
+        ? lerp(prevTemporalStd * prevTemporalStd, devLuma * devLuma, alpha)
+        : (initStd * initStd);
+    const float newTemporalStd = min(sqrt(max(newVar, 0.0)), 1024.0);
 
     // Temporally stabilized hit / occluder distance (fast 6-frame window so penumbra/contact updates quickly).
     float newHitDist = rawHitDist;
@@ -367,9 +378,6 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
-    // Store normalized slow variance directly in .a for fast access in spatial pass?
-    // Keep .a = slowLuma so spatial computes true Var = max(0, moment2 - slowLuma^2).
-    const float slowOutLuma = temporalLuminance(clampedOut);
     temporalOutput[dispatchThreadId.xy] = float4(clampedOut, newLen);
-    temporalAuxOutput[dispatchThreadId.xy] = float4(newFastLuma, newMoment2, newHitDist, slowOutLuma);
+    temporalAuxOutput[dispatchThreadId.xy] = float4(min(newFastLuma, 1024.0), newTemporalStd, newHitDist, slowOutLuma);
 }

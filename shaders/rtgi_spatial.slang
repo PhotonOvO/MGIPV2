@@ -120,11 +120,14 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 centerWorld = spatialReconstructWorld(centerUv, centerDepth);
     const float viewDist = max(length(camera.cameraPosition - centerWorld), 0.05);
 
-    // 3x3 Gaussian-smoothed temporal variance estimate (SVGF / NRD ReBLUR) + filtered hit distance.
+    // 3x3 bilateral-weighted Gaussian temporal std estimate (SVGF / NRD ReBLUR) + filtered hit distance.
+    // aux.g now stores temporal std directly (clamped <= 1024) rather than E[L^2] to prevent FP16 overflow.
+    // Weight variance taps by normal and luminance proximity so a bright specular highlight on an adjacent
+    // pixel cannot inflate lumDenom and smear white blobs into dark neighbours.
     float varSum = 0.0;
     float varWeight = 0.0;
     const float4 centerAux = spatialAux.Load(int3(coord, 0));
-    const float hitDist = max(centerAux.b, 0.0);
+    const float hitDist = (all(isfinite(centerAux))) ? max(centerAux.b, 0.0) : 0.0;
     const float gk[3] = { 0.25, 0.5, 0.25 };
     [unroll]
     for(int vy = -1; vy <= 1; ++vy)
@@ -134,9 +137,25 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             const int2 vc = clamp(coord + int2(vx, vy), int2(0, 0), int2(size) - int2(1, 1));
             const float4 aux = spatialAux.Load(int3(vc, 0));
-            const float v = max(aux.g - aux.a * aux.a, 0.0);
-            const float gw = gk[vx + 1] * gk[vy + 1];
-            varSum += v * gw;
+            if(!all(isfinite(aux)))
+            {
+                continue;
+            }
+            const float s = clamp(aux.g, 0.0, 1024.0);
+            float gw = gk[vx + 1] * gk[vy + 1];
+            if(vx != 0 || vy != 0)
+            {
+                const float2 vUv = (float2(vc) + 0.5) * invSize;
+                const int2 vFull = clamp(int2(vUv * float2(fullSize)), int2(0, 0), fullSize - int2(1, 1));
+                const float3 vNormal = spatialDecodeNormalOct(spatialNormal.Load(int3(vFull, 0)).rg);
+                if(dot(vNormal, centerNormal) < 0.85)
+                {
+                    continue;
+                }
+                const float vLuma = max(aux.a, 0.0);
+                gw *= exp(-abs(vLuma - centerLum) / max(centerLum + 0.5, 0.5));
+            }
+            varSum += (s * s) * gw;
             varWeight += gw;
         }
     }
