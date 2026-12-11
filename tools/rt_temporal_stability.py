@@ -47,8 +47,9 @@ def blotchiness(luminance: np.ndarray, radius: int) -> float:
 
 
 def capture(demo: str, step: int | None, out_pfm: Path, warmup: int, motion: int, hold: int,
-            extra: list[str], test_lights: bool = False) -> None:
-    cmd = [demo, "--backend=metal", "--automation=rt-sponza-cloister",
+            extra: list[str], test_lights: bool = False,
+            automation: str = "rt-sponza-cloister") -> None:
+    cmd = [demo, "--backend=metal", f"--automation={automation}",
            "--no-ui", "--auto-exit",
            f"--warmup-frames={warmup}", f"--motion-frames={motion}", f"--hold-frames={hold}",
            f"--dump-frame-hdr={out_pfm}"]
@@ -77,9 +78,15 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--reference", type=Path, default=None,
                     help="converged Reference PFM; blotchiness is compared against it")
     ap.add_argument("--out", type=Path, default=Path("/tmp/intro_stability"))
+    ap.add_argument("--automation", default="rt-sponza-cloister",
+                    help="automation mode; csm-translate-stop / csm-rotate-stop move the camera, which is "
+                         "what the recovery/disocclusion measurement needs")
     ap.add_argument("--extra", default="")
     ap.add_argument("--with-test-lights", action="store_true",
                     help="keep the animated demo point lights (SC-007 needs a multi-light scene)")
+    ap.add_argument("--recovery-frames", type=int, default=0,
+                    help="also measure post-motion recovery: capture this many frames after the motion "
+                         "stops and report the error against the last (converged) frame")
     ap.add_argument("--static-lights", action="store_true",
                     help="freeze the demo point lights (ReSTIR temporal reuse prerequisite)")
     a = ap.parse_args(argv)
@@ -146,6 +153,34 @@ def main(argv: list[str]) -> int:
             "blotchiness": blotch,
             "verdict": verdict,
         })
+
+    if a.recovery_frames > 0:
+        print("\npost-motion recovery (mean |relative luma| against the converged frame)")
+
+        print("  step   frame   error_pct   recovered")
+        for step in a.steps:
+            frames = []
+            for i in range(a.recovery_frames + 1):
+                hold = a.hold_start + i
+                out_pfm = a.out / f"recovery_s{step}_f{i}.pfm"
+                capture(a.demo, step, out_pfm, a.warmup, a.motion, hold, extra,
+                        test_lights=a.with_test_lights, automation=a.automation)
+                frames.append(load_pfm(str(out_pfm)))
+            final = luma(engine_display(frames[-1]))
+            baseline = max(float(final.mean()), 1e-6)
+            recovery = {"step": step, "frames": []}
+            first_ok = None
+            for i, frame in enumerate(frames[:-1]):
+                current = luma(engine_display(frame))
+                error = float(np.abs(current - final).mean()) / baseline * 100.0
+                ok = error <= 1.0
+                if ok and first_ok is None:
+                    first_ok = i
+                print(f"{step:6d} {i:7d} {error:10.3f}%   {'yes' if ok else 'no'}")
+                recovery["frames"].append({"frame": i, "error_pct": error, "recovered": ok})
+            recovery["recovered_at_frame"] = first_ok
+            report.setdefault("recovery", []).append(recovery)
+        (a.out / "stability.json").write_text(json.dumps(report, indent=2))
 
     (a.out / "stability.json").write_text(json.dumps(report, indent=2))
     print("\nnote: 'defect(p95)' is per-pixel temporal std (diagnostic). SC-008 gates on the "
