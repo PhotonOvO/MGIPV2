@@ -1,4 +1,6 @@
 #include "RTGIDenoisePass.h"
+
+#include <cstdlib>
 #include "../rt/RTPipeline.h"
 
 #include "../GPUDrivenRenderer.h"
@@ -72,6 +74,13 @@ namespace demo
 		base.maxHistoryFrames = cfg.rtgiHistoryMaxFrames;
 		base.fastHistoryMaxFrames = 3u;
 		base.spatialIterations = cfg.rtgiSpatialIterations;
+		// Drop the signal histories when the light set changes. Without this a switched-off emitter kept
+		// glowing for tens of frames because the denoiser blended stale history across the event
+		// (measured: +50% over the converged off state 44 frames after switch-off; see
+		// verification.md, RTGI quality item 1 bullet 4).
+		const uint64_t lightKey = m_renderer->getLightContentKey();
+		base.resetHistory = (lightKey != m_previousLightKey);
+		m_previousLightKey = lightKey;
 
 		// 1. Diffuse RTGI (ReBLUR fast/slow dual-history anti-lag + variance-guided tangent-plane A-Trous;
 		// furnace mode disables variance clamp & anti-lag so white-furnace integration stays exact).
@@ -114,6 +123,21 @@ namespace demo
 			req.variancePhiL = 3.0f;
 			req.hitDistAdaptiveStrength = 1.0f;
 			req.roughnessEdgeWeight = 12.0f;
+			// 2 a-trous iterations, not the diffuse signal's 3. Measured at full trace resolution on the
+			// mirror ROI against the converged reference (detail = mean |dL/dx| / mean L): 1 iteration
+			// 0.1721 (noisier than the reference's 0.1568), **2 -> 0.1493 (closest)**, 3 -> 0.1392
+			// (over-smoothed), with mean and p99 identical (+3.3%, 0.106 vs 0.1014) so this is a pure
+			// noise/detail trade, not a bias. The diffuse signal keeps 3.
+			req.spatialIterations = 2u;
+			// Diagnostics (env-gated, no shipping effect): A/B the reflection reconstruction knobs on a
+			// surface whose neighbours are decorrelated (a mirror reflects content that changes fast across
+			// pixels while depth/normal/roughness stay constant), to separate "kernel too wide" from
+			// "neighbourhood clamp eats the peaks" instead of guessing.
+			if (const char* v = std::getenv("MGIP_REFL_ITERS")) req.spatialIterations = static_cast<uint32_t>(std::max(1, std::atoi(v)));
+			if (const char* v = std::getenv("MGIP_REFL_CLAMP")) req.varianceClampSigma = static_cast<float>(std::atof(v));
+			if (const char* v = std::getenv("MGIP_REFL_ANTILAG")) req.antiLagStrength = static_cast<float>(std::atof(v));
+			if (const char* v = std::getenv("MGIP_REFL_HITDIST")) req.hitDistAdaptiveStrength = static_cast<float>(std::atof(v));
+			if (const char* v = std::getenv("MGIP_REFL_ROUGH")) req.roughnessEdgeWeight = static_cast<float>(std::atof(v));
 			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
 		}
 

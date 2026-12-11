@@ -74,6 +74,16 @@ float spatialLuminance(float3 c)
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+// Estimate the primary surface reflectance for filtering traced, already BRDF-weighted radiance.
+// Using a ratio keeps a center sample identical and preserves texture across a flat metallic wall.
+float3 spatialSpecularReflectance(float4 base, float metallic, float3 n, float3 world)
+{
+    const float3 f0 = lerp(float3(0.04), saturate(base.rgb), saturate(metallic));
+    const float nDotV = saturate(dot(n, normalize(camera.cameraPosition - world)));
+    const float grazing = pow(1.0f - nDotV, 5.0f);
+    return max(lerp(f0, max(f0, 1.0f - saturate(base.a)), grazing), float3(0.02));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -114,10 +124,15 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    const float3 centerNormal = spatialDecodeNormalOct(spatialNormal.Load(int3(centerFull, 0)).rg);
-    const float centerRoughness = saturate(spatialGBuffer0.Load(int3(centerFull, 0)).a);
+    const float4 centerPacked = spatialNormal.Load(int3(centerFull, 0));
+    const float3 centerNormal = spatialDecodeNormalOct(centerPacked.rg);
+    const float4 centerBase = spatialGBuffer0.Load(int3(centerFull, 0));
+    const float centerRoughness = saturate(centerBase.a);
     const float centerLum = spatialLuminance(center.rgb);
     const float3 centerWorld = spatialReconstructWorld(centerUv, centerDepth);
+    const float3 centerReflectance = signalKind == kSignalSpecularReflection
+        ? spatialSpecularReflectance(centerBase, centerPacked.b, centerNormal, centerWorld)
+        : float3(1.0);
     const float viewDist = max(length(camera.cameraPosition - centerWorld), 0.05);
 
     // 3x3 bilateral-weighted Gaussian temporal std estimate (SVGF / NRD ReBLUR) + filtered hit distance.
@@ -224,8 +239,15 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
             {
                 continue;
             }
-            const float3 sNormal = spatialDecodeNormalOct(spatialNormal.Load(int3(sampleFull, 0)).rg);
+            const float4 sPacked = spatialNormal.Load(int3(sampleFull, 0));
+            const float3 sNormal = spatialDecodeNormalOct(sPacked.rg);
             const float3 sWorld = spatialReconstructWorld(sampleUv, sDepth);
+
+            const float4 sBase = spatialGBuffer0.Load(int3(sampleFull, 0));
+            if(signalKind == kSignalSpecularReflection)
+            {
+                s.rgb *= centerReflectance / spatialSpecularReflectance(sBase, sPacked.b, sNormal, sWorld);
+            }
 
             // Tangent-plane distance: ~0 across flat grazing floors/walls, large across steps.
             const float planeDist = abs(dot(sWorld - centerWorld, centerNormal));
@@ -238,7 +260,7 @@ void kernelRTGISpatial(uint3 dispatchThreadId : SV_DispatchThreadID)
             float roughWeight = 1.0;
             if(roughnessWeight > 0.0)
             {
-                const float sRoughness = saturate(spatialGBuffer0.Load(int3(sampleFull, 0)).a);
+                const float sRoughness = saturate(sBase.a);
                 roughWeight = exp(-abs(sRoughness - centerRoughness) * roughnessWeight);
             }
             const float kernelWeight = k[x + 2] * k[y + 2];

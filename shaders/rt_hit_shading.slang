@@ -28,6 +28,15 @@
 [[vk::binding(13, 0)]] StructuredBuffer<uint> activeReflectionTiles DEMO_REGISTER(t13);
 [[vk::binding(14, 0)]] StructuredBuffer<float4> radianceCacheRead DEMO_REGISTER(t14);
 [[vk::binding(15, 0)]] StructuredBuffer<uint> sharcHashEntries DEMO_REGISTER(t15);
+// P0-2 emissive-instance list (see render/scene/GPUGeometryMaterialDB.h). float4+uvec4 only so the MSL
+// and HLSL strides agree.
+struct RTEmissiveLight
+{
+    float4 emissive;   // rgb = emitted radiance
+    uint4 meta;        // x = instanceId, y = triangleCount
+};
+// Register 528 = after the 512-entry bindless array at t16, which occupies t16..t527.
+[[vk::binding(528, 0)]] StructuredBuffer<RTEmissiveLight> rtEmissiveLights DEMO_REGISTER(t528);
 [[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
@@ -67,6 +76,7 @@ struct RTGIParams
     float4 params4;            // x = near plane, y = texturedHitShadingEnabled (1=on, 0=furnace override), z = bindlessTexCount, w = radiance cache frame tag
     // Unified indirect (feature 002, T027). x = diffuse rays/px, y = specular rays/px,
     // z/w reserved so a stochastic-lobe variant needs no further ABI change.
+    // z = emissive instance count for area-light NEE (P0-2); 0 disables it and keeps hit emission.
     float4 params5;
 };
 [[vk::push_constant]] ConstantBuffer<RTGIParams> rtgiParams;
@@ -91,6 +101,9 @@ static const uint kRTGIFlagSkyNee        = 32u;
 // surface, so "the reference lights it but we do not" can be attributed to the normal or to the
 // occlusion ray. Enabled from the CPU with MGIP_RTGI_DEBUG=12.
 static const uint kRTGIFlagSunDiagnostic = 64u;
+// Diagnostic (MGIP_HIT_SUN_NEE=0): removes the sun NEE at secondary hits only, so a parity gap can be
+// attributed to that term instead of guessed.
+static const uint kRTGIFlagHitSunNee    = 512u;
 // Reflection kernel indirect tile-list dispatch (keeps params4.w free for radiance-cache tag).
 static const uint kRTGIFlagIndirectTileDispatch = 128u;
 // Step 5+ SHaRC logarithmic voxel hash cache active on t14 (resolved) + t15 (hashEntries).
@@ -431,7 +444,12 @@ RTHit fetchHit(RTHitResult hitRes, float3 rayDir, float rayConeRoughness)
 }
 
 // --- RIS Local light shading on secondary hits (1 visibility ray instead of K) ---
+// Full PBR (diffuse + GGX specular) for a local light at a secondary hit. The specular half is
+// required, not cosmetic: the reference adds the same lobe at every vertex (E4 in verification.md) and
+// with 128 lights the difference read -18.7% mean on the multilight scene, because the reflected
+// highlights of those lights are exactly what a mirror/glossy lane shows.
 float3 evaluateUnshadowedLocalLight(LightData light, float3 hitPos, float3 N, float3 albedo,
+                                    float metallic, float roughness, float3 rayDir,
                                     out float3 outL, out float outDist)
 {
     const float3 toLight = light.positionOrDirection - hitPos;
@@ -457,10 +475,30 @@ float3 evaluateUnshadowedLocalLight(LightData light, float3 hitPos, float3 N, fl
         spotAtt = smoothstep(cos(light.spotOuterAngle), cos(light.spotInnerAngle), spotCos);
     }
     const float3 radiance = light.color * light.intensity * invDistSq * rangeAtt * spotAtt;
-    return albedo * (1.0f / kRTGIPi) * radiance * NdotL;
+
+    const float3 V = -rayDir;
+    const float nDotV = max(dot(N, V), 1e-4f);
+    const float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), max(albedo, float3(0, 0, 0)),
+                           saturate(metallic));
+    const float alphaHit = max(roughness * roughness, 0.002f);
+    const float3 H = normalize(V + outL);
+    const float nDotH = saturate(dot(N, H));
+    const float vDotH = saturate(dot(V, H));
+    const float3 F = introSchlickFresnel(f0, vDotH);
+    // `albedo` already carries (1 - metallic); kD needs only the Fresnel complement (same form as the
+    // sun NEE below, so sun and local lights cannot drift apart).
+    const float3 kD = (float3(1.0f, 1.0f, 1.0f) - F);
+    const float3 diffBrdf = kD * albedo * (1.0f / kRTGIPi);
+    const float a2 = alphaHit * alphaHit;
+    const float denomD = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
+    const float D = a2 / max(kRTGIPi * denomD * denomD, 1e-6f);
+    const float G = introSmithGGXG2(alphaHit, nDotV, NdotL);
+    const float3 specBrdf = (D * G * F) / max(4.0f * nDotV * NdotL, 1e-4f);
+    return (diffBrdf + specBrdf) * radiance * NdotL;
 }
 
-float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
+float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, float metallic, float roughness,
+                           float3 rayDir, uint seed)
 {
     const uint pointCount = uint(rtgiParams.params2.y);
     const uint spotCount = uint(rtgiParams.params2.z);
@@ -487,7 +525,8 @@ float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
 
         float3 L;
         float dist;
-        const float3 contrib = evaluateUnshadowedLocalLight(light, hitPos, N, albedo, L, dist);
+        const float3 contrib = evaluateUnshadowedLocalLight(light, hitPos, N, albedo, metallic, roughness,
+                                                            rayDir, L, dist);
         const float targetPdf = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
         if (targetPdf <= 1e-6f)
             continue;
@@ -517,8 +556,14 @@ float3 shadeLocalLightsRIS(float3 hitPos, float3 N, float3 albedo, uint seed)
     // Slope-scaled guard band. In a crease the selected light is nearly tangent to the surface, so
     // a pure normal offset leaves the ray inside the neighbouring wall and the vertex reads as
     // fully shadowed - the dark halo that shows up in corners and along wall/floor joins.
-    float risTMin = 0.0f;
-    const float3 risOrigin = rtTransportVisibilityOrigin(hitPos, N, selectedL, hitBias, risTMin);
+    // Same origin form the reference tracer uses for a local light (introLocalLightShadowOrigin: a
+    // precision (ulp) offset plus a 2 mm push along the light direction). The previous metric bias
+    // (`hitBias * (1 + camDist*0.5)` scaled by 1/cos) reached ~1 m at a 20 m hit, which leaked light
+    // through architecture at grazing incidence - the same defect that made the sun NEE read +43% on a
+    // smooth floor before it was fixed.
+    const float risPush = 0.002f;
+    const float3 risOrigin = rtTransportPrecisionOrigin(hitPos, N) + selectedL * risPush;
+    const float risTMin = risPush;
     if (!rtTraceVisibilityRay(risOrigin, selectedL, risTMin, selectedDist))
         return float3(0, 0, 0);
 
@@ -549,8 +594,10 @@ float3 rtSampleSunCone(float3 dir, float radius, uint seed)
 // Direct terms only (emissive + shadowed sun + local lights) for one path vertex.
 // The sky/environment is contributed by the caller when its continuation ray misses,
 // so chaining vertices must NOT add an environment term per vertex.
-float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool allowSkyNee = true)
+float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool allowSkyNee,
+                      bool probeEmitter, out float visibilityPair)
 {
+    visibilityPair = 0.0f;
     const float3 N = hit.normal;
     // Secondary hits shade the Lambertian diffuse bounce: metallic surfaces have no diffuse lobe
     // (matches shader.gbuffer.slang / intro_reference_pt.slang; furnace forces metallic = 0).
@@ -591,29 +638,154 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool a
         }
     }
 
-    if ((flags & kRTGIFlagEmissive) != 0u)
+    // Emitter radiance: either gathered by the area-light NEE below (when the emitter list is
+    // populated) or added when a path happens to hit the emitter. Doing both double counts, exactly as
+    // measured on the reference tracer (2.0x).
+    const uint emissiveCount = uint(max(rtgiParams.params5.z, 0.0f) + 0.5f);
+    if ((flags & kRTGIFlagEmissive) != 0u && emissiveCount == 0u)
         Lo += hit.emissive * hit.emissiveStrength;
+
+    // --- Emissive area lights (P0-2) -------------------------------------------------------------
+    // One emitter instance, one of its triangles and one point on it, all uniformly: the estimator is
+    // f * L_e * V * cos_l * cos_s / (dist^2 * pdfArea) with pdfArea = 1/(count*triCount*area). Same
+    // estimator as the reference tracer (intro_reference_pt.slang), so the two cannot drift.
+    if (emissiveCount > 0u)
+    {
+        const uint emitterIndex = min(uint(rtgiRadicalInverse(rtgiHash(seed ^ 0x5EEDu)) * float(emissiveCount)),
+                                      emissiveCount - 1u);
+        const RTEmissiveLight emitter = rtEmissiveLights[emitterIndex];
+        const uint triangleCount = emitter.meta.y;
+        if (triangleCount > 0u)
+        {
+            const uint tri = min(uint(rtgiRadicalInverse(rtgiHash(seed ^ 0xA11Cu)) * float(triangleCount)),
+                                 triangleCount - 1u);
+            const RTInstance eInst = instanceShading[emitter.meta.x];
+            if ((eInst.geometry.w & 1u) != 0u)
+            {
+                const uint indexBase = eInst.geometry.y + tri * 12u;
+                const uint stride = eInst.geometry.z;
+                const uint vbase = eInst.geometry.x;
+                const uint i0 = indexArena.Load(indexBase);
+                const uint i1 = indexArena.Load(indexBase + 4u);
+                const uint i2 = indexArena.Load(indexBase + 8u);
+                const float3 p0 = asfloat(vertexArena.Load3(vbase + i0 * stride));
+                const float3 p1 = asfloat(vertexArena.Load3(vbase + i1 * stride));
+                const float3 p2 = asfloat(vertexArena.Load3(vbase + i2 * stride));
+                const float3 crossE = cross(p1 - p0, p2 - p0);
+                const float twiceArea = length(crossE);
+                if (twiceArea > 1e-10f)
+                {
+                    const float ru = rtgiRadicalInverse(rtgiHash(seed ^ 0xB0BAu));
+                    const float rv = rtgiRadicalInverse(rtgiHash(seed ^ 0xCAFEu));
+                    const float su = sqrt(ru);
+                    const float3 lightPoint = p0 * (1.0f - su) + p1 * (su * (1.0f - rv)) + p2 * (su * rv);
+                    float3 lightNormal = crossE / twiceArea;
+                    const float3 toLight = lightPoint - hitPos;
+                    const float distSq = max(dot(toLight, toLight), 1e-6f);
+                    const float dist = sqrt(distSq);
+                    const float3 L = toLight / dist;
+                    if (dot(lightNormal, -L) < 0.0f)
+                    {
+                        lightNormal = -lightNormal;
+                    }
+                    const float cosLight = saturate(dot(lightNormal, -L));
+                    const float cosSurface = saturate(dot(N, L));
+                    if (cosLight > 1e-4f && cosSurface > 0.0f)
+                    {
+                        if (probeEmitter)
+                        {
+                            const float oldBias = 0.005f * (1.0f + length(hitPos - rtgiParams.cameraPosition.xyz) * 0.02f);
+                            const RTHitResult blocker = rtTraceClosestHitRay(hitPos + N * oldBias, L, 1e-4f, dist - 1e-3f);
+                            float3 start, shadowDir;
+                            float shadowLength;
+                            sharcEmitterSegment(hitPos, N, lightPoint, lightNormal, start, shadowDir, shadowLength);
+                            const bool visible = shadowLength > 1e-4f && rtTraceVisibilityRay(start, shadowDir, 1e-4f, shadowLength);
+                            visibilityPair = 1.0f + float(!blocker.hit) + 2.0f * float(visible);
+                            if (visible && blocker.hit && blocker.instanceId == emitter.meta.x)
+                                visibilityPair = 5.0f; // the sampled emitter itself blocked the legacy segment
+                        }
+                        const float3 origin = rtTransportPrecisionOrigin(hitPos, N);
+                        if (rtTraceVisibilityRay(origin, L, 1e-4f, dist - 1e-3f))
+                        {
+                            const float3 V = -rayDir;
+                            const float nDotV = max(dot(N, V), 1e-4f);
+                            const float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f),
+                                                   max(hit.albedo, float3(0, 0, 0)),
+                                                   saturate(hit.metallic));
+                            const float alphaE = max(hit.roughness * hit.roughness, 0.002f);
+                            const float3 He = normalize(V + L);
+                            const float nDotHe = saturate(dot(N, He));
+                            const float vDotHe = saturate(dot(V, He));
+                            const float3 Fe = introSchlickFresnel(f0, vDotHe);
+                            const float3 kDe = (float3(1.0f, 1.0f, 1.0f) - Fe);
+                            const float3 diffE = kDe * max(hit.albedo, float3(0, 0, 0))
+                                * (1.0f - saturate(hit.metallic)) * (1.0f / kRTGIPi);
+                            const float a2e = alphaE * alphaE;
+                            const float denomE = nDotHe * nDotHe * (a2e - 1.0f) + 1.0f;
+                            const float De = a2e / max(kRTGIPi * denomE * denomE, 1e-6f);
+                            const float Ge = introSmithGGXG2(alphaE, nDotV, cosSurface);
+                            const float3 specE = (De * Ge * Fe)
+                                / max(4.0f * nDotV * cosSurface, 1e-4f);
+                            const float area = 0.5f * twiceArea;
+                            const float pdfArea = 1.0f / (float(emissiveCount) * float(triangleCount) * area);
+                            Lo += (diffE + specE) * emitter.emissive.rgb
+                                * (cosSurface * cosLight / (distSq * pdfArea));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const float3 sunDir = normalize(rtgiParams.sunDirection.xyz);
     const float sunNdotL = saturate(dot(N, sunDir));
-    if (sunNdotL > 0.0f && rtgiParams.sunDirection.w > 0.0f)
+    // `kRTGIFlagHitSunNee` gates the whole term (visibility *and* radiance). Gating only the visibility
+    // ray would leave `shadow = 1` and light every hit with an unshadowed sun.
+    if ((flags & kRTGIFlagHitSunNee) != 0u && sunNdotL > 0.0f && rtgiParams.sunDirection.w > 0.0f)
     {
         float shadow = 1.0f;
         if ((flags & kRTGIFlagSunShadow) != 0u)
         {
-            float sunTMin = 0.0f;
-            const float3 sunOrigin = rtTransportVisibilityOrigin(hitPos, N, sunDir, hitBias, sunTMin);
-            if (!rtTraceVisibilityRay(sunOrigin, sunDir, sunTMin, 1e4f))
+            // Precision-based (ulp) origin instead of the metric bias. With the metric bias
+            // (`hitBias/cos(theta)`, up to ~1 m at a 20 m hit) a shadow ray starts past the occluding
+            // architecture and reads as "sun visible". That leak is negligible in the Lambertian term
+            // and huge in the GGX specular term: measured on the Sponza view, the metric bias made the
+            // floor read +43% against the reference while the same term with this origin reads -11%.
+            const float3 sunOrigin = rtTransportPrecisionOrigin(hitPos, N);
+            if (!rtTraceVisibilityRay(sunOrigin, sunDir, 1e-4f, 1e4f))
             {
                 shadow = 0.0f;
             }
         }
-        Lo += albedo * (1.0f / kRTGIPi) * rtgiParams.sunColor.rgb
+        // Full PBR sun NEE at the hit, not the Lambertian-only response.
+        //
+        // Reference attribution (`MGIP_REF_TERMS=4`, diffuse-only transport, Sponza cloister): the
+        // specular part of this NEE is 47% of the vault, 46% of the far wall and 63% of the floor of the
+        // enclosed-region energy, because at grazing incidence the GGX lobe's Schlick Fresnel is
+        // 0.3-0.6 rather than F0 = 0.04. Leaving it out was the measured -27% dark-region deficit.
+        const float3 V = -rayDir;
+        const float nDotV = max(dot(N, V), 1e-4f);
+        const float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), max(hit.albedo, float3(0, 0, 0)),
+                               saturate(hit.metallic));
+        const float alphaHit = max(hit.roughness * hit.roughness, 0.002f);
+        const float3 H = normalize(V + sunDir);
+        const float nDotH = saturate(dot(N, H));
+        const float vDotH = saturate(dot(V, H));
+        const float3 F = introSchlickFresnel(f0, vDotH);
+        // `albedo` already carries (1 - metallic); kD needs only the Fresnel complement.
+        const float3 kD = (float3(1.0f, 1.0f, 1.0f) - F);
+        const float3 diffBrdf = kD * albedo * (1.0f / kRTGIPi);
+        const float a2 = alphaHit * alphaHit;
+        const float denomD = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
+        const float D = a2 / max(kRTGIPi * denomD * denomD, 1e-6f);
+        const float G = introSmithGGXG2(alphaHit, nDotV, sunNdotL);
+        const float3 specBrdf = (D * G * F) / max(4.0f * nDotV * sunNdotL, 1e-4f);
+        Lo += (diffBrdf + specBrdf) * rtgiParams.sunColor.rgb
               * (rtgiParams.sunDirection.w * sunNdotL * shadow);
     }
 
     if ((flags & kRTGIFlagLocalLights) != 0u)
-        Lo += shadeLocalLightsRIS(hitPos, N, albedo, seed);
+        Lo += shadeLocalLightsRIS(hitPos, N, albedo, hit.metallic, hit.roughness, rayDir, seed);
 
     // Sky NEE: one cosine-weighted environment sample with a visibility ray. Only valid at a
     // terminal vertex where no continuation ray is shot; running it at an intermediate bounce
@@ -623,15 +795,21 @@ float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool a
         const float u1 = rtgiRadicalInverse(rtgiHash(seed ^ 0x6D2B79F5u));
         const float u2 = rtgiRadicalInverse(rtgiHash(seed ^ 0x2545F491u));
         const float3 neeDir = rtgiCosineHemisphere(float2(u1, u2), N);
-        float neeTMin = 0.0f;
-        const float3 neeOrigin = rtTransportVisibilityOrigin(hitPos, N, neeDir, hitBias, neeTMin);
-        if (rtTraceVisibilityRay(neeOrigin, neeDir, neeTMin, 1e4f))
+        const float neeOriginPush = 0.002f;
+        const float3 neeOrigin = rtTransportPrecisionOrigin(hitPos, N) + neeDir * neeOriginPush;
+        if (rtTraceVisibilityRay(neeOrigin, neeDir, neeOriginPush, 1e4f))
         {
             Lo += albedo * rtgiSampleEnvironment(neeDir);
         }
     }
 
     return Lo;
+}
+
+float3 shadeHitDirect(RTHit hit, float3 hitPos, float3 rayDir, uint seed, bool allowSkyNee = true)
+{
+    float unused;
+    return shadeHitDirect(hit, hitPos, rayDir, seed, allowSkyNee, false, unused);
 }
 
 // Full shading for a single-scattering usage (RT specular reflection): direct terms plus the
@@ -688,8 +866,11 @@ uint rtCacheCellIndex(float3 position, float cellSize, out float3 cellBase)
 
 // Query SHaRC logarithmic voxel hash cache (Step 5+, t14/t15) when kRTGIFlagUseSharc is set,
 // returning irradiance E = PI * L_cached; falls back to legacy voxel cache otherwise.
-bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out float3 outIrradiance)
+bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out float3 outIrradiance,
+                            out uint packedHistory, out uint resolvedSlot)
 {
+    packedHistory = 0u;
+    resolvedSlot = 0u;
     outIrradiance = float3(0, 0, 0);
     if (!rtUsesSharcCache())
     {
@@ -718,6 +899,8 @@ bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out f
             if (samples > 0u && all(isfinite(raw.rgb)))
             {
                 // SHaRC stores outgoing radiance L_out; diffuse irradiance estimator expects E = PI * L.
+                packedHistory = asuint(raw.w);
+                resolvedSlot = slot;
                 outIrradiance = max(raw.rgb, float3(0.0f, 0.0f, 0.0f)) * kRTGIPi;
                 rtTelemetryAdd(kRTTelSharcHits, 1u);
                 return true;
@@ -730,6 +913,12 @@ bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out f
         }
     }
     return false;
+}
+
+bool rtQuerySharcIrradiance(float3 position, float3 normal, float hitDist, out float3 outIrradiance)
+{
+    uint history, slot;
+    return rtQuerySharcIrradiance(position, normal, hitDist, outIrradiance, history, slot);
 }
 
 // Returns true and writes the cached irradiance when a valid entry is found.

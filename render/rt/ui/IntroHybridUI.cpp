@@ -1,4 +1,5 @@
 #include "IntroHybridUI.h"
+#include "../../../shaders/sharc_pair_layout.h"
 
 #include <glm/trigonometric.hpp>
 #include <imgui.h>
@@ -11,22 +12,83 @@ namespace demo
 {
 	namespace
 	{
-		constexpr std::array<const char*, 13u> kPtDebugModeNames = {
-			"0: Depth",
+		constexpr std::array<const char*, kIntroDebugModeCount> kPtDebugModeNames = {
+			"0: Depth (Linear ViewZ)",
 			"1: World Normal",
-			"2: Albedo",
+			"2: Albedo (BaseColor)",
 			"3: Roughness / Metallic",
-			"4: RTGI Irradiance",
-			"5: RT Reflections",
+			"4: RTGI Irradiance (Denoised)",
+			"5: RT Reflections (Denoised)",
 			"6: RT Direct Diffuse",
 			"7: Motion Vectors",
 			"8: Material AO",
-			"9: History Length",
+			"9: RTGI History Length",
 			"10: RT Direct Specular",
-			"11: Scene HDR",
-			"12: SHaRC Cache",
+			"11: Scene HDR (Composite)",
+			"12: SHaRC Cache Radiance",
+			"13: SHaRC Voxel Grid & LOD",
+			"14: RTGI Raw (Pre-Denoise)",
+			"15: RT Reflections Raw",
+			"16: RTAO (Ambient Occlusion)",
+			"17: Reference PT (Cached)",
+			"18: Reference Diff Heatmap",
+			"19: CSM Cascades & World Grid",
+			"20: Entity / Occurrence ID",
+			"21: Local Lights (Irradiance)",
+			"22: Local Light Coverage",
+			"23: Local Light Distance",
+			"24: Diffuse / Specular Split",
+			"25: Paired vertex / cache Lo",
+			"26: Paired vertex / traced Lo",
+			"27: Cache error / blue low, red high",
+			"28: Path / green paired, amber missed",
+			"29: Paired vertex / traced local light",
+			"30: Paired vertex / traced continuation",
+			"31: Support / R refresh, G age, B LOD",
+			"32: Emitter visibility / red falsely blocked",
+			"33: Paired vertex / 12-vertex traced Lo",
+			"34: Cache vs deep trace / blue low, red high",
+			"35: Resolve weight / R history, G current",
+			"36: Resolve deposits / log2(1+N)",
+			"37: Resolve luminance / R history, G frame, B blended",
+		};
+
+		constexpr std::array<const char*, 6u> kDebugLayoutNames = {
+			"Off (Normal Viewport)",
+			"Single Full View",
+			"2-Up Split (Left | Right)",
+			"2x2 Quad Split",
+			"5-Way Split (Center Inset)",
+			"Wipe Compare (Left / Right)",
 		};
 	} // namespace
+
+	const char* introDebugModeName(uint32_t mode) noexcept
+	{
+		if (mode < kPtDebugModeNames.size())
+		{
+			return kPtDebugModeNames[mode];
+		}
+		return "Debug";
+	}
+
+	bool introDebugModeInactive(uint32_t mode, uint32_t activeSignals) noexcept
+	{
+		if ((mode == 4u || mode == 9u || mode == 14u) && (activeSignals & 1u) == 0u) return true;
+		if ((mode == 5u || mode == 15u) && (activeSignals & 2u) == 0u) return true;
+		if ((mode == 6u || mode == 10u) && (activeSignals & 4u) == 0u) return true;
+		if ((mode == 12u || mode == 13u) && (activeSignals & 8u) == 0u) return true;
+		if (mode == 16u && (activeSignals & 16u) == 0u) return true;
+		if ((mode == 17u || mode == 18u) && (activeSignals & 32u) == 0u) return true;
+		if (mode == 20u && (activeSignals & 64u) == 0u) return true;
+		// Modes 21..23 need at least one analytic local light to visualise; a sun-only scene has
+		// nothing to show, so the UI reports them inactive instead of drawing an empty pane.
+		if (mode >= 21u && mode <= 23u && (activeSignals & 128u) == 0u) return true;
+		// Mode 24 needs both the diffuse and the specular indirect signal.
+		if (mode >= SHARC_PAIR_MODE_FIRST && mode <= SHARC_PAIR_MODE_LAST && (activeSignals & 256u) == 0u) return true;
+		if (mode == 24u && (activeSignals & 3u) != 3u) return true;
+		return false;
+	}
 
 	void introApplyStepPresetToConfig(const IntroStepPreset& preset, DDGIConfig& cfg) noexcept
 	{
@@ -114,7 +176,7 @@ namespace demo
 				const uint8_t targetStep = (currentIntro.activeStep >= 2u
 				                            && currentIntro.activeStep < kIntroStepCount)
 					                           ? currentIntro.activeStep
-					                           : 4u;
+					                           : kIntroDefaultStep;
 				selectRealtimeStep(targetStep);
 			}
 		}
@@ -372,36 +434,120 @@ namespace demo
 		}
 		outActions.ddgiConfigChanged = giChanged;
 
-		// --- 4. 13-entry registry-driven debug view controls ---
-		ImGui::Checkbox("PT Debug 5-Viewport Split", &ioShowDebugSplit);
+		// --- 4. In-viewport multi-view DebugView controls (RTXPT + Timberdoodle, no popup windows) ---
+		ImGui::SeparatorText("Viewport Debug Views");
+		int layoutIdx = ioShowDebugSplit
+			? static_cast<int>(ioDebugQuad.layout == DebugViewportLayout::Off
+				                   ? DebugViewportLayout::FiveWayInset
+				                   : ioDebugQuad.layout)
+			: 0;
+		if (ImGui::Combo("Viewport Split##PTDebugLayout", &layoutIdx,
+		                 kDebugLayoutNames.data(), static_cast<int>(kDebugLayoutNames.size())))
+		{
+			if (layoutIdx <= 0)
+			{
+				ioShowDebugSplit = false;
+				ioDebugQuad.layout = DebugViewportLayout::Off;
+			}
+			else
+			{
+				ioShowDebugSplit = true;
+				ioDebugQuad.layout = static_cast<DebugViewportLayout>(layoutIdx);
+			}
+		}
+
+		// Quick diagnostic presets directly splitting the main viewport.
+		const auto applyPreset = [&](DebugViewportLayout layout, std::array<uint32_t, 4> modes)
+		{
+			ioShowDebugSplit = true;
+			ioDebugQuad.layout = layout;
+			ioDebugQuad.quadrantModes = modes;
+		};
+		if (ImGui::Button("G-Buffer 4-Up"))
+			applyPreset(DebugViewportLayout::Quad2x2, {0u, 1u, 2u, 3u});
+		ImGui::SameLine();
+		if (ImGui::Button("RT Signals"))
+			applyPreset(DebugViewportLayout::FiveWayInset, {6u, 4u, 5u, 12u});
+		ImGui::SameLine();
+		if (ImGui::Button("Raw/Denoised"))
+			applyPreset(DebugViewportLayout::WipeCompare, {14u, 4u, 15u, 5u});
+
+		if (ImGui::Button("Ref Diff"))
+			applyPreset(DebugViewportLayout::Quad2x2, {11u, 17u, 18u, 12u});
+		ImGui::SameLine();
+		if (ImGui::Button("SHaRC Grid"))
+			applyPreset(DebugViewportLayout::Split2Up, {12u, 13u, 4u, 9u});
+		ImGui::SameLine();
+		if (ImGui::Button("SHaRC Pairs"))
+			applyPreset(DebugViewportLayout::Quad2x2, kSharcPairQuadrants);
+		ImGui::SameLine();
+		if (ImGui::Button("Geo/CSM"))
+			applyPreset(DebugViewportLayout::Quad2x2, {20u, 19u, 0u, 7u});
+
 		if (ioShowDebugSplit)
 		{
 			constexpr int kModeCount = static_cast<int>(kPtDebugModeNames.size());
 			ImGui::Indent();
-			if (ImGui::Button("G-Buffer 4-Up"))
-			{
-				ioDebugQuad.quadrantModes = {0u, 1u, 2u, 3u};
-			}
-			ImGui::SameLine();
-			if (ImGui::Button("RT Signals 4-Up"))
-			{
-				ioDebugQuad.quadrantModes = {6u, 4u, 5u, 12u};
-			}
-			const char* cornerLabels[4] = {"Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"};
-			for (int i = 0; i < 4; ++i)
+			const DebugViewportLayout activeLayout =
+				ioDebugQuad.layout == DebugViewportLayout::Off
+					? DebugViewportLayout::FiveWayInset
+					: ioDebugQuad.layout;
+			const int paneCount = (activeLayout == DebugViewportLayout::Single) ? 1
+				: ((activeLayout == DebugViewportLayout::Split2Up
+				    || activeLayout == DebugViewportLayout::WipeCompare) ? 2 : 4);
+			const char* paneLabels[4] = {
+				paneCount == 1 ? "View" : (paneCount == 2 ? "Left" : "Top-Left"),
+				paneCount == 2 ? "Right" : "Top-Right",
+				"Bottom-Left",
+				"Bottom-Right",
+			};
+			bool usesDiff = false;
+			for (int i = 0; i < paneCount; ++i)
 			{
 				int mode = static_cast<int>(std::min<uint32_t>(ioDebugQuad.quadrantModes[i],
 				                                               static_cast<uint32_t>(kModeCount - 1)));
-				const std::string comboLabel = std::string(cornerLabels[i]) + "##PTDebugQ" + std::to_string(i);
+				const std::string comboLabel = std::string(paneLabels[i]) + "##PTDebugQ" + std::to_string(i);
 				if (ImGui::Combo(comboLabel.c_str(), &mode, kPtDebugModeNames.data(), kModeCount))
 				{
 					ioDebugQuad.quadrantModes[i] =
 						static_cast<uint32_t>(std::clamp(mode, 0, kModeCount - 1));
 				}
+				if (mode == 18 || mode == 27 || mode == 34)
+				{
+					usesDiff = true;
+				}
 			}
-			ImGui::SliderFloat("Center PT Size", &ioDebugCenterScale, 0.25f, 0.65f, "%.2f");
+			if (activeLayout == DebugViewportLayout::WipeCompare)
+			{
+				ImGui::SliderFloat("Wipe Split", &ioDebugQuad.wipePosition, 0.02f, 0.98f, "%.2f");
+			}
+			else if (activeLayout == DebugViewportLayout::FiveWayInset)
+			{
+				ImGui::SliderFloat("Center Inset Size", &ioDebugCenterScale, 0.25f, 0.65f, "%.2f");
+			}
 			ImGui::SliderFloat("Debug Exposure", &ioDebugQuad.exposure, 0.2f, 4.0f, "%.2f");
+			if (usesDiff)
+			{
+				ImGui::SliderFloat("Difference Gain", &ioDebugQuad.diffGain, 1.0f, 16.0f, "%.1fx");
+			}
 			ImGui::Unindent();
+		}
+
+		// --- 5. Timberdoodle Observer Camera (freeze main frustum/culling/CSM, fly detached) ---
+		ImGui::SeparatorText("Observer Camera (Timberdoodle)");
+		bool observerOn = ctx.observerCameraActive;
+		if (ImGui::Checkbox("Detach Observer Camera (F9)", &observerOn))
+		{
+			outActions.toggleObserverCamera = true;
+		}
+		if (ctx.observerCameraActive)
+		{
+			ImGui::SameLine();
+			if (ImGui::Button("Snap Main Here"))
+			{
+				outActions.snapMainCameraToObserver = true;
+			}
+			ImGui::TextDisabled("Main camera frustum/culling/CSM frozen; WASD flies observer.");
 		}
 	}
 } // namespace demo

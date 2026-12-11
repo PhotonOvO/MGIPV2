@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace demo
@@ -93,6 +94,7 @@ namespace demo
 		cpuMaterials.reserve(drawRecords.size());
 		m_cpuInstanceShading.reserve(drawRecords.size());
 
+		m_emissiveLights.clear();
 		for (const auto& rec : drawRecords)
 		{
 			const MeshRecord* mesh = meshLookup(rec.meshHandle);
@@ -137,6 +139,18 @@ namespace demo
 
 			const PackedMeshSlice& slice = packedMeshes[sliceIndex];
 			const MaterialResolve mat = materialLookup(rec, *mesh);
+			// Emitter list for next-event estimation: one entry per instance whose material emits.
+			// The loader folds KHR_materials_emissive_strength into the rgb factor, and the GPU record
+			// forces alpha to 1 (emissive = rgb * strength), so rgb already is the emitted radiance.
+			const glm::vec3 emissiveRadiance = glm::vec3(mat.emissiveFactor);
+			if (emissiveRadiance.x > 0.0f || emissiveRadiance.y > 0.0f || emissiveRadiance.z > 0.0f)
+			{
+				EmissiveLightInstance emitter{};
+				emitter.emissive = glm::vec4(emissiveRadiance, 0.0f);
+				emitter.meta = glm::uvec4(static_cast<uint32_t>(m_cpuInstanceShading.size()),
+				                          mesh->indexCount / 3u, 0u, 0u);
+				m_emissiveLights.push_back(emitter);
+			}
 
 			RTInstanceShading shading{};
 			shading.baseColor = mat.baseColorFactor;
@@ -155,6 +169,14 @@ namespace demo
 			shading.normalRow1 = glm::vec4(normalMatrix[0][1], normalMatrix[1][1], normalMatrix[2][1], 0.0f);
 			shading.normalRow2 = glm::vec4(normalMatrix[0][2], normalMatrix[1][2], normalMatrix[2][2], 0.0f);
 			m_cpuInstanceShading.push_back(shading);
+			if (std::getenv("MGIP_EMISSIVE_MESH_TRACE") != nullptr)
+			{
+				LOGI("[EmissiveInstanceState] instance=%zu triangles=%u emission=(%.6f,%.6f,%.6f) world_translation=(%.6f,%.6f,%.6f) arena_vertex_offset=%u arena_index_offset=%u position_pack=mesh_copy",
+				     m_cpuInstanceShading.size() - 1u, mesh->indexCount / 3u,
+				     emissiveRadiance.x, emissiveRadiance.y, emissiveRadiance.z,
+				     rec.worldTransform[3].x, rec.worldTransform[3].y, rec.worldTransform[3].z,
+				     shading.geometry.x, shading.geometry.y);
+			}
 			if (fits32BitOffsets)
 			{
 				++m_geometryValidCount;
@@ -290,6 +312,36 @@ namespace demo
 			device.unmapBuffer(m_materialBuffer);
 		}
 
+		// Upload the emitter list (cap at least 1 so the buffer is never zero-sized).
+		const uint32_t emissiveCapacity = std::max<uint32_t>(static_cast<uint32_t>(m_emissiveLights.size()), 1u);
+		if (m_emissiveBuffer.isNull() || m_emissiveCapacity < emissiveCapacity)
+		{
+			if (!m_emissiveBuffer.isNull())
+			{
+				device.destroyBuffer(m_emissiveBuffer);
+			}
+			const uint32_t capacity = std::max<uint32_t>(emissiveCapacity, 16u);
+			m_emissiveBuffer = device.createBuffer(rhi::BufferDesc{
+				.size = sizeof(EmissiveLightInstance) * static_cast<uint64_t>(capacity),
+				.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
+				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
+				.allowGpuAddress = true,
+				.debugName = "GPUGeometryMaterialDB.EmissiveLights",
+			});
+			m_emissiveCapacity = capacity;
+		}
+		if (void* mapped = device.mapBuffer(m_emissiveBuffer))
+		{
+			std::memset(mapped, 0, sizeof(EmissiveLightInstance) * m_emissiveCapacity);
+			if (!m_emissiveLights.empty())
+			{
+				std::memcpy(mapped, m_emissiveLights.data(),
+				            sizeof(EmissiveLightInstance) * m_emissiveLights.size());
+			}
+			device.unmapBuffer(m_emissiveBuffer);
+		}
+		LOGI("[GPUGeometryMaterialDB] emissive instances=%zu (NEE list for reference/RT hit shading)",
+		     m_emissiveLights.size());
 		LOGI("[GPUGeometryMaterialDB] packed %zu meshes (%u/%u instances geometry-valid, %.2f MiB VB, %.2f MiB IB, %zu bindless textures)",
 		     packedMeshes.size(), m_geometryValidCount, m_instanceCount,
 		     static_cast<double>(totalVertexBytes) / (1024.0 * 1024.0),

@@ -1,5 +1,7 @@
 #include "GPUDrivenLightResources.h"
 
+#include <cstdlib>
+
 #include "../common/Common.h"
 
 #include <algorithm>
@@ -98,9 +100,48 @@ namespace demo
 			return;
 		}
 
+		// Diagnostic (E4): a *whole-pipeline* local-light switch. Previously the only knobs were
+		// per-consumer (`MGIP_RTGI_HIT` for secondary hits, the reference's own term mask), so a matched
+		// comparison of "no local lights" between the real-time pipeline and the reference was impossible
+		// and produced a meaningless +44.7%. Zeroing the counts here disables the raster clustered path,
+		// the RT direct candidates, the secondary-hit NEE and the SHaRC training input in one place.
+		if (std::getenv("MGIP_NO_LOCAL_LIGHTS") != nullptr)
+		{
+			m_activePointLights = 0u;
+			m_activeSpotLights = 0u;
+			return;
+		}
 		FrameResources& frame = m_frames[frameIndex];
 		m_activePointLights = std::min<uint32_t>(static_cast<uint32_t>(pointLights.size()), m_maxPointLights);
 		m_activeSpotLights = std::min<uint32_t>(static_cast<uint32_t>(spotLights.size()), m_maxSpotLights);
+		// FNV-1a over the uploaded light set (see the header): the temporal denoiser drops its history
+		// when this changes.
+		{
+			uint64_t key = 1469598103934665603ull;
+			auto mixBits = [&key](uint32_t v) {
+				for (int i = 0; i < 4; ++i)
+				{
+					key = (key ^ static_cast<uint64_t>((v >> (i * 8)) & 0xFFu)) * 1099511628211ull;
+				}
+			};
+			auto mixFloat = [&mixBits](float v) {
+				uint32_t bits = 0u;
+				std::memcpy(&bits, &v, sizeof(bits));
+				mixBits(bits);
+			};
+			auto mixLight = [&](const shaderio::LightData& light) {
+				const float* values = reinterpret_cast<const float*>(&light);
+				for (size_t i = 0; i < sizeof(shaderio::LightData) / sizeof(float); ++i)
+				{
+					mixFloat(values[i]);
+				}
+			};
+			mixBits(m_activePointLights);
+			mixBits(m_activeSpotLights);
+			for (uint32_t i = 0; i < m_activePointLights; ++i) mixLight(pointLights[i]);
+			for (uint32_t i = 0; i < m_activeSpotLights; ++i) mixLight(spotLights[i]);
+			m_lightContentKey = key;
+		}
 		if (m_activePointLights > 0)
 		{
 			updateMappedBuffer(frame.pointLightBuffer, pointLights.data(),

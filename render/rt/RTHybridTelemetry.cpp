@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 
 namespace demo
 {
@@ -15,6 +17,35 @@ namespace demo
 	{
 		constexpr uint64_t kCounterBytes =
 			static_cast<uint64_t>(kHybridTelemetryWordCount) * sizeof(uint32_t);
+		constexpr size_t kPairWords = SHARC_PAIR_WIDTH * SHARC_PAIR_HEIGHT * SHARC_PAIR_WORDS;
+		constexpr size_t kTotalBytes = kCounterBytes + kPairWords * sizeof(float);
+	}
+
+	void RTHybridTelemetry::markSharcPairs(uint64_t frameNumber, uint32_t width, uint32_t height)
+	{
+		m_producedPairs = {frameNumber, std::min(width, uint32_t(SHARC_PAIR_WIDTH)),
+						   std::min(height, uint32_t(SHARC_PAIR_HEIGHT))};
+	}
+
+	bool RTHybridTelemetry::writeSharcPairs(const char* path) const
+	{
+		if (m_collectedPairs.width == 0u) return false;
+		std::ofstream out(path);
+		out << "frame,x,y,cacheR,cacheG,cacheB,bounce,traceR,traceG,traceB,localY,"
+			<< "worldX,worldY,worldZ,distance,lod,refresh,age,prefixY,deepR,deepG,deepB,visibility,deposits,previousY,frameY,alpha\n";
+		out << std::setprecision(9);
+		for (uint32_t y = 0; y < m_collectedPairs.height; ++y)
+		{
+			for (uint32_t x = 0; x < m_collectedPairs.width; ++x)
+			{
+				out << m_collectedPairs.frame << ',' << x << ',' << y;
+				const size_t base = (y * SHARC_PAIR_WIDTH + x) * SHARC_PAIR_WORDS;
+				for (size_t i = 0; i < SHARC_PAIR_WORDS; ++i) out << ',' << m_pairValues[base + i];
+				out << '\n';
+			}
+		}
+		out.close();
+		return bool(out);
 	}
 
 	bool RTHybridTelemetry::init(RenderDevice& renderDevice)
@@ -29,7 +60,7 @@ namespace demo
 		}
 		rhi::Device& device = renderDevice.getRHIDevice();
 		m_counterBuffer = device.createBuffer(rhi::BufferDesc{
-			.size = kCounterBytes,
+			.size = kTotalBytes + SHARC_PAIR_CAPACITY * SHARC_RESOLVE_WORDS * sizeof(float),
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferSrc
 				| rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuOnly,
@@ -43,7 +74,7 @@ namespace demo
 		for (uint32_t i = 0u; i < kReadbackSlots; ++i)
 		{
 			m_readbackBuffers[i] = device.createBuffer(rhi::BufferDesc{
-				.size = kCounterBytes,
+				.size = kTotalBytes,
 				.usage = rhi::BufferUsageFlags::transferDst,
 				.memoryUsage = rhi::MemoryUsage::gpuToCpu,
 				.debugName = "Hybrid.TelemetryReadback",
@@ -64,6 +95,10 @@ namespace demo
 	void RTHybridTelemetry::shutdown(RenderDevice& renderDevice)
 	{
 		m_snapshot = {};
+		m_producedPairs = {};
+		m_collectedPairs = {};
+		m_copiedPairs = {};
+		m_pairValues.clear();
 		m_countersCleared = false;
 		for (uint32_t i = 0u; i < kReadbackSlots; ++i)
 		{
@@ -120,9 +155,13 @@ namespace demo
 			                      rhi::HazardFlags::bufferWrites);
 			m_countersCleared = true;
 		}
+		const bool copyPairs = m_producedPairs.width != 0u && m_producedPairs.frame + 1u == frameNumber;
+		m_copiedPairs[slot] = copyPairs ? m_producedPairs : PairGrid{};
+		commandBuffer.barrier(rhi::StageFlags::compute, rhi::StageFlags::transfer, rhi::HazardFlags::bufferWrites);
 		rhi::ComputeEncoder* copy = commandBuffer.beginComputePass();
-		copy->copyBuffer(m_counterBuffer, 0u, m_readbackBuffers[slot], 0u, kCounterBytes);
+		copy->copyBuffer(m_counterBuffer, 0u, m_readbackBuffers[slot], 0u, copyPairs ? kTotalBytes : kCounterBytes);
 		commandBuffer.endEncoding();
+		commandBuffer.barrier(rhi::StageFlags::transfer, rhi::StageFlags::compute, rhi::HazardFlags::readBeforeWrite);
 		m_writtenFrame[slot] = frameNumber;
 		m_slotWritten[slot] = true;
 	}
@@ -153,6 +192,13 @@ namespace demo
 			{
 				uint32_t words[kHybridTelemetryWordCount]{};
 				std::memcpy(words, mapped, sizeof(words));
+				m_collectedPairs = m_copiedPairs[slot];
+				if (m_collectedPairs.width != 0u)
+				{
+					m_pairValues.resize(kPairWords);
+					std::memcpy(m_pairValues.data(), static_cast<const char*>(mapped) + kCounterBytes,
+								kPairWords * sizeof(float));
+				}
 				device.unmapBuffer(m_readbackBuffers[slot]);
 				m_snapshot.valid = true;
 				m_snapshot.tracedDiffusePixels =

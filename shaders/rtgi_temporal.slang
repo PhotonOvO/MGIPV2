@@ -148,7 +148,7 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float roughness = saturate(temporalGBuffer0.Load(int3(fullCoord, 0)).a);
     const float2 velocity = temporalVelocity.Load(int3(fullCoord, 0));
 
-    const float3 worldPos = temporalReconstructWorld(uv, depth);
+    const float3 worldPos = temporalReconstructWorld((float2(fullCoord) + 0.5) / float2(fullSize), depth);
     // Project into the previous frame's *rendered* (jittered) clip space when TAA/MetalFX jitter
     // is active so the bilinear tap lands on the exact texel that rendered `worldPos`, rather than
     // being shifted by the Halton jitter delta between frames.
@@ -169,7 +169,7 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         if(viewDist > 1.0e-4)
         {
             const float3 virtualPos = worldPos + (viewVec / viewDist) * min(rawHitDist, 50.0);
-            const float4 prevVirtualClip = mul(camera.prevUnjitteredViewProjection, float4(virtualPos, 1.0));
+            const float4 prevVirtualClip = mul(camera.prevJitteredViewProjection, float4(virtualPos, 1.0));
             if(prevVirtualClip.w > 1.0e-4)
             {
                 const float2 parallaxUv = temporalNdcToFbUv(prevVirtualClip.xy / prevVirtualClip.w);
@@ -188,7 +188,11 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     float prevTemporalStd = 0.0;
     float prevHitDist = rawHitDist;
 
-    if(prevClip.w > 0.0 && all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
+    // `params2.w` = resetHistory: the light set (position/intensity/count) changed this frame, so the
+    // accumulated history describes a different lighting state. Skipping the tap block leaves
+    // historyLen = 0 and the composite falls back to the raw sample, exactly like a disocclusion.
+    const bool historyCleared = temporalPush.params2.w > 0.5;
+    if(!historyCleared && prevClip.w > 0.0 && all(prevUv >= float2(0, 0)) && all(prevUv <= float2(1, 1)))
     {
         const float2 prevPixel = prevUv * float2(size) - 0.5;
         const int2 base = int2(floor(prevPixel));
@@ -219,7 +223,7 @@ void kernelRTGITemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                 const float prevDepth = temporalPrevDepth.Load(int3(tapFull, 0));
                 const float3 prevN = temporalDecodeNormalOct(temporalPrevNormal.Load(int3(tapFull, 0)));
                 const float nDot = dot(currNormal, prevN);
-                const float2 tapUvNdc = temporalFbUvToNdc(tapUv);
+                const float2 tapUvNdc = temporalFbUvToNdc((float2(tapFull) + 0.5) / float2(fullSize));
                 const float4 prevWorldClip =
                     mul(camera.prevUnjitteredInverseViewProjection, float4(tapUvNdc, prevDepth, 1.0));
                 const float3 prevWorld =

@@ -43,7 +43,9 @@ namespace demo
 		out.params0[3] = state.restartedThisFrame ? 1.0f : 0.0f;
 
 		out.params1[0] = state.fireflyClampThreshold;
-		out.params1[1] = 0.0f; // sun angular radius, filled by the caller when a cone is wanted
+		// Samples gathered per dispatch (the accumulator merge weight depends on it). One source of truth:
+		// the kernel reads this instead of duplicating the constant.
+		out.params1[1] = static_cast<float>(state.samplesPerDispatch != 0u ? state.samplesPerDispatch : 1u);
 		out.params1[2] = static_cast<float>(in.lightCount);
 		out.params1[3] = in.environmentIntensity;
 
@@ -51,6 +53,16 @@ namespace demo
 		out.extentAndInv[1] = static_cast<float>(in.height);
 		out.extentAndInv[2] = 1.0f / static_cast<float>(in.width);
 		out.extentAndInv[3] = 1.0f / static_cast<float>(in.height);
+
+		out.params2[0] = static_cast<float>(in.pointLightCount);
+		out.params2[1] = static_cast<float>(in.spotLightCount);
+		out.params2[2] = static_cast<float>(in.disableTerms); // diagnostic, see header
+		out.params2[3] = in.forceDiffuseOnly != 0u ? 1.0f : 0.0f; // diagnostic, see header
+
+		out.params3[0] = in.sunAngularRadius > 0.0f ? in.sunAngularRadius : 0.0f;
+		out.params3[1] = static_cast<float>(in.emissiveLightCount);
+		out.params3[2] = in.localNeePrimaryOnly != 0u ? 1.0f : 0.0f;
+		out.params3[3] = 0.0f;
 		return true;
 	}
 } // namespace demo

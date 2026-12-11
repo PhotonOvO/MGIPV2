@@ -10,6 +10,8 @@
 // Root signature: SRV t0..t527, UAV u0..u3, SMP s0..s4, CBV b0.
 
 #include "rt_common.slang"
+#include "rt_transport.slang"
+#include "intro/intro_common.slang"
 
 [[vk::binding(0, 0)]]  Texture2D<float4> gbuffer0         DEMO_REGISTER(t0); // baseColor.rgb + roughness.a
 [[vk::binding(1, 0)]]  Texture2D<float4> gbuffer1         DEMO_REGISTER(t1); // oct normal.rg, metallic.b, ao.a
@@ -21,6 +23,14 @@
 [[vk::binding(8, 0)]]  StructuredBuffer<LightData> spotLightBuffer  DEMO_REGISTER(t8);
 [[vk::binding(10, 0)]] RaytracingAccelerationStructure sceneAS DEMO_REGISTER(t10);
 [[vk::binding(12, 0)]] StructuredBuffer<RTMaterialData> rtMaterials DEMO_REGISTER(t12);
+// P0-2 emissive instances: the direct pass evaluates them as an area light so the *primary* visible
+// surface receives the emitter's direct contribution (previously only secondary hits did).
+struct DirectEmissiveLight
+{
+    float4 emissive;   // rgb = emitted radiance
+    uint4 meta;        // x = instanceId, y = triangleCount
+};
+[[vk::binding(9, 0)]] StructuredBuffer<DirectEmissiveLight> directEmissiveLights DEMO_REGISTER(t9);
 [[vk::binding(16, 0)]] Texture2D<float4> rtBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 2)]] SamplerState linearSampler          DEMO_REGISTER(s0);
@@ -38,7 +48,9 @@ struct RTDirectParams
     float4 params1;             // x = normalBias, y = alphaTestEnabled, z = bindlessTexCount, w = sunSamples
     // ReSTIR DI (feature 002, T031). Previously unused by the legacy entry.
     float4x4 prevViewProjection; // reprojects a world position into the previous frame
-    float4 params2;              // x = light layout revision, y = max temporal M, z/w reserved
+    float4 params2;              // x = light layout revision, y = max temporal M, z = spatial neighbors,
+                                // w = spatial radius px
+    float4 params3;              // x = emissiveLightCount (P0-2), yzw reserved
 };
 [[vk::push_constant]] ConstantBuffer<RTDirectParams> directParams;
 
@@ -120,10 +132,12 @@ float3 evalGGXSpecular(float3 N, float3 V, float3 L, float3 F0, float roughness,
     const float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
     const float D = a2 / max(kDirectPi * denom * denom, 1e-6f);
 
-    const float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
-    const float gV = NdotV / (NdotV * (1.0f - k) + k);
-    const float gL = NdotL / (NdotL * (1.0f - k) + k);
-    const float G = gV * gL;
+    // Height-correlated Smith G2, i.e. the same visibility term the reference tracer and the RT path use
+    // (`introSmithGGXG2`). This used to be the Smith-Schlick-k approximation
+    // (k = (r+1)^2/8, gV*gL), which disagrees with the exact G2 by up to ~3x at grazing incidence. Measured
+    // on a sunlit wall seen edge-on (`camera-pos=8,1.7,-12`), the k-approximation read -21% against the
+    // reference while the exact form removes that gap (verification.md, 2026-12-08).
+    const float G = introSmithGGXG2(a, NdotV, NdotL);
 
     const float3 F = F0 + (1.0f - F0) * pow(1.0f - VdotH, 5.0f);
     return (D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f);
@@ -161,6 +175,14 @@ bool directAcceptAlphaTest(uint instanceId, uint primIndex, float2 bary)
 
 // Closest-hit sun shadow ray returning physical occluder distance for SIGMA penumbra filtering.
 // Returns true if lit (miss), false if shadowed (and writes occluderHitDist > 0).
+// Overload used by the ReSTIR direct kernels (intro_restir_di*.slang): the caller passes the surface
+// normal instead of explicit ray bounds, and the sun is treated as infinitely far.
+bool directTraceSunShadow(float3 worldPos, float3 normal, float3 dir, out float outHitDist)
+{
+    const float3 org = rtTransportPrecisionOrigin(worldPos, normal);
+    return directTraceSunShadow(org, dir, 1e-4f, 1e4f, outHitDist);
+}
+
 bool directTraceSunShadow(float3 origin, float3 dir, float tMin, float tMax, out float outHitDist)
 {
     outHitDist = 0.0f;
@@ -260,6 +282,85 @@ void evalLocalLightUnshadowed(LightData light, float3 worldPos, float3 N, float3
     outSpec = radiance * evalGGXSpecular(N, V, outL, F0, roughness) * NdotL;
 }
 
+// Emissive area-light contribution at the primary visible surface (P0-2 / FR-003/FR-010).
+//
+// One emitter instance, one of its triangles, one point on it, all uniformly; the visibility ray is
+// bounded by the light distance (the sun helper uses TMax = 1e4 and would treat the emitter itself as an
+// occluder, which silently zeroed this term when it was first wired). Shared with the ReSTIR direct
+// kernel through this include, so Step 4 and Step 8 cannot disagree on emitter lighting.
+void evalEmissiveDirectLight(float3 worldPos, float3 N, float3 V, float3 F0, float roughness,
+                             inout uint rng, out float3 outDemodDiff, out float3 outSpec,
+                             out float outHitDist)
+{
+    outDemodDiff = float3(0, 0, 0);
+    outSpec = float3(0, 0, 0);
+    outHitDist = 0.0f;
+
+    const uint emissiveCount = uint(max(directParams.params3.x, 0.0f) + 0.5f);
+    if (emissiveCount == 0u)
+    {
+        return;
+    }
+    const uint eIdx = min(uint(directRand(rng) * float(emissiveCount)), emissiveCount - 1u);
+    const DirectEmissiveLight e = directEmissiveLights[eIdx];
+    const uint triCount = e.meta.y;
+    if (triCount == 0u)
+    {
+        return;
+    }
+    const uint tri = min(uint(directRand(rng) * float(triCount)), triCount - 1u);
+    const RTInstance eInst = instanceShading[e.meta.x];
+    if ((eInst.geometry.w & 1u) == 0u)
+    {
+        return;
+    }
+    const uint ib = eInst.geometry.y + tri * 12u;
+    const uint st = eInst.geometry.z;
+    const uint vb = eInst.geometry.x;
+    const uint i0 = indexArena.Load(ib);
+    const uint i1 = indexArena.Load(ib + 4u);
+    const uint i2 = indexArena.Load(ib + 8u);
+    const float3 p0 = asfloat(vertexArena.Load3(vb + i0 * st));
+    const float3 p1 = asfloat(vertexArena.Load3(vb + i1 * st));
+    const float3 p2 = asfloat(vertexArena.Load3(vb + i2 * st));
+    const float3 cr = cross(p1 - p0, p2 - p0);
+    const float twiceArea = length(cr);
+    if (twiceArea <= 1e-10f)
+    {
+        return;
+    }
+    const float ru = directRand(rng);
+    const float rv = directRand(rng);
+    const float su = sqrt(ru);
+    const float3 lp = p0 * (1.0f - su) + p1 * (su * (1.0f - rv)) + p2 * (su * rv);
+    float3 ln = cr / twiceArea;
+    const float3 toLight = lp - worldPos;
+    const float distSq = max(dot(toLight, toLight), 1e-6f);
+    const float dist = sqrt(distSq);
+    const float3 Le = toLight / dist;
+    if (dot(ln, -Le) < 0.0f)
+    {
+        ln = -ln;
+    }
+    const float cosL = saturate(dot(ln, -Le));
+    const float cosS = saturate(dot(N, Le));
+    if (cosL <= 1e-4f || cosS <= 0.0f)
+    {
+        return;
+    }
+    const float3 org = rtTransportPrecisionOrigin(worldPos, N);
+    if (!directTraceVisibility(org, Le, 1e-4f, dist - 1e-3f))
+    {
+        outHitDist = dist;
+        return;
+    }
+    const float area = 0.5f * twiceArea;
+    const float pdfArea = 1.0f / (float(emissiveCount) * float(triCount) * area);
+    const float3 radiance = e.emissive.rgb * (cosL / (distSq * pdfArea));
+    outDemodDiff = radiance * (cosS / kDirectPi);
+    outSpec = radiance * evalGGXSpecular(N, V, Le, F0, roughness) * cosS;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
@@ -351,6 +452,19 @@ void CS_StochasticDirectLight(uint3 tid : SV_DispatchThreadID)
             occluderHitDist = hitDistSum / float(hitCount);
         totalDemodDiffuse += diffSum * invS;
         totalSpecular += specSum * invS;
+    }
+
+    // 1b. Emissive area lights (P0-2), shared with the ReSTIR direct kernel.
+    {
+        float3 eDiff, eSpec;
+        float eHitDist = 0.0f;
+        evalEmissiveDirectLight(worldPos, N, V, F0, roughness, rng, eDiff, eSpec, eHitDist);
+        totalDemodDiffuse += eDiff;
+        totalSpecular += eSpec;
+        if (eHitDist > 0.0f)
+        {
+            occluderHitDist = eHitDist;
+        }
     }
 
     // 2. Local Point & Spot Lights via RIS (M <= 8 candidates -> 1 visibility ray)

@@ -17,6 +17,7 @@
 #if !defined(__ANDROID__)
 #include <mgif/scene_editor/SceneRenderOccurrenceMapping.h>
 #include "editor/EditorOverlayTypes.h"
+#include "DebugDraw.h"
 #include "editor/EditorViewportMetrics.h"
 #endif
 
@@ -370,6 +371,7 @@ namespace demo
 
 	struct RenderParams
 	{
+		std::span<const DebugDrawCommand> debugDraw{};
 		rhi::Extent2D viewportSize{};
 		float deltaTime{0.0F};
 		float timeSeconds{0.0F};
@@ -383,6 +385,10 @@ namespace demo
 		const SceneUploadResult* gltfModel{nullptr};
 		// Camera data (pointer to App-owned CameraUniforms)
 		const shaderio::CameraUniforms* cameraUniforms{nullptr};
+		// Optional Timberdoodle-style observer override: when non-null, GPU frustum/Hi-Z culling,
+		// CSM cascade fitting, and debug frustum overlays freeze to this camera while the viewport
+		// renders from `cameraUniforms`.
+		const shaderio::CameraUniforms* cullingCameraUniforms{nullptr};
 		// True when the caller has already prepared the CSM matrices for this frame.
 		bool csmCascadeMatricesPrepared{false};
 		DirectionalLightSettings lightSettings{};
@@ -621,12 +627,27 @@ namespace demo
 		uint32_t result{shaderio::LGPUCullResultVisible};
 	};
 
+	enum class DebugViewportLayout : uint32_t
+	{
+		Off = 0u,
+		Single = 1u,       // Full viewport replaced by quadrantModes[0]
+		Split2Up = 2u,     // Left / Right 2-way split (quadrantModes[0] | quadrantModes[1])
+		Quad2x2 = 3u,      // 2x2 4-way split (quadrantModes[0..3])
+		FiveWayInset = 4u, // 2x2 outer quadrants + centered FinalColor inset
+		WipeCompare = 5u,  // Interactive vertical wipe (quadrantModes[0] left vs quadrantModes[1] right)
+	};
+
 	struct PTDebugQuadConfig
 	{
 		bool enabled{false};
+		DebugViewportLayout layout{DebugViewportLayout::FiveWayInset};
 		// 0=Depth, 1=WorldNormal, 2=Albedo, 3=Roughness/Metallic, 4=RTGI, 5=RTReflection,
-		// 6=RTDirectDiffuse, 7=MotionVectors, 8=MaterialAO
+		// 6=RTDirectDiffuse, 7=MotionVectors, 8=MaterialAO, 9=HistoryLength, 10=RTDirectSpecular,
+		// 11=SceneHDR, 12=SHaRCCache, 13=SHaRCVoxelGrid, 14=RTGIRaw, 15=RTReflectionRaw,
+		// 16=RTAO, 17=ReferencePT, 18=ReferenceDiffHeatmap, 19=CSMCascades, 20=EntityID
 		std::array<uint32_t, 4> quadrantModes{0u, 1u, 2u, 3u};
 		float exposure{1.0f};
+		float wipePosition{0.5f};
+		float diffGain{4.0f};
 	};
 } // namespace demo

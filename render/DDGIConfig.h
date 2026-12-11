@@ -93,7 +93,16 @@ namespace demo
 		float rtgiEnvironmentIntensity{1.0f};
 		// Trace resolution scale (T1.2): 1.0 = full res, 0.5 = half res. Raw/history
 		// targets are sized by this; resolved outputs stay full resolution.
-		float rtgiResolutionScale{0.5f};
+		// 1.0, not the former 0.5. Tracing/denoising RTGI + reflections at half resolution caps the
+		// high-frequency content of *reflections*: on a mirror it held 47% of the converged PT reference's
+		// detail (HF 0.074 vs 0.157) with -26% peaks and +41% lifted darks, invariant to the reflection ray
+		// count (4 vs 16 rays differed by 0.1 pp) and to every denoise knob, because all of them sit
+		// downstream of this bottleneck. At 1.0 the mirror reads +3.3% (was -8.7%), the peaks land on the
+		// reference (p99 0.1060 vs 0.1014) and detail returns to 89% of it.
+		// COST, measured on the cloister automation (600 frames, Release, hidden window): 87.6 s -> 230.4 s,
+		// i.e. ~2.6x frame time, because the RTGI trace + denoise are ~4x the pixel work. That is a
+		// performance decision, deferred by the user (SC-009); correctness of the reflected signal wins here.
+		float rtgiResolutionScale{1.0f};
 		// RT reflections (T3.1): replace SSR/IBL specular with traced GGX reflections.
 		bool rtgiReflectionsEnabled{true};
 		uint32_t rtgiReflectionRaysPerPixel{4u};
@@ -118,7 +127,18 @@ namespace demo
 		// interiors and smooth out the "sunlit patch" blotchiness that a single bounce leaves,
 		// at a proportional ray cost. Trace cost at 1080p / 0.5x, 8 rays/px:
 		//   1 -> ~1.5 ms, 2 -> ~3.2 ms, 3 -> ~4.8 ms, 4 -> ~6.4 ms
-		uint32_t rtgiBounceCount{2u};
+		// 4 vertices, not 2 (feature 002, 2026-12-04): with the terminal compensation fixed and the
+		// path continuations corrected, a 2-vertex path truncated the multi-bounce energy that fills
+		// enclosed interiors. Measured on Step 3 (SHaRC off, so every bounce is traced), 1080p
+		// Release, vs the 256 spp reference: 2 -> p50 -12.6% / near-black +2.54 pp / chroma -9.9%;
+		// 4 -> p50 -9.3% / +0.14 pp / -6.2%. Steps 5+ terminate on the SHaRC cache, so the extra
+		// vertices cost little there (they mostly extend the paths that miss the cache).
+		// 8, not 4: since 2026-12-08 the Sponza asset carries a perfect mirror (sponza:sponza_68,
+		// metallic 1 / roughness 0 / baseColorFactor 1) and the canonical reference traces 8 vertices.
+		// Mirror surfaces bounce the corridor back and forth, so at a 4-vertex budget the mirror ROI read
+		// -20% against the reference; at 8 it reads -9% and the whole region budget passes. The cost is
+		// deferred work (SC-009), not a correctness question. MGIP_RTGI_BOUNCES still overrides it.
+		uint32_t rtgiBounceCount{8u};
 		// World-space radiance cache: lets a secondary vertex terminate with the previous
 		// frame's fully reconstructed irradiance instead of tracing more rays, which is what
 		// actually fills an enclosed interior.
@@ -126,12 +146,14 @@ namespace demo
 		// Sponza spans ~40 m, so 2 m cells give ~8k occupied cells against a 64k entry table
 		// and keep hash aliasing low enough for the cell-match test to pass.
 		float radianceCacheCellSize{2.0f};
-		// Multi-scatter energy compensation, applied through rt_transport.slang's terminal term.
-		// Measured on the linear reference (150 frames): 1.0 -> p50 -30.5% vs Cycles, 1.5 -> -22.8%,
-		// near-black 0.20% -> 0.01%. 1.5 is the physically plausible range for a ~0.5 albedo scene
-		// (the truncated multiple-scattering series is a/(1-a)); it does not fully close the gap,
-		// which needs more transport rather than more scale.
-		float rtgiMultiBounceIntensity{1.5f};
+		// Multi-scatter energy compensation, applied through rt_transport.slang's terminal term and
+		// (feature 002) to the SHaRC terminal substitute in rtgi_trace / rt_reflection_trace.
+		// History: 1.0 -> p50 -30.5% vs the reference, near-black 0.20%; 1.5 closed most of the
+		// dark-region gap. Measured again after the path-continuation fix (2026-12-04, 256 spp
+		// reference, linear): 1.5 -> Step 5 nb +1.37 pp / p50 -10.3%; 1.8 -> nb +0.29 pp / p50 -8.5%,
+		// so 1.8 is the value that puts the truncated terminal at parity. The cache *hit* path in
+		// intro_indirect_pt does NOT apply it (a voxel already stores a fully traced L_out).
+		float rtgiMultiBounceIntensity{1.8f};
 		// Denoise (T4.1/T4.2/T4.3): temporal accumulation + a-trous spatial filter write
 		// the full-res *Resolved targets the lighting pass samples. Without this the raw
 		// low-ray GI is noisy and ghosts under the temporal upscaler.

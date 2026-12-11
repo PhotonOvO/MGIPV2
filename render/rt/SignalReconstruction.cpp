@@ -1,5 +1,8 @@
 #include "SignalReconstruction.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "../ArgumentTables.h"
 #include "../EmbeddedShaderLibrary.h"
 #include "../ShaderInterop.h"
@@ -378,7 +381,8 @@ namespace demo
 					                     static_cast<float>(std::max(1u, req.fastHistoryMaxFrames)),
 					                     req.rawHasHitDistance ? 1.0f : 0.0f),
 					.params2 = glm::vec4(req.sunTanAngularRadius, 0.0f,
-					                     std::clamp(req.depthTolerance, 0.01f, 0.15f), 0.0f),
+					                     std::clamp(req.depthTolerance, 0.01f, 0.15f),
+					                     req.resetHistory ? 1.0f : 0.0f),
 				};
 				rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 				enc->setPipeline(m_temporalPipeline);
@@ -390,6 +394,14 @@ namespace demo
 				                               rhi::HazardFlags::textureWrites);
 				spatialSource = req.historyWriteView;
 				spatialSourceImage = req.historyWriteImage;
+				static const bool traceHistory = std::getenv("MGIP_RTGI_HISTORY_TRACE") != nullptr;
+				if (traceHistory)
+				{
+					std::fprintf(stderr, "[SignalHistory] frame=%llu marker=%s kind=%u extent=%ux%u reset_push=%u read=%u write=%u\n",
+						static_cast<unsigned long long>(context.frameNumber),
+						context.params ? context.params->automationDebugMarker.c_str() : "",
+						kindIdx, req.extent.width, req.extent.height, req.resetHistory ? 1u : 0u, readIdx, writeIdx);
+				}
 			}
 		}
 

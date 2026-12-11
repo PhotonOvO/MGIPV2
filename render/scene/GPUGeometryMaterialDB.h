@@ -29,6 +29,18 @@ namespace demo
 	};
 	static_assert(sizeof(RTInstanceShading) == 112u);
 
+	// One analytic emitter for next-event estimation (feature 002, P0-2).
+	//
+	// float4 + uvec4 only: the MSL ABI aligns a float3 to 16 bytes, so a mixed record would have a
+	// different stride on Metal than on HLSL/CPU (see rhi/metal/README.md, "Struct layout hazard").
+	// meta = (instanceId, triangleCount, 0, 0); emissive = linear emitted radiance (factor * strength).
+	struct EmissiveLightInstance
+	{
+		glm::vec4 emissive{0.0f};
+		glm::uvec4 meta{0u};
+	};
+	static_assert(sizeof(EmissiveLightInstance) == 32u);
+
 	// GPU-side unified PBR material record shared between Raster and RT Hit Shading / Alpha-Test.
 	// 16-byte aligned (96 bytes total).
 	struct alignas(16) GPUMaterialData
@@ -98,6 +110,15 @@ namespace demo
 		[[nodiscard]] rhi::BufferHandle getInstanceShadingBuffer() const noexcept { return m_instanceShadingBuffer; }
 		[[nodiscard]] rhi::BufferHandle getMaterialBuffer() const noexcept { return m_materialBuffer; }
 		[[nodiscard]] uint32_t getInstanceCount() const noexcept { return m_instanceCount; }
+		[[nodiscard]] rhi::BufferHandle getEmissiveLightBuffer() const noexcept { return m_emissiveBuffer; }
+		[[nodiscard]] uint32_t getEmissiveLightCount() const noexcept
+		{
+			return static_cast<uint32_t>(m_emissiveLights.size());
+		}
+		[[nodiscard]] const std::vector<EmissiveLightInstance>& getCpuEmissiveLights() const noexcept
+		{
+			return m_emissiveLights;
+		}
 		[[nodiscard]] uint32_t getGeometryValidInstanceCount() const noexcept { return m_geometryValidCount; }
 		[[nodiscard]] std::span<const rhi::TextureViewHandle> getBindlessTextureViews() const noexcept
 		{
@@ -120,6 +141,9 @@ namespace demo
 		uint32_t m_instanceShadingCapacity{0};
 		rhi::BufferHandle m_materialBuffer{};
 		uint32_t m_materialCapacity{0};
+		rhi::BufferHandle m_emissiveBuffer{};
+		uint32_t m_emissiveCapacity{0};
+		std::vector<EmissiveLightInstance> m_emissiveLights;
 
 		uint32_t m_instanceCount{0};
 		uint32_t m_geometryValidCount{0};

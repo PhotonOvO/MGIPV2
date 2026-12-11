@@ -4335,6 +4335,25 @@ namespace demo
 					.vertexOffset = object.registration.vertexOffset,
 					.flags = object.registration.flags,
 				});
+				if (std::getenv("MGIP_PUBLISH_TRACE") != nullptr
+				    && state.overlayObjects.size() <= 4u)
+				{
+					const shaderio::GPUCullObject& o = state.overlayObjects.back();
+					const glm::mat4& xf = object.registration.transform;
+					LOGI("[PublishTrace] object[%zu] xform row0=(%.2f,%.2f,%.2f,%.2f) "
+					     "row1=(%.2f,%.2f,%.2f,%.2f) row2=(%.2f,%.2f,%.2f,%.2f) row3=(%.2f,%.2f,%.2f,%.2f)",
+					     state.overlayObjects.size() - 1u,
+					     xf[0][0], xf[0][1], xf[0][2], xf[0][3],
+					     xf[1][0], xf[1][1], xf[1][2], xf[1][3],
+					     xf[2][0], xf[2][1], xf[2][2], xf[2][3],
+					     xf[3][0], xf[3][1], xf[3][2], xf[3][3]);
+					LOGI("[PublishTrace] object[%zu] visible=%d indexCount=%u firstIndex=%u vertexOffset=%d "
+					     "sphere=(%.2f,%.2f,%.2f) r=%.2f flags=%u",
+					     state.overlayObjects.size() - 1u, object.registration.visible ? 1 : 0,
+					     o.indexCount, o.firstIndex, o.vertexOffset,
+					     o.sphereCenterRadius.x, o.sphereCenterRadius.y, o.sphereCenterRadius.z,
+					     o.sphereCenterRadius.w, o.flags);
+				}
 				if (!m_pendingFullSnapshot)
 				{
 					state.registryUpdates.push_back({
@@ -5393,29 +5412,34 @@ namespace demo
 				.bindingSchema = schema.view(),
 			};
 			const rhi::SpecializationConstant alphaConstant{
-				0u, 0u, sizeof(uint32_t)};
+				0u, 0u, sizeof(uint32_t),
+				rhi::SpecializationConstantType::boolean};
 			uint32_t alphaDisabled = 0u;
 			shaderStages[1].specializationData = {
 				std::as_bytes(std::span{&alphaDisabled, 1u})};
 			shaderStages[1].specializationConstants =
 				std::span{&alphaConstant, 1u};
+			shaderStages[1].specializationVariant = 0x7101u;
 			desc.specializationVariant = 0x7101u;
 			m_editorPickingOpaquePipeline =
 				device.createGraphicsPipeline(desc);
 			uint32_t alphaEnabled = 1u;
 			shaderStages[1].specializationData = {
 				std::as_bytes(std::span{&alphaEnabled, 1u})};
+			shaderStages[1].specializationVariant = 0x7102u;
 			desc.specializationVariant = 0x7102u;
 			m_editorPickingAlphaPipeline =
 				device.createGraphicsPipeline(desc);
 			desc.rasterState.cullMode = rhi::CullMode::none;
 			shaderStages[1].specializationData = {
 				std::as_bytes(std::span{&alphaDisabled, 1u})};
+			shaderStages[1].specializationVariant = 0x7105u;
 			desc.specializationVariant = 0x7105u;
 			m_editorPickingOpaqueDoubleSidedPipeline =
 				device.createGraphicsPipeline(desc);
 			shaderStages[1].specializationData = {
 				std::as_bytes(std::span{&alphaEnabled, 1u})};
+			shaderStages[1].specializationVariant = 0x7106u;
 			desc.specializationVariant = 0x7106u;
 			m_editorPickingAlphaDoubleSidedPipeline =
 				device.createGraphicsPipeline(desc);
@@ -6424,16 +6448,27 @@ namespace demo
 		{
 			m_editorOverlayPreparedFrame.reset();
 			m_editorOverlayPass.reset();
+			m_lastEditorOverlayInputSerial = 0u;
+			m_overlayPassSerial = 0u;
 #ifdef USE_SLANG
 			try
 			{
 				auto pass = std::make_unique<EditorOverlayPass>();
-				const rhi::RHIResult initialized = pass->initialize(
-					getRHIDevice(),
-					{.frameSlotCount = frameSlotCount,
-					 .shaderFormat = rhi::ShaderIRFormat::spirv,
-					 .shaderData = std::as_bytes(std::span{editor_overlay_slang}),
-					 .helperDepthFormat = getSceneDepthFormat()});
+				auto& device = getRHIDevice();
+				EditorOverlayPassCreateInfo info{
+					.frameSlotCount = frameSlotCount,
+					.shaderFormat = rhi::ShaderIRFormat::spirv,
+					.shaderData = std::as_bytes(std::span{editor_overlay_slang}),
+					.helperDepthFormat = getSceneDepthFormat()};
+#if defined(DEMO_HAS_EMBEDDED_METAL_SHADERS)
+				if (device.getBackendInfo().type == rhi::BackendType::metal)
+				{
+					const auto library = findEmbeddedMetalLibrary(editor_overlay_slang);
+					info.shaderFormat = rhi::ShaderIRFormat::metalLibrary;
+					info.shaderData = {library.data, library.size};
+				}
+#endif
+				const rhi::RHIResult initialized = pass->initialize(device, info);
 				if (initialized.succeeded())
 				{
 					m_editorOverlayPass = std::move(pass);
@@ -6464,30 +6499,68 @@ namespace demo
 				.isSwapchain = false,
 			});
 			(void)m_editorOverlayPass->collectCompletedFrames();
-			if (params.editorOverlayFrame == nullptr ||
-				m_editorOverlayPreparedFrame.has_value())
+			if (m_editorOverlayPreparedFrame.has_value())
 			{
 				return;
 			}
 
-			const EditorOverlayFrameSnapshot& snapshot = *params.editorOverlayFrame;
-			if (snapshot.frameSerial == 0u || !snapshot.viewport.valid() ||
-				(params.editorViewportMetrics != nullptr &&
-				 (snapshot.viewport.viewportGeneration !=
-				      params.editorViewportMetrics->viewportGeneration ||
-				  snapshot.viewport.projection !=
-				      params.editorViewportMetrics->projection ||
-				  snapshot.viewport.view !=
-				      params.editorViewportMetrics->view)) ||
-				getSceneExtent().width != snapshot.viewport.colorAttachment.width ||
-				getSceneExtent().height != snapshot.viewport.colorAttachment.height ||
-				m_sceneView.sceneDepthExtent.width !=
-					snapshot.viewport.depthAttachment.width ||
-				m_sceneView.sceneDepthExtent.height !=
-					snapshot.viewport.depthAttachment.height)
+			const auto color = getSceneExtent();
+			const auto depth = m_sceneView.sceneDepthExtent;
+			const EditorOverlayFrameSnapshot* editorFrame = params.editorOverlayFrame;
+			if (editorFrame != nullptr &&
+				(editorFrame->frameSerial <= m_lastEditorOverlayInputSerial ||
+				 !editorFrame->viewport.valid() ||
+				 (params.editorViewportMetrics != nullptr &&
+				  (editorFrame->viewport.viewportGeneration !=
+				       params.editorViewportMetrics->viewportGeneration ||
+				   editorFrame->viewport.projection != params.editorViewportMetrics->projection ||
+				   editorFrame->viewport.view != params.editorViewportMetrics->view)) ||
+				 color.width != editorFrame->viewport.colorAttachment.width ||
+				 color.height != editorFrame->viewport.colorAttachment.height ||
+				 depth.width != editorFrame->viewport.depthAttachment.width ||
+				 depth.height != editorFrame->viewport.depthAttachment.height))
 			{
-				return;
+				editorFrame = nullptr;
 			}
+			EditorOverlayFrameSnapshot debugFrame{};
+			const auto debugDraw = params.debugDraw;
+			if (editorFrame == nullptr)
+			{
+				if (debugDraw.empty() || params.cameraUniforms == nullptr ||
+					color.width == 0u || color.height == 0u || depth.width == 0u || depth.height == 0u)
+				{
+					return;
+				}
+				auto& viewport = debugFrame.viewport;
+				viewport.logical.extent = {double(color.width), double(color.height)};
+				viewport.physical.extent = viewport.colorAttachment = {color.width, color.height};
+				viewport.depthPhysical.extent = viewport.depthAttachment = {depth.width, depth.height};
+				viewport.viewportGeneration = 1u;
+				viewport.projection = {1u, 1u};
+				viewport.view = {1u, 1u};
+				viewport.convention.reversedDepth = true;
+				const auto& camera = *params.cameraUniforms;
+				const double projectionScaleY = std::abs(double(camera.projection[1][1]));
+				if (!(projectionScaleY > 0.0) || !std::isfinite(projectionScaleY))
+				{
+					return;
+				}
+				viewport.projectionKind = clipspace::isOrthographicProjection(camera.projection)
+					? editor::EditorProjectionKind::orthographic
+					: editor::EditorProjectionKind::perspective;
+				viewport.orthographicVerticalSpan = 2.0 / projectionScaleY;
+				viewport.verticalFieldOfViewRadians = 2.0 * std::atan(1.0 / projectionScaleY);
+				for (glm::length_t row = 0; row < 4; ++row)
+				{
+					for (glm::length_t column = 0; column < 4; ++column)
+					{
+						debugFrame.viewProjection.elements[row * 4 + column] =
+							camera.unjitteredViewProjection[column][row];
+					}
+				}
+			}
+			const EditorOverlayFrameSnapshot& snapshot = editorFrame != nullptr ? *editorFrame : debugFrame;
+
 			const bool hasGridDraws = snapshot.gridVisible && snapshot.grid.enabled &&
 				(!snapshot.gridLines.empty() || !snapshot.gridAxes.empty());
 			const bool hasGizmoDraws =
@@ -6495,7 +6568,7 @@ namespace demo
 				std::any_of(snapshot.gizmo.components.begin(),
 				            snapshot.gizmo.components.end(),
 				            [](const auto& draw) { return draw.visible; });
-			if (!hasGridDraws && !hasGizmoDraws)
+			if (!hasGridDraws && !hasGizmoDraws && debugDraw.empty())
 			{
 				return;
 			}
@@ -6507,9 +6580,10 @@ namespace demo
 			}
 			const rhi::SubmissionToken baseline = queue->lastSubmittedToken();
 			const EditorOverlayPassFrame frame{
-				.frameSerial = snapshot.frameSerial,
+				.frameSerial = ++m_overlayPassSerial,
 				.viewport = snapshot.viewport,
 				.viewProjection = snapshot.viewProjection,
+				.debugDraw = debugDraw,
 				.gridVisible = snapshot.gridVisible,
 				.grid = snapshot.grid,
 				.gridLines = snapshot.gridLines,
@@ -6532,6 +6606,10 @@ namespace demo
 			if (!prepared.succeeded())
 			{
 				return;
+			}
+			if (editorFrame != nullptr)
+			{
+				m_lastEditorOverlayInputSerial = editorFrame->frameSerial;
 			}
 			m_editorOverlayPreparedFrame =
 				EditorOverlayPreparedFrame{prepared.ticket, baseline, frameIndex};
@@ -8149,6 +8227,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (sceneResourcesRecreated)
 		{
 			m_hiZCameraHistoryValid = false;
+			if (std::getenv("MGIP_RTGI_HISTORY_TRACE") != nullptr)
+			{
+				std::fprintf(stderr, "[HistoryReset] reason=extent temporal=%llu old=%ux%u new=%ux%u taa_valid=%u surface_valid=%u\n",
+					static_cast<unsigned long long>(m_temporalFrameCounter), previousSceneExtent.width,
+					previousSceneExtent.height, getSceneExtent().width, getSceneExtent().height,
+					m_taaHistoryValid ? 1u : 0u, m_temporalSurfaceHistory.isValid() ? 1u : 0u);
+			}
 		}
 	}
 
@@ -8313,7 +8398,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		// Binding order is fixed by the shader (see shaders/intro/intro_reference_pt.slang): the MSC
 		// root-signature ABI uses one table per resource kind, each enumerated 0..N-1 in its own space.
-		const std::array<rhi::ArgumentBinding, 8> srvBindings{{
+		const std::array<rhi::ArgumentBinding, 11> srvBindings{{
 			{0,  rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 			{1,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -8321,6 +8406,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{4,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{5,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{6,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			// T008/FR-003: the reference tracer samples the same local analytic light list as the
+			// real-time kernels, otherwise a multi-light scene cannot be compared like for like.
+			{7,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{8,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			// P0-2: emissive instances for area-light next-event estimation.
+			{9,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 			 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 		}};
@@ -8443,6 +8534,42 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		mix(sun.direction.x); mix(sun.direction.y); mix(sun.direction.z);
 		mix(sun.color.r); mix(sun.color.g); mix(sun.color.b);
 		mix(static_cast<float>(context.introSchedule->activeStep));
+		// Local analytic lights change converged radiance, so a light being added, moved, retinted or
+		// dimmed must restart the accumulator. Without this the reference blended samples from two
+		// different lighting states (feature 002 review, "PT reset condition" gap).
+		mix(static_cast<float>(getActivePointLightCount()));
+		mix(static_cast<float>(getActiveSpotLightCount()));
+		// Counts and source SceneLight fields miss same-count movement of scripted lights and
+		// transformed world-space light nodes. Key the actual uploaded light contents as well.
+		revision = (revision ^ getLightContentKey()) * 1099511628211ull;
+		for (const SceneLight& light : context.params->sceneLights)
+		{
+			if (!light.enabled)
+			{
+				continue;
+			}
+			mix(static_cast<float>(light.type));
+			mix(light.color.r); mix(light.color.g); mix(light.color.b);
+			mix(light.intensity);
+			mix(light.range);
+			mix(light.innerConeAngle);
+			mix(light.outerConeAngle);
+			mix(static_cast<float>(light.nodeIndex));
+		}
+		// Geometry / material publication generation: a re-published scene invalidates every sample.
+		mix(static_cast<float>(m_sceneTransactionAppliedRegistryGeneration & 0xFFFFFFu));
+		if (std::getenv("MGIP_REF_REVISION_TRACE") != nullptr)
+		{
+			static uint64_t logged = 0;
+			if (logged != revision)
+			{
+				logged = revision;
+				LOGI("[RefRevision] hash=%llu lights=%zu point=%u spot=%u generation=%llu",
+				     static_cast<unsigned long long>(revision), context.params->sceneLights.size(),
+				     getActivePointLightCount(), getActiveSpotLightCount(),
+				     static_cast<unsigned long long>(m_sceneTransactionAppliedRegistryGeneration));
+			}
+		}
 
 		const rhi::TextureSubresourceRange colorRange{
 			.aspect = rhi::TextureAspect::color,
@@ -8465,6 +8592,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 
 		const bool furnaceActive = isRTGIFurnaceEnabled() && !isRTGIFurnaceNormalMode();
+		// Block size for this dispatch: the furnace identity is per sample (E == PI exactly), so it must
+		// not be averaged over a block of noisy samples. Set on the master state so the sample counter and
+		// the kernel agree on how much was dispatched.
+		m_introReferenceState.samplesPerDispatch =
+			furnaceActive ? 1u : kReferenceSamplesPerDispatch;
+		const uint32_t samplesBefore = m_introReferenceState.accumulatedSamples;
+		const bool restartRequested = m_introReferenceState.restartedThisFrame ||
+		                              m_introReferenceState.lastRevisionHash != revision;
 		const bool shouldTrace = introAdvanceReference(m_introReferenceState, revision, furnaceActive);
 		if (shouldTrace)
 		{
@@ -8490,18 +8625,42 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			in.sunColor[0] = sun.color.r;
 			in.sunColor[1] = sun.color.g;
 			in.sunColor[2] = sun.color.b;
-			in.environmentIntensity = 1.0f;
+			// The reference tracer must honour the SAME environment gate as the real-time path
+			// (`params.debugOptions.enableIBL`), otherwise the reference contains a sky term the
+			// real-time renderer never had and the comparison is not like-for-like. That mismatch was
+			// measured as -27% on a view that looks out of the building (verification.md, 2026-12-08).
+			// Furnace keeps 1.0: its "miss" identity is defined against the environment being visible.
+			in.environmentIntensity =
+				(furnaceActive || (context.params->debugOptions.enableIBL && getIBLEnvironmentLoaded()))
+					? 1.0f : 0.0f;
 			in.lightCount = furnaceActive ? 0u : static_cast<uint32_t>(context.params->sceneLights.size());
+			in.pointLightCount = furnaceActive ? 0u : getActivePointLightCount();
+			in.spotLightCount = furnaceActive ? 0u : getActiveSpotLightCount();
 			in.width = extent.width;
 			in.height = extent.height;
+			in.forceDiffuseOnly = getenv("MGIP_REF_FORCE_DIFFUSE") != nullptr ? 1u : 0u;
+			// Same sun disc the real-time direct path uses, so the two cannot disagree on penumbra
+			// width or on the specular sun response.
+			in.sunAngularRadius = getDDGIConfig().rtSunAngularRadius;
+			in.emissiveLightCount = m_geometryMaterialDB.getEmissiveLightCount();
+			if (const char* termEnv = std::getenv("MGIP_REF_TERMS"); termEnv != nullptr)
+			{
+				in.disableTerms = static_cast<uint32_t>(std::max(0, std::atoi(termEnv)));
+				// bit3 (8) = local-light NEE at the primary vertex only; splits the reference into the
+				// same primary/secondary lanes the real-time pipeline can be ablated into.
+				in.localNeePrimaryOnly = (in.disableTerms & 8u) != 0u ? 1u : 0u;
+			}
 
 			// introAdvanceReference has already incremented accumulatedSamples for this dispatch.
 			// The shader expects the count of samples *already* in the accumulator (0 on the first
 			// sample after a restart so introAccumulateSample overwrites with weight 1.0).
 			ReferenceAccumulatorState dispatchState = m_introReferenceState;
-			dispatchState.accumulatedSamples = m_introReferenceState.accumulatedSamples > 0u
-				? (m_introReferenceState.accumulatedSamples - 1u)
-				: 0u;
+			const uint32_t dispatchedBlock = m_introReferenceState.samplesPerDispatch != 0u
+				? m_introReferenceState.samplesPerDispatch : 1u;
+			dispatchState.accumulatedSamples =
+				m_introReferenceState.accumulatedSamples > dispatchedBlock
+					? (m_introReferenceState.accumulatedSamples - dispatchedBlock)
+					: 0u;
 			dispatchState.restartedThisFrame = (dispatchState.accumulatedSamples == 0u);
 			if (furnaceActive)
 			{
@@ -8509,6 +8668,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				dispatchState.maxBounces = 1u;
 				dispatchState.maxDiffuseBounces = 1u;
 				dispatchState.fireflyClampThreshold = 0.0f;
+			}
+			// Diagnostic (MGIP_REF_BOUNCES=n): run the reference with the same vertex budget as the
+			// real-time kernels, so "the reference sees more transport" can be separated into "more
+			// bounces" vs "different weighting at the same depth".
+			if (const char* refBounceEnv = std::getenv("MGIP_REF_BOUNCES"); refBounceEnv != nullptr)
+			{
+				const uint32_t b = static_cast<uint32_t>(std::max(1, std::atoi(refBounceEnv)));
+				dispatchState.maxBounces = b;
+				dispatchState.maxDiffuseBounces = b;
 			}
 			if (!introFillReferenceConstants(in, dispatchState, m_introReferenceConstants))
 			{
@@ -8535,6 +8703,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 			const rhi::BufferHandle materialBuffer = m_geometryMaterialDB.getMaterialBuffer();
 			const auto bindlessTexViews = m_geometryMaterialDB.getBindlessTextureViews();
+			// Diagnostic (MGIP_ALBEDO_TRACE=1): the reference's own material/texture visibility, to decide
+			// whether both renderers shade secondary hits from the same albedo source.
+			static const bool refAlbedoTrace = std::getenv("MGIP_ALBEDO_TRACE") != nullptr;
+			if (refAlbedoTrace)
+			{
+				std::fprintf(stderr,
+				             "[AlbedoTrace] ref frame=%u texViews=%zu materialBufferNull=%d\n",
+				             context.frameNumber, bindlessTexViews.size(),
+				             materialBuffer.isNull() ? 1 : 0);
+			}
 			const uint32_t texLimit = (!furnaceActive && !materialBuffer.isNull() && !bindlessTexViews.empty())
 				? static_cast<uint32_t>(std::min<size_t>(
 					bindlessTexViews.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures))
@@ -8547,14 +8725,33 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				: getIBLEnvironmentView();
 
 			std::vector<rhi::ArgumentWrite> srvWrites;
-			srvWrites.reserve(7u + texLimit);
+			srvWrites.reserve(9u + texLimit);
 			srvWrites.push_back({.binding = 0, .type = rhi::ArgumentType::accelerationStructure,
 			                     .accelerationStructure = m_asManager.getTLAS()});
 			srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
 			srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture,
 			                     .textureView = envView});
-			// TODO(T019): grouped light SoA from IntroLightPreparer once the pass consumes it.
-			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = instances});
+			// t3/t7 are the point/spot light lists the reference tracer samples for local-light NEE
+			// (T008/FR-003). Previously t3 aliased the instance buffer as a placeholder, so the
+			// reference mode silently ignored every point and spot light in the scene.
+			const rhi::BufferHandle refPointLights = getRTGIPointLightBuffer(context.frameIndex);
+			const rhi::BufferHandle refSpotLights = getRTGISpotLightBuffer(context.frameIndex);
+			if (!refPointLights.isNull())
+			{
+				srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer,
+				                     .buffer = refPointLights});
+			}
+			if (!refSpotLights.isNull())
+			{
+				srvWrites.push_back({.binding = 7, .type = rhi::ArgumentType::storageBuffer,
+				                     .buffer = refSpotLights});
+			}
+			const rhi::BufferHandle emissiveBuffer = m_geometryMaterialDB.getEmissiveLightBuffer();
+			if (!emissiveBuffer.isNull())
+			{
+				srvWrites.push_back({.binding = 9, .type = rhi::ArgumentType::storageBuffer,
+				                     .buffer = emissiveBuffer});
+			}
 			srvWrites.push_back({.binding = 4, .type = rhi::ArgumentType::storageBuffer, .buffer = vertexArena});
 			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = indexArena});
 			if (!materialBuffer.isNull())
@@ -8671,7 +8868,35 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				     m_introReferenceState.targetSamples, extent.width, extent.height);
 			}
 		}
+		if (std::getenv("MGIP_REF_REVISION_TRACE") != nullptr)
+		{
+			// Logged only after successful command encoding/composition; a skipped/invalid pass cannot
+			// masquerade as a completed sample block. CPU command evidence, not GPU readback by itself.
+			LOGI("[RefAccum] frame=%llu marker=%s time=%.6f revision=%llu light_key=%llu generation=%llu before=%u after=%u target=%u dispatch=%u restart=%u first_sample=%.0f overwrite=%.0f extent=%ux%u camera=(%.6f,%.6f,%.6f) forward=(%.6f,%.6f,%.6f) proj_y=%.6f",
+			     static_cast<unsigned long long>(context.frameNumber), context.params->automationDebugMarker.c_str(),
+			     context.params->timeSeconds, static_cast<unsigned long long>(revision),
+			     static_cast<unsigned long long>(getLightContentKey()),
+			     static_cast<unsigned long long>(m_sceneTransactionAppliedRegistryGeneration),
+			     samplesBefore, m_introReferenceState.accumulatedSamples, m_introReferenceState.targetSamples,
+			     shouldTrace ? 1u : 0u, restartRequested ? 1u : 0u,
+			     shouldTrace ? m_introReferenceConstants.params0[0] : -1.0f,
+			     shouldTrace ? m_introReferenceConstants.params0[3] : 0.0f, extent.width, extent.height,
+			     camera.cameraPosition.x, camera.cameraPosition.y, camera.cameraPosition.z,
+			     forward.x, forward.y, forward.z, camera.projection[1][1]);
+		}
 		return true;
+	}
+
+	bool GPUDrivenRenderer::sharcPairViewRequested() const
+	{
+		if (!m_ptDebugQuadConfig.enabled || !m_hybridTelemetry.isReady()
+			|| !m_introSchedule.runs(IntroPass::UnifiedIndirect))
+			return false;
+		const auto& modes = m_ptDebugQuadConfig.quadrantModes;
+		return std::any_of(modes.begin(), modes.end(), [](uint32_t mode)
+		{
+			return mode >= SHARC_PAIR_MODE_FIRST && mode <= SHARC_PAIR_MODE_LAST;
+		});
 	}
 
 	void GPUDrivenRenderer::setPTDebugQuadConfig(const PTDebugQuadConfig& config)
@@ -8706,7 +8931,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		rhi::Device& device = getRHIDevice();
 
-		const std::array<rhi::ArgumentBinding, 13> bindings{{
+		const std::array<rhi::ArgumentBinding, 21> bindings{{
 			{0,  rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
 			{1,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
 			{2,  rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
@@ -8720,12 +8945,51 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{10, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 			{11, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 			{12, rhi::ArgumentType::uniformBuffer,  rhi::ShaderStage::compute, 1},
+			{13, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{14, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{15, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{16, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			{17, rhi::ArgumentType::sampledTexture, rhi::ShaderStage::compute, 1},
+			// 18/19: local analytic light lists for DebugView modes 21..23 (T008/FR-003).
+			{18, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+			{19, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
+			{20, rhi::ArgumentType::storageBuffer,  rhi::ShaderStage::compute, 1},
 		}};
 		m_ptDebugQuadLayout = device.createArgumentLayout({
 			.bindings = bindings,
 			.debugName = "PTDebugQuad.Layout",
 		});
 		if (m_ptDebugQuadLayout.isNull())
+		{
+			shutdownPTDebugQuadResources();
+			return false;
+		}
+
+		// 1x1 r32Uint fallback so binding 17 (Texture2D<uint> occurrenceIds) stays valid under
+		// Metal/Vulkan validation even when the editor occurrence pass is inactive.
+		m_ptDebugUintFallbackImage = device.createTexture(rhi::TextureDesc{
+			.dimension = rhi::TextureDimension::e2D,
+			.format = rhi::TextureFormat::r32Uint,
+			.usage = rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::transferDst,
+			.extent = {1u, 1u, 1u},
+			.mipLevels = 1u,
+			.arrayLayers = 1u,
+			.debugName = "PTDebugQuadUintFallback",
+		});
+		if (!m_ptDebugUintFallbackImage.isNull())
+		{
+			m_ptDebugUintFallbackView = device.createTextureView(rhi::TextureViewCreateDesc{
+				.image = m_ptDebugUintFallbackImage,
+				.format = rhi::TextureFormat::r32Uint,
+				.viewType = rhi::ImageViewType::e2D,
+				.aspect = rhi::TextureAspect::color,
+				.levelCount = 1u,
+				.layerCount = 1u,
+				.debugName = "PTDebugQuadUintFallbackView",
+			});
+		}
+		m_ptDebugUintFallbackInitialized = false;
+		if (m_ptDebugUintFallbackView.isNull())
 		{
 			shutdownPTDebugQuadResources();
 			return false;
@@ -8747,7 +9011,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.slot = kPrimaryRootConstantsSlot,
 				.kind = rhi::RootBindingKind::constants,
 				.visibility = rhi::ShaderStage::compute,
-				.size = sizeof(glm::vec4) * 3u,
+				.size = sizeof(glm::vec4) * 6u,
 				.alignment = 4u,
 			},
 		}};
@@ -8876,9 +9140,23 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_ptDebugQuadPipeline = {};
 			m_ptDebugQuadTables.fill({});
 			m_ptDebugQuadLayout = {};
+			m_ptDebugUintFallbackView = {};
+			m_ptDebugUintFallbackImage = {};
+			m_ptDebugUintFallbackInitialized = false;
 			return;
 		}
 		rhi::Device& device = getRHIDevice();
+		if (!m_ptDebugUintFallbackView.isNull())
+		{
+			device.destroyTextureView(m_ptDebugUintFallbackView);
+			m_ptDebugUintFallbackView = {};
+		}
+		if (!m_ptDebugUintFallbackImage.isNull())
+		{
+			device.destroyTexture(m_ptDebugUintFallbackImage);
+			m_ptDebugUintFallbackImage = {};
+		}
+		m_ptDebugUintFallbackInitialized = false;
 		if (!m_ptDebugQuadPipeline.isNull())
 		{
 			device.destroyPipeline(m_ptDebugQuadPipeline);
@@ -8983,7 +9261,43 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const float sharcSceneScale = sharcVizReady
 			? std::max(m_sharcRenderer.state().sceneScale, 0.05f) : 1.0f;
 
-		const std::array<rhi::ArgumentWrite, 13> writes{{
+		if (!m_ptDebugUintFallbackInitialized && !m_ptDebugUintFallbackImage.isNull())
+		{
+			const rhi::TextureBarrier initUint{
+				.texture = m_ptDebugUintFallbackImage,
+				.before = rhi::ResourceState::Undefined,
+				.after = rhi::ResourceState::ShaderRead,
+				.range = colorRange,
+			};
+			context.commandBuffer->resourceBarrier(std::span{&initUint, 1}, {});
+			m_ptDebugUintFallbackInitialized = true;
+		}
+
+		const rhi::TextureViewHandle giRawView = !m_rtgiDiffuseRawView.isNull()
+			? m_rtgiDiffuseRawView : fallbackColor;
+		const rhi::TextureViewHandle reflRawView = !m_rtReflectionRawView.isNull()
+			? m_rtReflectionRawView : fallbackColor;
+		const rhi::TextureViewHandle rtaoView = !m_stochasticDirectLightFeature.getRTAOResolvedView().isNull()
+			? m_stochasticDirectLightFeature.getRTAOResolvedView() : fallbackColor;
+		const bool refAccumValid = !m_introReferenceTarget.view().isNull()
+			&& m_introReferenceState.accumulatedSamples > 0u;
+		const rhi::TextureViewHandle refView = refAccumValid
+			? m_introReferenceTarget.view() : fallbackColor;
+		const bool occurrenceValid = m_editorPickingTarget
+			&& !m_editorPickingTarget->tokenView.isNull()
+			&& m_editorPickingTarget->tokenState == rhi::ResourceState::ShaderRead;
+		const rhi::TextureViewHandle occurrenceView = occurrenceValid
+			? m_editorPickingTarget->tokenView : m_ptDebugUintFallbackView;
+
+		// Local analytic light lists for DebugView modes 21..23 (T008/FR-003). When a list is empty the
+		// shader's own count guard keeps the mode inactive, so a null buffer never dereferences.
+		const rhi::BufferHandle debugPointLights = getRTGIPointLightBuffer(context.frameIndex);
+		const rhi::BufferHandle debugSpotLights = getRTGISpotLightBuffer(context.frameIndex);
+		const rhi::BufferHandle debugLightFallback = debugPointLights.isNull()
+			? (debugSpotLights.isNull() ? getRTGIInstanceBuffer() : debugSpotLights)
+			: debugPointLights;
+
+		const std::array<rhi::ArgumentWrite, 21> writes{{
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_ptDebugQuadView},
 			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView},
 			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]},
@@ -9010,6 +9324,25 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			 .buffer = context.transientAllocator->getBufferHandle(),
 			 .offset = context.cameraAlloc.offset,
 			 .size = sizeof(shaderio::CameraUniforms)},
+			{.binding = 13, .type = rhi::ArgumentType::sampledTexture, .textureView = giRawView,
+			 .accessIntent = !m_rtgiDiffuseRawView.isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 14, .type = rhi::ArgumentType::sampledTexture, .textureView = reflRawView,
+			 .accessIntent = !m_rtReflectionRawView.isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 15, .type = rhi::ArgumentType::sampledTexture, .textureView = rtaoView,
+			 .accessIntent = !m_stochasticDirectLightFeature.getRTAOResolvedView().isNull()
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 16, .type = rhi::ArgumentType::sampledTexture, .textureView = refView,
+			 .accessIntent = refAccumValid
+				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
+			{.binding = 17, .type = rhi::ArgumentType::sampledTexture, .textureView = occurrenceView},
+			{.binding = 18, .type = rhi::ArgumentType::storageBuffer,
+			 .buffer = !debugPointLights.isNull() ? debugPointLights : debugLightFallback},
+			{.binding = 19, .type = rhi::ArgumentType::storageBuffer,
+			 .buffer = !debugSpotLights.isNull() ? debugSpotLights : debugLightFallback},
+			{.binding = 20, .type = rhi::ArgumentType::storageBuffer,
+			 .buffer = m_hybridTelemetry.isReady() ? m_hybridTelemetry.getCounterBuffer() : debugLightFallback},
 		}};
 		getRHIDevice().updateArgumentTable(table, writes);
 
@@ -9017,7 +9350,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (context.params->cameraUniforms != nullptr)
 		{
 			const float projA = context.params->cameraUniforms->projection[2][2];
-			const float projB = context.params->cameraUniforms->projection[2][3];
+			const float projB = context.params->cameraUniforms->projection[3][2];
 			if (std::abs(projA + 1.0f) > 1e-5f)
 			{
 				nearPlane = std::max(std::abs(projB / (projA + 1.0f)), 0.01f);
@@ -9031,11 +9364,39 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			? -m_currentTAAJitterUv.y
 			: m_currentTAAJitterUv.y;
 
+		glm::vec4 csmSplits(12.0f, 28.0f, 55.0f, 100.0f);
+		if (const shaderio::ShadowUniforms* shadowData = getCSMShadowResources().getShadowUniformsData();
+		    shadowData != nullptr && shadowData->cascadeSplitDistances.x > 0.0f)
+		{
+			const auto& sd = shadowData->cascadeSplitDistances;
+			csmSplits = glm::vec4(sd.x, sd.y, sd.z, sd.w);
+		}
+		const uint32_t effectiveLayout = m_ptDebugQuadConfig.layout == DebugViewportLayout::Off
+			? static_cast<uint32_t>(DebugViewportLayout::FiveWayInset)
+			: static_cast<uint32_t>(m_ptDebugQuadConfig.layout);
+
+		// Upper bound of the local light range window, so the "nearest light distance" view can
+		// normalise its range bands against the scene instead of a hardcoded constant.
+		float debugLocalLightMaxRange = 1.0f;
+		if (context.params->sceneLights.size() > 0u)
+		{
+			for (const SceneLight& light : context.params->sceneLights)
+			{
+				if (light.enabled)
+				{
+					debugLocalLightMaxRange = std::max(debugLocalLightMaxRange, light.range);
+				}
+			}
+		}
+
 		struct PTDebugQuadPush
 		{
 			glm::vec4 params0;
 			glm::vec4 params1;
 			glm::vec4 params2;
+			glm::vec4 params3;
+			glm::vec4 params4;
+			glm::vec4 params5;
 		} push{
 			.params0 = glm::vec4(static_cast<float>(atlasWidth), static_cast<float>(atlasHeight),
 			                     nearPlane, std::max(m_ptDebugQuadConfig.exposure, 0.05f)),
@@ -9045,9 +9406,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                     static_cast<float>(m_ptDebugQuadConfig.quadrantModes[3])),
 			.params2 = glm::vec4(jitterUvX, jitterUvY,
 			                     static_cast<float>(getActivePTDebugSignalMask()),
-			                     // w = SHaRC scene scale so the viz hashes the same voxel grid the
-			                     // update pass trained (see shaders/pt_debug_quad.slang mode 12).
 			                     sharcSceneScale),
+			.params3 = csmSplits,
+			.params4 = glm::vec4(static_cast<float>(effectiveLayout),
+			                     std::clamp(m_ptDebugQuadConfig.wipePosition, 0.0f, 1.0f),
+			                     std::clamp(m_ptDebugQuadConfig.diffGain, 0.5f, 20.0f),
+			                     0.0f),
+			.params5 = glm::vec4(static_cast<float>(getActivePointLightCount()),
+			                     static_cast<float>(getActiveSpotLightCount()),
+			                     debugLocalLightMaxRange,
+			                     0.0f),
 		};
 
 		context.commandBuffer->beginEvent("PTDebugQuad");
@@ -10836,6 +11204,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 							m_opaqueDrawIndices.push_back(drawIndex);
 						}
 
+						if (std::getenv("MGIP_MESHLET_TRACE") != nullptr
+						    && m_meshletCullObjectsCpu.size() < 4u)
+						{
+							LOGI("[MeshletTrace] draw=%u indexCount=%u firstIndex=%u vertexOffset=%d "
+							     "sphere=(%.2f,%.2f,%.2f) r=%.2f alphaMode=%d",
+							     drawIndex, meshlet.indexCount, meshlet.indexOffset, meshRecord->vertexOffset,
+							     meshlet.boundsSphere.x, meshlet.boundsSphere.y, meshlet.boundsSphere.z,
+							     meshlet.boundsSphere.w, meshRecord->alphaMode);
+						}
 						m_meshletCullObjectsCpu.push_back(shaderio::GPUCullObject{
 							.sphereCenterRadius = transformBoundsSphere(meshRecord->transform, meshlet.boundsSphere),
 							.indexCount = meshlet.indexCount,
@@ -12340,6 +12717,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		m_sceneView.usePersistentCullingObjects =
 			m_sceneView.gpuCullObjectBuffer.isValid() && m_sceneView.objectCount > 0;
+		if (std::getenv("MGIP_DISABLE_GPU_CULL") != nullptr)
+		{
+			m_sceneView.usePersistentCullingObjects = false; // DIAG: classic draw path
+		}
 		m_sceneView.authority = m_sceneView.usePersistentCullingObjects
 			                        ? GPUDrivenSceneAuthority::persistentCullObjects
 			                        : GPUDrivenSceneAuthority::none;
@@ -12362,6 +12743,25 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_sceneView.overlayObjects = m_meshletCullObjectsCpu.empty() ? nullptr : m_meshletCullObjectsCpu.data();
 			m_sceneView.overlayObjectCount = static_cast<uint32_t>(m_meshletCullObjectsCpu.size());
 			m_sceneView.usePersistentCullingObjects = true;
+			if (std::getenv("MGIP_MESHLET_TRACE") != nullptr)
+			{
+				static int logged = 0;
+				if (logged < 3)
+				{
+					++logged;
+					LOGI("[MeshletTrace] clusters=%u cpuObjects=%zu", m_meshletBuffer.getMeshletCount(),
+					     m_meshletCullObjectsCpu.size());
+					for (size_t i = 0; i < m_meshletCullObjectsCpu.size() && i < 4u; ++i)
+					{
+						const auto& o = m_meshletCullObjectsCpu[i];
+						LOGI("[MeshletTrace]   cluster[%zu] indexCount=%u firstIndex=%u vertexOffset=%d "
+						     "sphere=(%.2f,%.2f,%.2f) r=%.2f flags=%u",
+						     i, o.indexCount, o.firstIndex, o.vertexOffset, o.sphereCenterRadius.x,
+						     o.sphereCenterRadius.y, o.sphereCenterRadius.z, o.sphereCenterRadius.w,
+						     o.flags);
+					}
+				}
+			}
 			m_sceneView.authority = GPUDrivenSceneAuthority::persistentCullObjects;
 			m_sceneView.indirectSource = GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect;
 			m_sceneView.indirectCommandStride = m_renderer.getGPUCullingIndirectCommandStride();
@@ -12375,6 +12775,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                          : nullptr;
 		m_sceneView.meshHandleCount =
 			m_activeUploadResult != nullptr ? static_cast<uint32_t>(m_activeUploadResult->meshes.size()) : 0;
+		if (std::getenv("MGIP_MESHLET_TRACE") != nullptr)
+		{
+			LOGI("[MeshletTrace] activeUpload=%d transaction=%d meshHandles=%u drawMeshHandles=%zu "
+			     "drawCount=%u",
+			     m_activeUploadResult != nullptr ? 1 : 0, transactionState != nullptr ? 1 : 0,
+			     m_activeUploadResult != nullptr ? static_cast<unsigned>(m_activeUploadResult->meshes.size()) : 0u,
+			     m_activeUploadResult != nullptr ? m_activeUploadResult->drawMeshHandles.size() : 0u,
+			     m_activeUploadResult != nullptr
+			         ? static_cast<unsigned>(m_activeUploadResult->drawMeshHandles.size()) : 0u);
+		}
 		m_sceneView.drawMeshHandles = m_activeUploadResult != nullptr && !m_activeUploadResult->drawMeshHandles.empty()
 			                              ? m_activeUploadResult->drawMeshHandles.data()
 			                              : nullptr;
@@ -13363,11 +13773,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			std::max(1u, (sceneExtent.width + 1u) / 2u),
 			std::max(1u, (sceneExtent.height + 1u) / 2u)
 		};
-		// RTGI trace + denoise targets scale with rtgiResolutionScale (default 0.5x on PC
-		// for 4x diffuse GI speedup); furnace mode stays 1.0x for exact readback parity.
+		// RTGI trace + denoise targets scale with rtgiResolutionScale, which defaults to 1.0: at 0.5 a
+		// mirror's reflected structure cannot exist above half resolution (measured: 47% of the converged
+		// reference's detail, -26% peaks, +3.4% -> -8.7% ROI) no matter how the denoiser is tuned.
+		// Furnace mode stays 1.0x for exact readback parity.
+		float rtgiScaleSetting = getDDGIConfig().rtgiResolutionScale;
+		if (const char* scaleEnv = std::getenv("MGIP_RTGI_SCALE"))
+		{
+			// Diagnostic: separate "trace resolution" from "reconstruction" on a reflection signal.
+			rtgiScaleSetting = std::strtof(scaleEnv, nullptr);
+		}
 		const float rtgiScale = isRTGIFurnaceEnabled()
 			? 1.0f
-			: std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f);
+			: std::clamp(rtgiScaleSetting, 0.5f, 1.0f);
 		const rhi::Extent2D rtgiExtent{
 			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.width) * rtgiScale)),
 			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.height) * rtgiScale))
@@ -13766,9 +14184,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			copyDesc.width = extent.width;
 			copyDesc.height = extent.height;
 			copy->copyTextureToBuffer(copyDesc);
-			// In normal mode also read back the reflection target to confirm the
-			// reflection kernel actually traces (a >= 0) rather than all-fallback.
-			if (isRTGIFurnaceNormalMode() && !m_rtReflectionRaw.isNull())
+			// Always read back the reflection target: normal mode confirms the kernel actually traces
+			// (a >= 0), and the white furnace turns it into an exact check (traced radiance must be 1.0).
+			if (!m_rtReflectionRaw.isNull())
 			{
 				if (m_rtgiFurnaceReflReadbackBuffer.isNull())
 				{
@@ -13925,7 +14343,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		getRHIDevice().unmapBuffer(m_rtgiFurnaceReadbackBuffer);
 		// Reflection sanity (normal mode): fraction of pixels actually traced (a >= 0)
 		// vs fallback (a < 0), and mean traced radiance.
-		if (isRTGIFurnaceNormalMode() && !m_rtgiFurnaceReflReadbackBuffer.isNull())
+		if (!m_rtgiFurnaceReflReadbackBuffer.isNull())
 		{
 			const auto* rdata = static_cast<const uint16_t*>(
 				getRHIDevice().mapBuffer(m_rtgiFurnaceReflReadbackBuffer));
@@ -13948,9 +14366,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					reflSum += std::max({static_cast<double>(rr), static_cast<double>(rg),
 					                     static_cast<double>(rb)});
 				}
-				LOGI("[RTGI-furnace] reflection traced=%llu fallback=%llu meanTracedRadiance=%.4f",
+				const double meanRefl = traced != 0u ? reflSum / static_cast<double>(traced) : 0.0;
+				// Analytic expectation: in a uniform furnace every surface emits E/PI = 1.0, so the
+				// radiance along a traced specular ray is 1.0 for any material, roughness or camera.
+				// This validates the specular lane directly, with no reference image and no
+				// "reference minus variant" bookkeeping.
+				// Informational in furnace mode: while the lane carried *unweighted* radiance its expected
+				// value was exactly 1.0 (every surface emits E/PI = 1 in a uniform furnace) and the check
+				// read 1.0000 on Steps 3 and 8, which is how "the lane's transport is right, the weight
+				// is not" was established. The lane now carries the per-sample BRDF weight
+				// F(VdotH)*G2/G1 of the *primary* surface, which is a property of the real G-Buffer
+				// material and therefore not analytic in the furnace. The exact weight ground truth lives
+				// in tools/rt_specular_weight_check.py (Monte-Carlo directional albedo).
+				LOGI("[RTGI-furnace] reflection traced=%llu fallback=%llu meanTracedBRDFWeightedRadiance=%.4f",
 				     static_cast<unsigned long long>(traced), static_cast<unsigned long long>(fallback),
-				     traced != 0u ? reflSum / static_cast<double>(traced) : 0.0);
+				     meanRefl);
 				getRHIDevice().unmapBuffer(m_rtgiFurnaceReflReadbackBuffer);
 			}
 		}
@@ -14144,7 +14574,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// ArgumentTables (slot 0=SRV t0..t11, slot 1=UAV u0, slot 2=Sampler s0)
 		// plus 256-byte root constants (b0 = RTGIParams).
 		{
-			const std::array<rhi::ArgumentBinding, 17> srvBindings{{
+			const std::array<rhi::ArgumentBinding, 18> srvBindings{{
 				{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 				{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -14163,6 +14593,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{15, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 				{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 				 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
+				// P0-2 emissive instances for area-light NEE. 528 = right after the bindless range
+				// (t16..t527), which the shader compiler enforces.
+				{528, rhi::ArgumentType::storageBuffer,        rhi::ShaderStage::compute, 1},
 			}};
 			const std::array<rhi::ArgumentBinding, 4> uavBindings{{
 				{0, rhi::ArgumentType::storageTexture, rhi::ShaderStage::compute, 1},
@@ -14587,6 +15020,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		addBuf(13, activeReflectionTilesBuffer);
 		addBuf(14, radianceCacheReadBuffer);
 		addBuf(15, !sharcHashEntriesBuffer.isNull() ? sharcHashEntriesBuffer : radianceCacheReadBuffer);
+		addBuf(528, m_geometryMaterialDB.getEmissiveLightBuffer());
 		const uint32_t texLimit = static_cast<uint32_t>(std::min<size_t>(
 			bindlessMaterialTextures.size(), GPUGeometryMaterialDB::kMaxBindlessMaterialTextures));
 		for (uint32_t i = 0; i < texLimit; ++i)
@@ -14728,9 +15162,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.UpdateLights");
 		// A resolution-scale change rebuilds the RTGI targets (T1.2). Do it before the
 		// lighting bindless table is written below so it binds the freshly created views.
-		if (m_rtgiAppliedResolutionScale != std::clamp(getDDGIConfig().rtgiResolutionScale, 0.5f, 1.0f))
 		{
-			resizePhase7Resources();
+			float requestedScale = getDDGIConfig().rtgiResolutionScale;
+			if (const char* scaleEnv = std::getenv("MGIP_RTGI_SCALE"))
+			{
+				requestedScale = std::strtof(scaleEnv, nullptr);
+			}
+			if (m_rtgiAppliedResolutionScale != std::clamp(requestedScale, 0.5f, 1.0f))
+			{
+				resizePhase7Resources();
+			}
 		}
 		m_gpuDrivenPointLights.clear();
 		m_gpuDrivenSpotLights.clear();

@@ -1126,6 +1126,8 @@ namespace demo
 		void rebuildShadowPackedBuffers(const SceneAsset& asset, SceneUploadResult& result, rhi::CommandBuffer& cmd);
 		[[nodiscard]] FrameLightingState buildFrameLightingState(const RenderParams& params) const;
 		void ensureTestPointLights(const RenderParams& params);
+	bool applyScriptedLightEvent(const RenderParams& params);
+	char m_scriptedLightState{'\0'};
 		[[nodiscard]] shaderio::LightCullingUniforms buildLightCullingUniforms(const RenderParams& params) const;
 		[[nodiscard]] shaderio::GPUCullingUniforms buildGPUCullingUniforms(
 			const RenderParams& params, uint32_t objectCount) const;

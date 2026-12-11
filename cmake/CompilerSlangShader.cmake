@@ -845,7 +845,7 @@ function(compile_slang_metal_rt_kernel)
 
   add_custom_command(
     OUTPUT "${_hlsl}"
-    COMMAND "${Slang_SLANGC_EXECUTABLE}" -lang slang -target hlsl
+    COMMAND "${Slang_SLANGC_EXECUTABLE}" -lang slang -target hlsl -depfile "${_hlsl}.d"
       -entry "${K_ENTRY}" -stage compute -profile cs_6_5
       # MSC RT kernels run on Metal (uv.y = 0 at top -> ndc.y = +1 up), matching
       # shader.light.slang and rtgi_temporal/spatial, while keeping HLSL : register(...)
@@ -854,7 +854,7 @@ function(compile_slang_metal_rt_kernel)
       -I"${_project_root}" -I"${_project_root}/shaders"
       ${K_EXTRA_FLAGS} -o "${_hlsl}" "${K_SHADER_FILE}"
     MAIN_DEPENDENCY "${K_SHADER_FILE}"
-    DEPENDS "${_project_root}/shaders/rt_hit_shading.slang"
+    DEPFILE "${_hlsl}.d"
     COMMENT "RT kernel Slang->HLSL: ${K_NAME} ${K_ENTRY}"
     VERBATIM)
   add_custom_command(

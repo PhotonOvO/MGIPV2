@@ -10,6 +10,7 @@
 // signature: SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0 (see rt_hit_shading).
 
 #include "rt_hit_shading.slang"
+#include "rt_path_continuation.slang"
 #include "rt_transport.slang"
 
 [numthreads(8, 8, 1)]
@@ -88,7 +89,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 hitDistSum += stepRes.rayT;
             }
 
-            const RTHit stepHit = fetchHit(stepRes, pathDir, 1.0f);
+            const RTHit stepHit = fetchHit(stepRes, pathDir, bounce == 0u ? 0.0f : 0.5f);
             // SHaRC stores the voxel's outgoing radiance L_out (direct + indirect), so a cache hit
             // must *replace* this vertex's shading. Query before shading: otherwise the vertex
             // direct term is counted twice and the cached value is scaled by one extra albedo,
@@ -99,7 +100,11 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 float3 sharcRadiance;
                 if (rtQuerySharcIrradiance(stepPos, stepNormal, stepRes.rayT, sharcRadiance))
                 {
-                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance;
+                    // Multi-scatter compensation must apply to the cached term too: the cache stands
+                    // in for the terminal bounce, and the cache-off path multiplies its terminal by
+                    // `rtgiMultiBounceIntensity`, which measured as ~11 pp of the dark-region gap.
+                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance
+                        * max(rtgiParams.params3.y, 1.0f);
                     break;
                 }
             }
@@ -107,10 +112,13 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
             accumulated += throughput * shadeHitDirect(
                 stepHit, stepPos, pathDir, vertexSeed, bounce + 1u >= bounceCount);
 
+            // The Lambertian throughput factor is kept separate from `throughput` until the path is
+            // either continued (where rtSamplePathContinuation supplies the full f*cos/pdf weight) or
+            // terminated (where the transport law expects the albedo chain folded in).
             const float3 stepAlbedo =
                 max(stepHit.albedo, float3(0, 0, 0)) * (1.0f - saturate(stepHit.metallic));
-            throughput *= stepAlbedo;
-            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
+            const float3 shadedThroughput = throughput * stepAlbedo;
+            if (max(shadedThroughput.r, max(shadedThroughput.g, shadedThroughput.b)) < 0.01f)
             {
                 break;
             }
@@ -123,7 +131,7 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
                     && rtQueryRadianceCache(stepPos, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
-                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
+                    accumulated += shadedThroughput * (1.0f / kRTGIPi) * cachedIrradiance;
                     break;
                 }
             }
@@ -151,17 +159,23 @@ void CS_TraceRTGI(uint3 dispatchThreadId : SV_DispatchThreadID)
                 // terminal only contributes the propagation irradiance; otherwise the env term would
                 // be counted twice.
                 const bool skyNeeActive = (uint(rtgiParams.params3.z) & 32u) != 0u;
-                accumulated += throughput * rtTransportTerminal(
+                accumulated += shadedThroughput * rtTransportTerminal(
                     float3(1, 1, 1),
                     skyNeeActive ? float3(0, 0, 0) : rtgiSampleEnvironment(stepNormal),
                     terminalPropagation, rtgiParams.params3.y);
                 break;
             }
 
-            // Continue from the vertex with a cosine-weighted direction.
+            // Cosine continuation only. This kernel accumulates the diffuse *irradiance* signal
+            // (E = PI * mean(Lo)), and the lighting pass multiplies that by albedo/PI; a specular
+            // BRDF term injected here would be attenuated by the diffuse albedo a second time and
+            // measured as -3 pp of near-black. A vertex whose diffuse albedo is ~0 (metal) therefore
+            // ends its diffuse contribution here, which is correct: its specular energy belongs to
+            // the reflection signal produced by rt_reflection_trace / intro_indirect_pt.
             vertexSeed = rtgiHash(vertexSeed ^ 0x9E3779B9u);
             pathOrigin = stepPos + stepNormal * max(rtgiParams.params1.y, 0.0f);
             pathNormal = stepNormal;
+            throughput = shadedThroughput;
             pathDir = rtgiCosineHemisphere(
                 float2(frac(rtgiRadicalInverse(vertexSeed) + jitter),
                        rtgiRadicalInverse(vertexSeed * 2246822519u)),

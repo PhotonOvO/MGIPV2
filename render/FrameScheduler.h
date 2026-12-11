@@ -54,6 +54,7 @@ private:
   rhi::Queue* m_queue{nullptr};
   std::vector<FrameSlot> m_frames;
   uint32_t m_currentFrameIndex{0};
+  uint64_t m_frameCounter{0}; // diagnostic only (MGIP_FRAME_TRACE)
   bool m_recording{false};
   rhi::SubmissionToken m_recordingBaseline{};
 };

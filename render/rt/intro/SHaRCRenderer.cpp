@@ -1,5 +1,7 @@
 #include "SHaRCRenderer.h"
 
+#include <cstdlib>
+
 #include "../../ArgumentTables.h"
 #include "../../EmbeddedShaderLibrary.h"
 #include "../../Pass.h"
@@ -39,8 +41,11 @@ namespace demo
 			float sunColorAndTexCount[4]{};
 			float extentAndParams[4]{};
 			float cacheParams[4]{};
+			// T008/FR-003: point/spot light counts so the training pass runs the same local-light NEE
+			// estimator as the reference tracer. MUST match SharcParams in intro_sharc_common.slang.
+			float localLightCounts[4]{};
 		};
-		static_assert(sizeof(SharcParamsCBV) == 144u);
+		static_assert(sizeof(SharcParamsCBV) == 160u);
 
 		struct alignas(16) SharcResolvePush
 		{
@@ -97,7 +102,7 @@ namespace demo
 		}
 
 		// Update pipeline (MSC 4-table RT kernel: SRV 528, UAV 4, SMP 2, CBV b0)
-		const std::array<rhi::ArgumentBinding, 10> srvBindings{{
+		const std::array<rhi::ArgumentBinding, 13> srvBindings{{
 			{0,  rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 			{1,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -107,6 +112,11 @@ namespace demo
 			{6,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{7,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 			{8,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
+			// t9/t10 = point/spot lights sampled by the local-light NEE term (T008/FR-003).
+			{9,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			{10, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			// t11 = emissive instances for area-light NEE during training (P0-2).
+			{11, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
 			 GPUGeometryMaterialDB::kMaxBindlessMaterialTextures, true},
 		}};
@@ -371,6 +381,20 @@ namespace demo
 		params.cacheParams[1] = static_cast<float>(m_state.accumulationFrameNum);
 		params.cacheParams[2] = static_cast<float>(m_state.staleFrameNum);
 		params.cacheParams[3] = inputs.environmentIntensity;
+		params.localLightCounts[0] = static_cast<float>(inputs.pointLightCount);
+		params.localLightCounts[1] = static_cast<float>(inputs.spotLightCount);
+		params.localLightCounts[2] = static_cast<float>(inputs.emissiveLightCount);
+		if (std::getenv("MGIP_EMITTER_TRACE") != nullptr)
+		{
+			static int logged = 0;
+			if (logged < 2)
+			{
+				++logged;
+				LOGI("[EmitterTrace] sharc update point=%.0f spot=%.0f emitters=%.0f bufBound=%d",
+				     params.localLightCounts[0], params.localLightCounts[1],
+				     params.localLightCounts[2], inputs.emissiveLightBuffer.isNull() ? 0 : 1);
+			}
+		}
 
 		const TransientAllocator::Allocation cbvAlloc =
 			context.transientAllocator->allocate(sizeof(SharcParamsCBV), 256u);
@@ -403,6 +427,21 @@ namespace demo
 		}
 		srvWrites.push_back({.binding = 7, .type = rhi::ArgumentType::sampledTexture, .textureView = inputs.gbuffer0View});
 		srvWrites.push_back({.binding = 8, .type = rhi::ArgumentType::sampledTexture, .textureView = inputs.gbuffer1View});
+		if (!inputs.pointLightBuffer.isNull())
+		{
+			srvWrites.push_back({.binding = 9, .type = rhi::ArgumentType::storageBuffer,
+			                     .buffer = inputs.pointLightBuffer});
+		}
+		if (!inputs.spotLightBuffer.isNull())
+		{
+			srvWrites.push_back({.binding = 10, .type = rhi::ArgumentType::storageBuffer,
+			                     .buffer = inputs.spotLightBuffer});
+		}
+		if (!inputs.emissiveLightBuffer.isNull())
+		{
+			srvWrites.push_back({.binding = 11, .type = rhi::ArgumentType::storageBuffer,
+			                     .buffer = inputs.emissiveLightBuffer});
+		}
 		for (uint32_t i = 0u; i < texLimit; ++i)
 		{
 			if (!bindlessTexViews[i].isNull())
@@ -440,7 +479,7 @@ namespace demo
 		context.commandBuffer->endEvent();
 	}
 
-	void SHaRCRenderer::recordResolve(RenderDevice& renderDevice, const PassContext& context)
+	void SHaRCRenderer::recordResolve(RenderDevice& renderDevice, const PassContext& context, bool probeResolve)
 	{
 		if (!m_ready || context.commandBuffer == nullptr)
 		{
@@ -452,7 +491,7 @@ namespace demo
 		resolvePush.params0[0] = static_cast<float>(m_state.capacity);
 		resolvePush.params0[1] = static_cast<float>(m_state.accumulationFrameNum);
 		resolvePush.params0[2] = static_cast<float>(m_state.staleFrameNum);
-		resolvePush.params0[3] = static_cast<float>(static_cast<uint32_t>(context.frameNumber));
+		resolvePush.params0[3] = probeResolve ? 1.0f : 0.0f;
 		{
 			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 			enc->setPipeline(m_resolvePipeline);

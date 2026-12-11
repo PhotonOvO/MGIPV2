@@ -47,6 +47,14 @@ namespace demo
 		void resize(rhi::Extent2D size);
 		void beginUiFrame();
 		void render(const RenderParams& params);
+		[[nodiscard]] bool debugDrawAvailable() const noexcept
+		{
+#if !defined(__ANDROID__)
+			return editorOverlayAvailable();
+#else
+			return false;
+#endif
+		}
 		void setSceneRenderingSuspended(bool suspended);
 		[[nodiscard]] bool isSceneRenderingSuspended() const;
 #if !defined(__ANDROID__)
@@ -156,6 +164,7 @@ namespace demo
 		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept;
 		// T035 GPU telemetry snapshot (hybrid RT counters, last completed readback slot).
+		bool writeSharcPairs(const char* path) const;
 		[[nodiscard]] HybridTelemetrySnapshot getHybridTelemetrySnapshot() const noexcept;
 		// SC-007/SC-009 substitute accounting (did the raster substitute pass record work?).
 		[[nodiscard]] const RTSubstituteCounters& getSubstituteCounters() const noexcept;

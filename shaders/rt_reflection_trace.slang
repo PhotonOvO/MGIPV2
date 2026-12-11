@@ -12,6 +12,7 @@
 // signature: SRV t0..t15, UAV u0..u3, sampler s0..s4, CBV b0.
 
 #include "rt_hit_shading.slang"
+#include "rt_path_continuation.slang"
 #include "rt_transport.slang"
 
 // GGX VNDF sampling lives in rt_hit_shading.slang (shared with the unified indirect kernel).
@@ -57,6 +58,13 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
 
     const float3 V = normalize(rtgiParams.cameraPosition.xyz - worldPos);
     const float alpha = max(perceptualRoughness * perceptualRoughness, 0.001f);
+    // Exact per-sample primary specular weight (see intro_indirect_pt.slang for the derivation and the
+    // Monte-Carlo ground truth that the split-sum average is 3.6x low at grazing on rough surfaces).
+    const float4 gb0Refl = gbuffer0.SampleLevel(linearSampler, uv, 0.0f);
+    const float metallicRefl = saturate(gbufferPacked.SampleLevel(linearSampler, uv, 0.0f).b);
+    const float nDotVRefl = max(dot(N, V), 1e-4f);
+    const float3 f0Refl = lerp(float3(0.04f, 0.04f, 0.04f), max(gb0Refl.rgb, float3(0, 0, 0)),
+                               metallicRefl);
     const float maxDistance = max(rtgiParams.params0.x, 0.05f);
     const uint raysPerPixel = max(uint(rtgiParams.params0.y), 1u);
     const uint frameIndex = uint(rtgiParams.params0.w);
@@ -82,20 +90,24 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
         const float3 Hlocal = rtgiSampleGGXVNDF(Ve, alpha, u0, u1);
         const float3 H = normalize(b1 * Hlocal.x + b2 * Hlocal.y + N * Hlocal.z);
         float3 primaryDir = 2.0f * dot(V, H) * H - V;
-        // High-roughness VNDF samples can reflect below the macroscopic tangent plane;
-        // clamp back to a valid upper-hemisphere sample instead of self-hitting the floor.
-        if (dot(primaryDir, N) <= 0.001f)
+        // A VNDF sample that reflects below the tangent plane has BRDF value zero, so it contributes
+        // zero and the path is skipped for this ray.
+        const float nDotLRefl = dot(N, primaryDir);
+        if (nDotLRefl <= 0.001f)
         {
-            primaryDir = rtgiCosineHemisphere(float2(u0, u1), N);
+            continue;
         }
+        const float3 primaryWeight = rtSchlickFresnel(f0Refl, saturate(dot(V, H)))
+            * rtSmithGGXG2OverG1(alpha, nDotVRefl, nDotLRefl);
 
         // Trace the reflection path with the exact same multi-bounce transport law and
         // shared hit lighting as rtgi_trace.slang so rough specular matches diffuse GI energy.
-        float3 throughput = float3(1, 1, 1);
+        float3 throughput = primaryWeight;
         float3 pathOrigin = baseOrigin;
         float3 pathNormal = N;
         float3 pathDir = primaryDir;
         uint vertexSeed = pixelHash + rayIndex * 2654435761u;
+        bool arrivedSpecular = false;
 
         for (uint bounce = 0u; bounce < bounceCount; ++bounce)
         {
@@ -126,12 +138,15 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             // SHaRC stores L_out (direct + indirect): a cache hit replaces this vertex's shading,
             // so it must be queried before `shadeHitDirect` and before the albedo multiply.
             const float3 stepNormal = hit.normal;
-            if (bounce >= 1u)
+            // The cache holds diffuse-trained L_out; a vertex reached by a specular continuation must
+            // keep tracing (see rt_path_continuation.slang).
+            if (bounce >= 1u && !arrivedSpecular)
             {
                 float3 sharcRadiance;
                 if (rtQuerySharcIrradiance(hitPosition, stepNormal, hitRes.rayT, sharcRadiance))
                 {
-                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance;
+                    accumulated += throughput * (1.0f / kRTGIPi) * sharcRadiance
+                        * max(rtgiParams.params3.y, 1.0f);
                     break;
                 }
             }
@@ -141,8 +156,8 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
 
             const float3 stepAlbedo =
                 max(hit.albedo, float3(0, 0, 0)) * (1.0f - saturate(hit.metallic));
-            throughput *= stepAlbedo;
-            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
+            const float3 shadedThroughput = throughput * stepAlbedo;
+            if (max(shadedThroughput.r, max(shadedThroughput.g, shadedThroughput.b)) < 0.01f)
             {
                 break;
             }
@@ -154,7 +169,7 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
                 if (rtgiParams.params4.w >= 0.0f && rtgiParams.params3.w > 0.0f
                     && rtQueryRadianceCache(hitPosition, stepNormal, rtgiParams.params3.w, cachedIrradiance))
                 {
-                    accumulated += throughput * (1.0f / kRTGIPi) * cachedIrradiance;
+                    accumulated += shadedThroughput * (1.0f / kRTGIPi) * cachedIrradiance;
                     break;
                 }
             }
@@ -171,7 +186,7 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
                     terminalPropagation = cachedTerminal;
                 }
                 const bool skyNeeActive = (uint(rtgiParams.params3.z + 0.5f) & kRTGIFlagSkyNee) != 0u;
-                accumulated += throughput * rtTransportTerminal(
+                accumulated += shadedThroughput * rtTransportTerminal(
                     float3(1, 1, 1),
                     skyNeeActive ? float3(0, 0, 0) : rtgiSampleEnvironment(stepNormal),
                     terminalPropagation, rtgiParams.params3.y);
@@ -181,10 +196,18 @@ void CS_TraceRTReflection(uint3 groupId : SV_GroupID,
             vertexSeed = rtgiHash(vertexSeed ^ 0x9E3779B9u);
             pathOrigin = hitPosition + stepNormal * max(rtgiParams.params1.y, 0.0f);
             pathNormal = stepNormal;
-            pathDir = rtgiCosineHemisphere(
-                float2(frac(rtgiRadicalInverse(vertexSeed) + jitter),
-                       rtgiRadicalInverse(vertexSeed * 2246822519u)),
-                stepNormal);
+            const float2 contU = float2(frac(rtgiRadicalInverse(vertexSeed) + jitter),
+                                        rtgiRadicalInverse(vertexSeed * 2246822519u));
+            const RTContinuationSample cont = rtSamplePathContinuation(
+                -pathDir, stepNormal, stepNormal, hit.albedo, hit.metallic, hit.roughness,
+                contU, false);
+            if (!cont.valid)
+            {
+                break;
+            }
+            throughput *= cont.weight;
+            pathDir = cont.direction;
+            arrivedSpecular = cont.specular;
         }
     }
 

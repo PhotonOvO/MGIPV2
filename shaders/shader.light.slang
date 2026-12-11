@@ -818,9 +818,15 @@ vec3 evaluateEnvironmentIBL(vec3 worldPos, vec3 N, vec3 V, vec3 baseColor, float
             Lspec = Rrt.rgb;
         }
         const vec2 envBRDFrtgi = approximateEnvironmentBRDF(NdotVrtgi, roughness);
-        // Split-sum environment BRDF takes F0 (envBRDF.y already encodes the Schlick grazing
-        // term); using Frtgi here double-counted Fresnel on grazing walls and floors.
-        const vec3 rtgiSpecular = Lspec * (F0rtgi * envBRDFrtgi.x + envBRDFrtgi.y);
+        // Traced pixels already carry the exact per-sample weight F(VdotH)*G2/G1, folded in by
+        // rt_reflection_trace / intro_indirect_pt, so they compose with unit weight. The split-sum
+        // F0*A+B is the *average* of that factor and is only valid against a prefiltered environment:
+        // Monte-Carlo integration of the true directional albedo (verification.md, "specular weight
+        // ground truth") shows the fit is 3.6x low at (NdotV 0.15, roughness 0.8). It stays for the
+        // untraced fallback, where Lspec is the RTGI irradiance rather than a traced radiance.
+        const vec3 rtgiSpecular = (Rrt.a < 0.0)
+            ? Lspec * (F0rtgi * envBRDFrtgi.x + envBRDFrtgi.y)
+            : Lspec;
         return rtgiDiffuse + rtgiSpecular;
     }
 
@@ -1223,13 +1229,21 @@ float4 fragmentHdrMain(VSOutput input) : SV_Target
     if(rtgiEnabled())
     {
         const int termView = int(lighting.light.phase7Info.z + 0.5);
-        if(termView == 9)
+        if(termView == 9 || termView == 12)
         {
             hdrColor = directColor + emissiveSample.rgb;
         }
-        else if(termView == 10)
+        else if(termView == 10 || termView == 13)
         {
             hdrColor = ambient + emissiveAreaLights;
+        }
+        // T003 numeric readbacks via MGIP_RTGI_DEBUG (not PTDebugQuad mode numbers):
+        // 11 = full Lo, 12 = direct + emission, 13 = indirect, all before HDR stability quantization.
+        // Keep legacy 9/10 and the default viewport unchanged. Separately quantizing those terms
+        // destroys additivity, so their dumps cannot verify a FP16-only composition error bound.
+        if(termView >= 11 && termView <= 13)
+        {
+            return float4(max(hdrColor, 0.0), shadowSignal);
         }
     }
 

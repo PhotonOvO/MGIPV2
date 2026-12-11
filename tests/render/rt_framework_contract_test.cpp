@@ -259,25 +259,39 @@ namespace
 
 	void testReferenceAccumulator()
 	{
+		// One dispatch merges a *block* of samples: the rgba16F accumulator cannot take a per-sample
+		// running mean past a few thousand samples (see ReferencePathTracer.h), so the merge weight is
+		// N/(n+N) instead of 1/(n+1).
+		const float kBlock = static_cast<float>(demo::kReferenceSamplesPerDispatch);
 		demo::ReferenceAccumulatorState st{};
-		st.targetSamples = 3u;
+		st.targetSamples = 3u * demo::kReferenceSamplesPerDispatch;
 
 		// First frame always dispatches and overwrites.
 		check(demo::introAdvanceReference(st, 0xABCDu, false), "first reference frame dispatches");
-		check(st.accumulatedSamples == 1u, "one sample accumulated");
+		check(st.accumulatedSamples == demo::kReferenceSamplesPerDispatch, "one block accumulated");
 		check(st.lastRevisionHash == 0xABCDu, "revision hash stored");
 
-		// Second frame blends with 1/(n+1).
+		// Second frame blends with N/(n+N).
 		check(demo::introAdvanceReference(st, 0xABCDu, false), "second frame dispatches");
-		check(st.accumulatedSamples == 2u, "two samples accumulated");
-		check(st.blendWeight() > 0.3f && st.blendWeight() < 0.35f, "blend weight is 1/(n+1)");
+		check(st.accumulatedSamples == 2u * demo::kReferenceSamplesPerDispatch, "two blocks accumulated");
+		check(st.blendWeight() > 0.45f && st.blendWeight() < 0.55f, "blend weight is N/(n+N)");
 
 		// A camera / scene / light change must restart, not blend.
 		check(demo::introAdvanceReference(st, 0x1234u, false), "revision change still dispatches");
-		check(st.accumulatedSamples == 1u, "revision change restarts accumulation");
+		check(st.accumulatedSamples == demo::kReferenceSamplesPerDispatch,
+		      "revision change restarts accumulation");
 		check(st.lastRevisionHash == 0x1234u, "revision hash updated on restart");
 		check(st.restartedThisFrame == false, "restart flag consumed after the advance");
-		check(st.blendWeight() > 0.4f && st.blendWeight() < 0.6f, "first sample of a new run blends 1/2");
+		check(st.blendWeight() == 1.0f, "first block of a new run overwrites");
+
+		// The furnace dispatches one sample at a time: its analytic identity is a per-sample property.
+		demo::ReferenceAccumulatorState furnace{};
+		furnace.samplesPerDispatch = 1u;
+		check(demo::introAdvanceReference(furnace, 1u, false), "furnace frame dispatches");
+		check(furnace.accumulatedSamples == 1u, "furnace accumulates one sample per dispatch");
+		(void)demo::introAdvanceReference(furnace, 1u, false);
+		check(furnace.blendWeight() > 0.4f && furnace.blendWeight() < 0.6f,
+		      "furnace blend weight is 1/(n+1)");
 
 		// Furnace forces the clamp off so the analytic identity is not biased.
 		st.fireflyClampThreshold = 5.0f;
@@ -286,9 +300,9 @@ namespace
 
 		// Convergence stops dispatching.
 		demo::ReferenceAccumulatorState c{};
-		c.targetSamples = 2u;
-		check(demo::introAdvanceReference(c, 1u, false), "sample 1 dispatches");
-		check(demo::introAdvanceReference(c, 1u, false), "sample 2 dispatches");
+		c.targetSamples = 2u * demo::kReferenceSamplesPerDispatch;
+		check(demo::introAdvanceReference(c, 1u, false), "block 1 dispatches");
+		check(demo::introAdvanceReference(c, 1u, false), "block 2 dispatches");
 		check(c.converged(), "accumulator reports convergence");
 		check(!demo::introAdvanceReference(c, 1u, false), "converged accumulator stops dispatching");
 
@@ -305,8 +319,8 @@ namespace
 	void testReferenceConstants()
 	{
 		// The constant block must stay in lockstep with IntroReferenceConstants in
-		// shaders/intro/intro_reference_pt.slang (8 x float4).
-		check(sizeof(demo::IntroReferenceConstants) == 128u, "reference constants are 8 float4 (128 B)");
+		// shaders/intro/intro_reference_pt.slang (9 x float4).
+		check(sizeof(demo::IntroReferenceConstants) == 160u, "reference constants are 10 float4 (160 B)");
 
 		demo::IntroReferenceInputs in{};
 		in.cameraPosition[0] = 8.0f; in.cameraPosition[1] = 6.2f; in.cameraPosition[2] = -5.2f;
@@ -319,6 +333,8 @@ namespace
 		in.sunColor[0] = 1.0f; in.sunColor[1] = 1.0f; in.sunColor[2] = 1.0f;
 		in.environmentIntensity = 1.0f;
 		in.lightCount = 3u;
+		in.pointLightCount = 5u;
+		in.spotLightCount = 2u;
 		in.width = 1920u; in.height = 1080u;
 
 		demo::ReferenceAccumulatorState st{};
@@ -338,6 +354,8 @@ namespace
 		check(c.cameraRight[3] > 1.77f && c.cameraRight[3] < 1.78f, "aspect packed");
 		check(c.sunDirection[3] == 50.0f, "sun intensity packed");
 		check(c.params1[2] == 3.0f, "light count packed");
+		// FR-003: the reference tracer and the SHaRC training pass sample the same local light list.
+		check(c.params2[0] == 5.0f && c.params2[1] == 2.0f, "point/spot light counts packed");
 
 		// Unusable inputs must be rejected rather than dispatching a garbage-ray pass.
 		demo::IntroReferenceInputs bad = in;

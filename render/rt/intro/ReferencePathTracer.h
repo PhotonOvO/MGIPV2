@@ -17,11 +17,28 @@
 
 namespace demo
 {
+	// Samples the reference kernel gathers per dispatch before merging into the running mean.
+	//
+	// The accumulator target is rgba16Sfloat (the RHI has no 32-bit float render/attachment target), and a
+	// per-sample running mean cannot survive it: `mean += (sample - mean) / (n + 1)` falls below the ulp of
+	// the stored mean once n reaches a few thousand, so the accumulator silently stops updating and the
+	// "reference" drifts. Measured on the Sponza view: mean luminance read 0.0305 / 0.0271 / 0.0247 /
+	// 0.0205 at 256 / 1024 / 2048 / 4096 spp -- i.e. the 4096-spp image was *further* from the truth than
+	// the 256-spp one, not closer.
+	//
+	// Gathering N samples per dispatch keeps the merge weight at N/(n+N), N times larger than 1/(n+1), so
+	// the update stays representable ~N times longer (N = 32 here: safe past 100k samples) for the same
+	// total work.
+	inline constexpr uint32_t kReferenceSamplesPerDispatch = 32u;
+
 	struct ReferenceAccumulatorState
 	{
-		// Running mean of linear radiance. rgba32Sfloat on the GPU; 16-bit half is not enough to hold
-		// a converged mean without quantising the low end.
+		// Running mean of linear radiance (see kReferenceSamplesPerDispatch for the precision constraint).
 		uint32_t accumulatedSamples{0u};
+		// Samples merged per dispatch. Defaults to kReferenceSamplesPerDispatch so the rgba16F mean stays
+		// representable; the furnace overrides it to 1 because its analytic identity (E must be exactly PI)
+		// is a per-sample property, not a per-block average of noisy samples.
+		uint32_t samplesPerDispatch{kReferenceSamplesPerDispatch};
 		// 0 = accumulate for as long as the camera is still.
 		uint32_t targetSamples{256u};
 		// Bounce budget of the reference path tracer. Deeper than the real-time steps on purpose.
@@ -41,10 +58,15 @@ namespace demo
 
 		[[nodiscard]] float blendWeight() const
 		{
-			// Running mean: 1/(n+1) for the incoming sample.
-			return accumulatedSamples == 0u || restartedThisFrame
-				? 1.0f
-				: 1.0f / (static_cast<float>(accumulatedSamples) + 1.0f);
+			// Merge weight of one dispatch-sized block into the running mean: N / (n + N).
+			// Weight the kernel used for the dispatch just advanced: N/((n-N)+N) = N/n, i.e. 1.0 on the
+			// first block of a run. Mirrors what `CS_ReferencePathTrace` computes from params0.x.
+			const float block = static_cast<float>(samplesPerDispatch != 0u ? samplesPerDispatch : 1u);
+			if (accumulatedSamples == 0u || restartedThisFrame)
+			{
+				return 1.0f;
+			}
+			return block / static_cast<float>(accumulatedSamples);
 		}
 	};
 

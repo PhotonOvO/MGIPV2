@@ -1,4 +1,6 @@
 #include "RenderDevice.h"
+
+#include <cstdlib>
 #include "../rhi/RHIFactory.h"
 #include "ClipSpaceConvention.h"
 #include "ImguiAxis.h"
@@ -3746,12 +3748,14 @@ namespace demo
 		{
 			demo::profiling::ScopedCpuRange buildRenderItemsRange("BuildRenderItems");
 
-			// Update CSM cascade matrices based on current camera and light direction
+			// Update CSM cascade matrices based on current (or frozen observer-main) camera and light direction
 			if (shouldUpdateCSMCascadeMatrices(params))
 			{
 				const Aabb sceneBounds = computeSceneBounds(params.gltfModel, params.gpuDrivenSceneView);
+				const shaderio::CameraUniforms* csmCamera =
+					params.cullingCameraUniforms != nullptr ? params.cullingCameraUniforms : params.cameraUniforms;
 				const shaderio::CameraUniforms shadowFitCamera =
-					makeUnjitteredShadowFitCamera(*params.cameraUniforms);
+					makeUnjitteredShadowFitCamera(*csmCamera);
 				m_csmShadowResources.updateCascadeMatrices(shadowFitCamera,
 				                                           params.lightSettings.direction,
 				                                           params.lightSettings.shadowDistance,
@@ -3873,6 +3877,22 @@ namespace demo
 		// every grazing/beveled edge and collapsed temporal history length.
 		cameraData.prevUnjitteredInverseViewProjection =
 			glm::inverse(cameraData.prevJitteredViewProjection);
+		if (std::getenv("MGIP_CAM_TRACE") != nullptr)
+		{
+			static int logged = 0;
+			if (logged < 2)
+			{
+				++logged;
+				LOGI("[CamTrace] frame uniforms fromParams=%d allocOffset=%llu pos=(%.2f,%.2f,%.2f) "
+				     "vpRow3=(%.3f,%.3f,%.3f,%.3f) viewport=%ux%u",
+				     params.cameraUniforms != nullptr ? 1 : 0,
+				     static_cast<unsigned long long>(cameraAlloc.offset),
+				     cameraData.cameraPosition.x, cameraData.cameraPosition.y, cameraData.cameraPosition.z,
+				     cameraData.viewProjection[3][0], cameraData.viewProjection[3][1],
+				     cameraData.viewProjection[3][2], cameraData.viewProjection[3][3],
+				     viewportExtent.width, viewportExtent.height);
+			}
+		}
 		std::memcpy(cameraAlloc.cpuPtr, &cameraData, sizeof(cameraData));
 		frameUserData.transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 
@@ -4096,8 +4116,85 @@ namespace demo
 		return bounds;
 	}
 
+	// Scripted single-emitter event sequence (docs/rtgi-quality-tasks.md item 1).
+	//
+	// Legacy analytic-light fixture (not the emissive-mesh scene-transaction fixture added by T009).
+	// This local light is deliberately independent of geometry: its per-frame position/intensity live
+	// in the light buffer. It must not be reported as moving emissive triangles; T009 separately audits
+	// actual scene-instance transforms, the emitter inventory and independent mesh-state references.
+	//
+	//   MGIP_LIGHT_SCRIPT="aEnd,bEnd[,offIntensity]"  seconds; before aEnd the light sits at A, between
+	//                                                aEnd and bEnd at B, afterwards off (intensity 0)
+	//   MGIP_LIGHT_STATE=A|B|off                     pins one state (used for the converged references)
+	//   MGIP_LIGHT_A=x,y,z / MGIP_LIGHT_B=x,y,z      optional position overrides (defaults inside the
+	//                                                emitter room, in front of the automation camera)
+	// Emits one log line whenever the active state changes so the report can state the exact render frame.
+	bool RenderDevice::applyScriptedLightEvent(const RenderParams& params)
+	{
+		const char* script = std::getenv("MGIP_LIGHT_SCRIPT");
+		const char* pinned = std::getenv("MGIP_LIGHT_STATE");
+		if (script == nullptr && pinned == nullptr)
+		{
+			return false;
+		}
+		auto parsePos = [](const char* env, const glm::vec3& fallback) {
+			const char* v = std::getenv(env);
+			if (v == nullptr) return fallback;
+			float x = 0.0f, y = 0.0f, z = 0.0f;
+			if (std::sscanf(v, "%f,%f,%f", &x, &y, &z) != 3) return fallback;
+			return glm::vec3(x, y, z);
+		};
+		const glm::vec3 pointA = parsePos("MGIP_LIGHT_A", glm::vec3(4.5f, 6.2f, -9.0f));
+		const glm::vec3 pointB = parsePos("MGIP_LIGHT_B", glm::vec3(11.5f, 6.2f, -9.0f));
+		const float intensity = 40.0f;
+		const float range = 7.0f;
+
+		char state = 'A';
+		if (pinned != nullptr)
+		{
+			state = (pinned[0] == 'B' || pinned[0] == 'b') ? 'B'
+			      : (pinned[0] == 'o' || pinned[0] == 'O') ? 'O' : 'A';
+		}
+		else
+		{
+			float aEnd = 1.0f, bEnd = 2.0f;
+			std::sscanf(script, "%f,%f", &aEnd, &bEnd);
+			const float t = params.timeSeconds;
+			state = (t < aEnd) ? 'A' : (t < bEnd) ? 'B' : 'O';
+		}
+
+		m_testPointLights.clear();
+		m_testPointLightMotions.clear();
+		m_testSpotLights.clear();
+		if (state != 'O')
+		{
+			shaderio::LightData light{};
+			light.positionOrDirection = (state == 'A') ? pointA : pointB;
+			light.color = glm::vec3(1.0f, 0.97f, 0.92f);
+			light.intensity = intensity;
+			light.range = range;
+			light.lightType = shaderio::LLightTypePoint;
+			m_testPointLights.push_back(light);
+		}
+		if (m_scriptedLightState != state)
+		{
+			m_scriptedLightState = state;
+			LOGI("[LightEvent] frame_time=%.3f state=%c position=(%.2f,%.2f,%.2f) intensity=%.1f lights=%zu",
+			     params.timeSeconds, state,
+			     state == 'O' ? 0.0f : (state == 'A' ? pointA.x : pointB.x),
+			     state == 'O' ? 0.0f : pointA.y,
+			     state == 'O' ? 0.0f : (state == 'A' ? pointA.z : pointB.z),
+			     state == 'O' ? 0.0f : intensity, m_testPointLights.size());
+		}
+		return true;
+	}
+
 	void RenderDevice::ensureTestPointLights(const RenderParams& params)
 	{
+		if (applyScriptedLightEvent(params))
+		{
+			return;
+		}
 		glm::vec3 minBounds(-12.0f, 0.5f, -12.0f);
 		glm::vec3 maxBounds(12.0f, 6.0f, 12.0f);
 		if (m_frameLightingState.sceneBounds.valid)
@@ -4319,9 +4416,11 @@ namespace demo
 			                   shaderio::LDepthPyramidMaxMips);
 
 		shaderio::CameraUniforms camera{};
-		if (params.cameraUniforms != nullptr)
+		const shaderio::CameraUniforms* cullCamera =
+			params.cullingCameraUniforms != nullptr ? params.cullingCameraUniforms : params.cameraUniforms;
+		if (cullCamera != nullptr)
 		{
-			camera = *params.cameraUniforms;
+			camera = *cullCamera;
 		}
 		else
 		{
@@ -4370,6 +4469,35 @@ namespace demo
 			                                     ? 1.0f
 			                                     : 0.0f);
 		uniforms.cameraPositionAndMeshletInfo = glm::vec4(camera.cameraPosition, 0.0f);
+		if (std::getenv("MGIP_CAM_TRACE") != nullptr)
+		{
+			static int logged = 0;
+			if (logged < 2)
+			{
+				++logged;
+				LOGI("[CamTrace] pos=(%.2f,%.2f,%.2f) vpRow3=(%.3f,%.3f,%.3f,%.3f) proj11=%.3f",
+				     camera.cameraPosition.x, camera.cameraPosition.y, camera.cameraPosition.z,
+				     camera.viewProjection[3][0], camera.viewProjection[3][1],
+				     camera.viewProjection[3][2], camera.viewProjection[3][3],
+				     camera.projection[1][1]);
+			}
+		}
+		if (std::getenv("MGIP_CULL_TRACE") != nullptr)
+		{
+			static int logged = 0;
+			if (logged < 3)
+			{
+				++logged;
+				LOGI("[CullTrace] uniforms objectCount=%.0f frustum=%.0f occlusion=%.0f meshlet=%.0f cone=%.0f "
+				     "meshletBuf=%d sceneObjBuf=%d",
+				     uniforms.cullingInfo.x, uniforms.cullingControls.x, uniforms.cullingControls.y,
+				     uniforms.cullingControls.z, uniforms.cullingControls.w,
+				     (params.gpuDrivenSceneView != nullptr
+				      && params.gpuDrivenSceneView->gpuCullMeshletBuffer.isValid()) ? 1 : 0,
+				     (params.gpuDrivenSceneView != nullptr
+				      && params.gpuDrivenSceneView->gpuCullSceneObjectBuffer.isValid()) ? 1 : 0);
+			}
+		}
 		return uniforms;
 	}
 
@@ -4418,8 +4546,10 @@ namespace demo
 			.shadowDirectionAndSlopeBias = glm::vec4(0.0f),
 		};
 
-		shaderio::CameraUniforms camera = params.cameraUniforms != nullptr ? *params.cameraUniforms : fallbackCamera;
-		if (params.cameraUniforms == nullptr)
+		const shaderio::CameraUniforms* lightCamera =
+			params.cullingCameraUniforms != nullptr ? params.cullingCameraUniforms : params.cameraUniforms;
+		shaderio::CameraUniforms camera = lightCamera != nullptr ? *lightCamera : fallbackCamera;
+		if (lightCamera == nullptr)
 		{
 			camera.viewProjection = camera.projection * camera.view;
 			camera.inverseViewProjection = glm::inverse(camera.viewProjection);
@@ -4435,7 +4565,8 @@ namespace demo
 
 		const glm::vec3 lightTravelDir = glm::normalize(params.lightSettings.direction);
 		const glm::vec3 dirToLight = -lightTravelDir;
-		if (params.debugOptions.enabled)
+		const bool observerFrozen = params.cullingCameraUniforms != nullptr;
+		if (params.debugOptions.enabled || observerFrozen)
 		{
 			// Legacy single-shadow fitting is retained only for debug visualization.
 			// Use the stable camera contract so TAA jitter cannot move the overlay.
@@ -4615,9 +4746,11 @@ namespace demo
 				m_debugDrawList.addSphere(light.positionOrDirection, light.range, glm::vec4(light.color, 0.22f), 24);
 			}
 		}
-		if (params.debugOptions.showCullDistance && params.cameraUniforms != nullptr)
+		const shaderio::CameraUniforms* cullDistCamera =
+			params.cullingCameraUniforms != nullptr ? params.cullingCameraUniforms : params.cameraUniforms;
+		if (params.debugOptions.showCullDistance && cullDistCamera != nullptr)
 		{
-			m_debugDrawList.addSphere(params.cameraUniforms->cameraPosition, params.debugOptions.cullDistance,
+			m_debugDrawList.addSphere(cullDistCamera->cameraPosition, params.debugOptions.cullDistance,
 			                          glm::vec4(0.95f, 0.20f, 0.30f, 0.70f), 48);
 		}
 	}
@@ -5980,6 +6113,20 @@ namespace demo
 			return;
 		}
 		resources->frameUse->recordingCount.fetch_add(1u, std::memory_order_acq_rel);
+		if (std::getenv("MGIP_EMISSIVE_MESH_TRACE") != nullptr)
+		{
+			size_t luminous = 0u;
+			glm::vec3 emission(0.0f);
+			for (const auto& entry : resources->materials)
+			{
+				const glm::vec3 e = entry.record.emissiveFactor;
+				if (e.x > 0.0f || e.y > 0.0f || e.z > 0.0f) ++luminous;
+				emission += e;
+			}
+			LOGI("[EmissiveMaterialLease] publication=%llu materials=%zu luminous_materials=%zu emission_sum=(%.6f,%.6f,%.6f)",
+			     static_cast<unsigned long long>(resources->publicationGeneration), resources->materials.size(),
+			     luminous, emission.x, emission.y, emission.z);
+		}
 		m_sceneTransactionFrameResources.store(std::move(resources),
 		                                      std::memory_order_release);
 	}

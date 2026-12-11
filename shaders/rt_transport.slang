@@ -31,6 +31,28 @@ static const float kRTTransportPi = 3.14159265359;
 //
 //   origin = hitPos + N * bias + L * slopeBias
 //   tMin   = slopeBias
+// Precision-based (ulp) ray origin for a shadow ray: the same form the reference tracer uses for its
+// sun NEE (introOffsetRay). A *metric* bias is what the RTGI kernels used before, and at grazing
+// incidence it becomes `bias / cos(theta)` -- up to a metre for a 20 m hit -- which lets a shadow ray
+// start past the occluding parapet and read as "sun visible". That leak is invisible in the Lambertian
+// term and enormous in the GGX specular term (measured: with the metric bias the floor of the Sponza
+// view read +43% against the reference; with this offset the same term lands at -22%).
+float3 rtTransportPrecisionOrigin(float3 p, float3 n)
+{
+    const float origin = 1.0f / 32.0f;
+    const float floatScale = 1.0f / 65536.0f;
+    const float intScale = 256.0f;
+    const int3 of_i = int3(intScale * n.x, intScale * n.y, intScale * n.z);
+    const float3 p_i = float3(
+        asfloat(asint(p.x) + ((p.x < 0.0f) ? -of_i.x : of_i.x)),
+        asfloat(asint(p.y) + ((p.y < 0.0f) ? -of_i.y : of_i.y)),
+        asfloat(asint(p.z) + ((p.z < 0.0f) ? -of_i.z : of_i.z)));
+    return float3(
+        abs(p.x) < origin ? p.x + floatScale * n.x : p_i.x,
+        abs(p.y) < origin ? p.y + floatScale * n.y : p_i.y,
+        abs(p.z) < origin ? p.z + floatScale * n.z : p_i.z);
+}
+
 float3 rtTransportVisibilityOrigin(float3 hitPos, float3 n, float3 l, float normalBias,
                                    out float outTMin)
 {

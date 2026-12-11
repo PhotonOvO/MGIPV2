@@ -25,8 +25,15 @@ namespace demo
 		float sunDirection[4]{};    // xyz to-light, w intensity
 		float sunColor[4]{};        // rgb
 		float params0[4]{};         // x resolvedSamples, y maxBounces, z maxDiffuseBounces, w restarted
-		float params1[4]{};         // x fireflyThreshold, y sunAngularRadius, z lightCount, w envIntensity
+		float params1[4]{};         // x fireflyThreshold, y samplesPerDispatch, z lightCount, w envIntensity
 		float extentAndInv[4]{};    // xy extent, zw 1/extent
+		// Local analytic lights (T008/FR-003). The reference tracer samples the same point/spot light
+		// buffers the real-time kernels do, so a multi-light scene compares like for like.
+		float params2[4]{};         // x pointLightCount, y spotLightCount,
+		                            // z diagnostic term mask, w forceDiffuseOnly
+		// Sun model shared with the real-time direct path (see intro_reference_pt.slang params3).
+		float params3[4]{};         // x sunAngularRadius, y emissiveLightCount,
+		                            // z localNeePrimaryOnly (diagnostic), w reserved
 	};
 
 	// Inputs the renderer already has; nothing here is invented.
@@ -42,8 +49,25 @@ namespace demo
 		float sunColor[3]{};
 		float environmentIntensity{1.0f};
 		uint32_t lightCount{0u};
+		uint32_t pointLightCount{0u};
+		uint32_t spotLightCount{0u};
 		uint32_t width{0u};
 		uint32_t height{0u};
+		// Diagnostic (MGIP_REF_FORCE_DIFFUSE=1): force a cosine/albedo continuation at every vertex.
+		// The real-time kernels trace diffuse transport only past the primary vertex, so this renders
+		// the reference with exactly the transport the hybrid pipeline carries and isolates "the
+		// reference has a lobe we do not" from "our estimator loses energy".
+		uint32_t forceDiffuseOnly{0u};
+		// Diagnostic (MGIP_REF_TERMS bit3): evaluate local-light NEE only at the primary vertex, so the
+		// reference can be split into the same primary/secondary lanes the real-time pipeline reports.
+		uint32_t localNeePrimaryOnly{0u};
+		// Diagnostic (MGIP_REF_TERMS): bit0 sun NEE, bit1 local lights, bit2 specular in sun NEE.
+		uint32_t disableTerms{0u};
+		// Sun angular radius in radians; 0 = delta light. Must equal DDGIConfig.rtSunAngularRadius so the
+		// reference and the real-time direct path shade the same sun.
+		float sunAngularRadius{0.0f};
+		// Emissive instances available for area-light NEE (bound to t9).
+		uint32_t emissiveLightCount{0u};
 	};
 
 	// Fills the constant block. Returns false (and leaves the block zeroed) for inputs the kernel

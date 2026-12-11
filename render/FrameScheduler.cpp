@@ -2,6 +2,8 @@
 #include "../common/ProfilerMarkers.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace demo {
@@ -77,8 +79,16 @@ rhi::CommandBuffer& FrameScheduler::beginFrame()
           "FrameScheduler::beginFrame called while recording");
 
   FrameSlot& frame = m_frames[m_currentFrameIndex];
+  static const bool trace = std::getenv("MGIP_FRAME_TRACE") != nullptr;
+  if(trace)
+    std::printf("[FrameTrace] begin frame=%llu slot=%u waiting=%d token=%llu\n",
+         (unsigned long long)m_frameCounter, unsigned(m_currentFrameIndex),
+         frame.submission.isValid() ? 1 : 0,
+         (unsigned long long)frame.submission.value); std::fflush(stdout);
   if(frame.submission.isValid())
     m_queue->wait(frame.submission);
+  if(trace)
+    { std::printf("[FrameTrace] begin frame=%llu wait done\n", (unsigned long long)m_frameCounter); std::fflush(stdout); }
   frame.allocator->reset(frame.submission);
   m_device->collectGarbage();
   const rhi::SubmissionToken baseline = m_queue->lastSubmittedToken();
@@ -121,6 +131,9 @@ rhi::SubmissionToken FrameScheduler::submitFrame(
     .debugLabel = "FrameScheduler.Graphics",
   };
   frame.submission = m_queue->submit(batch);
+  if(std::getenv("MGIP_FRAME_TRACE") != nullptr)
+    { std::printf("[FrameTrace] submit frame=%llu token=%llu\n", (unsigned long long)m_frameCounter, (unsigned long long)frame.submission.value); std::fflush(stdout); }
+  ++m_frameCounter;
   m_recording = false;
   m_recordingBaseline = {};
   m_currentFrameIndex =

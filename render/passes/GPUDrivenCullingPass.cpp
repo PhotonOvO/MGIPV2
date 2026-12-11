@@ -4,6 +4,8 @@
 #include "../../shaders/shader_io.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 
 namespace demo
 {
@@ -45,6 +47,16 @@ namespace demo
 
 		const RenderParams& params = *context.params;
 		const uint32_t safeObjectCount = m_renderer->getSafePersistentObjectCount();
+		static const bool traceCull = std::getenv("MGIP_CULL_TRACE") != nullptr;
+		if (traceCull)
+		{
+			std::printf("[CullTrace] sceneView=%d persistent=%d objBuf=%d safeObjects=%u\n",
+			            params.gpuDrivenSceneView != nullptr ? 1 : 0,
+			            (params.gpuDrivenSceneView != nullptr && params.gpuDrivenSceneView->usePersistentCullingObjects) ? 1 : 0,
+			            (params.gpuDrivenSceneView != nullptr && params.gpuDrivenSceneView->gpuCullObjectBuffer.isValid()) ? 1 : 0,
+			            m_renderer->getSafePersistentObjectCount());
+			std::fflush(stdout);
+		}
 		const bool useExternalPersistentObjects = params.gpuDrivenSceneView != nullptr
 			&& params.gpuDrivenSceneView->usePersistentCullingObjects
 			&& params.gpuDrivenSceneView->gpuCullObjectBuffer.isValid()

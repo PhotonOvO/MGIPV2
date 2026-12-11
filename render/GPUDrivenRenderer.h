@@ -873,6 +873,15 @@ namespace demo
 
 		// --- Pure ray-traced GI (RTGI) ---
 		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_rtgiDiffuseRawView; }
+		// P0-2: emissive instances available for area-light NEE (0 = feature off, hit emission only).
+		[[nodiscard]] uint32_t getEmissiveLightCount() const
+		{
+			return m_geometryMaterialDB.getEmissiveLightCount();
+		}
+		[[nodiscard]] rhi::BufferHandle getEmissiveLightBuffer() const
+		{
+			return m_geometryMaterialDB.getEmissiveLightBuffer();
+		}
 		[[nodiscard]] rhi::Extent2D getRTGITraceExtent() const { return m_rtgiTraceExtent; }
 		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
 		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_rtReflectionPipeline; }
@@ -918,15 +927,32 @@ namespace demo
 				&& m_stochasticDirectLightFeature.isRTAOReady()
 				&& m_asManager.isValid();
 		}
-		// Bitmask of RT signals actively produced this frame for the 5-viewport PT debug split:
-		// bit0 = RTGI diffuse, bit1 = RT reflections, bit2 = Stochastic RT direct lighting.
+		// Bitmask of debug signals actively available for the in-viewport DebugView compositor:
+		// bit0 = RTGI diffuse, bit1 = RT reflections, bit2 = Stochastic RT direct lighting,
+		// bit3 = SHaRC cache, bit4 = RTAO, bit5 = Reference PT accumulator, bit6 = Entity/Occurrence ID,
+		// bit7 = analytic local lights present (DebugView modes 21..23).
 		[[nodiscard]] uint32_t getActivePTDebugSignalMask() const
 		{
+			uint32_t mask = 0u;
+			if (!m_introReferenceTarget.view().isNull() && m_introReferenceState.accumulatedSamples > 0u)
+			{
+				mask |= 32u;
+			}
+			if (m_editorPickingTarget && !m_editorPickingTarget->tokenView.isNull()
+			    && m_editorPickingTarget->tokenState == rhi::ResourceState::ShaderRead)
+			{
+				mask |= 64u;
+			}
+			// Local analytic light diagnostics (DebugView modes 21..23, T008/FR-003). Set before the
+			// Reference early-out because Reference mode samples the same light list.
+			if (getActivePointLightCount() + getActiveSpotLightCount() > 0u)
+			{
+				mask |= 128u;
+			}
 			if (m_introSchedule.mode == IntroMode::Reference)
 			{
-				return 0u;
+				return mask;
 			}
-			uint32_t mask = 0u;
 			if (isRTGIEnabled())
 			{
 				mask |= 1u;
@@ -942,9 +968,17 @@ namespace demo
 			if (isSHaRCActive() && m_sharcRenderer.isReady())
 			{
 				mask |= 8u;
+				if (m_introSchedule.runs(IntroPass::UnifiedIndirect) && !getIntroIndirectPipelineHandle().isNull()
+					&& !m_rtReflectionRawView.isNull() && m_hybridTelemetry.isReady())
+					mask |= 256u;
+			}
+			if (isRTAOActive())
+			{
+				mask |= 16u;
 			}
 			return mask;
 		}
+		[[nodiscard]] bool sharcPairViewRequested() const;
 		[[nodiscard]] bool isSHaRCActive() const
 		{
 			return m_introSchedule.mode != IntroMode::Reference
@@ -1354,6 +1388,7 @@ namespace demo
 		void recordGBufferVisibilityPatch(bool patched, uint32_t opaqueCapacity, uint32_t alphaCapacity);
 		void recordForwardVisibilityPatch(bool patched, uint32_t transparentCapacity, uint32_t totalPersistentCapacity);
 		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_lightResources.getActivePointLightCount(); }
+		[[nodiscard]] uint64_t getLightContentKey() const { return m_lightResources.getLightContentKey(); }
 		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_lightResources.getActiveSpotLightCount(); }
 		// RTGI hit-shading light buffers (T2.3).
 		[[nodiscard]] rhi::BufferHandle getRTGIPointLightBuffer(uint32_t frameIndex) const
@@ -2105,6 +2140,9 @@ namespace demo
 		rhi::Extent2D m_ptDebugQuadExtent{};
 		rhi::TextureHandle m_ptDebugQuadImage{};
 		rhi::TextureViewHandle m_ptDebugQuadView{};
+		rhi::TextureHandle m_ptDebugUintFallbackImage{};
+		rhi::TextureViewHandle m_ptDebugUintFallbackView{};
+		bool m_ptDebugUintFallbackInitialized{false};
 		ImGuiRhiRenderer::TextureID m_ptDebugQuadTextureId{0u};
 		rhi::ArgumentLayoutHandle m_ptDebugQuadLayout{};
 		std::array<rhi::ArgumentTableHandle, 3> m_ptDebugQuadTables{};
@@ -2184,6 +2222,8 @@ namespace demo
 		std::unique_ptr<RenderPassNode> m_editorOccurrencePass;
 		std::unique_ptr<RenderPassNode> m_editorHighlightPass;
 		std::unique_ptr<EditorOverlayPass> m_editorOverlayPass;
+		std::uint64_t m_lastEditorOverlayInputSerial{0u};
+		std::uint64_t m_overlayPassSerial{0u};
 #endif
 		std::unique_ptr<GPUDrivenPresentPass> m_presentPass;
 		std::unique_ptr<GPUDrivenImguiPass> m_imguiPass;

@@ -91,6 +91,18 @@ namespace demo
 		inputs.gbuffer0View = sceneView->gbufferViews[0];
 		inputs.gbuffer1View = sceneView->gbufferViews[1];
 		inputs.linearSampler = m_renderer->getLinearRepeatSampler();
+		// Local analytic lights: the training pass and the reference tracer must see the same list so
+		// cache voxels and reference pixels converge to the same radiometry (FR-003).
+		inputs.pointLightBuffer = m_renderer->getRTGIPointLightBuffer(context.frameIndex);
+		inputs.spotLightBuffer = m_renderer->getRTGISpotLightBuffer(context.frameIndex);
+		inputs.emissiveLightBuffer = m_renderer->getEmissiveLightBuffer();
+		inputs.emissiveLightCount = m_renderer->getEmissiveLightCount();
+		// Diagnostic mask (E4): bit4 gates the cache's local-light training input.
+		const char* sharcMaskEnv = std::getenv("MGIP_LOCAL_LIGHTS_MASK");
+		const bool sharcLocalOn = sharcMaskEnv == nullptr
+			|| (static_cast<uint32_t>(std::strtoul(sharcMaskEnv, nullptr, 10)) & 4u) != 0u;
+		inputs.pointLightCount = sharcLocalOn ? m_renderer->getActivePointLightCount() : 0u;
+		inputs.spotLightCount = sharcLocalOn ? m_renderer->getActiveSpotLightCount() : 0u;
 
 		sharc.recordUpdate(m_renderer->getRenderDevice(), context, asManager,
 		                   m_renderer->getGeometryMaterialDB(), inputs);

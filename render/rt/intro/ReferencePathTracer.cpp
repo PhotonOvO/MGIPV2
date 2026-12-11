@@ -1,5 +1,7 @@
 #include "ReferencePathTracer.h"
 
+#include <algorithm>
+
 namespace demo
 {
 	bool introAdvanceReference(ReferenceAccumulatorState& state, uint64_t revisionHash,
@@ -23,7 +25,9 @@ namespace demo
 			return false;
 		}
 
-		state.accumulatedSamples += 1u;
+		// One dispatch gathers kReferenceSamplesPerDispatch samples (see the header for why the
+		// accumulator cannot take them one at a time).
+		state.accumulatedSamples += (state.samplesPerDispatch != 0u ? state.samplesPerDispatch : 1u);
 		state.restartedThisFrame = false;
 		return true;
 	}

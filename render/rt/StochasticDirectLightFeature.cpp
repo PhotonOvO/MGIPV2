@@ -45,6 +45,8 @@ namespace demo
 			// ReSTIR DI (T031).
 			float prevViewProjection[16];
 			float params2[4];
+			// P0-2: x = emissive instance count sampled as an area light by the direct pass.
+			float params3[4];
 		};
 
 		struct alignas(16) RTAOParamsCBV
@@ -163,7 +165,7 @@ namespace demo
 			return false;
 		}
 
-		const std::array<rhi::ArgumentBinding, 11> srvBindings{{
+		const std::array<rhi::ArgumentBinding, 12> srvBindings{{
 			{0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 			{1,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
 			{2,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},
@@ -172,6 +174,8 @@ namespace demo
 			{6,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{7,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{8,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
+			// P0-2: emissive instances sampled as an area light by the direct pass.
+			{9,  rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{10, rhi::ArgumentType::accelerationStructure, rhi::ShaderStage::compute, 1},
 			{12, rhi::ArgumentType::storageBuffer,         rhi::ShaderStage::compute, 1},
 			{16, rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute,
@@ -557,8 +561,12 @@ namespace demo
 		params.extentAndInvExtent[3] = 1.0f / static_cast<float>(m_extent.height);
 
 		params.params0[0] = static_cast<float>(renderer.getTemporalFrameCounter());
-		params.params0[1] = static_cast<float>(renderer.getActivePointLightCount());
-		params.params0[2] = static_cast<float>(renderer.getActiveSpotLightCount());
+		// Diagnostic mask (E4): bit1 gates the direct-pass local candidates.
+		const char* directMaskEnv = std::getenv("MGIP_LOCAL_LIGHTS_MASK");
+		const bool directLocalOn = directMaskEnv == nullptr
+			|| (static_cast<uint32_t>(std::strtoul(directMaskEnv, nullptr, 10)) & 1u) != 0u;
+		params.params0[1] = directLocalOn ? static_cast<float>(renderer.getActivePointLightCount()) : 0.0f;
+		params.params0[2] = directLocalOn ? static_cast<float>(renderer.getActiveSpotLightCount()) : 0.0f;
 		// 1 = single-sample MC NEE (Step 4), 8 = streaming RIS (Step 7). Same kernel and the same
 		// one visibility ray per pixel either way; only the candidate stream length changes.
 		params.params0[3] = static_cast<float>(std::clamp(cfg.rtDirectRisCandidates, 1u, 8u));
@@ -586,7 +594,19 @@ namespace demo
 			? static_cast<float>(std::clamp(cfg.rtDirectRestirSpatialNeighbors, 1u, 8u))
 			: 0.0f;
 		params.params2[3] = std::clamp(cfg.rtDirectRestirSpatialRadiusPx, 2.0f, 48.0f);
+		// P0-2: emissive instances the direct pass samples as an area light (0 = feature off).
+		params.params3[0] = static_cast<float>(renderer.getEmissiveLightCount());
 
+		if (std::getenv("MGIP_EMITTER_TRACE") != nullptr)
+		{
+			static int logged = 0;
+			if (logged < 2)
+			{
+				++logged;
+				LOGI("[EmitterTrace] direct params3.x(emitters)=%.0f srv9bound=%d",
+				     params.params3[0], renderer.getEmissiveLightBuffer().isNull() ? 0 : 1);
+			}
+		}
 		const TransientAllocator::Allocation cbvAlloc =
 			context.transientAllocator->allocate(sizeof(RTDirectParamsCBV), 256u);
 		if (cbvAlloc.cpuPtr == nullptr)
@@ -612,6 +632,11 @@ namespace demo
 			srvWrites.push_back({.binding = 7, .type = rhi::ArgumentType::storageBuffer, .buffer = pointBuf});
 		if (!spotBuf.isNull())
 			srvWrites.push_back({.binding = 8, .type = rhi::ArgumentType::storageBuffer, .buffer = spotBuf});
+		const rhi::BufferHandle emissiveBuf = renderer.getEmissiveLightBuffer();
+		if (!emissiveBuf.isNull())
+		{
+			srvWrites.push_back({.binding = 9, .type = rhi::ArgumentType::storageBuffer, .buffer = emissiveBuf});
+		}
 		srvWrites.push_back({.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = asManager.getTLAS()});
 		if (!geomMatDB.getMaterialBuffer().isNull())
 			srvWrites.push_back({.binding = 12, .type = rhi::ArgumentType::storageBuffer, .buffer = geomMatDB.getMaterialBuffer()});
@@ -769,6 +794,7 @@ namespace demo
 		base.rawHasHitDistance = true;
 		base.hitDistAdaptiveStrength = 1.0f;
 		base.sunTanAngularRadius = std::tan(std::max(cfg.rtSunAngularRadius, 0.0f));
+
 
 		{
 			SignalReconstruction::DenoiseRequest req = base;

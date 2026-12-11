@@ -8,9 +8,10 @@
 #define INTRO_SHARC_COMMON_SLANG
 
 #include "../shader_io.h"
+#include "../sharc_pair_layout.h"
 #include "intro_common.slang"
 
-static const uint kSharcCapacity         = 262144u; // 2^18 entries
+static const uint kSharcCapacity         = SHARC_PAIR_CAPACITY; // 2^18 entries
 static const uint kSharcCapacityMask     = kSharcCapacity - 1u;
 static const uint kSharcProbeLength      = 4u;      // 4-slot linear probing
 // 1024 works for bright voxels (>0.01) but quantizes dim interior voxels (<0.005) heavily;
@@ -54,7 +55,19 @@ struct SharcParams
     float4 sunColorAndTexCount;     // rgb = sunColor, w = bindlessTexCount
     float4 extentAndParams;         // xy = full extent, z = downscaleFactor (4), w = frameIndex
     float4 cacheParams;             // x = maxBounces (6), y = accumFrames (12), z = staleFrames (64), w = envIntensity
+    float4 localLightCounts;        // x = point light count, y = spot light count, z = emissive count
 };
+
+// Geometry and BRDF use the sampled light point. Visibility uses the open segment between
+// the two offset surfaces; direction and length must both be recomputed after the offsets.
+void sharcEmitterSegment(float3 hit, float3 normal, float3 lightPoint, float3 facingLightNormal,
+                         out float3 origin, out float3 direction, out float distance)
+{
+    origin = introOffsetRay(hit, normal);
+    const float3 segment = introOffsetRay(lightPoint, facingLightNormal) - origin;
+    distance = length(segment);
+    direction = segment / max(distance, 1e-8f);
+}
 
 uint sharcComputeVoxelLevel(float3 worldPos, float3 cameraPos, float sceneScale)
 {

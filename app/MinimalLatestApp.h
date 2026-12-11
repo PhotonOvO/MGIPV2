@@ -119,12 +119,17 @@ public:
     // IntroSample-style progression (feature 002). -1 = unset, use the mode default.
     int introStep{-1};
     bool ptReference{false};
+    // --scene=<gltf> runs the automation against a purpose-built asset instead of the built-in model.
+    // Honoured by both the scene-path chooser and the scene-ready gate below.
+    std::filesystem::path sceneOverride{};
+
     uint32_t ptRefSamples{256u};
     bool noSharc{false};
     bool ptDebugWindow{false};
-    // --pt-debug-mode=<0..12>: force all four PT Debug quadrants to one mode. Batch captures use it
+    // --pt-debug-mode=<0..37|sharc-pairs>: force all four PT Debug quadrants to one mode. Batch captures use it
     // so a single frame proves a specific signal (e.g. 12 = SHaRC Cache) without an interactive UI.
     int ptDebugMode{-1};
+    bool sharcPairPreset{false};
     bool rtDirect{false};
     bool noRtDirect{false};
     // Verification override for the direct-lighting RIS candidate count (0 = use the step preset).
@@ -142,6 +147,7 @@ public:
     // Verification only: keep the demo point lights static so ReSTIR temporal reuse can be measured.
     bool staticTestLights{false};
     bool noIbl{false};
+    bool forceIbl{false};
     bool ddgiSmoke{false};
     bool ddgiHardwareRT{false};
     bool ddgiHardwareRTMatch{false};
@@ -165,6 +171,8 @@ public:
     // Linear-HDR dump (PFM): the frame before the display transform, for comparison against an
     // offline render in linear light.
     std::filesystem::path dumpFrameHdrPath{};
+    // Absolute automation frame the batch dump is taken at (0 = the settled frame as before).
+    uint64_t dumpAtFrame{0u};
     // Optional camera pose overrides for automation/indirect-lighting inspection.
     std::optional<glm::vec3> cameraPosOverride{};
     std::optional<float> cameraYawOverride{};
@@ -243,8 +251,13 @@ public:
       glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
     }
     // Silent batch output: an automated dump run has no reason to raise a window to the foreground.
+    // A batch run that writes an image (PNG or linear HDR PFM) must never raise a window: repeated
+    // automation runs otherwise flash a window on every capture, which makes the workstation unusable
+    // while measurements are being taken.
+    const bool batchImageDump = !m_automationOptions.dumpFramePath.empty()
+                                || !m_automationOptions.dumpFrameHdrPath.empty();
     const bool hiddenWindow = m_automationOptions.hiddenWindow
-                              || (m_automationOptions.noUi && !m_automationOptions.dumpFramePath.empty());
+                              || (m_automationOptions.noUi && batchImageDump);
     if(hiddenWindow)
     {
       glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -380,14 +393,13 @@ public:
             && !m_automationOptions.noPost && m_automationOptions.editorVisualCase.empty()
             && m_automationOptions.metricsOutputPath.empty() && m_renderer.supportsTemporalUpscaling())
     {
-      // Interactive default on capable Metal devices: MetalFX temporal upscaling plus
-      // frame generation. F1 / F2 (or the Temporal panel) turn them off at runtime;
-      // automation and evidence runs keep their defaults. MetalFX runs in the post chain.
+      // The editor presents a docked viewport inside ImGui. Use native-resolution
+      // TAA for inspection; the viewer preset opts into half-resolution MetalFX and FG.
       m_debugOptions.enablePostProcessing = true;
-      m_debugOptions.enableTAA = false;
-      m_debugOptions.upscalingMode = 3; // MetalFX temporal
-      m_debugOptions.renderScale = 0.5f;
-      m_debugOptions.frameGeneration = !m_automationOptions.noFrameGeneration;
+      m_debugOptions.enableTAA = true;
+      m_debugOptions.upscalingMode = 1;
+      m_debugOptions.renderScale = 1.0f;
+      m_debugOptions.frameGeneration = false;
     }
 
     if(m_automationOptions.noTestLights)
@@ -409,6 +421,10 @@ public:
     {
       m_debugOptions.enableIBL = false;
     }
+    if(m_automationOptions.forceIbl)
+    {
+      m_debugOptions.enableIBL = true;
+    }
 
     // IntroSample-style schedule (feature 002): one immutable per-frame decision, logged once so a
     // capture states which steps ran instead of leaving it implicit.
@@ -429,6 +445,9 @@ public:
       if(m_automationOptions.ptDebugWindow)
       {
         m_showPTDebugWindow = true;
+        m_ptDebugQuadConfig.enabled = true;
+        applyAutomationPTDebugMode();
+        m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
       }
       if(!m_automationOptions.ptReference && m_automationOptions.introStep >= 0)
       {
@@ -489,6 +508,29 @@ public:
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
+    // MGIP_SUN_RADIUS=<degrees> overrides the sun's angular radius for BOTH the real-time direct path and
+    // the reference tracer, so a penumbra can be attributed to the light source (0 = delta sun) instead
+    // of to the denoiser.
+    if(const char* sunRadiusEnv = std::getenv("MGIP_SUN_RADIUS"); sunRadiusEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtSunAngularRadius = glm::radians(std::max(0.0f, std::strtof(sunRadiusEnv, nullptr)));
+      m_renderer.setDDGIConfig(rtgiConfig);
+      LOGW("[RTGI] MGIP_SUN_RADIUS=%s deg -> %.5f rad", sunRadiusEnv, rtgiConfig.rtSunAngularRadius);
+    }
+
+    // MGIP_RTGI_HIT_M=<n> overrides the streaming-RIS candidate count used when local lights are shaded at
+    // secondary hits (params2.w). Diagnostic: an unbiased estimator's *mean* must not depend on M, only its
+    // variance, so a systematic change with M exposes a weighting bias.
+    if(const char* hitMEnv = std::getenv("MGIP_RTGI_HIT_M"); hitMEnv != nullptr)
+    {
+      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      rtgiConfig.rtgiMaxLocalLights =
+        static_cast<uint32_t>(std::clamp<long>(std::strtol(hitMEnv, nullptr, 10), 1, 8));
+      m_renderer.setDDGIConfig(rtgiConfig);
+      LOGW("[RTGI] MGIP_RTGI_HIT_M=%s -> maxLocalLights=%u", hitMEnv, rtgiConfig.rtgiMaxLocalLights);
+    }
+
     // MGIP_RTGI_REFL_CUTOFF=<0..1> overrides the reflection roughness cutoff (T3.1)
     // so the trace path can be exercised on rough scenes without the Settings UI.
     if(const char* reflCutoffEnv = std::getenv("MGIP_RTGI_REFL_CUTOFF"); reflCutoffEnv != nullptr)
@@ -536,6 +578,8 @@ public:
       rtgiConfig.rtgiResolutionScale = std::strtof(scaleEnv, nullptr);
       m_renderer.setDDGIConfig(rtgiConfig);
     }
+    LOGW("[RTGI] trace/denoise resolution scale = %.2f (%s)", m_renderer.getDDGIConfig().rtgiResolutionScale,
+         std::getenv("MGIP_RTGI_SCALE") != nullptr ? "MGIP_RTGI_SCALE" : "default");
 
     // MGIP_RTGI_HIT=<mask> overrides the hit-shading flags (1 sun shadow, 2 local
     // lights, 4 emissive) so a blotchy indirect signal can be attributed to a term.
@@ -554,7 +598,7 @@ public:
     {
       demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
       const long bounces = std::strtol(bEnv, nullptr, 10);
-      rtgiConfig.rtgiBounceCount = static_cast<uint32_t>(std::clamp<long>(bounces, 1, 4));
+      rtgiConfig.rtgiBounceCount = static_cast<uint32_t>(std::clamp<long>(bounces, 1, 8));
       m_renderer.setDDGIConfig(rtgiConfig);
     }
 
@@ -1040,6 +1084,10 @@ public:
     {
       path = m_automationOptions.editorStartupScene.string();
     }
+    else if(!m_automationOptions.sceneOverride.empty())
+    {
+      path = m_automationOptions.sceneOverride.string();
+    }
     else
     {
       path = "resources/GLTF_Sponza/sponza.gltf";
@@ -1120,6 +1168,222 @@ private:
 #elif defined(__GNUC__) || defined(__clang__)
   __attribute__((noinline))
 #endif
+  // Env-gated editor-path instrumentation for the quality iteration list (task 3). Kept deliberately
+  // small: a frame counter, a toggle schedule and an HDR sequence dump on the same call the automation
+  // path uses for --dump-frame-hdr.
+  // Reference invalidation test: normal editor commands on the small in-memory room document.
+  // No input file is saved and no accumulator/revision is forced by this hook.
+  void applyScriptedReferenceMutation(std::uint64_t frame)
+  {
+      static const std::string request = [] {
+          const char* value = std::getenv("MGIP_REF_MUTATION");
+          return value ? std::string(value) : std::string{};
+      }();
+      if(request.empty()) return;
+      char kind[16]{};
+      unsigned long long event = 0;
+      if(std::sscanf(request.c_str(), "%15[^,],%llu", kind, &event) != 2 ||
+         (std::string_view(kind) != "material" && std::string_view(kind) != "geometry"))
+          throw std::invalid_argument("MGIP_REF_MUTATION expects material|geometry,frame");
+      if(frame != event) return;
+      if(m_automationOptions.sceneOverride.filename() != "emitter_room.gltf" ||
+         !m_editorController || !m_editorController->session() || !m_editorController->projection())
+          throw std::runtime_error("reference mutation requires the existing emitter-room editor document");
+      namespace ui = demo::editor::ui;
+      const auto& document = m_editorController->session()->document();
+      const bool material = std::string_view(kind) == "material";
+      const auto target = document.idAt(material ? demo::editor::EditorObjectKind::material
+                                                : demo::editor::EditorObjectKind::node, 0u);
+      const ui::Value value = material ? ui::Value{std::array<double, 4>{0.3, 0.58, 0.55, 1.0}}
+                                      : ui::Value{std::array<double, 3>{0.5, 0.0, 0.0}};
+      const auto dispatch = [&](ui::EditPhase phase) {
+          ui::UiCommand command;
+          command.source = ui::CommandSource::inspector;
+          command.payload = ui::PropertyEdit{target, material ? ui::FieldId::baseColor : ui::FieldId::translation,
+                                            phase, value};
+          if(!m_editorController->dispatch(command).accepted)
+              throw std::runtime_error("reference test editor mutation was rejected");
+      };
+      if(!material) dispatch(ui::EditPhase::begin);
+      dispatch(ui::EditPhase::commit);
+      LOGI("[RefMutation] host=%llu kind=%s accepted=1 publication_pending=%d file_saved=0",
+           static_cast<unsigned long long>(frame), kind, m_editorRendererAdapter.hasPending() ? 1 : 0);
+  }
+
+  // Actual mesh event fixture: inspector commands + scene transactions, never synthetic point lights.
+  void applyScriptedEmissiveMeshEvent(std::uint64_t frame)
+  {
+      static const std::string request = [] {
+          const char* value = std::getenv("MGIP_EMISSIVE_MESH_SCRIPT");
+          return value ? std::string(value) : std::string{};
+      }();
+      if(request.empty()) return;
+      unsigned long long moveFrame = 0, offFrame = 0;
+      if(std::sscanf(request.c_str(), "%llu,%llu", &moveFrame, &offFrame) != 2 || moveFrame >= offFrame)
+          throw std::invalid_argument("MGIP_EMISSIVE_MESH_SCRIPT expects ordered move_frame,off_frame");
+      if(std::getenv("MGIP_LIGHT_SCRIPT") || std::getenv("MGIP_LIGHT_STATE"))
+          throw std::invalid_argument("emissive mesh fixture cannot be combined with analytic-light script");
+      if(frame != moveFrame && frame != offFrame) return;
+      if(m_automationOptions.sceneOverride.filename() != "emissive_mesh_room.gltf" ||
+         !m_editorController || !m_editorController->session() || !m_editorController->projection())
+          throw std::runtime_error("mesh event requires the isolated two-node emitter fixture");
+      namespace ui = demo::editor::ui;
+      const auto& document = m_editorController->session()->document();
+      if(document.objectCount(demo::editor::EditorObjectKind::node) != 2u ||
+         document.objectCount(demo::editor::EditorObjectKind::material) != 2u)
+          throw std::runtime_error("mesh event fixture identity/count mismatch");
+      const auto node = document.idAt(demo::editor::EditorObjectKind::node, 1u);
+      if(document.objectName(node) != "MovableEmissivePanel")
+          throw std::runtime_error("mesh event must target only the independent panel node");
+      const bool moving = frame == moveFrame;
+      const auto target = moving ? node : document.idAt(demo::editor::EditorObjectKind::material, 1u);
+      const ui::Value value = moving ? ui::Value{std::array<double, 3>{2.0, 0.0, 0.0}}
+                                    : ui::Value{std::array<double, 3>{0.0, 0.0, 0.0}};
+      const auto dispatch = [&](ui::EditPhase phase) {
+          ui::UiCommand command;
+          command.source = ui::CommandSource::inspector;
+          command.payload = ui::PropertyEdit{target, moving ? ui::FieldId::translation : ui::FieldId::emissiveColor,
+                                            phase, value};
+          if(!m_editorController->dispatch(command).accepted)
+              throw std::runtime_error("emissive mesh inspector transaction was rejected");
+      };
+      if(moving) dispatch(ui::EditPhase::begin);
+      dispatch(ui::EditPhase::commit);
+      LOGI("[EmissiveMeshEvent] host=%llu state=%s node=1 material=1 action=%s accepted=1 publication_pending=%d analytic_created=0 file_saved=0",
+           static_cast<unsigned long long>(frame), moving ? "B" : "off",
+           moving ? "translation_2_0_0" : "emissive_RGB_zero", m_editorRendererAdapter.hasPending() ? 1 : 0);
+  }
+
+  void applyScriptedRtgiToggleAndDump()
+  {
+      struct ScriptedSequence
+      {
+          std::vector<std::uint64_t> toggleFrames;
+          std::string dumpDir;
+          std::uint64_t dumpFrom{0u}, dumpTo{0u};
+          unsigned long long cameraFrame{~0ull}, resizeFrame{~0ull};
+          glm::vec3 cameraPosition{0.0f};
+          double cameraYaw{0.0}, cameraPitch{0.0};
+          int resizeWidth{0}, resizeHeight{0};
+          bool dumpLdr{false}, exitAfterDump{false}, initialised{false};
+      };
+      static ScriptedSequence sequence;
+      static std::uint64_t frameIndex = 0u;
+      if(!sequence.initialised)
+      {
+          sequence.initialised = true;
+          if(const char* toggleEnv = std::getenv("MGIP_RTGI_TOGGLE_FRAMES"); toggleEnv != nullptr)
+          {
+              std::string_view text{toggleEnv};
+              while(!text.empty())
+              {
+                  const std::size_t comma = text.find(',');
+                  const std::string_view item = text.substr(0u, comma);
+                  if(!item.empty())
+                      sequence.toggleFrames.push_back(std::strtoull(std::string(item).c_str(), nullptr, 10));
+                  if(comma == std::string_view::npos) break;
+                  text.remove_prefix(comma + 1u);
+              }
+              std::sort(sequence.toggleFrames.begin(), sequence.toggleFrames.end());
+          }
+          if(const char* dir = std::getenv("MGIP_SEQ_DUMP_DIR")) sequence.dumpDir = dir;
+          if(const char* from = std::getenv("MGIP_SEQ_DUMP_FROM")) sequence.dumpFrom = std::strtoull(from, nullptr, 10);
+          if(const char* to = std::getenv("MGIP_SEQ_DUMP_TO")) sequence.dumpTo = std::strtoull(to, nullptr, 10);
+          sequence.dumpLdr = std::getenv("MGIP_SEQ_DUMP_LDR") != nullptr;
+          sequence.exitAfterDump = std::getenv("MGIP_SEQ_EXIT_AFTER_DUMP") != nullptr;
+          // Explicit editor-test inputs. No scene/document mutation or automation camera substitution.
+          if(const char* cut = std::getenv("MGIP_RTGI_CAMERA_CUT"))
+          {
+              if(std::sscanf(cut, "%llu,%f,%f,%f,%lf,%lf", &sequence.cameraFrame,
+                             &sequence.cameraPosition.x, &sequence.cameraPosition.y, &sequence.cameraPosition.z,
+                             &sequence.cameraYaw, &sequence.cameraPitch) != 6 ||
+                 !std::isfinite(sequence.cameraPosition.x) || !std::isfinite(sequence.cameraPosition.y) ||
+                 !std::isfinite(sequence.cameraPosition.z) || !std::isfinite(sequence.cameraYaw) ||
+                 !std::isfinite(sequence.cameraPitch))
+                  throw std::invalid_argument("MGIP_RTGI_CAMERA_CUT expects frame,x,y,z,yaw,pitch");
+          }
+          if(const char* resize = std::getenv("MGIP_RTGI_WINDOW_RESIZE"))
+          {
+              if(std::sscanf(resize, "%llu,%d,%d", &sequence.resizeFrame,
+                             &sequence.resizeWidth, &sequence.resizeHeight) != 3 ||
+                 sequence.resizeWidth < 640 || sequence.resizeHeight < 360)
+                  throw std::invalid_argument("MGIP_RTGI_WINDOW_RESIZE expects frame,width>=640,height>=360");
+          }
+          if(!sequence.dumpDir.empty())
+              LOGI("[SeqDump] dir=%s frames=%llu..%llu toggles=%zu ldr=%d", sequence.dumpDir.c_str(),
+                   static_cast<unsigned long long>(sequence.dumpFrom), static_cast<unsigned long long>(sequence.dumpTo),
+                   sequence.toggleFrames.size(), sequence.dumpLdr ? 1 : 0);
+      }
+      if(!sequence.dumpDir.empty() && frameIndex >= sequence.dumpFrom && frameIndex <= sequence.dumpTo)
+      {
+          // Capture-only synchronization: finish CPU recording before reading renderer state and requesting
+          // readback of the previous completed output. The normal editor never enters this branch.
+          waitForRenderThreadIdle();
+          char path[512];
+          std::snprintf(path, sizeof(path), "%s/frame_%05llu.pfm", sequence.dumpDir.c_str(),
+                        static_cast<unsigned long long>(frameIndex));
+          m_renderer.requestOutputTextureHdrDump(path);
+          const bool written = m_renderer.flushPendingOutputTextureHdrDump();
+          LOGI("[SeqDump] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
+               written ? "written" : "failed", path);
+          if(sequence.dumpLdr)
+          {
+              std::snprintf(path, sizeof(path), "%s/frame_%05llu.png", sequence.dumpDir.c_str(),
+                            static_cast<unsigned long long>(frameIndex));
+              m_renderer.requestOutputTextureDump(path);
+              const bool ldrWritten = m_renderer.flushPendingOutputTextureDump();
+              LOGI("[SeqLdr] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
+                   ldrWritten ? "written" : "failed", path);
+          }
+          const glm::vec3 p = m_camera.getPosition();
+          LOGI("[SeqState] sample=%llu config_at_top=1 step=%u rtgi=%d viewport=%ux%u camera=(%.6f,%.6f,%.6f)",
+               static_cast<unsigned long long>(frameIndex), m_renderer.getIntroSchedule().activeStep,
+               m_renderer.getDDGIConfig().rtgiEnabled ? 1 : 0, m_viewportSize.width, m_viewportSize.height,
+               p.x, p.y, p.z);
+      }
+      // Events follow the dump: camera/window events first affect the next output; deferred GI mode
+      // requests first affect the output two samples later. Logs distinguish requests from actual state.
+      for(const std::uint64_t toggleFrame : sequence.toggleFrames)
+      {
+          if(toggleFrame != frameIndex) continue;
+          demo::DDGIConfig config = m_renderer.getDDGIConfig();
+          const uint8_t target = config.rtgiEnabled ? demo::kIntroFallbackStep : demo::kIntroDefaultStep;
+          demo::introApplyStepPresetToConfig(demo::introPreset(target), config);
+          demo::IntroScheduleInputs inputs{};
+          inputs.mode = demo::IntroMode::Realtime;
+          inputs.step = target;
+          inputs.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
+          inputs.desktopTarget = true;
+          m_pendingDDGIConfig.defer(config);
+          m_pendingIntroSchedule.defer(demo::introBuildSchedule(inputs));
+          LOGI("[ScriptedToggle] frame=%llu rtgiEnabled=%d step=%u deferred=1 source=ui-preset",
+               static_cast<unsigned long long>(frameIndex), config.rtgiEnabled ? 1 : 0, target);
+      }
+      if(frameIndex == sequence.cameraFrame)
+      {
+          m_camera.setPosition(sequence.cameraPosition);
+          m_camera.setYawPitch(sequence.cameraYaw, sequence.cameraPitch);
+          m_camera.update();
+          m_editorForceFreeCamera = true;
+          LOGI("[ScriptedCamera] frame=%llu position=(%.6f,%.6f,%.6f) yaw=%.6f pitch=%.6f",
+               static_cast<unsigned long long>(frameIndex), sequence.cameraPosition.x, sequence.cameraPosition.y,
+               sequence.cameraPosition.z, sequence.cameraYaw, sequence.cameraPitch);
+      }
+      if(frameIndex == sequence.resizeFrame)
+      {
+          // Real SDL3/OS size event; ordinary ImGui viewport sizing owns renderer.resize().
+          if(!SDL_SetWindowSize(m_window, sequence.resizeWidth, sequence.resizeHeight))
+              throw std::runtime_error("scripted SDL window resize failed");
+          LOGI("[ScriptedResize] frame=%llu logical_window=%dx%d", static_cast<unsigned long long>(frameIndex),
+               sequence.resizeWidth, sequence.resizeHeight);
+      }
+      applyScriptedReferenceMutation(frameIndex);
+      applyScriptedEmissiveMeshEvent(frameIndex);
+      ++frameIndex;
+      if(sequence.exitAfterDump && !sequence.dumpDir.empty() && frameIndex > sequence.dumpTo)
+          glfwSetWindowShouldClose(m_window, true);
+  }
+
   void runFrame()
   {
       // Keep the frame marker at the function boundary for optional native
@@ -1153,6 +1417,16 @@ private:
         waitForRenderThreadIdle();
         m_renderer.setIntroSchedule(*pendingIntro);
       }
+
+      // Quality-iteration instrumentation (env gated, no interactive input needed).
+      // MGIP_RTGI_TOGGLE_FRAMES=f1,f2,... requests UI-equivalent DDGI/Step8 presets and schedules through
+      // the deferred-config path the editor UI uses (IntroHybridUI), so the scripted toggle exercises the
+      // shipping startup configuration instead of an automation-only shortcut.
+      // MGIP_SEQ_DUMP_DIR=dir (+ MGIP_SEQ_DUMP_FROM/TO) writes frame_%05llu.pfm for every frame in the
+      // range. The dump is issued at the top of the frame, so it captures the previously presented
+      // viewport (one frame of lag, constant for the whole sequence).
+      framePhase = "ScriptedRtgiSequence";
+      applyScriptedRtgiToggleAndDump();
 
       // Publish controller-prepared candidates at the frame boundary. The
       // previously accepted renderer scene remains active until this succeeds.
@@ -1195,6 +1469,8 @@ private:
 
       renderFrame([&] {
       demo::RenderParams frameParams{};
+      std::array<demo::DebugDrawCommand, 3> debugDrawSmoke{};
+      demo::DebugDrawBatch debugShapes;
       {
       demo::profiling::ScopedCpuRange appPreRecordRange("AppPreRecord");
 
@@ -1411,6 +1687,11 @@ private:
           ImGui::GetBackgroundDrawList(editorMainViewport)->AddImage(
               viewportTextureId, viewportImageMin, viewportImageMax);
         }
+        if(m_observerCameraActive)
+        {
+          drawObserverCameraFrustumOverlay(ImGui::GetBackgroundDrawList(editorMainViewport),
+                                           viewportImageMin, viewportImageMax);
+        }
         // The CPU-owned viewport runtime is the single presentation bridge for
         // the Grid/Gizmo packet. Draw it after the scene image and before any
         // unrelated debug overlays so the captured client pixels prove the
@@ -1490,6 +1771,7 @@ private:
           uiCtx.currentSchedule = m_renderer.getIntroSchedule();
           uiCtx.referenceState = m_renderer.getIntroReferenceState();
           uiCtx.telemetry = m_renderer.getHybridTelemetrySnapshot();
+          uiCtx.observerCameraActive = m_observerCameraActive;
           uiCtx.drawAdvancedRTGIControls = [this](demo::DDGIConfig& cfg, bool& changed)
           {
             drawRTGIConfigUI(cfg, changed);
@@ -1498,6 +1780,14 @@ private:
           demo::IntroHybridUIActions uiActions{};
           demo::drawIntroHybridUI(uiCtx, giConfig, m_ptDebugQuadConfig, m_showPTDebugWindow,
                                   m_ptDebugCenterScale, uiActions);
+          if(uiActions.toggleObserverCamera)
+          {
+            toggleObserverCamera();
+          }
+          if(uiActions.snapMainCameraToObserver)
+          {
+            snapMainCameraToObserver();
+          }
           if(uiActions.scheduleChanged)
           {
             demo::IntroScheduleInputs introInputs{};
@@ -2089,6 +2379,85 @@ private:
         // publication. Legacy GltfUploadResult ownership is Android-only.
         frameParams.gltfModel      = nullptr;
         frameParams.cameraUniforms = &m_cameraUniforms;
+        if(const char* smoke = std::getenv("MGIP_DEBUG_DRAW_SMOKE");
+           isAutomationEnabled() && smoke != nullptr)
+        {
+          const glm::mat4 inverse = glm::inverse(m_cameraUniforms.viewProjection);
+          const auto world = [&inverse](float x, float y, float depth) {
+            const glm::vec4 p = inverse * glm::vec4(x, y, depth, 1.0f);
+            return glm::vec3(p) / p.w;
+          };
+          if (std::string_view(smoke).starts_with("shapes"))
+          {
+            const bool xray = std::string_view(smoke) == "shapes-xray";
+            const glm::mat4 cameraToWorld = glm::inverse(m_cameraUniforms.view);
+            const glm::vec3 up = glm::normalize(glm::vec3(cameraToWorld[1]));
+            const glm::vec3 right = glm::normalize(glm::vec3(cameraToWorld[0]));
+            const glm::vec3 forward = glm::normalize(glm::vec3(cameraToWorld[2]));
+            const glm::quat facing = glm::quat_cast(glm::mat3(right, -forward, up));
+            const glm::quat tilt = facing * glm::angleAxis(0.42f, glm::vec3(0, 0, 1));
+            constexpr float depth = 0.5f;
+            const float unit = glm::distance(world(0, 0, depth), world(0.1f, 0, depth));
+            const auto p = [&](float x, float y) { return world(x, y, depth); };
+            const auto style = [&](glm::vec4 color, float width = 0.08f) {
+              return demo::DebugDrawStyle{color, width * unit, demo::DebugDrawDepth::alwaysVisible};
+            };
+            const auto solid = demo::DebugDrawFill::solid;
+            debugShapes.box(p(-0.72f, -0.52f), glm::vec3(unit), tilt, style({1, 0, 1, 1}));
+            debugShapes.sphere(p(-0.25f, -0.52f), 1.05f * unit, style({0, 1, 0, 1}));
+            debugShapes.capsule(p(0.23f, -0.52f), 1.32f * unit, 0.65f * unit,
+                                facing, style({1, 1, 0, 1}, 0.13f));
+            debugShapes.arrow(p(0.54f, -0.68f), p(0.84f, -0.36f), 0.95f * unit,
+                              style({1, 0.25f, 0, 1}, 0.20f));
+            debugShapes.cylinder(p(-0.72f, 0), p(-0.67f, 0.29f) + forward * unit,
+                                 0.85f * unit, style({0.2f, 0.45f, 1, 1}), solid);
+            debugShapes.cone(p(-0.25f, 0.29f), -up + forward * 0.3f, 2.1f * unit,
+                             {0.88f, 1.1f}, style({1, 0.45f, 0.7f, 1}), solid);
+            debugShapes.circle(p(0.23f, 0.13f), forward, unit, style({0, 1, 1, 1}), solid);
+            debugShapes.box(p(0.72f, 0.13f), glm::vec3(0.8f * unit), tilt,
+                            style({0.65f, 0.25f, 1, 1}), solid);
+            debugShapes.axes(p(-0.15f, 0.66f), tilt, 1.9f * unit, style({1, 1, 1, 1}));
+            debugShapes.grid(p(0.22f, 0.66f), glm::quat_cast(glm::mat3(right, up, forward)),
+                             3, 0.37f * unit, style({1, 1, 1, 1}, 0.035f));
+            debugShapes.point(p(0.68f, 0.66f), unit, style({1, 0.55f, 0, 1}));
+            const auto farStyle = demo::DebugDrawStyle{{0.3f, 1, 0.5f, 1}, unit * 140.0f,
+                xray ? demo::DebugDrawDepth::alwaysVisible : demo::DebugDrawDepth::sceneOccluded};
+            debugShapes.box(world(-0.70f, 0.62f, 0.0002f), glm::vec3(unit * 2000.0f),
+                            tilt, farStyle);
+            const demo::DebugDrawView debugView{m_cameraUniforms.viewProjection, inverse,
+                {float(m_viewportSize.width), float(m_viewportSize.height)},
+                m_automationOptions.backend == demo::rhi::BackendType::vulkan};
+            debugShapes.text(debugView, p(-0.54f, 0.87f), "METAL 4 DEBUG DRAW",
+                             21.0f, style({1, 1, 1, 1}), {}, {0, 0, 0, 1});
+            frameParams.debugDraw = debugShapes.commands();
+          }
+          else
+          {
+            debugDrawSmoke = {{
+                {.start = world(-0.55f, -0.42f, 0.5f),
+                 .end = world(0.55f, -0.42f, 0.5f),
+                 .color = {1.0f, 0.0f, 1.0f, 1.0f},
+                 .width = 0.002f, .depth = demo::DebugDrawDepth::alwaysVisible},
+                {.primitive = demo::DebugDrawPrimitive::triangle,
+                 .start = world(-0.22f, -0.2f, 0.5f),
+                 .end = world(0.22f, -0.2f, 0.5f),
+                 .third = world(0.0f, 0.3f, 0.5f),
+                 .color = {0.0f, 1.0f, 0.0f, 1.0f},
+                 .depth = demo::DebugDrawDepth::alwaysVisible},
+                {.primitive = demo::DebugDrawPrimitive::triangle,
+                 .start = world(-0.9f, -0.9f, 0.0002f),
+                 .end = world(0.9f, -0.9f, 0.0002f),
+                 .third = world(0.0f, 0.9f, 0.0002f),
+                 .color = {0.0f, 1.0f, 1.0f, 1.0f},
+                 .depth = std::string_view(smoke) == "xray"
+                     ? demo::DebugDrawDepth::alwaysVisible
+                     : demo::DebugDrawDepth::sceneOccluded},
+          }};
+          frameParams.debugDraw = debugDrawSmoke;
+          }
+        }
+        frameParams.cullingCameraUniforms =
+            m_observerCameraActive ? &m_frozenMainCameraUniforms : nullptr;
         frameParams.editorViewportMetrics =
             m_editorViewportMetrics.valid() && !m_automationOptions.viewer
                 ? &m_editorViewportMetrics : nullptr;
@@ -2142,6 +2511,10 @@ private:
         frameParams.debugOptions.cascadeIndex          = m_cascadeIndex;
         frameParams.debugOptions.cascadeOverlayMode    = m_cascadeOverlayMode;
         frameParams.debugOptions.cascadeOverlayAlpha   = m_cascadeOverlayAlpha;
+        if(std::getenv("MGIP_RTGI_HISTORY_TRACE") != nullptr)
+        {
+          frameParams.automationDebugMarker = "RTGI_EDITOR_FRAME=" + std::to_string(m_gpuSmokeFrameCount);
+        }
         if(m_automationStarted)
         {
           if(const char* boundary = automationTargetBoundaryMarkerForFrame(m_automationFrame);
@@ -2327,6 +2700,10 @@ private:
     slot.camera = params.cameraUniforms != nullptr ? *params.cameraUniforms
                                                    : shaderio::CameraUniforms{};
     slot.params = params;
+    const auto commands = params.debugDraw.first(
+        std::min<std::size_t>(params.debugDraw.size(), demo::kMaxDebugDrawCommands));
+    slot.debugDraw.assign(commands.begin(), commands.end());
+    slot.params.debugDraw = slot.debugDraw;
     slot.params.cameraUniforms = &slot.camera;
     slot.params.renderUi = false;
     slot.params.recordUi = nullptr;
@@ -2430,6 +2807,7 @@ private:
   struct RenderThreadFrameSlot
   {
     demo::RenderParams params{};
+    std::vector<demo::DebugDrawCommand> debugDraw;
     shaderio::CameraUniforms camera{};
     std::shared_ptr<const demo::SceneAsset> scene;
   };
@@ -2532,14 +2910,59 @@ private:
   demo::editor::LogicalViewportPoint m_p6NativeBlankPoint{};
 
   bool m_showPTDebugWindow{false};
+  // Timberdoodle-style Observer Camera state: freezes culling/CSM/frustum to the saved main camera
+  // while the user flies m_camera freely around the scene to inspect frustum & shadow artifacts.
+  bool m_observerCameraActive{false};
+  shaderio::CameraUniforms m_frozenMainCameraUniforms{};
+  demo::Camera m_savedMainCamera{};
+  void toggleObserverCamera()
+  {
+    if(!m_observerCameraActive)
+    {
+      refreshActiveCameraUniforms();
+      m_frozenMainCameraUniforms = m_cameraUniforms;
+      m_savedMainCamera = m_camera;
+      m_observerCameraActive = true;
+      const glm::vec3 p = m_camera.getPosition();
+      LOGI("[DEBUG] Observer Camera ATTACHED (main camera frozen at %.2f, %.2f, %.2f)",
+           p.x, p.y, p.z);
+    }
+    else
+    {
+      m_camera = m_savedMainCamera;
+      m_camera.update();
+      refreshActiveCameraUniforms();
+      m_observerCameraActive = false;
+      LOGI("[DEBUG] Observer Camera DETACHED (restored main camera)");
+    }
+  }
+  void snapMainCameraToObserver()
+  {
+    if(m_observerCameraActive)
+    {
+      m_observerCameraActive = false;
+      LOGI("[DEBUG] Main camera snapped to observer position");
+    }
+  }
+  void drawObserverCameraFrustumOverlay(ImDrawList* drawList,
+                                        const ImVec2& viewportMin,
+                                        const ImVec2& viewportMax) const;
   // Automation-only override (--pt-debug-mode=<n>) forcing all four quadrants to one view.
   void applyAutomationPTDebugMode() noexcept
   {
+    if(m_automationOptions.sharcPairPreset && m_ptDebugQuadConfig.enabled)
+    {
+      m_ptDebugQuadConfig.layout = demo::DebugViewportLayout::Quad2x2;
+      m_ptDebugQuadConfig.quadrantModes = demo::kSharcPairQuadrants;
+      return;
+    }
     if(m_automationOptions.ptDebugMode < 0 || !m_ptDebugQuadConfig.enabled)
     {
       return;
     }
-    const uint32_t mode = static_cast<uint32_t>(std::clamp(m_automationOptions.ptDebugMode, 0, 12));
+    const uint32_t mode = static_cast<uint32_t>(
+        std::clamp(m_automationOptions.ptDebugMode, 0,
+                   static_cast<int>(demo::kIntroDebugModeCount - 1u)));
     m_ptDebugQuadConfig.quadrantModes = {mode, mode, mode, mode};
   }
   demo::PTDebugQuadConfig m_ptDebugQuadConfig{};
@@ -4618,6 +5041,10 @@ inline void MinimalLatestApp::handlePerformanceHotkeys()
     m_debugOptions.bloomThreshold = std::min(8.0f, m_debugOptions.bloomThreshold + 0.25f);
     LOGI("[PERF] bloom threshold = %.2f", m_debugOptions.bloomThreshold);
   }
+  if(ImGui::IsKeyPressed(ImGuiKey_F9))
+  {
+    toggleObserverCamera();
+  }
 }
 
 inline bool MinimalLatestApp::isEditorVisualEnabled() const noexcept
@@ -4739,6 +5166,12 @@ inline uint64_t MinimalLatestApp::automationSettledFrame() const
 
 inline uint64_t MinimalLatestApp::automationTotalFrames() const
 {
+  // A dump-at-frame override ends the run at that frame, so the dump lands *inside* the motion window
+  // when requested (the normal dump is the last frame, which is always after the motion finished).
+  if(m_automationOptions.dumpAtFrame != 0u)
+  {
+    return m_automationOptions.dumpAtFrame + 1u;
+  }
   const uint64_t base = automationSettledFrame() + 1u +
                         (m_automationOptions.captureControlFrame ? 1u : 0u);
   // Visual evidence captures the control frame after two following loop turns,
@@ -6078,6 +6511,12 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
     }
     output << "    }" << std::endl
            << "  }" << (m_p6NativeEnabled ? "," : "") << std::endl;
+    if(m_automationOptions.ptDebugWindow && (m_automationOptions.sharcPairPreset
+       || m_automationOptions.ptDebugMode >= SHARC_PAIR_MODE_FIRST))
+    {
+      const auto path = m_automationOptions.metricsOutputPath.string() + ".sharc.csv";
+      LOGI("[SharcPair] %s %s", m_renderer.writeSharcPairs(path.c_str()) ? "written" : "unavailable", path.c_str());
+    }
     LOGI("[IntroTelemetry] valid=%d traced_diffuse=%llu traced_specular=%llu "
          "sharc_queries=%llu sharc_hits=%llu sharc_hit_rate=%.3f sharc_evictions=%llu",
          telemetry.valid ? 1 : 0,
@@ -7002,7 +7441,10 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
                    ? demo::editor::automation::sameAssetIdentity(
                          m_automationOptions.editorStartupScene.string(),
                          publishedSource)
-                   : demo::editor::automation::isSceneReadyModel(publishedSource))))
+                   : !m_automationOptions.sceneOverride.empty()
+                       ? demo::editor::automation::sameAssetIdentity(
+                             m_automationOptions.sceneOverride.string(), publishedSource)
+                       : demo::editor::automation::isSceneReadyModel(publishedSource))))
     {
       if(isEditorTransactionEnabled()
          && !m_editorTransactionSmoke.observeSceneReady(
@@ -7360,6 +7802,14 @@ inline void MinimalLatestApp::publishPendingEditorProjection()
     failEditorTransaction(m_editorTransactionEnqueueError);
   }
   // Publishing mutates renderer scene state that the render worker may be reading.
+  static const bool tracePublish = std::getenv("MGIP_PUBLISH_TRACE") != nullptr;
+  if(tracePublish)
+  {
+    const bool hasDoc = m_editorController && m_editorController->hasDocument();
+    LOGI("[PublishTrace] hasDocument=%d pending=%d projectedAsset=%d",
+         hasDoc ? 1 : 0, m_editorRendererAdapter.hasPending() ? 1 : 0,
+         m_projectedSceneAsset ? 1 : 0);
+  }
   if(m_editorRendererAdapter.hasPending())
   {
     waitForRenderThreadIdle();
@@ -9120,6 +9570,97 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
   ImGui::End();
 }
 
+inline void MinimalLatestApp::drawObserverCameraFrustumOverlay(ImDrawList* drawList,
+                                                               const ImVec2& viewportMin,
+                                                               const ImVec2& viewportMax) const
+{
+  if(drawList == nullptr || !m_observerCameraActive)
+  {
+    return;
+  }
+  const float vpW = viewportMax.x - viewportMin.x;
+  const float vpH = viewportMax.y - viewportMin.y;
+  if(vpW <= 16.0f || vpH <= 16.0f)
+  {
+    return;
+  }
+  // Project world points using the live observer camera's viewProjection into viewport pixel space.
+  const glm::mat4 obsVP = m_cameraUniforms.unjitteredViewProjection;
+  const auto projectPoint = [&](const glm::vec3& world, ImVec2& outScreen) -> bool
+  {
+    const glm::vec4 clip = obsVP * glm::vec4(world, 1.0f);
+    if(clip.w <= 1e-4f)
+    {
+      return false;
+    }
+    const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+    if(ndc.z < -0.1f || ndc.z > 1.1f)
+    {
+      return false;
+    }
+    const float u = ndc.x * 0.5f + 0.5f;
+    const float v = 0.5f - ndc.y * 0.5f;
+    outScreen = ImVec2(viewportMin.x + u * vpW, viewportMin.y + v * vpH);
+    return true;
+  };
+
+  // Reconstruct the frozen main camera's 8 frustum corners (reversed-Z: near=1, far=0; clamp far
+  // to a readable inspection depth ~35m along each corner ray so the wireframe stays crisp).
+  const glm::mat4 frozenInvVP = m_frozenMainCameraUniforms.unjitteredInverseViewProjection;
+  const glm::vec3 frozenPos = m_frozenMainCameraUniforms.cameraPosition;
+  std::array<glm::vec3, 8> corners{};
+  static constexpr float kSignX[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+  static constexpr float kSignY[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+  for(int i = 0; i < 4; ++i)
+  {
+    glm::vec4 nearW = frozenInvVP * glm::vec4(kSignX[i], kSignY[i], 1.0f, 1.0f);
+    glm::vec4 farW  = frozenInvVP * glm::vec4(kSignX[i], kSignY[i], 0.005f, 1.0f);
+    nearW /= std::max(std::abs(nearW.w), 1e-6f);
+    farW  /= std::max(std::abs(farW.w), 1e-6f);
+    const glm::vec3 dir = glm::normalize(glm::vec3(farW) - frozenPos);
+    corners[i]     = frozenPos + dir * 0.35f;
+    corners[i + 4] = frozenPos + dir * std::min(glm::length(glm::vec3(farW) - frozenPos), 30.0f);
+  }
+
+  static constexpr int kEdges[12][2] = {
+    {0,1},{1,2},{2,3},{3,0},
+    {4,5},{5,6},{6,7},{7,4},
+    {0,4},{1,5},{2,6},{3,7},
+  };
+  const ImU32 frustumCol = IM_COL32(45, 220, 255, 225);
+  for(const auto& e : kEdges)
+  {
+    ImVec2 p0, p1;
+    if(projectPoint(corners[e[0]], p0) && projectPoint(corners[e[1]], p1))
+    {
+      drawList->AddLine(p0, p1, frustumCol, 2.0f);
+    }
+  }
+  ImVec2 originPx, fwdPx;
+  const glm::mat4 frozenInvView = glm::inverse(m_frozenMainCameraUniforms.view);
+  const glm::vec3 frozenFwd = glm::normalize(-glm::vec3(frozenInvView[2]));
+  if(projectPoint(frozenPos, originPx))
+  {
+    drawList->AddCircleFilled(originPx, 6.0f, IM_COL32(255, 225, 45, 245));
+    drawList->AddCircle(originPx, 8.0f, IM_COL32(0, 0, 0, 220), 0, 1.5f);
+    if(projectPoint(frozenPos + frozenFwd * 2.5f, fwdPx))
+    {
+      drawList->AddLine(originPx, fwdPx, IM_COL32(255, 140, 30, 245), 2.5f);
+    }
+  }
+
+  // Top-center banner inside viewport reminding user Observer Camera is active.
+  const char* banner = "OBSERVER CAMERA (F9 to return) | Main Culling & CSM Frustum Frozen";
+  const ImVec2 sz = ImGui::CalcTextSize(banner);
+  const float bx = (viewportMin.x + viewportMax.x - sz.x) * 0.5f - 10.0f;
+  const float by = viewportMin.y + 8.0f;
+  drawList->AddRectFilled(ImVec2(bx, by), ImVec2(bx + sz.x + 20.0f, by + sz.y + 8.0f),
+                          IM_COL32(18, 90, 130, 215), 4.0f);
+  drawList->AddRect(ImVec2(bx, by), ImVec2(bx + sz.x + 20.0f, by + sz.y + 8.0f),
+                    IM_COL32(70, 225, 255, 235), 4.0f, 0, 1.5f);
+  drawList->AddText(ImVec2(bx + 10.0f, by + 4.0f), IM_COL32(255, 255, 255, 255), banner);
+}
+
 inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
                                                        const ImVec2& viewportMin,
                                                        const ImVec2& viewportMax,
@@ -9136,27 +9677,8 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     return;
   }
 
-  static constexpr const char* kModeNames[] = {
-    "Depth",
-    "World Normal",
-    "Albedo",
-    "Roughness / Metallic",
-    "RTGI Irradiance",
-    "RT Reflections",
-    "RT Direct Diffuse",
-    "Motion Vectors",
-    "Material AO",
-    "History Length",
-    "RT Direct Specular",
-    "Scene HDR",
-    "SHaRC Cache",
-  };
-  constexpr int kModeCount = static_cast<int>(IM_ARRAYSIZE(kModeNames));
-
   const ImVec2 viewportMid((viewportMin.x + viewportMax.x) * 0.5f,
                            (viewportMin.y + viewportMax.y) * 0.5f);
-
-  // Preserve the actual rendered aspect ratio (never squash/stretch images into mismatched boxes).
   const demo::rhi::Extent2D renderExt = m_renderer.getDisplayExtent();
   const float renderAspect = (renderExt.width > 0u && renderExt.height > 0u)
       ? static_cast<float>(renderExt.width) / static_cast<float>(renderExt.height)
@@ -9180,10 +9702,90 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     outMax = ImVec2(cx + fitW * 0.5f, cy + fitH * 0.5f);
   };
 
+  const auto drawCornerBadge = [&](const ImVec2& anchor, bool rightAlign, bool bottomAlign, const char* text)
+  {
+    const ImVec2 textSize = ImGui::CalcTextSize(text);
+    const float padX = 6.0f;
+    const float padY = 3.0f;
+    const float boxW = textSize.x + padX * 2.0f;
+    const float boxH = textSize.y + padY * 2.0f;
+    const float x = rightAlign ? (anchor.x - boxW - 8.0f) : (anchor.x + 8.0f);
+    const float y = bottomAlign ? (anchor.y - boxH - 8.0f) : (anchor.y + 8.0f);
+    drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(0, 0, 0, 185), 3.0f);
+    drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
+  };
+
+  const uint32_t activeSignals = m_renderer.getActivePTDebugSignalMask();
+  const auto paneLabel = [&](uint32_t m) -> std::string
+  {
+    std::string label(demo::introDebugModeName(m));
+    if(demo::introDebugModeInactive(m, activeSignals))
+    {
+      label += " (inactive)";
+    }
+    return label;
+  };
+
   drawList->AddRectFilled(viewportMin, viewportMax, IM_COL32(14, 14, 18, 255));
 
-  // 1. Four outer quadrants: each fixed 1/4 slot renders its debug slice at exact renderAspect.
   const demo::ImGuiRhiRenderer::TextureID quadTexId = m_renderer.getPTDebugQuadTextureId();
+  const demo::DebugViewportLayout layout =
+      m_ptDebugQuadConfig.layout == demo::DebugViewportLayout::Off
+          ? demo::DebugViewportLayout::FiveWayInset
+          : m_ptDebugQuadConfig.layout;
+  const ImU32 dividerCol = IM_COL32(255, 255, 255, 92);
+
+  if(layout == demo::DebugViewportLayout::Single)
+  {
+    if(quadTexId != 0u)
+    {
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), viewportMin, viewportMax);
+    }
+    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
+                    paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
+    return;
+  }
+
+  if(layout == demo::DebugViewportLayout::Split2Up)
+  {
+    if(quadTexId != 0u)
+    {
+      ImVec2 lMin, lMax, rMin, rMax;
+      aspectFitRect(viewportMin, ImVec2(viewportMid.x, viewportMax.y), lMin, lMax);
+      aspectFitRect(ImVec2(viewportMid.x, viewportMin.y), viewportMax, rMin, rMax);
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), lMin, lMax,
+                         ImVec2(0.0f, 0.0f), ImVec2(0.5f, 1.0f));
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), rMin, rMax,
+                         ImVec2(0.5f, 0.0f), ImVec2(1.0f, 1.0f));
+    }
+    drawList->AddLine(ImVec2(viewportMid.x, viewportMin.y), ImVec2(viewportMid.x, viewportMax.y),
+                      dividerCol, 1.5f);
+    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
+                    paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
+    drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true, false,
+                    paneLabel(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
+    return;
+  }
+
+  if(layout == demo::DebugViewportLayout::WipeCompare)
+  {
+    if(quadTexId != 0u)
+    {
+      drawList->AddImage(static_cast<ImTextureID>(quadTexId), viewportMin, viewportMax);
+    }
+    const float wipeX = viewportMin.x + viewportW * std::clamp(m_ptDebugQuadConfig.wipePosition, 0.0f, 1.0f);
+    drawList->AddLine(ImVec2(wipeX, viewportMin.y), ImVec2(wipeX, viewportMax.y),
+                      IM_COL32(255, 220, 70, 240), 2.0f);
+    drawList->AddCircleFilled(ImVec2(wipeX, viewportMid.y), 7.0f, IM_COL32(255, 220, 70, 240));
+    drawList->AddCircle(ImVec2(wipeX, viewportMid.y), 7.0f, IM_COL32(0, 0, 0, 220), 0, 1.5f);
+    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
+                    ("L: " + paneLabel(m_ptDebugQuadConfig.quadrantModes[0])).c_str());
+    drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true, false,
+                    ("R: " + paneLabel(m_ptDebugQuadConfig.quadrantModes[1])).c_str());
+    return;
+  }
+
+  // Quad2x2 and FiveWayInset: 4 outer aspect-fitted quadrants.
   const ImVec2 quadBoxMin[4] = {
     ImVec2(viewportMin.x, viewportMin.y),
     ImVec2(viewportMid.x, viewportMin.y),
@@ -9197,16 +9799,10 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     ImVec2(viewportMax.x, viewportMax.y),
   };
   const ImVec2 quadUv0[4] = {
-    ImVec2(0.0f, 0.0f),
-    ImVec2(0.5f, 0.0f),
-    ImVec2(0.0f, 0.5f),
-    ImVec2(0.5f, 0.5f),
+    ImVec2(0.0f, 0.0f), ImVec2(0.5f, 0.0f), ImVec2(0.0f, 0.5f), ImVec2(0.5f, 0.5f),
   };
   const ImVec2 quadUv1[4] = {
-    ImVec2(0.5f, 0.5f),
-    ImVec2(1.0f, 0.5f),
-    ImVec2(0.5f, 1.0f),
-    ImVec2(1.0f, 1.0f),
+    ImVec2(0.5f, 0.5f), ImVec2(1.0f, 0.5f), ImVec2(0.5f, 1.0f), ImVec2(1.0f, 1.0f),
   };
   if(quadTexId != 0u)
   {
@@ -9218,44 +9814,20 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     }
   }
 
-  // Thin crosshair separating the 4 debug quadrants.
-  const ImU32 dividerCol = IM_COL32(255, 255, 255, 72);
   drawList->AddLine(ImVec2(viewportMid.x, viewportMin.y), ImVec2(viewportMid.x, viewportMax.y), dividerCol, 1.0f);
   drawList->AddLine(ImVec2(viewportMin.x, viewportMid.y), ImVec2(viewportMax.x, viewportMid.y), dividerCol, 1.0f);
 
-  const auto drawCornerBadge = [&](const ImVec2& anchor, bool rightAlign, bool bottomAlign, const char* text)
-  {
-    const ImVec2 textSize = ImGui::CalcTextSize(text);
-    const float padX = 6.0f;
-    const float padY = 3.0f;
-    const float boxW = textSize.x + padX * 2.0f;
-    const float boxH = textSize.y + padY * 2.0f;
-    const float x = rightAlign ? (anchor.x - boxW - 8.0f) : (anchor.x + 8.0f);
-    const float y = bottomAlign ? (anchor.y - boxH - 8.0f) : (anchor.y + 8.0f);
-    drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(0, 0, 0, 175), 3.0f);
-    drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
-  };
-  const uint32_t activeSignals = m_renderer.getActivePTDebugSignalMask();
-  const auto cornerText = [&](uint32_t m) -> std::string
-  {
-    std::string label = (m < static_cast<uint32_t>(kModeCount)) ? kModeNames[m] : "Debug";
-    const bool inactive =
-        ((m == 4u || m == 9u) && (activeSignals & 1u) == 0u)
-        || (m == 5u && (activeSignals & 2u) == 0u)
-        || ((m == 6u || m == 10u) && (activeSignals & 4u) == 0u)
-        || (m == 12u && (activeSignals & 8u) == 0u);
-    if(inactive)
-    {
-      label += " (inactive)";
-    }
-    return label;
-  };
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false, cornerText(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true,  false, cornerText(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  cornerText(m_ptDebugQuadConfig.quadrantModes[2]).c_str());
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  cornerText(m_ptDebugQuadConfig.quadrantModes[3]).c_str());
+  drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false, paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
+  drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true,  false, paneLabel(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
+  drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  paneLabel(m_ptDebugQuadConfig.quadrantModes[2]).c_str());
+  drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  paneLabel(m_ptDebugQuadConfig.quadrantModes[3]).c_str());
 
-  // 2. Center viewport (5th viewport): aspect-fitted live PT / Final Color output centered over the 4 quadrants.
+  if(layout == demo::DebugViewportLayout::Quad2x2)
+  {
+    return;
+  }
+
+  // FiveWayInset: aspect-fitted live FinalColor output centered over the 4 quadrants.
   const ImVec2 maxInsetMin(viewportMid.x - viewportW * m_ptDebugCenterScale * 0.5f,
                            viewportMid.y - viewportH * m_ptDebugCenterScale * 0.5f);
   const ImVec2 maxInsetMax(viewportMid.x + viewportW * m_ptDebugCenterScale * 0.5f,

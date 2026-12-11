@@ -32,6 +32,6 @@ namespace demo
 		{
 			return;
 		}
-		sharc.recordResolve(m_renderer->getRenderDevice(), context);
+		sharc.recordResolve(m_renderer->getRenderDevice(), context, m_renderer->sharcPairViewRequested());
 	}
 } // namespace demo

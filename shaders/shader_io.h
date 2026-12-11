@@ -285,7 +285,8 @@ struct SignalReconPushConstants
   vec4 params0;  // temporal: (w, h, maxSlowFrames, signalKind); spatial: (w, h, stepSize, signalKind)
   vec4 params1;  // temporal: (varClampSigma, antiLagStrength, fastMaxFrames, hasHitDist);
                  // spatial:  (planeDistScale, normalEdgePower, variancePhiL, roughnessEdgeWeight)
-  vec4 params2;  // (hitDistAdaptiveStrength, sunTanAngularRadius, reserved, reserved)
+  vec4 params2;  // (hitDistAdaptiveStrength, sunTanAngularRadius, depthTolerance,
+                 //  resetHistory -> 1 drops the whole history this frame)
 };
 
 struct PushConstantCompute

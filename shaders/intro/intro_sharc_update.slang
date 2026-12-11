@@ -9,6 +9,7 @@
 #include "../shader_io.h"
 #include "../rt_common.slang"
 #include "intro_common.slang"
+#include "intro_hit_lighting.slang"
 #include "intro_sharc_common.slang"
 
 [[vk::binding(0, 0)]]  RaytracingAccelerationStructure sharcScene       DEMO_REGISTER(t0);
@@ -20,6 +21,16 @@
 [[vk::binding(6, 0)]]  StructuredBuffer<RTMaterialData> sharcMaterials  DEMO_REGISTER(t6);
 [[vk::binding(7, 0)]]  Texture2D<float4>               sharcGBuffer0    DEMO_REGISTER(t7);
 [[vk::binding(8, 0)]]  Texture2D<float4>               sharcGBuffer1    DEMO_REGISTER(t8);
+[[vk::binding(9, 0)]]  StructuredBuffer<LightData>     sharcPointLights DEMO_REGISTER(t9);
+[[vk::binding(10, 0)]] StructuredBuffer<LightData>     sharcSpotLights  DEMO_REGISTER(t10);
+// P0-2 emissive instances for area-light NEE during training: without this the cache stores zero
+// radiance in a room lit only by an emitter, and every cache-terminated path is black.
+struct SharcEmissiveLight
+{
+    float4 emissive;   // rgb = emitted radiance
+    uint4 meta;        // x = instanceId, y = triangleCount
+};
+[[vk::binding(11, 0)]] StructuredBuffer<SharcEmissiveLight> sharcEmissiveLights DEMO_REGISTER(t11);
 [[vk::binding(16, 0)]] Texture2D<float4>               sharcBindless[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 
 [[vk::binding(0, 1)]]  RWStructuredBuffer<uint>        sharcHashEntries DEMO_REGISTER(u0);
@@ -122,6 +133,9 @@ struct SharcHit
     float3 normal;
     float3 albedo;
     float3 emissive;
+    float3 baseColor;
+    float metallic;
+    float roughness;
 };
 
 SharcHit sharcTraceClosest(float3 origin, float3 dir)
@@ -133,6 +147,9 @@ SharcHit sharcTraceClosest(float3 origin, float3 dir)
     h.normal = float3(0, 1, 0);
     h.albedo = float3(0, 0, 0);
     h.emissive = float3(0, 0, 0);
+    h.baseColor = float3(0, 0, 0);
+    h.metallic = 0.0f;
+    h.roughness = 1.0f;
 
     RayDesc ray;
     ray.Origin = origin;
@@ -167,6 +184,9 @@ SharcHit sharcTraceClosest(float3 origin, float3 dir)
                              dir, sharcVertexArena, sharcIndexArena, h.normal, uv);
     h.albedo = saturate(inst.baseColor.rgb);
     h.emissive = max(inst.emissive.rgb, float3(0, 0, 0)) * max(inst.material.z, 0.0f);
+    h.baseColor = h.albedo;
+    h.metallic = saturate(inst.material.x);
+    h.roughness = clamp(inst.material.y, 0.045f, 1.0f);
 
     const uint texCount = uint(max(sharcParams.sunColorAndTexCount.w, 0.0f) + 0.5f);
     if (texCount > 0u)
@@ -193,6 +213,8 @@ SharcHit sharcTraceClosest(float3 origin, float3 dir)
             metallic = (workflow == 1u) ? 0.0f : saturate(mr.b * mat.pbrFactors.x);
         }
         // Cache stores diffuse bounce radiance: metallic surfaces have no Lambertian diffuse lobe.
+        h.baseColor = h.albedo;
+        h.metallic = metallic;
         h.albedo *= (1.0f - metallic);
         const int emTex = mat.textureIndices1.x;
         if (emTex >= 0 && uint(emTex) < texCount && uint(emTex) < kRTBindlessMaterialTextureCapacity)
@@ -287,8 +309,11 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
             break;
         }
 
-        // Direct sun NEE + emissive at hit vertex.
-        float3 localRad = h.emissive;
+        // Direct sun NEE + local analytic lights + emissive at hit vertex.
+        const uint sharcEmissiveCount = uint(max(sharcParams.localLightCounts.z, 0.0f) + 0.5f);
+        // NEE-only emission when the emitter list is populated (adding both double counts, measured
+        // 2.0x on the reference tracer).
+        float3 localRad = sharcEmissiveCount > 0u ? float3(0.0f, 0.0f, 0.0f) : h.emissive;
         const float ndotl = saturate(dot(h.normal, sunDir));
         if (ndotl > 0.0f && sunIntensity > 0.0f)
         {
@@ -297,6 +322,108 @@ void CS_SharcUpdate(uint3 tid : SV_DispatchThreadID)
             if (sharcTraceVisibility(h.position + h.normal * sunBias, sunDir, 1.0e4f))
             {
                 localRad += h.albedo * (1.0f / kIntroPi) * sunColor * (sunIntensity * ndotl);
+            }
+        }
+
+        // Emissive area lights (P0-2): one instance, one triangle, one point on it.
+        if (sharcEmissiveCount > 0u)
+        {
+            const uint eIdx = min(uint(introRngNext(rng) * float(sharcEmissiveCount)), sharcEmissiveCount - 1u);
+            const SharcEmissiveLight e = sharcEmissiveLights[eIdx];
+            const uint triCount = e.meta.y;
+            if (triCount > 0u)
+            {
+                const uint tri = min(uint(introRngNext(rng) * float(triCount)), triCount - 1u);
+                const RTInstance eInst = sharcInstances[e.meta.x];
+                if ((eInst.geometry.w & 1u) != 0u)
+                {
+                    const uint ib = eInst.geometry.y + tri * 12u;
+                    const uint st = eInst.geometry.z;
+                    const uint vb = eInst.geometry.x;
+                    const uint i0 = sharcIndexArena.Load(ib);
+                    const uint i1 = sharcIndexArena.Load(ib + 4u);
+                    const uint i2 = sharcIndexArena.Load(ib + 8u);
+                    const float3 p0 = asfloat(sharcVertexArena.Load3(vb + i0 * st));
+                    const float3 p1 = asfloat(sharcVertexArena.Load3(vb + i1 * st));
+                    const float3 p2 = asfloat(sharcVertexArena.Load3(vb + i2 * st));
+                    const float3 cr = cross(p1 - p0, p2 - p0);
+                    const float twiceArea = length(cr);
+                    if (twiceArea > 1e-10f)
+                    {
+                        const float ru = introRngNext(rng);
+                        const float rv = introRngNext(rng);
+                        const float su = sqrt(ru);
+                        const float3 lp = p0 * (1.0f - su) + p1 * (su * (1.0f - rv)) + p2 * (su * rv);
+                        float3 ln = cr / twiceArea;
+                        const float3 toLight = lp - h.position;
+                        const float distSq = max(dot(toLight, toLight), 1e-6f);
+                        const float dist = sqrt(distSq);
+                        const float3 Ld = toLight / dist;
+                        if (dot(ln, -Ld) < 0.0f)
+                        {
+                            ln = -ln;
+                        }
+                        const float cosL = saturate(dot(ln, -Ld));
+                        const float cosS = saturate(dot(h.normal, Ld));
+                        if (cosL > 1e-4f && cosS > 0.0f)
+                        {
+                            float3 origin, shadowDir;
+                            float shadowLength;
+                            sharcEmitterSegment(h.position, h.normal, lp, ln, origin, shadowDir, shadowLength);
+                            if (shadowLength > 1e-4f && sharcTraceVisibility(origin, shadowDir, shadowLength))
+                            {
+                                const float area = 0.5f * twiceArea;
+                                const float pdfArea = 1.0f / (float(sharcEmissiveCount) * float(triCount) * area);
+                                const float3 radianceE = e.emissive.rgb
+                                    * (cosL / (distSq * pdfArea));
+                                const float3 f0E = lerp(float3(0.04f, 0.04f, 0.04f),
+                                                        h.baseColor, h.metallic);
+                                const float3 VE = -rayDir;
+                                const float nDotVE = max(dot(h.normal, VE), 1e-4f);
+                                const float alphaE = max(h.roughness * h.roughness, 0.002f);
+                                const float3 HE = normalize(VE + Ld);
+                                const float nDotHE = saturate(dot(h.normal, HE));
+                                const float vDotHE = saturate(dot(VE, HE));
+                                const float3 FE = introSchlickFresnel(f0E, vDotHE);
+                                const float3 diffuseE = h.baseColor * (1.0f - h.metallic) * (1.0f - FE) / kIntroPi;
+                                const float a2E = alphaE * alphaE;
+                                const float denomE = nDotHE * nDotHE * (a2E - 1.0f) + 1.0f;
+                                const float DE = a2E / max(kIntroPi * denomE * denomE, 1e-6f);
+                                const float GE = introSmithGGXG2(alphaE, nDotVE, cosS);
+                                const float3 specE = (DE * GE * FE)
+                                    / max(4.0f * nDotVE * cosS, 1e-4f);
+                                // Diffuse (Lambert) + the specular lobe, matching the tracing kernels:
+                                // the cache previously stored Lambert only, which measured ~8% dark.
+                                localRad += (diffuseE + specE) * radianceE * cosS;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local analytic lights (point + spot): the same full-list RIS estimator the reference
+        // tracer runs (intro_hit_lighting.slang), so cache voxels trained here carry the same
+        // local-light energy the reference mode converges to. Without this step the cache only ever
+        // stored sun + sky + emissive, so an interior lit by point lights had no multi-bounce GI at
+        // all and Step 5 could not converge toward Reference mode (FR-003 / FR-008).
+        if (sharcParams.localLightCounts.x + sharcParams.localLightCounts.y > 0.0f)
+        {
+            // The training hit carries a single interpolated normal; using it for both the BRDF and
+            // the hemisphere test is what the rest of this pass already assumes.
+            const IntroLocalLightSample localSample = introPickLocalLight(
+                sharcPointLights, sharcSpotLights,
+                uint(sharcParams.localLightCounts.x + 0.5f),
+                uint(sharcParams.localLightCounts.y + 0.5f),
+                rng, h.position, h.normal, h.normal, h.albedo);
+            if (localSample.valid)
+            {
+                const float localBias = 0.005f * (1.0f + length(h.position - cameraPos) * 0.02f);
+                const float3 localOrigin = introLocalLightShadowOrigin(
+                    h.position, h.normal, localSample.direction, localBias);
+                const float localVis = sharcTraceVisibility(
+                    localOrigin, localSample.direction, localSample.distance) ? 1.0f : 0.0f;
+                localRad += introLocalLightContribution(localSample, h.albedo, localVis);
             }
         }
 

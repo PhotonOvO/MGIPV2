@@ -74,6 +74,9 @@ namespace demo
 			// clamps this to [0.01, 0.15]; >0.2 is a regression guard (contract C-S-5).
 			float depthTolerance{0.10f};
 			float sunTanAngularRadius{0.0f};
+			// Drop the accumulated history this frame (light layout changed, see
+			// GPUDrivenLightResources::getLightContentKey).
+			bool resetHistory{false};
 		};
 
 		bool initialize(RenderDevice& renderDevice);

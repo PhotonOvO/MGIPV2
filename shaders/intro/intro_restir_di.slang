@@ -68,7 +68,8 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
     const float roughness = clamp(gb0.a, 0.045f, 1.0f);
     const float metallic = saturate(gb1.b);
     const float3 N = directDecodeNormalOct(gb1.rg);
-    const float3 worldPos = directReconstructWorld(uv, depth);
+    const float2 surfaceUv = (float2(fullCoord) + 0.5f) / float2(fullW, fullH);
+    const float3 worldPos = directReconstructWorld(surfaceUv, depth);
     const float3 V = normalize(directParams.cameraPosition.xyz - worldPos);
     const float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColor, metallic);
     const float3 kD = (1.0f - F0) * (1.0f - metallic);
@@ -279,9 +280,7 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
                 if (NdotL > 0.0f)
                 {
                     float hitT = 0.0f;
-                    const float slopeBias = normalBias / max(dot(N, L), 0.15f);
-                    const float3 sunOrigin = rayOrigin + L * slopeBias;
-                    if (directTraceSunShadow(sunOrigin, L, slopeBias, 1e4f, hitT))
+                    if (directTraceSunShadow(worldPos, N, L, hitT))
                     {
                         diffSum += sunRadiance * (NdotL / kDirectPi);
                         specSum += sunRadiance
@@ -299,6 +298,22 @@ void CS_ReSTIRDIReuse(uint3 tid : SV_DispatchThreadID)
                 occluderHitDist = hitDistSum / float(hitCount);
             totalDemodDiffuse += diffSum * invS;
             totalSpecular += specSum * invS;
+        }
+    }
+
+    // ---- Emissive area lights (P0-2) -------------------------------------------------------------
+    // Same estimator as Step 4 (`evalEmissiveDirectLight`, shared through the rt_direct_light include):
+    // without it the ReSTIR direct path samples only point/spot candidates and an emitter-only room
+    // reads -43.8% against the reference while Step 4 reads -8.9%.
+    {
+        float3 eDiff, eSpec;
+        float eHitDist = 0.0f;
+        evalEmissiveDirectLight(worldPos, N, V, F0, roughness, rng, eDiff, eSpec, eHitDist);
+        totalDemodDiffuse += eDiff;
+        totalSpecular += eSpec;
+        if (eHitDist > 0.0f)
+        {
+            occluderHitDist = eHitDist;
         }
     }
 

@@ -1551,6 +1551,9 @@ list(REMOVE_ITEM SHADER_SLANG_FILES
   # Header-only transport law module (feature 001-hybrid-rt-gi, T020): pure functions, no entry point,
   # included by the RT kernels. Same treatment as rt_common.slang.
   "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_transport.slang"
+  # Header-only path-continuation lobe decision (feature 002, FR-009): shared by
+  # rtgi_trace / rt_reflection_trace / intro_indirect_pt.
+  "${CMAKE_CURRENT_LIST_DIR}/shaders/rt_path_continuation.slang"
   # Header-only shared modules for the IntroSample-style pipeline (feature 002, T007/T009/T010/T013/T025).
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_common.slang"
   "${CMAKE_CURRENT_LIST_DIR}/shaders/intro/intro_sharc_common.slang"
@@ -1694,7 +1697,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RTGI_KERNEL_HEADER
       AVAILABLE_VAR DEMO_RTGI_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 5)
     if(DEMO_RTGI_KERNEL_AVAILABLE)
@@ -1709,7 +1712,7 @@ if(USE_SLANG)
       ENTRY CS_TraceRTReflection
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RT_REFLECTION_KERNEL_HEADER
-      SRV 528
+      SRV 529
       UAV 4
       SMP 5)
     compile_slang_metal_rt_kernel(
@@ -1719,7 +1722,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RT_DIRECT_LIGHT_KERNEL_HEADER
       AVAILABLE_VAR DEMO_RT_DIRECT_LIGHT_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 5)
     if(DEMO_RT_DIRECT_LIGHT_KERNEL_AVAILABLE)
@@ -1734,7 +1737,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_INTRO_REFERENCE_KERNEL_HEADER
       AVAILABLE_VAR DEMO_INTRO_REFERENCE_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 2
       SMP 2)
     if(DEMO_INTRO_REFERENCE_KERNEL_AVAILABLE)
@@ -1750,7 +1753,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_INTRO_RESTIR_KERNEL_HEADER
       AVAILABLE_VAR DEMO_INTRO_RESTIR_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 2)
     if(DEMO_INTRO_RESTIR_KERNEL_AVAILABLE)
@@ -1766,7 +1769,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_INTRO_RESTIR_SPATIAL_KERNEL_HEADER
       AVAILABLE_VAR DEMO_INTRO_RESTIR_SPATIAL_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 2)
     if(DEMO_INTRO_RESTIR_SPATIAL_KERNEL_AVAILABLE)
@@ -1782,7 +1785,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_INTRO_INDIRECT_KERNEL_HEADER
       AVAILABLE_VAR DEMO_INTRO_INDIRECT_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 2)
     if(DEMO_INTRO_INDIRECT_KERNEL_AVAILABLE)
@@ -1798,7 +1801,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_INTRO_SHARC_KERNEL_HEADER
       AVAILABLE_VAR DEMO_INTRO_SHARC_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 2)
     if(DEMO_INTRO_SHARC_KERNEL_AVAILABLE)
@@ -1813,7 +1816,7 @@ if(USE_SLANG)
       OUTPUT_DIR "${SHADER_OUTPUT_DIR}"
       HEADER_VAR DEMO_RTAO_KERNEL_HEADER
       AVAILABLE_VAR DEMO_RTAO_KERNEL_AVAILABLE
-      SRV 528
+      SRV 529
       UAV 4
       SMP 5)
     if(DEMO_RTAO_KERNEL_AVAILABLE)
@@ -2389,6 +2392,7 @@ add_library(demo_core STATIC
   rhi/RHIResourceLifetime.h
   rhi/RHIShaderReflection.h
   rhi/RHIPipeline.h
+  render/DebugDraw.cpp
   render/RenderDevice.cpp
   render/RenderDevice.h
   render/ImGuiRhiTypes.h

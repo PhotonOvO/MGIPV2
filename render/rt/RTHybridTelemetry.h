@@ -23,6 +23,8 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
+#include "../../shaders/sharc_pair_layout.h"
 
 namespace demo
 {
@@ -45,6 +47,8 @@ namespace demo
 	};
 
 	inline constexpr uint32_t kHybridTelemetryWordCount = 16u;
+
+	static_assert(kHybridTelemetryWordCount == SHARC_PAIR_OFFSET);
 
 	struct HybridTelemetrySnapshot
 	{
@@ -85,8 +89,19 @@ namespace demo
 		// Never waits: when no slot is old enough yet, the previous snapshot is kept.
 		void collect(rhi::Device& device, uint64_t frameNumber, uint32_t frameRingDepth);
 
+		void markSharcPairs(uint64_t frameNumber, uint32_t width, uint32_t height);
+		bool writeSharcPairs(const char* path) const;
+
 	private:
 		static constexpr uint32_t kReadbackSlots = 3u;
+		struct PairGrid
+		{
+		    uint64_t frame{};
+		    uint32_t width{}, height{};
+		};
+		PairGrid m_producedPairs{}, m_collectedPairs{};
+		std::array<PairGrid, kReadbackSlots> m_copiedPairs{};
+		std::vector<float> m_pairValues;
 
 		rhi::BufferHandle m_counterBuffer{};
 		std::array<rhi::BufferHandle, kReadbackSlots> m_readbackBuffers{};

@@ -78,6 +78,12 @@ namespace demo
 		[[nodiscard]] rhi::BufferHandle getClusterStatsBuffer(uint32_t frameIndex) const;
 		[[nodiscard]] rhi::BufferHandle getClusterStatsReadbackBuffer(uint32_t frameIndex) const;
 		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_activePointLights; }
+		// Content hash of the point/spot light set actually uploaded this frame (counts, positions,
+		// colours, intensities, ranges, types). Temporal histories compare it and drop the history when
+		// it changes: a light appearing, moving or being switched off changes converged radiance, and
+		// blending stale history across that event is what kept a switched-off emitter glowing for
+		// tens of frames (see verification.md, RTGI quality item 1 bullet 4).
+		[[nodiscard]] uint64_t getLightContentKey() const { return m_lightContentKey; }
 		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_activeSpotLights; }
 		[[nodiscard]] uint32_t getMaxPointLights() const { return m_maxPointLights; }
 		[[nodiscard]] uint32_t getMaxSpotLights() const { return m_maxSpotLights; }
@@ -113,6 +119,7 @@ namespace demo
 		uint32_t m_maxPointLights{256};
 		uint32_t m_maxSpotLights{128};
 		uint32_t m_activePointLights{0};
+		uint64_t m_lightContentKey{0u};
 		uint32_t m_activeSpotLights{0};
 		ClusterStats m_lastClusterStats{};
 	};

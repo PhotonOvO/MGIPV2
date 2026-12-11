@@ -73,7 +73,8 @@ void CS_ReSTIRDISpatial(uint3 tid : SV_DispatchThreadID)
     const float roughness = clamp(gb0.a, 0.045f, 1.0f);
     const float metallic = saturate(gb1.b);
     const float3 N = directDecodeNormalOct(gb1.rg);
-    const float3 worldPos = directReconstructWorld(uv, depth);
+    const float2 surfaceUv = (float2(fullCoord) + 0.5f) / float2(fullW, fullH);
+    const float3 worldPos = directReconstructWorld(surfaceUv, depth);
     const float3 V = normalize(directParams.cameraPosition.xyz - worldPos);
     const float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColor, metallic);
     const float3 kD = (1.0f - F0) * (1.0f - metallic);
@@ -295,9 +296,7 @@ void CS_ReSTIRDISpatial(uint3 tid : SV_DispatchThreadID)
                 if (NdotL > 0.0f)
                 {
                     float hitT = 0.0f;
-                    const float slopeBias = normalBias / max(dot(N, L), 0.15f);
-                    const float3 sunOrigin = rayOrigin + L * slopeBias;
-                    if (directTraceSunShadow(sunOrigin, L, slopeBias, 1e4f, hitT))
+                    if (directTraceSunShadow(worldPos, N, L, hitT))
                     {
                         diffSum += sunRadiance * (NdotL / kDirectPi);
                         specSum += sunRadiance

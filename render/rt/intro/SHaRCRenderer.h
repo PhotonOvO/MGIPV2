@@ -51,6 +51,16 @@ namespace demo
 			rhi::TextureViewHandle gbuffer0View{};
 			rhi::TextureViewHandle gbuffer1View{};
 			rhi::SamplerHandle linearSampler{};
+			// T008/FR-003: local analytic light list sampled by the training pass. Null buffers or a
+			// zero count simply skip the local-light term, so a sun-only scene is unchanged.
+			rhi::BufferHandle pointLightBuffer{};
+			rhi::BufferHandle spotLightBuffer{};
+			uint32_t pointLightCount{0u};
+			uint32_t spotLightCount{0u};
+			// P0-2: emissive instances for area-light NEE during training. Without it a room lit only
+			// by an emitter trains a cache of zeros and every cache-terminated path is black.
+			rhi::BufferHandle emissiveLightBuffer{};
+			uint32_t emissiveLightCount{0u};
 		};
 
 		// `telemetryBuffer` is the T035 counter block (render/rt/RTHybridTelemetry.h); the
@@ -65,7 +75,7 @@ namespace demo
 		                  const AccelerationStructureManager& asManager,
 		                  const GPUGeometryMaterialDB& geomMatDB,
 		                  const UpdateInputs& inputs);
-		void recordResolve(RenderDevice& renderDevice, const PassContext& context);
+		void recordResolve(RenderDevice& renderDevice, const PassContext& context, bool probeResolve);
 
 		[[nodiscard]] bool isReady() const noexcept { return m_ready; }
 		[[nodiscard]] const SharcCacheState& state() const noexcept { return m_state; }

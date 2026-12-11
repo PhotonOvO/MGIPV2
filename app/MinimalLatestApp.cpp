@@ -257,6 +257,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.editorEmptyStart = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--scene"); !value.empty())
+		{
+			options.sceneOverride = std::filesystem::path(std::string(value));
+		}
 		else if(const std::string_view value = optionValue(argument, "--editor-scene"); !value.empty())
 		{
 			options.editorStartupScene = std::filesystem::path(std::string(value));
@@ -275,6 +279,13 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		else if(const std::string_view value = optionValue(argument, "--capture-sync-timeout-ms"); !value.empty())
 		{
 			options.captureSyncTimeoutMilliseconds = parseFrameCount(value, "--capture-sync-timeout-ms");
+		}
+		else if(const std::string_view value = optionValue(argument, "--dump-at-frame"); !value.empty())
+		{
+			// Dump the batch image at an *absolute* automation frame instead of at the settled frame.
+			// The dump frame is the last rendered frame, so this is the only way to sample a frame
+			// during the camera motion (E7: ghosting/disocclusion evidence).
+			options.dumpAtFrame = parseFrameCount(value, "--dump-at-frame");
 		}
 		else if(const std::string_view value = optionValue(argument, "--metrics-output"); !value.empty())
 		{
@@ -347,7 +358,15 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		}
 		else if(const std::string_view value = optionValue(argument, "--pt-debug-mode"); !value.empty())
 		{
-			options.ptDebugMode = std::atoi(std::string(value).c_str());
+			options.sharcPairPreset = value == "sharc-pairs";
+			if(options.sharcPairPreset)
+			{
+				options.ptDebugWindow = true;
+			}
+			else
+			{
+				options.ptDebugMode = std::atoi(std::string(value).c_str());
+			}
 		}
 		else if(const std::string_view value = optionValue(argument, "--dump-frame-hdr"); !value.empty())
 		{
@@ -356,6 +375,13 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		else if(argument == "--no-ibl")
 		{
 			options.noIbl = true;
+		}
+		else if(argument == "--ibl")
+		{
+			// The app default leaves IBL off (MinimalLatestApp.h). Turning it on makes the real-time path
+			// use the same environment term the reference tracer has always had, so a parity run covers
+			// sky NEE instead of silently comparing "no environment" against "environment".
+			options.forceIbl = true;
 		}
 		else if(const std::string_view value = optionValue(argument, "--camera-pos"); !value.empty())
 		{
@@ -436,10 +462,18 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		}
 	}
 
+	// holdFrames == 0 is allowed *only* for a batch image dump: it means "dump on the last motion frame",
+	// which is the only way to sample a frame *during* the camera motion (the dump frame is
+	// warmup+motion+hold, and hold>=1 always lands after the motion finished). Without it a ghosting /
+	// disocclusion measurement cannot observe the frames where ghosting actually exists (E7).
+	const bool holdZeroForDump = options.holdFrames == 0u && !options.dumpFramePath.empty();
+	const bool holdZeroForHdrDump = options.holdFrames == 0u && !options.dumpFrameHdrPath.empty();
 	if(options.mode != AutomationMode::none
-	   && (options.warmupFrames == 0u || options.motionFrames == 0u || options.holdFrames == 0u))
+	   && (options.warmupFrames == 0u || options.motionFrames == 0u
+	       || (options.holdFrames == 0u && !holdZeroForDump && !holdZeroForHdrDump)))
 	{
-		throw std::invalid_argument("Automation requires warmup, motion, and hold frame counts greater than zero");
+		throw std::invalid_argument("Automation requires warmup and motion, and a non-zero hold unless a "
+		                            "frame dump is requested (hold=0 dumps the last motion frame)");
 	}
 	if(options.noPost && options.taa)
 	{

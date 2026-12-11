@@ -15,6 +15,7 @@
 #include "../shader_io.h"
 #include "../rt_common.slang"
 #include "intro_common.slang"
+#include "intro_hit_lighting.slang"
 #include "intro_reference.slang"
 
 // Binding layout follows the MSC root-signature ABI the other RT kernels use: one descriptor table
@@ -22,6 +23,7 @@
 // rhi/metal/MetalMscDescriptorBridge builds exactly these four tables, so:
 //   SRV  0 scene TLAS, 1 instance records (RTInstance), 2 environment, 3 grouped lights,
 //        4 vertex arena, 5 index arena, 6 material records (RTMaterialData),
+//        7 point lights, 8 spot lights,
 //        16..527 bindless material textures
 //   UAV  0 accumulation
 //   SMP  0 linear sampler
@@ -30,10 +32,19 @@
 [[vk::binding(0, 0)]]  RaytracingAccelerationStructure introScene       DEMO_REGISTER(t0);
 [[vk::binding(1, 0)]]  StructuredBuffer<RTInstance>    introInstances   DEMO_REGISTER(t1);
 [[vk::binding(2, 0)]]  Texture2D<float4>               introEnvironment DEMO_REGISTER(t2);
-[[vk::binding(3, 0)]]  StructuredBuffer<float4>        introLights      DEMO_REGISTER(t3);
+[[vk::binding(3, 0)]]  StructuredBuffer<LightData>    introPointLights DEMO_REGISTER(t3);
+[[vk::binding(7, 0)]]  StructuredBuffer<LightData>    introSpotLights  DEMO_REGISTER(t7);
 [[vk::binding(4, 0)]]  ByteAddressBuffer               introVertexArena DEMO_REGISTER(t4);
 [[vk::binding(5, 0)]]  ByteAddressBuffer               introIndexArena  DEMO_REGISTER(t5);
 [[vk::binding(6, 0)]]  StructuredBuffer<RTMaterialData> introMaterials  DEMO_REGISTER(t6);
+// P0-2 emissive-instance list (built by GPUGeometryMaterialDB). float4 + uvec4 only, so the MSL and
+// HLSL strides agree (rhi/metal/README.md, "Struct layout hazard").
+struct IntroEmissiveLight
+{
+    float4 emissive;   // rgb = emitted radiance (factor * strength)
+    uint4 meta;        // x = instanceId, y = triangleCount, zw reserved
+};
+[[vk::binding(9, 0)]]  StructuredBuffer<IntroEmissiveLight> introEmissiveLights DEMO_REGISTER(t9);
 [[vk::binding(16, 0)]] Texture2D<float4>               introBindlessTextures[kRTBindlessMaterialTextureCapacity] DEMO_REGISTER(t16);
 [[vk::binding(0, 1)]]  RWTexture2D<float4>             introAccum       DEMO_REGISTER(u0);
 [[vk::binding(0, 2)]]  SamplerState                    introLinear      DEMO_REGISTER(s0);
@@ -46,8 +57,15 @@ struct IntroReferenceConstants
     float4 sunDirection;        // xyz = to-light, w = intensity
     float4 sunColor;            // rgb, w = bindlessTexCount (0 = factor fallback)
     float4 params0;             // x = accumulatedSamples, y = maxBounces, z = maxDiffuseBounces, w = restarted
-    float4 params1;             // x = fireflyThreshold, y = sunAngularRadius, z = lightCount, w = envIntensity
+    float4 params1;             // x = fireflyThreshold, y = samplesPerDispatch, z = lightCount, w = envIntensity
     float4 extentAndInv;        // xy = extent, zw = 1/extent
+    float4 params2;             // x = pointLightCount, y = spotLightCount,
+                                // z = diagnostic term-disable mask (bit0 sun NEE, bit1 local lights,
+                                //     bit2 specular in sun NEE), w = forceDiffuseOnly
+    // Sun model shared with the real-time direct path (`stochastic`/ReSTIR DI). Both must use the same
+    // angular radius: the real-time path samples a sun *disc* and clamps the specular lobe width to it,
+    // while this tracer used a delta light, so their penumbra and specular sun response could not agree.
+    float4 params3;             // x = sunAngularRadius (radians, 0 = delta light), y = emissiveLightCount
 };
 [[vk::push_constant]] ConstantBuffer<IntroReferenceConstants> introConst;
 
@@ -58,6 +76,23 @@ float2 introDirectionToEquirect(float3 d)
     const float v = asin(clamp(d.y, -1.0, 1.0)) / kIntroPi + 0.5;
     // Clamp V away from 0/1 so a repeat sampler wraps longitude U seamlessly without pole wrap.
     return float2(u, clamp(1.0 - v, 0.0005, 0.9995));
+}
+
+// Cone sample of the sun disc, identical in distribution to `sampleSunConeDirection`
+// (rt_direct_light.slang) so the reference and the real-time direct path cannot disagree on the sun's
+// angular extent - the penumbra width and the specular sun response both depend on it.
+float3 introSampleSunCone(float3 sunDir, float angularRadius, float2 u)
+{
+    if (angularRadius <= 1e-5f)
+    {
+        return sunDir;
+    }
+    const float r = sqrt(saturate(u.x)) * tan(angularRadius);
+    const float phi = 6.28318530718f * u.y;
+    float3 b1;
+    float3 b2;
+    introBranchlessONB(sunDir, b1, b2);
+    return normalize(sunDir + b1 * (r * cos(phi)) + b2 * (r * sin(phi)));
 }
 
 float3 introEnvironmentRadiance(float3 d)
@@ -315,6 +350,15 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
     uint diffuseBounces = 0u;
 
     const bool furnaceActive = uint(max(introConst.cameraPosition.w, 0.0f) + 0.5f) >= 1u;
+    // Diagnostic (MGIP_REF_TERMS): disables individual transport terms so a parity gap can be
+    // attributed to a term instead of guessed. 0 = all terms on.
+    const uint termMask = uint(max(introConst.params2.z, 0.0f) + 0.5f);
+    const bool useSunNee = (termMask & 1u) == 0u;
+    const bool useLocalLights = (termMask & 2u) == 0u;
+    const bool useSunSpecular = (termMask & 4u) == 0u;
+    // Diagnostic: restrict local-light NEE to the primary vertex (params3.z), used to split the reference
+    // into the same primary/secondary lanes the real-time ablation reports.
+    const uint localNeePrimaryOnly = uint(max(introConst.params3.z, 0.0f) + 0.5f);
 
     for (uint bounce = 0u; bounce < policy.maxBounces; ++bounce)
     {
@@ -335,9 +379,18 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
 
         // Sun NEE with one visibility ray: full PBR (Lambertian + GGX microfacet specular)
         // matching shader.light.slang / rt_direct_light.slang.
-        const float3 sunDir = normalize(introConst.sunDirection.xyz);
+        const float3 sunCenterDir = normalize(introConst.sunDirection.xyz);
+        // Same sun model as the real-time direct path: a disc of angular radius `sunAngularRadius`. One
+        // cone sample per path is unbiased (the accumulator averages it), and it reproduces the soft
+        // shadow edge and the widened specular lobe the real-time path gets from `evalGGXSpecular`'s
+        // minLobeWidth without touching the diffuse response.
+        const float sunRadius = max(introConst.params3.x, 0.0f);
+        const float3 sunDir = sunRadius > 0.0f
+            ? introSampleSunCone(sunCenterDir, sunRadius, introRngNext2(rng))
+            : sunCenterDir;
         const float ndotl = saturate(dot(N, sunDir));
-        if (ndotl > 0.0f && dot(h.geoNormal, sunDir) > 0.0f && introConst.sunDirection.w > 0.0f)
+        if (useSunNee && ndotl > 0.0f && dot(h.geoNormal, sunCenterDir) > 0.0f
+            && introConst.sunDirection.w > 0.0f)
         {
             const float3 shadowOrigin = introOffsetRay(h.position, h.geoNormal);
             if (introTraceVisibility(shadowOrigin, sunDir, 1e-4f, 1.0e4f))
@@ -350,12 +403,15 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
                 const float3 diffBrdf = kD * h.albedo * (1.0f / kIntroPi);
 
                 float3 specBrdf = float3(0.0f, 0.0f, 0.0f);
-                if (!furnaceActive)
+                if (!furnaceActive && useSunSpecular)
                 {
-                    const float a2 = alpha * alpha;
+                    // minLobeWidth == sunAngularRadius, exactly as evalGGXSpecular does it, so a
+                    // near-mirror surface cannot produce a firefly the real-time path would not also
+                    // produce (and vice versa).
+                    const float a2 = max(alpha, sunRadius) * max(alpha, sunRadius);
                     const float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
                     const float D = a2 / max(kIntroPi * denom * denom, 1e-6f);
-                    const float G = introSmithGGXG2(alpha, NdotV, ndotl);
+                    const float G = introSmithGGXG2(max(alpha, sunRadius), NdotV, ndotl);
                     specBrdf = (D * G * F) / max(4.0f * NdotV * ndotl, 1e-4f);
                 }
 
@@ -364,7 +420,149 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
             }
         }
 
-        radiance += throughput * h.emissive;
+        // Local analytic lights (point + spot) use the same estimator as the SHaRC training pass:
+        // one uniform pick from (point ++ spot), one visibility ray, 1/pickPdf. The real-time kernels
+        // replace the uniform pick with a RIS reservoir, so the reference is the unbiased ground truth
+        // that reservoir is validated against (FR-003).
+        if (!furnaceActive && useLocalLights && (localNeePrimaryOnly == 0u || bounce == 0u))
+        {
+            // Same RIS estimator the SHaRC training pass runs (intro_hit_lighting.slang), so a
+            // converged reference and a trained cache agree on local-light energy (FR-003).
+            const float3 Hdiffuse =
+                (float3(1.0f, 1.0f, 1.0f) - introSchlickFresnel(F0, NdotV)) * (1.0f - h.metallic);
+            const IntroLocalLightSample localSample = introPickLocalLight(
+                introPointLights, introSpotLights,
+                uint(max(introConst.params2.x, 0.0f) + 0.5f),
+                uint(max(introConst.params2.y, 0.0f) + 0.5f),
+                rng, h.position, N, h.geoNormal, Hdiffuse * h.albedo);
+            if (localSample.valid)
+            {
+                const float3 shadowOrigin = introLocalLightShadowOrigin(
+                    h.position, h.geoNormal, localSample.direction, 0.002f);
+                const float localVis = introTraceVisibility(
+                    shadowOrigin, localSample.direction, 1e-4f, localSample.distance) ? 1.0f : 0.0f;
+                radiance += throughput * introLocalLightContribution(
+                    localSample, Hdiffuse * h.albedo, localVis);
+                // Specular lobe for the local light. The real-time direct pass evaluates
+                // `evalGGXSpecular` for every local-light candidate, while this reference used the
+                // Lambertian term only - which is why a 128-light scene read +17% against it
+                // (verification.md, E4): the reference was missing the highlight energy, not the
+                // real-time path over-counting it.
+                const float3 Ll = localSample.direction;
+                const float ndlL = saturate(dot(N, Ll));
+                if (ndlL > 0.0f)
+                {
+                    const float3 Hl = normalize(V + Ll);
+                    const float nDotHl = saturate(dot(N, Hl));
+                    const float vDotHl = saturate(dot(V, Hl));
+                    const float3 Fl = furnaceActive
+                        ? float3(0.0f, 0.0f, 0.0f) : introSchlickFresnel(F0, vDotHl);
+                    const float a2l = alpha * alpha;
+                    const float denomL = nDotHl * nDotHl * (a2l - 1.0f) + 1.0f;
+                    const float Dl = a2l / max(kIntroPi * denomL * denomL, 1e-6f);
+                    const float Gl = introSmithGGXG2(alpha, NdotV, ndlL);
+                    const float3 specBrdfL = (Dl * Gl * Fl) / max(4.0f * NdotV * ndlL, 1e-4f);
+                    radiance += throughput * specBrdfL * localSample.radiance
+                        * (ndlL * localSample.weight) * localVis;
+                }
+            }
+        }
+
+        // Emitter radiance is gathered by the area-light NEE below when the emitter list is populated;
+        // adding it again when a path happens to hit the emitter would count it twice (NEE + BSDF
+        // sampling). Measured on the emitter room before this gate: 0.3133 against 0.1556, i.e. exactly
+        // the 2x of double counting.
+        const uint emissiveCountForHit = uint(max(introConst.params3.y, 0.0f) + 0.5f);
+        if (furnaceActive || emissiveCountForHit == 0u)
+        {
+            radiance += throughput * h.emissive;
+        }
+
+        // --- Emissive area lights (P0-2, FR-003/FR-010) -----------------------------------------
+        // Without this the reference (and every real-time step) only sees an emitter when a path
+        // happens to hit it, which in a room lit by one ceiling panel means almost never. One
+        // emitter instance is picked uniformly, one of its triangles uniformly, and a point uniformly
+        // on that triangle; the estimator is f * L_e * V * cos_l * cos_s / (pdf_area * dist^2) with
+        // pdf_area = 1 / (instanceCount * triangleCount * area).
+        const uint emissiveCount = emissiveCountForHit;
+        if (!furnaceActive && emissiveCount > 0u)
+        {
+            const uint emitterIndex =
+                min(uint(introRngNext(rng) * float(emissiveCount)), emissiveCount - 1u);
+            const IntroEmissiveLight emitter = introEmissiveLights[emitterIndex];
+            const uint emitterInstance = emitter.meta.x;
+            const uint triangleCount = emitter.meta.y;
+            if (triangleCount > 0u)
+            {
+                const uint tri = min(uint(introRngNext(rng) * float(triangleCount)), triangleCount - 1u);
+                const RTInstance eInst = introInstances[emitterInstance];
+                if ((eInst.geometry.w & 1u) != 0u)
+                {
+                    const uint indexBase = eInst.geometry.y + tri * 12u;
+                    const uint stride = eInst.geometry.z;
+                    const uint vbase = eInst.geometry.x;
+                    const uint i0 = introIndexArena.Load(indexBase);
+                    const uint i1 = introIndexArena.Load(indexBase + 4u);
+                    const uint i2 = introIndexArena.Load(indexBase + 8u);
+                    const float3 p0 = asfloat(introVertexArena.Load3(vbase + i0 * stride));
+                    const float3 p1 = asfloat(introVertexArena.Load3(vbase + i1 * stride));
+                    const float3 p2 = asfloat(introVertexArena.Load3(vbase + i2 * stride));
+                    const float3 e1 = p1 - p0;
+                    const float3 e2 = p2 - p0;
+                    const float3 crossE = cross(e1, e2);
+                    const float twiceArea = length(crossE);
+                    if (twiceArea > 1e-10f)
+                    {
+                        // Uniform barycentric sample (sqrt warp keeps it uniform on the triangle).
+                        const float ru = introRngNext(rng);
+                        const float rv = introRngNext(rng);
+                        const float su = sqrt(ru);
+                        const float b0 = 1.0f - su;
+                        const float b1 = su * (1.0f - rv);
+                        const float b2 = su * rv;
+                        const float3 lightPoint = p0 * b0 + p1 * b1 + p2 * b2;
+                        float3 lightNormal = crossE / twiceArea;
+                        const float3 toLight = lightPoint - h.position;
+                        const float distSq = max(dot(toLight, toLight), 1e-6f);
+                        const float dist = sqrt(distSq);
+                        const float3 L = toLight / dist;
+                        if (dot(lightNormal, -L) < 0.0f)
+                        {
+                            lightNormal = -lightNormal; // two-sided emitter
+                        }
+                        const float cosLight = saturate(dot(lightNormal, -L));
+                        const float cosSurface = saturate(dot(N, L));
+                        if (cosLight > 1e-4f && cosSurface > 0.0f && dot(h.geoNormal, L) > 0.0f)
+                        {
+                            const float3 shadowOrigin = introOffsetRay(h.position, h.geoNormal);
+                            if (introTraceVisibility(shadowOrigin, L, 1e-4f, dist - 1e-3f))
+                            {
+                                const float3 Hl = normalize(V + L);
+                                const float VdotHl = saturate(dot(V, Hl));
+                                const float3 Fl = furnaceActive
+                                    ? float3(0.0f, 0.0f, 0.0f) : introSchlickFresnel(F0, VdotHl);
+                                const float3 kDl = (float3(1.0f, 1.0f, 1.0f) - Fl) * (1.0f - h.metallic);
+                                const float3 diffL = kDl * h.albedo * (1.0f / kIntroPi);
+                                const float NdotHl = saturate(dot(N, Hl));
+                                const float a2l = alpha * alpha;
+                                const float denomL = NdotHl * NdotHl * (a2l - 1.0f) + 1.0f;
+                                const float Dl = a2l / max(kIntroPi * denomL * denomL, 1e-6f);
+                                const float Gl = introSmithGGXG2(alpha, NdotV, cosSurface);
+                                const float3 specL = (Dl * Gl * Fl) / max(4.0f * NdotV * cosSurface, 1e-4f);
+                                const float area = 0.5f * twiceArea;
+                                const float pdfArea =
+                                    1.0f / (float(emissiveCount) * float(triangleCount) * area);
+                                // Contribution: it's an integral over area, so multiply by the pdf
+                                // in area measure, then convert with the solid-angle Jacobian.
+                                const float3 contribution = (diffL + specL) * emitter.emissive.xyz
+                                    * (cosSurface * cosLight / (distSq * pdfArea));
+                                radiance += throughput * contribution;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Continuation: furnace mode stays pure Lambertian for the exact E = pi identity;
         // normal rendering selects specular (VNDF GGX) vs diffuse (cosine) via Fresnel-weighted
@@ -380,6 +578,20 @@ float3 introGatherSample(uint2 pixel, IntroRng rng, IntroReferenceParams policy)
             {
                 rayDir = introCosineHemisphere(bounceU, h.geoNormal);
             }
+            ++diffuseBounces;
+        }
+        else if (introConst.params2.w > 0.5f)
+        {
+            // Diagnostic only (MGIP_REF_FORCE_DIFFUSE=1): the specular lobe is skipped and the
+            // throughput is the pure cosine albedo chain, i.e. exactly the transport the real-time
+            // diffuse kernels trace past the primary vertex.
+            float3 L = introCosineHemisphere(bounceU, N);
+            if (dot(L, h.geoNormal) <= 0.0f)
+            {
+                L = introCosineHemisphere(bounceU, h.geoNormal);
+            }
+            throughput *= h.albedo * (1.0f - h.metallic);
+            rayDir = L;
             ++diffuseBounces;
         }
         else
@@ -469,11 +681,34 @@ void CS_ReferencePathTrace(uint3 tid : SV_DispatchThreadID)
     policy.fireflyClampThreshold = introConst.params1.x;
     policy.restartedThisFrame = uint(introConst.params0.w + 0.5);
 
-    IntroRng rng;
-    introRngInit(rng, tid.xy, policy.accumulatedSamples, 0u);
-
-    const float3 sample = introClampFirefly(introGatherSample(tid.xy, rng, policy),
-                                            policy.fireflyClampThreshold);
+    // Gather a block of samples in fp32 registers and merge once. The accumulator target is
+    // rgba16Sfloat: merging a single sample with weight 1/(n+1) stops being representable once n reaches
+    // a few thousand, which silently froze/drifted the "converged" reference (see
+    // render/rt/intro/ReferencePathTracer.h, kReferenceSamplesPerDispatch). With a block merge the weight
+    // is N/(n+N), N times larger, so the same target stays accurate for the sample counts this pipeline
+    // compares against.
+    const uint blockSize = max(uint(introConst.params1.y + 0.5f), 1u);
+    float3 blockSum = float3(0.0f, 0.0f, 0.0f);
+    for (uint k = 0u; k < blockSize; ++k)
+    {
+        IntroReferenceParams samplePolicy = policy;
+        samplePolicy.accumulatedSamples = policy.accumulatedSamples + k;
+        IntroRng rng;
+        introRngInit(rng, tid.xy, samplePolicy.accumulatedSamples, 0u);
+        blockSum += introClampFirefly(introGatherSample(tid.xy, rng, samplePolicy),
+                                      samplePolicy.fireflyClampThreshold);
+    }
+    const float3 blockMean = blockSum * (1.0f / float(blockSize));
     const float3 previous = introAccum[tid.xy].rgb;
-    introAccum[tid.xy] = float4(introAccumulateSample(previous, sample, policy), 1.0);
+    float3 merged;
+    if (policy.restartedThisFrame != 0u || policy.accumulatedSamples == 0u)
+    {
+        merged = blockMean;
+    }
+    else
+    {
+        const float w = float(blockSize) / float(policy.accumulatedSamples + blockSize);
+        merged = lerp(previous, blockMean, w);
+    }
+    introAccum[tid.xy] = float4(max(merged, float3(0.0f, 0.0f, 0.0f)), 1.0);
 }

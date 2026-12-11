@@ -21,5 +21,7 @@ namespace demo
 
 	private:
 		GPUDrivenRenderer* m_renderer{nullptr};
+		// Mutable because execute() is const: this is the only state the pass keeps.
+		mutable uint64_t m_previousLightKey{0u};
 	};
 } // namespace demo

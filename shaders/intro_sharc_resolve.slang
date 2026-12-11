@@ -14,7 +14,7 @@
 
 struct SharcResolvePush
 {
-    float4 params0; // x = capacity, y = accumFrames (12), z = staleFrames (64), w = frameIndex
+    float4 params0; // x = capacity, y = accumFrames (12), z = staleFrames (64), w = record paired resolve inputs
 };
 [[vk::push_constant]] ConstantBuffer<SharcResolvePush> resolvePush;
 
@@ -54,12 +54,18 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
     const uint prevSamples = packedAge & 0xFFFFu;
     const uint prevAge = (packedAge >> 16u) & 0xFFFFu;
 
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    const float previousY = prevSamples > 0u ? dot(entry.radianceAndSamples.xyz, luma) : 0.0f;
+    float frameY = 0.0f;
+    float frameWeight = 0.0f;
     if (accum.w > 0u)
     {
         const float invSamples = 1.0f / (float(accum.w) * kSharcFixedPointScale);
         const float3 newRad = float3(accum.x, accum.y, accum.z) * invSamples;
         const uint nextSamples = min(prevSamples + 1u, maxAccumFrames);
         const float alpha = (prevSamples == 0u) ? 1.0f : (1.0f / float(nextSamples));
+        frameY = dot(newRad, luma);
+        frameWeight = alpha;
         float3 blended = (prevSamples == 0u)
             ? newRad
             : lerp(entry.radianceAndSamples.xyz, newRad, alpha);
@@ -89,5 +95,13 @@ void CS_SharcResolve(uint3 tid : SV_DispatchThreadID)
                                            (prevSamples & 0xFFFFu) | ((nextAge & 0xFFFFu) << 16u));
             sharcResolved[idx] = entry;
         }
+    }
+    if (resolvePush.params0.w > 0.5f)
+    {
+        const uint baseWord = SHARC_RESOLVE_OFFSET + idx * SHARC_RESOLVE_WORDS;
+        hybridTelemetry[baseWord] = asuint(float(accum.w));
+        hybridTelemetry[baseWord + 1u] = asuint(previousY);
+        hybridTelemetry[baseWord + 2u] = asuint(frameY);
+        hybridTelemetry[baseWord + 3u] = asuint(frameWeight);
     }
 }

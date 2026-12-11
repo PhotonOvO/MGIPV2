@@ -8,6 +8,7 @@
 #include "../GPUDrivenRenderer.h"
 #include "../../shaders/shader_io.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -150,11 +151,20 @@ namespace demo
 		params.params1[1] = rtgiConfig.rtgiNormalBias;
 		params.params1[2] = rtgiConfig.rtgiEnvironmentIntensity;
 		// params1.w carries the path-trace vertex count consumed by the diffuse kernel.
-		params.params1[3] = static_cast<float>(std::clamp(rtgiConfig.rtgiBounceCount, 1u, 4u));
+		// 1..8 so MGIP_RTGI_BOUNCES can actually probe the transport depth; the shipped presets still
+		// use 4 (render/DDGIConfig.h). The previous 1..4 clamp silently ignored deeper test values.
+		params.params1[3] = static_cast<float>(std::clamp(rtgiConfig.rtgiBounceCount, 1u, 8u));
 		std::memcpy(params.prevViewProjection, glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
 		params.params2[0] = static_cast<float>(m_renderer->getRTGIInstanceCount());
-		params.params2[1] = static_cast<float>(m_renderer->getActivePointLightCount());
-		params.params2[2] = static_cast<float>(m_renderer->getActiveSpotLightCount());
+		// Diagnostic mask (E4): bit1 = direct candidates, bit2 = secondary hits, bit4 = SHaRC training.
+		// Unset = all on (shipping behaviour).
+		const char* localMaskEnv = std::getenv("MGIP_LOCAL_LIGHTS_MASK");
+		const uint32_t localMask = localMaskEnv != nullptr
+			? static_cast<uint32_t>(std::strtoul(localMaskEnv, nullptr, 10)) : 0xFFFFFFFFu;
+		params.params2[1] = (localMask & 2u) != 0u
+			? static_cast<float>(m_renderer->getActivePointLightCount()) : 0.0f;
+		params.params2[2] = (localMask & 2u) != 0u
+			? static_cast<float>(m_renderer->getActiveSpotLightCount()) : 0.0f;
 		params.params2[3] = static_cast<float>(rtgiConfig.rtgiMaxLocalLights);
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
@@ -166,7 +176,10 @@ namespace demo
 			// MGIP_RTGI_DEBUG: the diagnostic lands in the raw GI target, so it must be *displayed*
 			// with MGIP_RTGI_DEBUG=1 while being *produced* by MGIP_RTGI_SUNDIAG=1. Conflating the
 			// two made three earlier runs analyse the ordinary render instead of the diagnostic.
-			| (std::getenv("MGIP_RTGI_SUNDIAG") != nullptr ? 64u : 0u);
+			| (std::getenv("MGIP_RTGI_SUNDIAG") != nullptr ? 64u : 0u)
+			// Sun NEE at secondary hits, on by default; MGIP_HIT_SUN_NEE=0 ablates it (diagnostic).
+			| ((std::getenv("MGIP_HIT_SUN_NEE") != nullptr
+			    && std::string(std::getenv("MGIP_HIT_SUN_NEE")) == "0") ? 0u : 512u);
 		// The multi-bounce feedback samples last frame's HDR scene colour at the hit
 		// point. `isTAAHistoryValid()` also requires the TAA blend to be enabled, which is
 		// false whenever MetalFX temporal upscaling or automation runs the resolve in
@@ -225,6 +238,17 @@ namespace demo
 			? static_cast<float>(albedoOverride + 1u)
 			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
 		params.params4[2] = static_cast<float>(bindlessTexViews.size());
+		// Diagnostic (MGIP_ALBEDO_TRACE=1): where the hit-lane albedo actually comes from. Secondary
+		// hits read inst.baseColor unless this pass binds a material buffer AND texture views, and the
+		// effective albedo of the lane can be measured with MGIP_RTGI_ALBEDO=1 (see verification.md).
+		static const bool albedoTrace = std::getenv("MGIP_ALBEDO_TRACE") != nullptr;
+		if (albedoTrace)
+		{
+			std::fprintf(stderr,
+			             "[AlbedoTrace] rtgi frame=%u texViews=%zu materialBufferNull=%d params4.y=%.1f\n",
+			             context.frameNumber, bindlessTexViews.size(),
+			             geomMatDB.getMaterialBuffer().isNull() ? 1 : 0, params.params4[1]);
+		}
 		// Radiance cache tag: an entry is valid only when written by the previous frame.
 		params.params4[3] = (rtgiConfig.radianceCacheEnabled && !cacheForcedOff)
 			? static_cast<float>(static_cast<uint32_t>(context.frameNumber) ^ 1u) : -1.0f;
@@ -232,8 +256,34 @@ namespace demo
 		// params5.z/w once the reconstruction carries per-lobe sample counts (T034).
 		params.params5[0] = static_cast<float>(std::max(rtgiConfig.rtgiRaysPerPixel, 1u));
 		params.params5[1] = static_cast<float>(std::max(rtgiConfig.rtgiReflectionRaysPerPixel, 1u));
-		params.params5[2] = 0.0f;
-		params.params5[3] = 0.0f;
+		// Diagnostic (MGIP_REFL_RAYS): raise the specular-lane ray budget to test whether a reflection
+		// parity gap is sampling variance or a systematic weight.
+		if (const char* reflRays = std::getenv("MGIP_REFL_RAYS"))
+		{
+			params.params5[1] = static_cast<float>(std::max(1, std::atoi(reflRays)));
+		}
+		// P0-2: area-light NEE over the emissive-instance list (0 disables it, keeping hit emission).
+		params.params5[2] = static_cast<float>(m_renderer->getEmissiveLightCount());
+		if (std::getenv("MGIP_EMITTER_TRACE") != nullptr)
+		{
+			static float loggedCount = -1.0f;
+			if (loggedCount != params.params5[2])
+			{
+				loggedCount = params.params5[2];
+				LOGI("[EmitterTrace] rtgi params5.z(emitterCount)=%.0f bufferBound=%d",
+				     params.params5[2], m_renderer->getEmissiveLightBuffer().isNull() ? 0 : 1);
+			}
+		}
+		// Diagnostic: MGIP_SHARC_GAIN scales the cached radiance, to measure whether the cache
+		// under-reads uniformly against tracing.
+		if (const char* gainEnv = std::getenv("MGIP_SHARC_GAIN"); gainEnv != nullptr)
+		{
+			params.params5[3] = std::strtof(gainEnv, nullptr);
+		}
+		else
+		{
+			params.params5[3] = 0.0f;
+		}
 
 		if (furnaceEnabled && !m_renderer->isRTGIFurnaceNormalMode())
 		{
@@ -303,7 +353,7 @@ namespace demo
 				context.transientAllocator->allocate(sizeof(RTGIParamsCBV), 256u);
 			if (cbvAlloc.cpuPtr == nullptr)
 			{
-				return;
+				return false;
 			}
 			std::memcpy(cbvAlloc.cpuPtr, &cbv, sizeof(RTGIParamsCBV));
 			context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTGIParamsCBV));
@@ -338,7 +388,7 @@ namespace demo
 				sizeof(RTGIParamsCBV));
 			if (tables.srv.isNull() || tables.uav.isNull() || tables.sampler.isNull() || tables.cbv.isNull())
 			{
-				return;
+				return false;
 			}
 			rhi::ComputeEncoder* enc = context.commandBuffer->beginComputePass();
 			enc->setPipeline(pipeline);
@@ -362,6 +412,7 @@ namespace demo
 				});
 			}
 			context.commandBuffer->endEncoding();
+			return true;
 		};
 
 		// Step 6: one pass traces both lobes (T027). The legacy two-dispatch path stays for every
@@ -374,9 +425,17 @@ namespace demo
 			&& !m_renderer->getRTReflectionRawView().isNull();
 		if (unifiedIndirect)
 		{
+			const bool compare = !sharcHashBuffer.isNull() && m_renderer->sharcPairViewRequested();
+			if (compare)
+				params.params3[2] = static_cast<float>(flags | SHARC_PAIR_TRACE_FLAG);
 			context.commandBuffer->beginEvent("IntroIndirectPT");
-			dispatchKernel(0u, m_renderer->getIntroIndirectPipelineHandle(), m_renderer->getRTGIView(),
+			const bool dispatched = dispatchKernel(0u, m_renderer->getIntroIndirectPipelineHandle(), m_renderer->getRTGIView(),
 			               params, {});
+			if (compare && dispatched)
+			{
+				m_renderer->getHybridTelemetry().markSharcPairs(context.frameNumber, outputWidth, outputHeight);
+				context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites);
+			}
 			context.commandBuffer->endEvent();
 		}
 		else
@@ -384,10 +443,12 @@ namespace demo
 			dispatchKernel(0u, m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
 		}
 
+		// The reflection kernel also runs in furnace mode: with a uniform furnace every surface emits
+		// exactly 1.0, so the traced specular radiance has an analytic expected value of 1.0 and the
+		// lane can be validated instead of compared image-to-image.
 		if (!unifiedIndirect && rtgiConfig.rtgiReflectionsEnabled
 			&& !m_renderer->getRTReflectionPipelineHandle().isNull()
-			&& !m_renderer->getRTReflectionRawView().isNull()
-			&& (!furnaceEnabled || m_renderer->isRTGIFurnaceNormalMode()))
+			&& !m_renderer->getRTReflectionRawView().isNull())
 		{
 			RTGIParamsCBV reflParams = params;
 			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
