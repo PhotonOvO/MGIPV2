@@ -70,7 +70,10 @@
 #include "_autogen/shader.forward.slang.h"
 #include "_autogen/shader.shadow.slang.h"
 #include "_autogen/shader.debug.slang.h"
-#include "_autogen/shader.light_culling.slang.h"
+// Renamed to shader.light_gpu_driven.slang (CMakeLists registers only the new name). The old include
+// pointed at a header no build rule produces any more, which broke a *fresh* Vulkan configure while an
+// older build tree still had the stale file - i.e. the Vulkan backend could not be built from a clean tree.
+#include "_autogen/shader.light_gpu_driven.slang.h"
 #include "_autogen/clustered_light_cull.slang.h"
 #include "_autogen/gtao.slang.h"
 #include "_autogen/ao_denoise.slang.h"

@@ -6,6 +6,8 @@
   }
 
 #include "VulkanDevice.h"
+
+#include <cstdlib>
 #include "../../common/ProfilerMarkers.h"
 #include "VulkanCommandAllocator.h"
 #include "internal/VulkanCommon.h"
@@ -880,8 +882,25 @@ namespace demo::rhi::vulkan
 		m_physicalDeviceInfo.deviceType = static_cast<uint32_t>(m_vkProperties2.properties.deviceType);
 
 #ifdef VK_API_VERSION_1_4
-		ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0),
-		       "Require Vulkan 1.4 physical device");
+		// Diagnostic (E10): MGIP_VULKAN_ALLOW_1_3=1 lowers the floor to 1.3 and warns, so a translation
+		// layer that reports 1.3 (KosmicKrisp on this host reports 1.3.350) can be smoke-tested. The
+		// shipping requirement stays 1.4; anything that actually needs a 1.4 core feature will fail later
+		// and that failure is the evidence.
+		const bool allowVk13 = std::getenv("MGIP_VULKAN_ALLOW_1_3") != nullptr;
+		if (allowVk13)
+		{
+			ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0),
+			       "MGIP_VULKAN_ALLOW_1_3 still requires Vulkan 1.3");
+			LOGW("[Vulkan] MGIP_VULKAN_ALLOW_1_3=1: accepting physical API version %u.%u.%u (shipping floor is 1.4)",
+			     VK_API_VERSION_MAJOR(m_physicalDeviceInfo.nativeApiVersion),
+			     VK_API_VERSION_MINOR(m_physicalDeviceInfo.nativeApiVersion),
+			     VK_API_VERSION_PATCH(m_physicalDeviceInfo.nativeApiVersion));
+		}
+		else
+		{
+			ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 4, 0),
+			       "Require Vulkan 1.4 physical device");
+		}
 #else
 		ensure(m_physicalDeviceInfo.nativeApiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0),
 		       "Require Vulkan 1.3 physical device");
