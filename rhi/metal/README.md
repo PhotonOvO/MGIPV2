@@ -171,6 +171,36 @@ and native retention, so a kernel cannot silently read a non-resident slot. Beca
 table sizes are reflection/layout derived, adding a binding to one RT kernel does not
 change another kernel's ABI.
 
+### Struct layout hazard: `float3` members in Slang->Metal shaders
+
+> **Scope correction (2026-12-05):** Slang emits explicit `_padding_n` members when it lowers a struct with
+> `float3` fields to MSL, so the *generated* layout matches the HLSL/C++ ABI. Verified in the four raster
+> lighting modules (`shader.light`, `shader.light_gpu_driven`, `shader.light_culling`,
+> `clustered_light_cull`): each declares `array<float, int(2)> _padding_0`, i.e. `LightData` is 64 B on
+> Metal as well. The hazard is therefore limited to hand-written MSL and to structs *re-declared inside a
+> shader* (that is what broke `pt_debug_quad`'s local `LightData`, now decoded as `uint4`). The
+> "raster light shaders see the wrong stride" follow-up recorded earlier is **not an open defect**.
+
+MSL aligns a `float3` member to 16 bytes; HLSL (and therefore MSC, DXIL and SPIR-V) packs it
+as 12. A C++ ABI struct that mixes `float3`/`vec3` with scalars is therefore 64 B under HLSL
+and 96-128 B under MSL for the *same* declaration, and `slangc -target metal` emits the MSL
+layout with no packing override (verified: a `static_assert(sizeof(LightData) == 64)` in a
+hand-written MSL file fails, and the generated `pt_debug_quad.slang.metal` declares the plain
+MSL struct).
+
+Consequences:
+
+- Kernels compiled through MSC (`intro_reference_pt`, `rtgi_trace`, `rt_direct_light`, ...)
+  are unaffected: the DXIL layout is the HLSL layout the CPU packs.
+- Kernels compiled by Slang's Metal target must not read a `float3`-bearing ABI struct
+  directly. `shaders/pt_debug_quad.slang` reads the point/spot light lists as
+  `StructuredBuffer<uint4>` and decodes the 64-byte `LightData` words explicitly for this
+  reason; the same pattern is required for any new view.
+- `shader_io.h` `LightData` is still read as a struct by the raster light shaders. That path
+  is a known follow-up (see `specs/002-rtxpt-hybrid-pipeline/verification.md`, "LightData
+  stride"): fixing it means making the struct float4-only, which touches MSC kernels and the
+  CPU packers on all three backends and needs its own verified change.
+
 ## Copy, Blit, And Mipmaps
 
 The Metal 4 compute encoder handles copies, fills, and blits.
@@ -231,6 +261,14 @@ resize) covers both the copy command buffer and the drawable signal before the
 layer backing or retained drawable is released.
 
 ## Validation Smoke Test
+
+Renderer DebugDraw uses the embedded `editor_overlay.slang` metallib and the
+standard Metal 4 render pipeline and argument table lowering. The overlay
+reads the stored scene depth for occlusion. Its separate transient helper
+depth attachment is cleared and discarded within the render pass. See
+[Renderer DebugDraw](../../README.md#renderer-debugdraw) for the off, on,
+and forced-visible screenshot procedure.
+
 
 `metal4_validation_smoke_tests` enables validation before any Metal device is
 created:

@@ -592,3 +592,62 @@ The public API does not expose native handles such as:
 Backend-specific APIs stay inside backend implementation files.
 
 ---
+
+## Renderer DebugDraw
+
+Check `RendererFacade::debugDrawAvailable()` before submitting debug geometry.
+Assign a span of `demo::DebugDrawCommand` from `render/DebugDraw.h` to
+`RenderParams::debugDraw` and keep its storage alive through `render()`.
+Submit it again on each frame that needs it. The renderer processes up to
+`kMaxDebugDrawCommands` commands per frame.
+
+A line uses two world-space endpoints and a world-space width. Build wire
+shapes from line segments and solid shapes from triangles. Colors are
+display-linear RGBA. `sceneOccluded` samples the scene depth, and
+`alwaysVisible` composites over world geometry. Debug geometry is drawn on
+the final scene color after post-processing, before presentation and ImGui.
+The desktop Vulkan and Metal 4 paths share the overlay pass. Metal 4 loads
+the offline metallib from the embedded shader catalog.
+
+For an image smoke test, run the following command from the Demo build
+directory. Use `--backend=metal` on macOS to test Metal 4. Repeat with
+`MGIP_DEBUG_DRAW_SMOKE=1` and a different PNG path.
+The enabled frame should include a magenta line and a green solid triangle.
+A cyan test triangle sits behind scene geometry and should be occluded where
+the scene covers it. A third run with `MGIP_DEBUG_DRAW_SMOKE=xray` forces
+that same cyan triangle above scene geometry to verify the depth comparison.
+
+```sh
+./Demo --backend=vulkan --automation=csm-translate-stop --hidden-window \
+  --no-ui --no-post --no-ddgi --auto-exit --dump-frame=control.png
+```
+
+`DebugDrawBatch` builds reusable per-frame command storage. Use the same style
+for any primitive, with display-linear RGBA, world-unit stroke width (zero for
+a hairline), and the depth mode.
+
+```cpp
+demo::DebugDrawBatch debug;
+const glm::quat orientation{1, 0, 0, 0};
+const demo::DebugDrawStyle contact{{1, 0.5f, 0, 1}, 0.02f,
+                                   demo::DebugDrawDepth::sceneOccluded};
+debug.box({0, 1, 0}, {0.5f, 1, 0.5f}, orientation, contact);
+debug.capsule({2, 1, 0}, 1, 0.4f, orientation, contact,
+              demo::DebugDrawFill::solid);
+params.debugDraw = debug.commands();
+renderer.render(params);
+```
+
+Box, sphere, capsule, cylinder, cone and circle support wire and solid
+geometry. The batch also provides arrows, rays, lines and polylines, indexed
+double-sided triangle meshes, points, crosshairs, coordinate axes, grids and
+view frusta. `DebugDrawView` provides an anchor visibility query and projects
+world-anchored bitmap labels with pixel size, offset and optional shadow.
+Labels support Latin letters (displayed uppercase), digits and basic
+punctuation. Clear the batch before repopulating it, and use separate batches
+for concurrent producers. Commands within a shape share the same style and
+a shape exceeding the remaining batch budget is skipped in full.
+
+Set `MGIP_DEBUG_DRAW_SMOKE=shapes` for the geometry and label gallery.
+`MGIP_DEBUG_DRAW_SMOKE=shapes-xray` changes the depth mode of the distant
+test box so it can be compared against the scene-occluded result.
