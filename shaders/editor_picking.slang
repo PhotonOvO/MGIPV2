@@ -90,5 +90,5 @@ uint editorPickingFragmentMain(EditorPickingVertexOutput input) : SV_Target0
             DEMO_DISCARD_FRAGMENT();
         }
     }
-    return input.framebufferToken;
+    return editorPicking.framebufferToken;
 }

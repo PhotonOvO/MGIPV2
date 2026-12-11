@@ -429,7 +429,7 @@ EditorOverlayPass::createFrameResources(std::uint32_t frameSlotCount) noexcept {
     m_frames.resize(frameSlotCount);
     for (FrameSlot &slot : m_frames) {
       slot.encodedLines.reserve(
-          editor::kEditorOverlayMaximumLineInstanceCount);
+          editor::kEditorOverlayMaximumLineInstanceCount + kMaxDebugDrawCommands);
       slot.uniformBuffer = m_device->createBuffer({
           .size = kFrameUniformBufferCapacity,
           .usage = rhi::BufferUsageFlags::uniform,
@@ -439,7 +439,7 @@ EditorOverlayPass::createFrameResources(std::uint32_t frameSlotCount) noexcept {
       });
       slot.lineBuffer = m_device->createBuffer({
           .size = static_cast<std::uint64_t>(
-                      editor::kEditorOverlayMaximumLineInstanceCount) *
+                      editor::kEditorOverlayMaximumLineInstanceCount + kMaxDebugDrawCommands) *
                   sizeof(EditorOverlayLineInstance),
           .usage = rhi::BufferUsageFlags::vertex,
           .memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -626,6 +626,10 @@ rhi::RHIResult EditorOverlayPass::ensureSurfaceResources(
                                    .format = rhi::VertexFormat::r32g32b32a32Sfloat,
                                    .offset = offsetof(EditorOverlayLineInstance,
                                                       color)},
+          rhi::VertexAttributeDesc{.location = 3u,
+                                   .binding = 0u,
+                                   .format = rhi::VertexFormat::r32g32b32a32Sfloat,
+                                   .offset = offsetof(EditorOverlayLineInstance, thirdMode)},
       };
       const std::array gizmoBindings{
           rhi::VertexBindingDesc{
@@ -783,7 +787,7 @@ rhi::RHIResult EditorOverlayPass::encodeFrame(
                                       return draw.visible;
                                     });
   const bool hasGrid = frame.gridVisible && frame.grid.enabled;
-  const bool hasDraws = hasGrid || hasGizmo;
+  const bool hasDraws = hasGrid || hasGizmo || !frame.debugDraw.empty();
   if (hasGrid) {
     if (!matchesGeneration(frame.grid.generation, frame.viewport) ||
         frame.gridLines.size() + frame.gridAxes.size() !=
@@ -871,6 +875,36 @@ rhi::RHIResult EditorOverlayPass::encodeFrame(
     slot.axisLineCount = 0u;
   }
 
+  const auto finiteVector = [](auto value) {
+    for (glm::length_t i = 0; i < value.length(); ++i) {
+      if (!std::isfinite(value[i])) return false;
+    }
+    return true;
+  };
+  // The shader uses modes 1/2 for lines and 3/4 for triangles.
+  // Odd modes are scene-occluded. Zero retains the editor line behavior.
+  slot.debugDrawCount = 0u;
+  const auto commands = frame.debugDraw.first(
+      std::min<std::size_t>(frame.debugDraw.size(), kMaxDebugDrawCommands));
+  for (const auto depth : {DebugDrawDepth::sceneOccluded, DebugDrawDepth::alwaysVisible}) {
+    for (const auto &command : commands) {
+      const bool triangle = command.primitive == DebugDrawPrimitive::triangle;
+      if ((!triangle && command.primitive != DebugDrawPrimitive::line) ||
+          command.depth != depth || !finiteVector(command.start) ||
+          !finiteVector(command.end) || !finiteVector(command.color) ||
+          (triangle && !finiteVector(command.third)) ||
+          (!triangle && (!std::isfinite(command.width) || command.width < 0.0f))) {
+        continue;
+      }
+      const float mode = depth == DebugDrawDepth::sceneOccluded ? 1.0f : 2.0f;
+      slot.encodedLines.push_back({
+          glm::vec4(command.start, command.width), glm::vec4(command.end, 1.0f),
+          glm::clamp(command.color, 0.0f, 1.0f),
+          glm::vec4(command.third, mode + (triangle ? 2.0f : 0.0f))});
+      ++slot.debugDrawCount;
+    }
+  }
+
   slot.uniforms = {};
   slot.uniforms.viewProjectionRows = *viewProjection;
   slot.uniforms.colorViewportPx = {
@@ -898,7 +932,7 @@ rhi::RHIResult EditorOverlayPass::encodeFrame(
       static_cast<std::uint32_t>(frame.viewport.projectionKind),
       static_cast<std::uint32_t>(frame.viewport.surfaceTransform),
       static_cast<std::uint32_t>(frame.viewport.convention.depthRange)};
-  slot.gizmo = frame.gizmo;
+  slot.gizmo = frame.gizmoVisible ? frame.gizmo : editor::GizmoDrawPacket{};
   slot.targets = frame.targets;
   slot.noDraw = !hasDraws;
 
@@ -977,7 +1011,7 @@ EditorOverlayPrepareResult EditorOverlayPass::prepareFrame(
   }
 
   const bool hasDraws =
-      (frame.gridVisible && frame.grid.enabled) ||
+      !frame.debugDraw.empty() || (frame.gridVisible && frame.grid.enabled) ||
       (frame.gizmoVisible &&
        std::any_of(frame.gizmo.components.begin(), frame.gizmo.components.end(),
                    [](const auto &draw) { return draw.visible; }));
@@ -1091,7 +1125,8 @@ void EditorOverlayPass::execute(const PassContext &context) const {
         .view = m_surface.helperDepthView,
         .state = rhi::ResourceState::DepthStencilAttachment,
         .loadOp = rhi::LoadOp::clear,
-        .storeOp = rhi::StoreOp::store,
+        // This transient attachment is only used inside this render pass.
+        .storeOp = rhi::StoreOp::dontCare,
         .clearValue = {
             .depth = slot.uniforms.flags.x != 0u ? 0.0f : 1.0f,
             .stencil = 0u,
@@ -1168,6 +1203,22 @@ void EditorOverlayPass::execute(const PassContext &context) const {
       encoder->draw({.vertexCount = 6u,
                      .instanceCount = slot.axisLineCount});
       ++m_diagnostics.axesDraws;
+    }
+
+    if (slot.debugDrawCount != 0u) {
+      constants.flags = {editor::kEditorOverlayDrawAxes,
+                         editor::kEditorOverlayDepthAlwaysVisible, 0u, 0u};
+      encoder->setPipeline(m_surface.pipelines[static_cast<std::size_t>(
+          PipelineFamily::axes)]);
+      encoder->setArgumentTable(rhi::ShaderStage::allGraphics,
+                                editor::kEditorOverlayArgumentSlot, slot.argumentTable);
+      encoder->setRootConstants(rhi::ShaderStage::allGraphics,
+                                editor::kEditorOverlayRootSlot, bytesOf(constants));
+      encoder->bindVertexBuffer(
+          0u, slot.lineBuffer,
+          static_cast<std::uint64_t>(slot.gridLineCount + slot.axisLineCount) *
+              sizeof(EditorOverlayLineInstance));
+      encoder->draw({.vertexCount = 6u, .instanceCount = slot.debugDrawCount});
     }
 
     bool atlasBound = false;

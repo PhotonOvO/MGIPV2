@@ -6,6 +6,7 @@ struct EditorOverlayLineVertexInput
     [[vk::location(0)]] float4 startWidth : POSITION0;
     [[vk::location(1)]] float4 endAlpha : POSITION1;
     [[vk::location(2)]] float4 color : COLOR0;
+    [[vk::location(3)]] float4 thirdMode : POSITION2;
 };
 
 struct EditorOverlayGizmoVertexInput
@@ -104,6 +105,25 @@ bool clipLineToViewVolume(inout float4 firstClip, inout float4 secondClip)
 EditorOverlayVertexOutput editorOverlayLineVertexMain(
     EditorOverlayLineVertexInput input, uint vertexId : SV_VertexID)
 {
+    const uint mode = uint(input.thirdMode.w);
+    uint4 flags = editorOverlayDraw.flags;
+    if (mode != 0u)
+    {
+        flags.y = (mode & 1u) != 0u ? kEditorOverlayDepthSceneOccluded
+                                    : kEditorOverlayDepthAlwaysVisible;
+    }
+    if (mode >= 3u)
+    {
+        // The second triangle of this six-vertex instance is degenerate.
+        const float3 point = vertexId == 1u ? input.endAlpha.xyz :
+                             vertexId == 2u ? input.thirdMode.xyz : input.startWidth.xyz;
+        EditorOverlayVertexOutput triangle;
+        triangle.position = multiplyRows(editorOverlayFrame.viewProjectionRows,
+                                         float4(point, 1.0));
+        triangle.color = input.color;
+        triangle.flags = flags;
+        return triangle;
+    }
     float4 firstClip = multiplyRows(
         editorOverlayFrame.viewProjectionRows, float4(input.startWidth.xyz, 1.0));
     float4 secondClip = multiplyRows(
@@ -136,7 +156,7 @@ EditorOverlayVertexOutput editorOverlayLineVertexMain(
     const float2 normalLogical =
         float2(-directionLogical.y, directionLogical.x);
     float2 offsetPhysical = normalLogical * framebufferScale *
-                            (input.startWidth.w * 0.5);
+                            ((mode != 0u ? 1.0 : input.startWidth.w) * 0.5);
     const float offsetLength = length(offsetPhysical);
     if (offsetLength < 0.5)
     {
@@ -147,14 +167,25 @@ EditorOverlayVertexOutput editorOverlayLineVertexMain(
     static const uint endpoint[6] = {0u, 0u, 1u, 0u, 1u, 1u};
     static const float side[6] = {-1.0, 1.0, 1.0, -1.0, 1.0, -1.0};
     float4 clip = endpoint[vertexId % 6u] == 0u ? firstClip : secondClip;
-    clip.xy += offsetNdc * side[vertexId % 6u] * clip.w;
+    if (mode != 0u && input.startWidth.w > 0.0)
+    {
+        const float projectionScale = length(editorOverlayFrame.viewProjectionRows[1].xyz);
+        const float2 direction = safeNormalized(directionPx);
+        const float2 normal = float2(-direction.y, direction.x);
+        clip.xy += normal * (viewportExtent.y / viewportExtent) *
+                   (0.5 * input.startWidth.w * projectionScale * side[vertexId % 6u]);
+    }
+    else
+    {
+        clip.xy += offsetNdc * side[vertexId % 6u] * clip.w;
+    }
 
     EditorOverlayVertexOutput output;
     output.position = clip;
     output.color = float4(
         input.color.rgb,
         lineVisible ? saturate(input.color.a * input.endAlpha.w) : 0.0);
-    output.flags = editorOverlayDraw.flags;
+    output.flags = flags;
     return output;
 }
 

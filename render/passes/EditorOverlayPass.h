@@ -4,6 +4,7 @@
 #include "../editor/EditorOverlayShaderInterop.h"
 #include "../editor/EditorOverlayTypes.h"
 #include "../editor/GridModel.h"
+#include "../DebugDraw.h"
 #include "../../rhi/RHIDevice.h"
 
 #include <array>
@@ -83,6 +84,7 @@ struct EditorOverlayPassFrame final {
   std::uint64_t frameSerial{0u};
   editor::EditorViewportMetrics viewport{};
   editor::OverlayMatrix4 viewProjection{};
+  std::span<const DebugDrawCommand> debugDraw{};
   bool gridVisible{false};
   editor::GridDrawPacket grid{};
   std::span<const editor::GridLinePacket> gridLines{};
@@ -231,6 +233,7 @@ private:
     bool recorded{false};
     bool noDraw{false};
     bool tablePoisoned{false};
+    std::uint32_t debugDrawCount{0u};
     std::uint32_t gridLineCount{0u};
     std::uint32_t axisLineCount{0u};
     editor::EditorOverlayFrameUniforms uniforms{};

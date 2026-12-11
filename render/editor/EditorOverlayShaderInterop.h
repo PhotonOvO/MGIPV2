@@ -44,6 +44,7 @@ struct EditorOverlayLineInstance
     float4 startWidth;
     float4 endAlpha;
     float4 color;
+    float4 thirdMode;
 };
 
 struct EditorOverlayGizmoVertex
@@ -116,6 +117,7 @@ struct alignas(16) EditorOverlayLineInstance final {
   glm::vec4 startWidth{};
   glm::vec4 endAlpha{};
   glm::vec4 color{};
+  glm::vec4 thirdMode{};
 };
 
 struct EditorOverlayGizmoVertex final {
@@ -145,10 +147,11 @@ static_assert(offsetof(EditorOverlayFrameUniforms, flags) == 144u);
 static_assert(std::is_standard_layout_v<EditorOverlayLineInstance>);
 static_assert(std::is_trivially_copyable_v<EditorOverlayLineInstance>);
 static_assert(alignof(EditorOverlayLineInstance) == 16u);
-static_assert(sizeof(EditorOverlayLineInstance) == 48u);
+static_assert(sizeof(EditorOverlayLineInstance) == 64u);
 static_assert(offsetof(EditorOverlayLineInstance, startWidth) == 0u);
 static_assert(offsetof(EditorOverlayLineInstance, endAlpha) == 16u);
 static_assert(offsetof(EditorOverlayLineInstance, color) == 32u);
+static_assert(offsetof(EditorOverlayLineInstance, thirdMode) == 48u);
 
 static_assert(std::is_standard_layout_v<EditorOverlayGizmoVertex>);
 static_assert(std::is_trivially_copyable_v<EditorOverlayGizmoVertex>);
