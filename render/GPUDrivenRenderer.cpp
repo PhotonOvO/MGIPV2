@@ -7218,7 +7218,7 @@ namespace demo
 			initEditorOverlayResources(frameSlotCount);
 #endif
 		m_presentPass = std::make_unique<GPUDrivenPresentPass>(this);
-		m_imguiPass = std::make_unique<GPUDrivenImguiPass>(this);
+		m_imguiPass = std::make_unique<GPUDrivenImguiPass>(&m_renderer);
 
 		m_passExecutor.clear();
 		m_passExecutor.addPass(*m_depthPrepass);

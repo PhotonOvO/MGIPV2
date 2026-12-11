@@ -1,12 +1,12 @@
 #include "GPUDrivenImguiPass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include "../RenderDevice.h"
 
 #include <array>
 
 namespace demo
 {
-	GPUDrivenImguiPass::GPUDrivenImguiPass(GPUDrivenRenderer* renderer)
+	GPUDrivenImguiPass::GPUDrivenImguiPass(RenderDevice* renderer)
 		: m_renderer(renderer)
 	{
 	}
