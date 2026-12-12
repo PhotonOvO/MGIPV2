@@ -833,10 +833,8 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::init(void* window, rhi::Surface& surface, bool vSync)
+	void RenderDevice::initDeviceBackend()
 	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.Init");
-		m_swapchainDependent.vSync = vSync;
 		m_materials = MaterialResources{};
 		if (m_backend == rhi::BackendType::d3d12)
 		{
@@ -863,18 +861,15 @@ namespace demo
 #else
 		deviceCreateInfo.enableValidationLayers = false;
 #endif
-		m_device.device = rhi::createDevice(m_backend);
-		m_device.device->init(deviceCreateInfo);
-		const rhi::CapabilityReport capabilityReport = m_device.device->queryCapabilities();
-		ASSERT(m_device.device->supports(rhi::CapabilityTier::Core),
+		m_runtime.initDevice(rhi::createDevice(m_backend), deviceCreateInfo);
+		const rhi::CapabilityReport capabilityReport = m_runtime.device().queryCapabilities();
+		ASSERT(m_runtime.device().supports(rhi::CapabilityTier::Core),
 		       "RenderDevice::init requires RHI Core capability tier");
 		ASSERT(capabilityReport.coreGraphics && capabilityReport.coreCompute && capabilityReport.coreBindless,
 		       "RenderDevice::init requires graphics+compute+bindless capability floor");
 
-		m_device.device->initSurface(surface, rhi::WindowHandle{window});
-
 		m_device.staticBufferUploadPolicy =
-			upload::buildStaticBufferUploadPolicy(m_device.device->getPhysicalMemoryProperties());
+			upload::buildStaticBufferUploadPolicy(m_runtime.device().getPhysicalMemoryProperties());
 		if (m_device.staticBufferUploadPolicy.allowDirectHostVisibleDeviceLocalUpload)
 		{
 			LOGI("Static buffer upload: staging fallback with ReBAR direct-write for buffers up to %.1f MiB",
@@ -885,29 +880,45 @@ namespace demo
 			LOGI("Static buffer upload: host staging to device-local buffers");
 		}
 
+		m_meshPool.init(m_runtime.devicePtr(), m_device.staticBufferUploadPolicy);
+	}
 
-		m_meshPool.init(m_device.device.get(), m_device.staticBufferUploadPolicy);
-
-		m_swapchainDependent.swapchain = m_device.device->createSwapchain(surface, m_swapchainDependent.vSync);
-		m_swapchainDependent.swapchain->rebuild();
+	void RenderDevice::init(void* window, rhi::Surface& surface, bool vSync)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.Device.Init");
+		initDeviceBackend();
+		m_presentation.init(m_runtime.device(), surface, rhi::WindowHandle{window}, vSync);
 		// WR-08: swapchain format comes from the backend after rebuild (authoritative negotiation result).
-		m_swapchainDependent.swapchainImageFormat = m_swapchainDependent.swapchain->getFormat();
-		const rhi::Extent2D swapchainExtent = m_swapchainDependent.swapchain->getExtent();
+		m_swapchainDependent.swapchainImageFormat = m_presentation.swapchain->getFormat();
+		const rhi::Extent2D swapchainExtent = m_presentation.swapchain->getExtent();
 		m_swapchainDependent.windowSize = swapchainExtent;
 
-		m_swapchainDependent.currentImageIndex = 0;
-		m_swapchainDependent.imageStates.assign(
-			m_swapchainDependent.swapchain->getMaxFramesInFlight(),
-			rhi::ResourceState::Undefined);
+		initCommonResources(m_presentation.swapchain->getRequestedImageCount(), true, window);
+	}
+
+	void RenderDevice::initHeadless(rhi::Extent2D extent, rhi::TextureFormat format)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.Device.InitHeadless");
+		m_headless = true;
+		initDeviceBackend();
+		m_swapchainDependent.windowSize = extent;
+		m_swapchainDependent.viewportSize = extent;
+		m_swapchainDependent.swapchainImageFormat = format;
+		initCommonResources(2, false, nullptr);
+	}
+
+	void RenderDevice::initCommonResources(uint32_t imageCount, bool initUi, void* window)
+	{
 		// Create material bind group BEFORE createFrameSubmission() because it's needed for pipeline layout
 		createMaterialArgumentTable();
-		createFrameSubmission(m_swapchainDependent.swapchain->getRequestedImageCount());
-		initImGui(window);
+		createFrameSubmission(imageCount);
+		if (initUi)
+			initImGui(window);
 
 		// Scene sampler: linear mag/min, nearest mip, repeat, maxLod 0 (matches the prior
 		// zero-initialized create info). Created through the RHI; held as a handle, and
 		// debug-named by the backend via SamplerDesc::debugName.
-		m_device.sceneLinearSamplerHandle = m_device.device->createSampler(rhi::SamplerDesc{
+		m_device.sceneLinearSamplerHandle = m_runtime.device().createSampler(rhi::SamplerDesc{
 			.magFilter = rhi::Filter::linear,
 			.minFilter = rhi::Filter::linear,
 			.mipmapMode = rhi::MipmapMode::nearest,
@@ -918,10 +929,10 @@ namespace demo
 			.debugName = "SceneLinearSampler",
 		});
 
-		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
+		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
-			const rhi::TextureFormat depthFormat = findPortableDepthFormat(*m_device.device);
-			const rhi::TextureFormat emissiveFormat = findPortableGBufferEmissiveFormat(*m_device.device);
+			const rhi::TextureFormat depthFormat = findPortableDepthFormat(m_runtime.device());
+			const rhi::TextureFormat emissiveFormat = findPortableGBufferEmissiveFormat(m_runtime.device());
 			const rhi::TextureFormat gbufferNormalFormat =
 #if defined(__ANDROID__)
 				rhi::TextureFormat::rgba8Unorm;
@@ -941,7 +952,7 @@ namespace demo
 				.renderScale = m_sceneRenderScale,
 			};
 			LOGI("RenderDevice::init: scene resources begin");
-			m_swapchainDependent.sceneResources.init(*m_device.device, rhiCmd, sceneResourcesInit);
+			m_swapchainDependent.sceneResources.init(m_runtime.device(), rhiCmd, sceneResourcesInit);
 			LOGI("RenderDevice::init: scene resources completed");
 			LOGI("RenderDevice::init: IBL resources begin");
 			createIBLResources(rhiCmd);
@@ -965,7 +976,7 @@ namespace demo
 					clipspace::getProjectionConvention(toClipSpaceBackend(m_backend)),
 			};
 			LOGI("RenderDevice::init: CSM resources begin");
-			m_csmShadowResources.init(*m_device.device, rhiCmd, csmInfo);
+			m_csmShadowResources.init(m_runtime.device(), rhiCmd, csmInfo);
 			LOGI("RenderDevice::init: CSM resources completed");
 
 			// Create the per-cascade depth render-target views through the RHI texture-view
@@ -999,14 +1010,14 @@ namespace demo
 		createGraphicsArgumentTables();
 		prebuildRequiredPipelineVariants();
 
-		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
+		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
-			m_device.vertexBuffer = createBufferAndUploadData(*m_device.device,
+			m_device.vertexBuffer = createBufferAndUploadData(m_runtime.device(),
 			                                                  m_device.rhiStagingBuffers, rhiCmd,
 			                                                  std::as_bytes(std::span{s_vertices}),
 			                                                  "vertexBuffer");
 
-			m_device.pointsBuffer = createBufferAndUploadData(*m_device.device,
+			m_device.pointsBuffer = createBufferAndUploadData(m_runtime.device(),
 			                                                  m_device.rhiStagingBuffers, rhiCmd,
 			                                                  std::as_bytes(std::span{s_points}),
 			                                                  "pointsBuffer");
@@ -1055,7 +1066,7 @@ namespace demo
 				.descriptorIndex = 1,
 				.debugName = "default-normal-material",
 			});
-			m_materials.viewportTextureHandle = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
+			m_device.viewportTextureHandle = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
 				.hot =
 				{
 					.runtimeKind = MaterialResources::TextureRuntimeKind::outputTexture,
@@ -1064,7 +1075,7 @@ namespace demo
 			});
 
 		});
-		freeRhiStagingBuffers(m_device.device.get(), m_device.rhiStagingBuffers);
+		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
 
 		updateGraphicsArgumentTables();
 	}
@@ -1076,19 +1087,25 @@ namespace demo
 
 	void RenderDevice::shutdown(rhi::Surface& surface)
 	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.Shutdown");
-		m_device.device->waitIdle();
+		shutdownInternal(&surface);
+	}
 
-		if (m_swapchainDependent.swapchain)
+	void RenderDevice::shutdownHeadless()
+	{
+		shutdownInternal(nullptr);
+	}
+
+	void RenderDevice::shutdownInternal(rhi::Surface* surface)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.Device.Shutdown");
+		m_runtime.device().waitIdle();
+
+		m_presentation.shutdown();
+		if (m_runtime.devicePtr())
 		{
-			m_swapchainDependent.swapchain->deinit();
-			m_swapchainDependent.swapchain.reset();
-		}
-		if (m_device.device)
-		{
-			m_device.device->destroySampler(m_device.sceneLinearSamplerHandle);
-			m_device.device->destroySampler(m_device.gbufferLinearSamplerHandle);
-			m_device.device->destroySampler(m_materials.materialSamplerHandle);
+			m_runtime.device().destroySampler(m_device.sceneLinearSamplerHandle);
+			m_runtime.device().destroySampler(m_device.gbufferLinearSamplerHandle);
+			m_runtime.device().destroySampler(m_materials.materialSamplerHandle);
 			m_device.sceneLinearSamplerHandle = {};
 			m_device.gbufferLinearSamplerHandle = {};
 			m_materials.materialSamplerHandle = {};
@@ -1108,32 +1125,31 @@ namespace demo
 		// Just cleanup the transient allocators
 		for (auto& frameUserData : m_perFrame.frameUserData)
 		{
-			if (!frameUserData.lightingBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.lightingBuffer);
-			if (!frameUserData.lightCullingBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.lightCullingBuffer);
-			if (!frameUserData.gpuCullingObjectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingObjectBuffer);
-			if (!frameUserData.gpuCullingIndirectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingIndirectBuffer);
-			if (!frameUserData.gpuCullingDrawCountBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingDrawCountBuffer);
-			if (!frameUserData.gpuCullingStatsBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingStatsBuffer);
-			if (!frameUserData.gpuCullingUniformBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingUniformBuffer);
-			if (!frameUserData.gpuCullingResultBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingResultBuffer);
-			if (!frameUserData.gpuCullingStatsStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingStatsStaging);
-			if (!frameUserData.gpuCullingDrawCountStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingDrawCountStaging);
-			if (!frameUserData.gpuCullingResultStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingResultStaging);
-			if (!frameUserData.shadowCullingObjectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingObjectBuffer);
-			if (!frameUserData.shadowCullingIndirectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingIndirectBuffer);
-			if (!frameUserData.shadowCullingDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingDrawDataBuffer);
-			if (!frameUserData.mdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.mdiDrawDataBuffer);
-			if (!frameUserData.gbufferMdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gbufferMdiDrawDataBuffer);
-			if (!frameUserData.depthMdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.depthMdiDrawDataBuffer);
-			if (!frameUserData.gpuDrivenPersistentIndirectStreamBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuDrivenPersistentIndirectStreamBuffer);
-			frameUserData.transientAllocator.destroy();
+			if (!frameUserData.lightingBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.lightingBuffer);
+			if (!frameUserData.lightCullingBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.lightCullingBuffer);
+			if (!frameUserData.gpuCullingObjectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gpuCullingObjectBuffer);
+			if (!frameUserData.visibility.indirectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.indirectBuffer);
+			if (!frameUserData.visibility.drawCountBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.drawCountBuffer);
+			if (!frameUserData.visibility.statsBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.statsBuffer);
+			if (!frameUserData.gpuCullingUniformBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gpuCullingUniformBuffer);
+			if (!frameUserData.visibility.resultBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.resultBuffer);
+			if (!frameUserData.visibility.statsStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.statsStaging);
+			if (!frameUserData.visibility.drawCountStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.drawCountStaging);
+			if (!frameUserData.visibility.resultStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.resultStaging);
+			if (!frameUserData.shadowCullingObjectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingObjectBuffer);
+			if (!frameUserData.shadowCullingIndirectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingIndirectBuffer);
+			if (!frameUserData.shadowCullingDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingDrawDataBuffer);
+			if (!frameUserData.mdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.mdiDrawDataBuffer);
+			if (!frameUserData.gbufferMdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gbufferMdiDrawDataBuffer);
+			if (!frameUserData.depthMdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.depthMdiDrawDataBuffer);
+			if (!frameUserData.gpuDrivenPersistentIndirectStreamBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gpuDrivenPersistentIndirectStreamBuffer);
 		}
 		m_perFrame.frameUserData.clear();
 
 		if (!m_device.vertexBuffer.isNull())
-			m_device.device->destroyBuffer(m_device.vertexBuffer);
+			m_runtime.device().destroyBuffer(m_device.vertexBuffer);
 		if (!m_device.pointsBuffer.isNull())
-			m_device.device->destroyBuffer(m_device.pointsBuffer);
+			m_runtime.device().destroyBuffer(m_device.pointsBuffer);
 		std::vector<TextureHandle> texturesToDestroy;
 		m_materials.texturePool.forEachActive(
 			[&](TextureHandle handle, const MaterialResources::TextureRecord&)
@@ -1147,11 +1163,11 @@ namespace demo
 			{
 				if (!textureCold->ownedTextureView.isNull())
 				{
-					m_device.device->destroyTextureView(textureCold->ownedTextureView);
+					m_runtime.device().destroyTextureView(textureCold->ownedTextureView);
 				}
 				if (!textureCold->ownedTexture.isNull())
 				{
-					m_device.device->destroyTexture(textureCold->ownedTexture);
+					m_runtime.device().destroyTexture(textureCold->ownedTexture);
 				}
 			}
 			m_materials.texturePool.destroy(handle);
@@ -1175,21 +1191,21 @@ namespace demo
 		m_imguiRenderer.shutdown();
 
 		m_meshPool.deinit();
-		freeRhiStagingBuffers(m_device.device.get(), m_device.rhiStagingBuffers);
-		if (m_device.device)
+		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
+		if (m_runtime.devicePtr())
 		{
 			// RHI destroy calls above enqueue owned native resources for delayed physical
 			// destruction; VulkanDevice::deinit drains them before destroying its allocator.
-			m_device.device->waitIdle();
+			m_runtime.device().waitIdle();
 		}
-		m_perFrame.uploadManager.shutdown();
-		m_perFrame.frameScheduler.shutdown();
+		m_runtime.shutdownFrames();
 		m_perFrame.activeCommandBuffer = nullptr;
-		surface.deinit();
-		if (m_device.device)
+		if (surface != nullptr)
+			surface->deinit();
+		if (m_runtime.devicePtr())
 		{
-			m_device.device->deinit();
-			m_device.device.reset();
+			m_runtime.device().deinit();
+			m_runtime.shutdown();
 		}
 	}
 
@@ -1201,39 +1217,22 @@ namespace demo
 
 	void RenderDevice::setVSync(bool enabled)
 	{
-		m_swapchainDependent.vSync = enabled;
-		if (m_swapchainDependent.swapchain == nullptr)
-		{
-			return;
-		}
-
-		m_swapchainDependent.swapchain->setVSync(enabled);
+		m_presentation.setVSync(enabled);
 	}
 
 	void RenderDevice::setFullscreen(bool enabled, void* platformHandle)
 	{
-		if (m_swapchainDependent.swapchain == nullptr)
-		{
-			return;
-		}
-
-		m_swapchainDependent.swapchain->setFullscreen(enabled, platformHandle);
-		m_swapchainDependent.swapchain->requestRebuild();
+		m_presentation.setFullscreen(enabled, platformHandle);
 	}
 
 	const char* RenderDevice::getSwapchainPresentModeName() const
 	{
-		if (m_swapchainDependent.swapchain == nullptr)
-		{
-			return "Unavailable";
-		}
-
-		return m_swapchainDependent.swapchain->getPresentModeName();
+		return m_presentation.presentModeName();
 	}
 
 	TextureHandle RenderDevice::getViewportTextureHandle() const
 	{
-		return m_materials.viewportTextureHandle;
+		return m_device.viewportTextureHandle;
 	}
 
 	ImTextureID RenderDevice::getViewportTextureID(TextureHandle handle) const
@@ -1401,7 +1400,7 @@ namespace demo
 
 	PipelineHandle RenderDevice::getGPUCullingPipelineHandle() const
 	{
-		return m_gpuCullingPipeline;
+		return m_visibilityResources.cullingPipeline;
 	}
 
 	void RenderDevice::updateGPUCullingDepthPyramidArgumentTable(uint32_t frameIndex,
@@ -1415,18 +1414,9 @@ namespace demo
 			return;
 		}
 
-		std::array<rhi::ArgumentWrite, shaderio::LDepthPyramidMaxMips> writes{};
-		for (uint32_t i = 0; i < static_cast<uint32_t>(writes.size()); ++i)
-		{
-			writes[i] = rhi::ArgumentWrite{
-				.binding = 5,
-				.arrayElement = i,
-				.type = rhi::ArgumentType::sampledTexture,
-				.textureView = mipViews[std::min(i, mipCount - 1u)],
-				.accessIntent = rhi::ArgumentAccessIntent::readWrite,
-			};
-		}
-		m_device.device->updateArgumentTable(m_device.gpuCullingArgumentTables[frameIndex], writes);
+		// A301: the binding layout of the culling bind group belongs to the visibility module.
+		writeCullingDepthPyramidBinding(m_runtime.device(), m_device.gpuCullingArgumentTables[frameIndex],
+		                                mipViews, mipCount);
 	}
 	uint32_t RenderDevice::getShadowCullingMeshCapacity(uint32_t frameIndex) const
 	{
@@ -1439,17 +1429,17 @@ namespace demo
 
 	rhi::TextureHandle RenderDevice::getCurrentSwapchainTextureHandle() const
 	{
-		if (m_swapchainDependent.swapchain == nullptr || !m_swapchainDependent.hasAcquiredImage)
+		if (m_presentation.swapchain == nullptr || !m_presentation.hasAcquiredImage)
 		{
 			return {};
 		}
-		return m_swapchainDependent.swapchain->currentTexture();
+		return m_presentation.swapchain->currentTexture();
 	}
 
 	rhi::TextureViewHandle RenderDevice::getOrRegisterSwapchainViewHandle(uint32_t idx) const
 	{
-		return m_swapchainDependent.swapchain != nullptr
-			? m_swapchainDependent.swapchain->textureView(idx)
+		return m_presentation.swapchain != nullptr
+			? m_presentation.swapchain->textureView(idx)
 			: rhi::TextureViewHandle{};
 	}
 	rhi::TextureViewHandle RenderDevice::getOutputTextureView() const
@@ -1544,7 +1534,7 @@ namespace demo
 			if (!prepareFrameResources())
 				return false;
 
-			const uint32_t preparedFrameIndex = m_perFrame.frameScheduler.currentFrameIndex();
+			const uint32_t preparedFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
 			ASSERT(preparedFrameIndex < m_perFrame.frameUserData.size(),
 			       "Prepared frame index must map to frame user data");
 			if (onFrameSlotReady)
@@ -1552,7 +1542,7 @@ namespace demo
 				demo::profiling::ScopedCpuRange frameSlotReadyRange(
 					"RendererPreRecord.FrameSlotReadyCallback");
 				onFrameSlotReady(preparedFrameIndex);
-				ASSERT(m_perFrame.frameScheduler.currentFrameIndex() == preparedFrameIndex,
+				ASSERT(m_runtime.frameScheduler.currentFrameIndex() == preparedFrameIndex,
 				       "Frame-slot callback must not advance the frame ring");
 			}
 
@@ -1604,12 +1594,12 @@ namespace demo
 
 		rhi::TextureHandle targetHandle;
 		rhi::TextureViewHandle targetView;
-		if (m_swapchainDependent.swapchain && m_swapchainDependent.swapchain->frameGenerationActive())
+		if (m_presentation.swapchain && m_presentation.swapchain->frameGenerationActive())
 		{
 			// FG: draw ImGui into the screen-space overlay (never interpolated); the
 			// present thread alpha-blends it onto each drawable after the copy.
-			targetHandle = m_swapchainDependent.swapchain->frameGenerationUiOverlayTexture();
-			targetView = m_swapchainDependent.swapchain->frameGenerationUiOverlayView();
+			targetHandle = m_presentation.swapchain->frameGenerationUiOverlayTexture();
+			targetView = m_presentation.swapchain->frameGenerationUiOverlayView();
 			if (!targetHandle.isNull())
 			{
 				const rhi::TextureSubresourceRange range{rhi::TextureAspect::color, 0, 1, 0, 1};
@@ -1621,7 +1611,7 @@ namespace demo
 		else
 		{
 			targetHandle = getCurrentSwapchainTextureHandle();
-			const uint32_t imageIndex = m_swapchainDependent.currentImageIndex;
+			const uint32_t imageIndex = m_presentation.currentImageIndex;
 			targetView = getOrRegisterSwapchainViewHandle(imageIndex);
 		}
 		if (targetHandle.isNull() || targetView.isNull())
@@ -1633,31 +1623,29 @@ namespace demo
 			targetHandle,
 			targetView,
 			m_swapchainDependent.windowSize,
-			m_perFrame.frameScheduler.currentFrameIndex());
+			m_runtime.frameScheduler.currentFrameIndex());
 	}
 	void RenderDevice::createFrameSubmission(uint32_t numFrames)
 	{
-		m_perFrame.frameScheduler.init(*m_device.device, numFrames);
-		m_perFrame.uploadManager.init(*m_device.device, numFrames);
+		m_runtime.initFrames(numFrames, kPerFrameTransientAllocatorSize);
 
 		m_perFrame.frameUserData.resize(numFrames);
 		m_frameSlotSubmissions.assign(numFrames, rhi::SubmissionToken{});
 		for (auto& frameUserData : m_perFrame.frameUserData)
 		{
-			frameUserData.transientAllocator.init(*m_device.device, kPerFrameTransientAllocatorSize);
-			frameUserData.lightingBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+			frameUserData.lightingBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 				.size = sizeof(shaderio::LightingUniforms),
 				.usage = rhi::BufferUsageFlags::uniform,
 				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 				.debugName = "lightingBuffer",
 			});
-			frameUserData.lightCullingBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+			frameUserData.lightCullingBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 				.size = sizeof(shaderio::LightCullingUniforms),
 				.usage = rhi::BufferUsageFlags::uniform,
 				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 				.debugName = "lightCullingBuffer",
 			});
-			frameUserData.gpuCullingUniformBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+			frameUserData.gpuCullingUniformBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 				.size = sizeof(shaderio::GPUCullingUniforms),
 				.usage = rhi::BufferUsageFlags::uniform,
 				.memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -1671,7 +1659,8 @@ namespace demo
 			frameUserData.lightingBufferRHI = frameUserData.lightingBuffer;
 			frameUserData.lightCullingBufferRHI = frameUserData.lightCullingBuffer;
 			frameUserData.gpuCullingUniformBufferRHI = frameUserData.gpuCullingUniformBuffer;
-			frameUserData.transientBufferRHI = frameUserData.transientAllocator.getBufferHandle();
+			frameUserData.transientBufferRHI = m_runtime.frameScheduler.transientAllocator(
+				static_cast<uint32_t>(&frameUserData - m_perFrame.frameUserData.data())).getBufferHandle();
 		}
 
 		m_perFrame.frameCounter = 1;
@@ -1688,17 +1677,17 @@ namespace demo
 			rebuildSwapchainDependentResources();
 		}
 
-		ASSERT(m_perFrame.frameScheduler.frameCount() != 0,
+		ASSERT(m_runtime.frameScheduler.frameCount() != 0,
 		       "Per-frame FrameScheduler must be initialized");
 
 		{
 			demo::profiling::ScopedCpuRange beginFrameRange(
 				"PrepareFrameResources.BeginFrame");
 			m_perFrame.activeCommandBuffer =
-				&m_perFrame.frameScheduler.beginFrame();
+				&m_runtime.frameScheduler.beginFrame();
 		}
 
-		const uint32_t currentFrameIndex = m_perFrame.frameScheduler.currentFrameIndex();
+		const uint32_t currentFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
 		ASSERT(currentFrameIndex < m_perFrame.frameUserData.size(), "Current frame index must map to frame user data");
 		{
 			demo::profiling::ScopedCpuRange syncMaterialRange("PrepareFrameResources.SyncMaterialArgumentTable");
@@ -1716,16 +1705,16 @@ namespace demo
 		}
 		{
 			demo::profiling::ScopedCpuRange resetTransientRange("PrepareFrameResources.ResetTransientAllocator");
-			frameUserData.transientAllocator.reset();
-			// This frame index's fence has been waited on, so last cycle's temporary bind
-			// groups are idle and safe to recycle before new ones are created this frame.
+			// The frame slot's transient allocator was reset in FrameScheduler::beginFrame
+			// after waiting this slot's submission token. Only recycle this slot's
+			// temporary bind groups here.
 			for (const rhi::ArgumentTableHandle handle : frameUserData.transientArgumentTables)
 			{
 				destroyArgumentTable(handle);
 			}
 			frameUserData.transientArgumentTables.clear();
 		}
-		m_swapchainDependent.hasAcquiredImage = false;
+		m_presentation.hasAcquiredImage = false;
 
 		return true;
 	}
@@ -1733,36 +1722,13 @@ namespace demo
 	bool RenderDevice::acquireSwapchainImageForPresent()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.AcquireSwapchainImage");
-		ASSERT(m_swapchainDependent.swapchain != nullptr,
+		if (m_headless)
+			return false;
+		ASSERT(m_presentation.swapchain != nullptr,
 		       "Swapchain must exist before late acquire");
 
-		m_swapchainDependent.hasAcquiredImage = false;
-		m_swapchainDependent.acquireWaitPoint = {};
-		m_swapchainDependent.renderCompleteSignal = {};
-
-		const rhi::AcquireResult acquireResult =
-			m_swapchainDependent.swapchain->acquireNextImage();
-		if (acquireResult.status == rhi::AcquireResult::Status::outOfDate
-			|| acquireResult.status == rhi::AcquireResult::Status::notReady)
-		{
-			if (m_swapchainDependent.swapchain->needsRebuild())
-				m_swapchainDependent.swapchain->requestRebuild();
-			return false;
-		}
-
-		m_swapchainDependent.currentImageIndex = acquireResult.imageIndex;
-		m_swapchainDependent.acquireWaitPoint = acquireResult.waitPoint;
-		m_swapchainDependent.renderCompleteSignal = acquireResult.signalPoint;
-		if (m_swapchainDependent.currentImageIndex
-			>= m_swapchainDependent.imageStates.size())
-		{
-			m_swapchainDependent.imageStates.resize(
-				m_swapchainDependent.currentImageIndex + 1u,
-				rhi::ResourceState::Undefined);
-		}
-
-		m_swapchainDependent.hasAcquiredImage = true;
-		return true;
+		// Presentation owns acquire/present state; it never blocks the GPU.
+		return m_presentation.acquire();
 	}
 	void RenderDevice::createIBLResources(rhi::CommandBuffer& cmd)
 	{
@@ -1790,7 +1756,7 @@ namespace demo
 			LOGW("%s", m_device.iblEnvironmentStatus.c_str());
 			return;
 		}
-		if (!m_device.device->isFormatSupported(ktxTexture.format, rhi::FormatFeatureFlag::sampledImage))
+		if (!m_runtime.device().isFormatSupported(ktxTexture.format, rhi::FormatFeatureFlag::sampledImage))
 		{
 			m_device.iblEnvironmentStatus = "Unsupported IBL KTX2 format: " + std::string(
 				formatDisplayName(ktxTexture.format));
@@ -1845,7 +1811,7 @@ namespace demo
 		}
 
 		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
-		writeHostVisibleBuffer(*m_device.device, frameUserData.lightingBuffer, &lightingUniforms,
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.lightingBuffer, &lightingUniforms,
 		                       sizeof(lightingUniforms));
 	}
 
@@ -1858,21 +1824,21 @@ namespace demo
 		}
 
 		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
-		writeHostVisibleBuffer(*m_device.device, frameUserData.lightCullingBuffer, &cullingUniforms,
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.lightCullingBuffer, &cullingUniforms,
 		                       sizeof(cullingUniforms));
 	}
 
 	void RenderDevice::waitForAllFrameSlots()
 	{
-		if (m_perFrame.frameScheduler.frameCount() == 0)
+		if (m_runtime.frameScheduler.frameCount() == 0)
 		{
 			return;
 		}
 
-		const uint32_t frameCount = m_perFrame.frameScheduler.frameCount();
+		const uint32_t frameCount = m_runtime.frameScheduler.frameCount();
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
-			m_perFrame.frameScheduler.waitForFrame(i);
+			m_runtime.frameScheduler.waitForFrame(i);
 		}
 	}
 
@@ -1917,7 +1883,7 @@ namespace demo
 		const uint64_t rowPitch = static_cast<uint64_t>(extent.width) * bytesPerPixel;
 		const uint64_t bufferBytes = rowPitch * extent.height;
 
-		rhi::BufferHandle staging = m_device.device->createBuffer(rhi::BufferDesc{
+		rhi::BufferHandle staging = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = bufferBytes,
 			.usage = rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
@@ -1937,7 +1903,7 @@ namespace demo
 			.baseArrayLayer = 0,
 			.layerCount = 1,
 		};
-		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
+		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
 			const std::array<rhi::TextureBarrier, 1> toTransferSrc{
 				rhi::TextureBarrier{
 					.texture = image,
@@ -1971,10 +1937,10 @@ namespace demo
 
 		// Wait on uploadManager's own graphics ring (which recorded the copy above),
 		// not frameScheduler's ring, before mapping and destroying the staging buffer.
-		m_perFrame.uploadManager.flush(true);
+		m_runtime.uploadManager.flush(true);
 
 		const rhi::Result<rhi::MappedBufferRange> mapped =
-			m_device.device->mapBufferRange(staging, rhi::BufferMapDesc{
+			m_runtime.device().mapBufferRange(staging, rhi::BufferMapDesc{
 				.offset = 0,
 				.size = bufferBytes,
 				.mode = rhi::BufferMapMode::read,
@@ -2023,14 +1989,14 @@ namespace demo
 				}
 				std::fclose(file);
 			}
-			m_device.device->unmapBuffer(staging);
+			m_runtime.device().unmapBuffer(staging);
 		}
 		else
 		{
 			LOGW("flushPendingOutputTextureHdrDump: staging map failed");
 		}
 
-		m_device.device->destroyBuffer(staging);
+		m_runtime.device().destroyBuffer(staging);
 		if (!written)
 		{
 			LOGW("flushPendingOutputTextureHdrDump: write failed for %s",
@@ -2063,7 +2029,7 @@ namespace demo
 		const uint64_t bufferBytes = rowPitch * extent.height;
 		const bool sourceIsBgra = getOutputTextureFormat() == rhi::TextureFormat::bgra8Unorm;
 
-		rhi::BufferHandle staging = m_device.device->createBuffer(rhi::BufferDesc{
+		rhi::BufferHandle staging = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = bufferBytes,
 			.usage = rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
@@ -2079,7 +2045,7 @@ namespace demo
 		// Recorded on the upload manager's own graphics submission, which waits for its slot
 		// before reusing it. That keeps this copy off the frame ring entirely, so it cannot
 		// collide with the frame that is currently in flight.
-		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
+		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
 			const std::array<rhi::TextureBarrier, 1> toTransferSrc{
 				rhi::TextureBarrier{
 					.texture = outputImage,
@@ -2104,10 +2070,10 @@ namespace demo
 		// execute() submits on the upload manager's own token (outside frameScheduler's ring), so
 		// waitForAllFrames() alone did not wait for the copy submission to finish — causing torn/
 		// black top scanlines in PNG dumps when the CPU mapped staging ahead of the GPU blit.
-		m_device.device->waitIdle();
+		m_runtime.device().waitIdle();
 
 		const rhi::Result<rhi::MappedBufferRange> mapped =
-			m_device.device->mapBufferRange(staging, rhi::BufferMapDesc{
+			m_runtime.device().mapBufferRange(staging, rhi::BufferMapDesc{
 				.offset = 0,
 				.size = bufferBytes,
 				.mode = rhi::BufferMapMode::read,
@@ -2127,7 +2093,7 @@ namespace demo
 				rgba[index + 2u] = sourceIsBgra ? source[index + 0u] : source[index + 2u];
 				rgba[index + 3u] = source[index + 3u];
 			}
-			m_device.device->unmapBuffer(staging);
+			m_runtime.device().unmapBuffer(staging);
 			written = stbi_write_png(m_pendingFrameDumpPath.c_str(),
 			                         static_cast<int>(extent.width),
 			                         static_cast<int>(extent.height),
@@ -2140,7 +2106,7 @@ namespace demo
 			LOGW("flushPendingOutputTextureDump: staging map failed");
 		}
 
-		m_device.device->destroyBuffer(staging);
+		m_runtime.device().destroyBuffer(staging);
 		if (written)
 		{
 			LOGI("flushPendingOutputTextureDump: wrote %s (%ux%u, %s)",
@@ -2206,34 +2172,35 @@ namespace demo
 			return;
 		}
 
-		if (!frameUserData.gpuCullingObjectBuffer.isNull() || !frameUserData.gpuCullingIndirectBuffer.isNull()
-			|| !frameUserData.gpuCullingDrawCountBuffer.isNull()
-			|| !frameUserData.gpuCullingStatsBuffer.isNull() || !frameUserData.gpuCullingResultBuffer.isNull()
-			|| !frameUserData.gpuCullingStatsStaging.isNull() || !frameUserData.gpuCullingDrawCountStaging.isNull()
-			|| !frameUserData.gpuCullingResultStaging.isNull())
+		++m_visibilityResources.diagnostics.ringAllocations;
+		if (!frameUserData.gpuCullingObjectBuffer.isNull() || !frameUserData.visibility.indirectBuffer.isNull()
+			|| !frameUserData.visibility.drawCountBuffer.isNull()
+			|| !frameUserData.visibility.statsBuffer.isNull() || !frameUserData.visibility.resultBuffer.isNull()
+			|| !frameUserData.visibility.statsStaging.isNull() || !frameUserData.visibility.drawCountStaging.isNull()
+			|| !frameUserData.visibility.resultStaging.isNull())
 		{
 			// These per-frame buffers are consumed by submitted graphics work and some
 			// passes read the previous frame's culling outputs. When scene switches force
 			// a capacity jump, retire the whole frame ring before destroying buffers.
 			waitForAllFrameSlots();
 		}
-		if (!frameUserData.gpuCullingObjectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingObjectBuffer);
-		if (!frameUserData.gpuCullingIndirectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingIndirectBuffer);
-		if (!frameUserData.gpuCullingDrawCountBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingDrawCountBuffer);
-		if (!frameUserData.gpuCullingStatsBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingStatsBuffer);
-		if (!frameUserData.gpuCullingResultBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingResultBuffer);
-		if (!frameUserData.gpuCullingStatsStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingStatsStaging);
-		if (!frameUserData.gpuCullingDrawCountStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingDrawCountStaging);
-		if (!frameUserData.gpuCullingResultStaging.isNull()) m_device.device->destroyBuffer(frameUserData.gpuCullingResultStaging);
+		if (!frameUserData.gpuCullingObjectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gpuCullingObjectBuffer);
+		if (!frameUserData.visibility.indirectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.indirectBuffer);
+		if (!frameUserData.visibility.drawCountBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.drawCountBuffer);
+		if (!frameUserData.visibility.statsBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.statsBuffer);
+		if (!frameUserData.visibility.resultBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.resultBuffer);
+		if (!frameUserData.visibility.statsStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.statsStaging);
+		if (!frameUserData.visibility.drawCountStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.drawCountStaging);
+		if (!frameUserData.visibility.resultStaging.isNull()) m_runtime.device().destroyBuffer(frameUserData.visibility.resultStaging);
 
-		frameUserData.gpuCullingObjectBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.gpuCullingObjectBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullObject) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 			.allowGpuAddress = true,
 			.debugName = "gpuCullingObjectBuffer",
 		});
-		frameUserData.gpuCullingIndirectBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.indirectBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = static_cast<uint64_t>(getGPUCullingIndirectCommandStride()) * requiredCapacity * 4u,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::indirect
 			       | rhi::BufferUsageFlags::transferDst
@@ -2242,7 +2209,7 @@ namespace demo
 			.allowGpuAddress = true,
 			.debugName = "gpuCullingIndirectBuffer",
 		});
-		frameUserData.gpuCullingDrawCountBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.drawCountBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullDrawCounts),
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::indirect
 			       | rhi::BufferUsageFlags::transferDst | rhi::BufferUsageFlags::transferSrc
@@ -2251,7 +2218,7 @@ namespace demo
 			.allowGpuAddress = true,
 			.debugName = "gpuCullingDrawCountBuffer",
 		});
-		frameUserData.gpuCullingStatsBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.statsBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullStats),
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferDst
 			       | rhi::BufferUsageFlags::transferSrc | rhi::BufferUsageFlags::shaderDeviceAddress,
@@ -2259,7 +2226,7 @@ namespace demo
 			.allowGpuAddress = true,
 			.debugName = "gpuCullingStatsBuffer",
 		});
-		frameUserData.gpuCullingResultBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.resultBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(uint32_t) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferSrc
 			       | rhi::BufferUsageFlags::shaderDeviceAddress,
@@ -2268,33 +2235,33 @@ namespace demo
 			.debugName = "gpuCullingResultBuffer",
 		});
 		// gpuToCpu staging: GPUDrivenCullingPass copies the device-local outputs here after culling.
-		frameUserData.gpuCullingStatsStaging = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.statsStaging = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullStats),
 			.usage = rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
 			.debugName = "gpuCullingStatsStaging",
 		});
-		frameUserData.gpuCullingDrawCountStaging = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.drawCountStaging = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullDrawCounts),
 			.usage = rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
 			.debugName = "gpuCullingDrawCountStaging",
 		});
-		frameUserData.gpuCullingResultStaging = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.visibility.resultStaging = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(uint32_t) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::transferDst,
 			.memoryUsage = rhi::MemoryUsage::gpuToCpu,
 			.debugName = "gpuCullingResultStaging",
 		});
 		frameUserData.gpuCullingMeshCapacity = requiredCapacity;
-		frameUserData.gpuCullingResults.resize(requiredCapacity, shaderio::LGPUCullResultVisible);
+		frameUserData.visibility.results.resize(requiredCapacity, shaderio::LGPUCullResultVisible);
 		frameUserData.gpuCullingScratchObjects.resize(requiredCapacity);
 
-		frameUserData.gpuCullingIndirectBufferRHI = frameUserData.gpuCullingIndirectBuffer;
-		frameUserData.gpuCullingDrawCountBufferRHI = frameUserData.gpuCullingDrawCountBuffer;
+		frameUserData.visibility.indirectBufferRHI = frameUserData.visibility.indirectBuffer;
+		frameUserData.visibility.drawCountBufferRHI = frameUserData.visibility.drawCountBuffer;
 		frameUserData.gpuCullingObjectBufferRHI = frameUserData.gpuCullingObjectBuffer;
-		frameUserData.gpuCullingStatsBufferRHI = frameUserData.gpuCullingStatsBuffer;
-		frameUserData.gpuCullingResultBufferRHI = frameUserData.gpuCullingResultBuffer;
+		frameUserData.visibility.statsBufferRHI = frameUserData.visibility.statsBuffer;
+		frameUserData.visibility.resultBufferRHI = frameUserData.visibility.resultBuffer;
 	}
 
 	void RenderDevice::updateGPUCullingBuffers(uint32_t frameIndex, const RenderParams& params)
@@ -2307,12 +2274,12 @@ namespace demo
 
 		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
 		const bool useExternalPersistentObjects =
-			params.gpuDrivenSceneView != nullptr
-			&& params.gpuDrivenSceneView->usePersistentCullingObjects
-			&& params.gpuDrivenSceneView->gpuCullObjectBuffer.isValid()
-			&& params.gpuDrivenSceneView->objectCount > 0;
+			params.visibilityInputs != nullptr
+			&& params.visibilityInputs->usePersistentCullingObjects
+			&& params.visibilityInputs->gpuCullObjectBuffer.isValid()
+			&& params.visibilityInputs->objectCount > 0;
 		const uint32_t objectCount = useExternalPersistentObjects
-			                             ? params.gpuDrivenSceneView->objectCount
+			                             ? params.visibilityInputs->objectCount
 			                             : (params.gltfModel != nullptr
 				                                ? static_cast<uint32_t>(params.gltfModel->meshes.size())
 				                                : 0u);
@@ -2320,9 +2287,9 @@ namespace demo
 		ensureGPUCullingBuffers(frameUserData, objectCount);
 
 		if (frameUserData.gpuCullingObjectBuffer.isNull()
-			|| frameUserData.gpuCullingIndirectBuffer.isNull()
-			|| frameUserData.gpuCullingDrawCountBuffer.isNull()
-			|| frameUserData.gpuCullingStatsBuffer.isNull())
+			|| frameUserData.visibility.indirectBuffer.isNull()
+			|| frameUserData.visibility.drawCountBuffer.isNull()
+			|| frameUserData.visibility.statsBuffer.isNull())
 		{
 			return;
 		}
@@ -2332,18 +2299,18 @@ namespace demo
 		// GPUSceneRegistry / GPUMeshletBuffer; mirror them directly each frame.
 		frameUserData.externalGPUCullingObjectBufferRHI =
 			useExternalPersistentObjects
-				? params.gpuDrivenSceneView->gpuCullObjectBuffer
+				? params.visibilityInputs->gpuCullObjectBuffer
 				: rhi::BufferHandle{};
 		frameUserData.externalGPUCullingMeshletBufferRHI =
 			useExternalPersistentObjects
-				? params.gpuDrivenSceneView->gpuCullMeshletBuffer
+				? params.visibilityInputs->gpuCullMeshletBuffer
 				: rhi::BufferHandle{};
 		frameUserData.externalGPUCullingSceneObjectBufferRHI =
 			useExternalPersistentObjects
-				? params.gpuDrivenSceneView->gpuCullSceneObjectBuffer
+				? params.visibilityInputs->gpuCullSceneObjectBuffer
 				: rhi::BufferHandle{};
 		frameUserData.externalGPUCullingObjectBufferAddress =
-			useExternalPersistentObjects ? params.gpuDrivenSceneView->gpuCullObjectBufferAddress : rhi::GpuPtr{};
+			useExternalPersistentObjects ? params.visibilityInputs->gpuCullObjectBufferAddress : rhi::GpuPtr{};
 		frameUserData.useExternalGPUCullingMeshletData =
 			useExternalPersistentObjects
 			&& frameUserData.externalGPUCullingMeshletBufferRHI.isValid()
@@ -2351,9 +2318,9 @@ namespace demo
 		frameUserData.gpuCullingSourceModel = useExternalPersistentObjects ? nullptr : params.gltfModel;
 		frameUserData.gpuCullingObjectCount = objectCount;
 		m_externalGPUCullingOverlayObjects =
-			useExternalPersistentObjects ? params.gpuDrivenSceneView->overlayObjects : nullptr;
+			useExternalPersistentObjects ? params.visibilityInputs->overlayObjects : nullptr;
 		m_externalGPUCullingOverlayObjectCount =
-			useExternalPersistentObjects ? params.gpuDrivenSceneView->overlayObjectCount : 0;
+			useExternalPersistentObjects ? params.visibilityInputs->overlayObjectCount : 0;
 		updateGPUCullingArgumentTable(frameIndex);
 
 		frameUserData.gpuCullingScratchObjects.resize(objectCount);
@@ -2392,14 +2359,14 @@ namespace demo
 
 		if (!useExternalPersistentObjects && !objects.empty())
 		{
-			writeHostVisibleBuffer(*m_device.device, frameUserData.gpuCullingObjectBuffer, objects.data(),
+			writeHostVisibleBuffer(m_runtime.device(), frameUserData.gpuCullingObjectBuffer, objects.data(),
 			                       sizeof(shaderio::GPUCullObject) * objects.size());
 		}
 
 
 
 		const shaderio::GPUCullingUniforms uniforms = buildGPUCullingUniforms(params, objectCount);
-		writeHostVisibleBuffer(*m_device.device, frameUserData.gpuCullingUniformBuffer, &uniforms, sizeof(uniforms));
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.gpuCullingUniformBuffer, &uniforms, sizeof(uniforms));
 	}
 
 	void RenderDevice::ensureShadowCullingBuffers(PerFrameResources::FrameUserData& frameUserData,
@@ -2420,18 +2387,18 @@ namespace demo
 			// frame slots have retired.
 			waitForAllFrameSlots();
 		}
-		if (!frameUserData.shadowCullingObjectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingObjectBuffer);
-		if (!frameUserData.shadowCullingIndirectBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingIndirectBuffer);
-		if (!frameUserData.shadowCullingDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.shadowCullingDrawDataBuffer);
+		if (!frameUserData.shadowCullingObjectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingObjectBuffer);
+		if (!frameUserData.shadowCullingIndirectBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingIndirectBuffer);
+		if (!frameUserData.shadowCullingDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.shadowCullingDrawDataBuffer);
 
-		frameUserData.shadowCullingObjectBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.shadowCullingObjectBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::ShadowCullObject) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 			.allowGpuAddress = true,
 			.debugName = "shadowCullingObjectBuffer",
 		});
-		frameUserData.shadowCullingIndirectBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.shadowCullingIndirectBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = static_cast<uint64_t>(getGPUCullingIndirectCommandStride()) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::indirect
 			       | rhi::BufferUsageFlags::transferDst
@@ -2440,7 +2407,7 @@ namespace demo
 			.allowGpuAddress = true,
 			.debugName = "shadowCullingIndirectBuffer",
 		});
-		frameUserData.shadowCullingDrawDataBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		frameUserData.shadowCullingDrawDataBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::DrawUniforms) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -2486,7 +2453,7 @@ namespace demo
 				},
 			}
 		};
-		m_device.device->updateArgumentTable(m_device.shadowCullingArgumentTables[frameIndex], writes);
+		m_runtime.device().updateArgumentTable(m_device.shadowCullingArgumentTables[frameIndex], writes);
 	}
 
 	void RenderDevice::updateShadowCullingDrawDataArgumentTable(uint32_t frameIndex)
@@ -2536,12 +2503,12 @@ namespace demo
 		}
 
 		const uint32_t frameIndex = static_cast<uint32_t>(&frameUserData - m_perFrame.frameUserData.data());
-		ASSERT(m_perFrame.frameScheduler.frameCount() != 0
-		       && frameIndex == m_perFrame.frameScheduler.currentFrameIndex(),
+		ASSERT(m_runtime.frameScheduler.frameCount() != 0
+		       && frameIndex == m_runtime.frameScheduler.currentFrameIndex(),
 		       "GBuffer MDI draw-data growth must target the retired current frame slot");
 
-		if (!frameUserData.gbufferMdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gbufferMdiDrawDataBuffer);
-		frameUserData.gbufferMdiDrawDataBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		if (!frameUserData.gbufferMdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gbufferMdiDrawDataBuffer);
+		frameUserData.gbufferMdiDrawDataBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::DrawUniforms) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -2564,12 +2531,12 @@ namespace demo
 		}
 
 		const uint32_t frameIndex = static_cast<uint32_t>(&frameUserData - m_perFrame.frameUserData.data());
-		ASSERT(m_perFrame.frameScheduler.frameCount() != 0
-		       && frameIndex == m_perFrame.frameScheduler.currentFrameIndex(),
+		ASSERT(m_runtime.frameScheduler.frameCount() != 0
+		       && frameIndex == m_runtime.frameScheduler.currentFrameIndex(),
 		       "MDI draw-data growth must target the retired current frame slot");
 
-		if (!frameUserData.mdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.mdiDrawDataBuffer);
-		frameUserData.mdiDrawDataBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		if (!frameUserData.mdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.mdiDrawDataBuffer);
+		frameUserData.mdiDrawDataBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::DrawUniforms) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -2592,12 +2559,12 @@ namespace demo
 		}
 
 		const uint32_t frameIndex = static_cast<uint32_t>(&frameUserData - m_perFrame.frameUserData.data());
-		ASSERT(m_perFrame.frameScheduler.frameCount() != 0
-		       && frameIndex == m_perFrame.frameScheduler.currentFrameIndex(),
+		ASSERT(m_runtime.frameScheduler.frameCount() != 0
+		       && frameIndex == m_runtime.frameScheduler.currentFrameIndex(),
 		       "Depth MDI draw-data growth must target the retired current frame slot");
 
-		if (!frameUserData.depthMdiDrawDataBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.depthMdiDrawDataBuffer);
-		frameUserData.depthMdiDrawDataBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		if (!frameUserData.depthMdiDrawDataBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.depthMdiDrawDataBuffer);
+		frameUserData.depthMdiDrawDataBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::DrawUniforms) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
@@ -2624,8 +2591,8 @@ namespace demo
 			waitForAllFrameSlots();
 		}
 
-		if (!frameUserData.gpuDrivenPersistentIndirectStreamBuffer.isNull()) m_device.device->destroyBuffer(frameUserData.gpuDrivenPersistentIndirectStreamBuffer);
-		frameUserData.gpuDrivenPersistentIndirectStreamBuffer = m_device.device->createBuffer(rhi::BufferDesc{
+		if (!frameUserData.gpuDrivenPersistentIndirectStreamBuffer.isNull()) m_runtime.device().destroyBuffer(frameUserData.gpuDrivenPersistentIndirectStreamBuffer);
+		frameUserData.gpuDrivenPersistentIndirectStreamBuffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = static_cast<uint64_t>(getGPUCullingIndirectCommandStride()) * requiredCapacity,
 			.usage = rhi::BufferUsageFlags::indirect | rhi::BufferUsageFlags::storage
 			       | rhi::BufferUsageFlags::shaderDeviceAddress,
@@ -2822,9 +2789,9 @@ namespace demo
 
 		if (objectCount > 0)
 		{
-			writeHostVisibleBuffer(*m_device.device, frameUserData.shadowCullingObjectBuffer, objects.data(),
+			writeHostVisibleBuffer(m_runtime.device(), frameUserData.shadowCullingObjectBuffer, objects.data(),
 			                       sizeof(shaderio::ShadowCullObject) * objectCount);
-			writeHostVisibleBuffer(*m_device.device, frameUserData.shadowCullingDrawDataBuffer, drawData.data(),
+			writeHostVisibleBuffer(m_runtime.device(), frameUserData.shadowCullingDrawDataBuffer, drawData.data(),
 			                       sizeof(shaderio::DrawUniforms) * objectCount);
 		}
 	}
@@ -2840,7 +2807,7 @@ namespace demo
 		// Read the most recently submitted slot, never the slot being recorded now. Its staging copy
 		// was written by a submission that has been queued; it is only read once isComplete() reports
 		// that submission finished. Non-blocking: a pending slot is a skipped read, not a wait.
-		const uint32_t slotCount = m_perFrame.frameScheduler.frameCount();
+		const uint32_t slotCount = m_runtime.frameScheduler.frameCount();
 		if (slotCount == 0 || frameIndex >= slotCount || frameIndex >= m_frameSlotSubmissions.size())
 		{
 			return;
@@ -2852,18 +2819,21 @@ namespace demo
 			// Slot never submitted: no data yet. This is not a read failure.
 			return;
 		}
-		if (!m_perFrame.frameScheduler.queue().isComplete(readToken))
+		if (!m_runtime.frameScheduler.queue().isComplete(readToken))
 		{
-			++m_statsReadFailures;
+			// Not a failure: the slot still has work in flight. Counted so a runbook can
+			// tell "no data yet" from "readback broken".
+			++m_visibilityResources.readFailures;
+			++m_visibilityResources.diagnostics.readbacksPending;
 			return;
 		}
 
 		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[readSlot];
-		void* statsMapped = frameUserData.gpuCullingStatsStaging.isNull()
-			? nullptr : m_device.device->mapBuffer(frameUserData.gpuCullingStatsStaging);
+		void* statsMapped = frameUserData.visibility.statsStaging.isNull()
+			? nullptr : m_runtime.device().mapBuffer(frameUserData.visibility.statsStaging);
 		if (statsMapped == nullptr)
 		{
-			++m_statsReadFailures;
+			++m_visibilityResources.readFailures;
 			return;
 		}
 
@@ -2872,45 +2842,47 @@ namespace demo
 		std::memcpy(&statsSnapshot, statsMapped, sizeof(statsSnapshot));
 
 		shaderio::GPUCullDrawCounts drawCountSnapshot{};
-		if (!frameUserData.gpuCullingDrawCountStaging.isNull())
+		if (!frameUserData.visibility.drawCountStaging.isNull())
 		{
-			void* drawCountMapped = m_device.device->mapBuffer(frameUserData.gpuCullingDrawCountStaging);
+			void* drawCountMapped = m_runtime.device().mapBuffer(frameUserData.visibility.drawCountStaging);
 			if (drawCountMapped == nullptr)
 			{
-				++m_statsReadFailures;
+				++m_visibilityResources.readFailures;
 				return;
 			}
 			std::memcpy(&drawCountSnapshot, drawCountMapped, sizeof(drawCountSnapshot));
 		}
 
-		m_lastGPUCullingStats = statsSnapshot;
-		m_lastGPUCullingDrawCounts = drawCountSnapshot;
-		m_statsValid = true;
+		m_visibilityResources.stats = statsSnapshot;
+		m_visibilityResources.drawCounts = drawCountSnapshot;
+		m_visibilityResources.valid = true;
+		++m_visibilityResources.diagnostics.readbacks;
+		m_visibilityResources.diagnostics.readbackAgeFrames = 0;
 
-		m_lastGPUCullingOverlayObjects.clear();
+		m_visibilityResources.overlayObjects.clear();
 		if (!readOverlayObjects)
 		{
 			return;
 		}
-		if (frameUserData.gpuCullingResultStaging.isNull() || frameUserData.gpuCullingResults.empty())
+		if (frameUserData.visibility.resultStaging.isNull() || frameUserData.visibility.results.empty())
 		{
 			return;
 		}
 
 		{
-			void* resultMapped = m_device.device->mapBuffer(frameUserData.gpuCullingResultStaging);
+			void* resultMapped = m_runtime.device().mapBuffer(frameUserData.visibility.resultStaging);
 			if (resultMapped == nullptr)
 			{
 				return;
 			}
-			std::memcpy(frameUserData.gpuCullingResults.data(),
+			std::memcpy(frameUserData.visibility.results.data(),
 			            resultMapped,
-			            sizeof(uint32_t) * frameUserData.gpuCullingResults.size());
+			            sizeof(uint32_t) * frameUserData.visibility.results.size());
 		}
 
-		const size_t objectCount = std::min<size_t>(m_lastGPUCullingStats.totalCount,
-		                                            frameUserData.gpuCullingResults.size());
-		m_lastGPUCullingOverlayObjects.reserve(objectCount);
+		const size_t objectCount = std::min<size_t>(m_visibilityResources.stats.totalCount,
+		                                            frameUserData.visibility.results.size());
+		m_visibilityResources.overlayObjects.reserve(objectCount);
 		if (objectCount == 0)
 		{
 			return;
@@ -2932,7 +2904,7 @@ namespace demo
 				return;
 			}
 
-			void* objMapped = m_device.device->mapBuffer(frameUserData.gpuCullingObjectBuffer);
+			void* objMapped = m_runtime.device().mapBuffer(frameUserData.gpuCullingObjectBuffer);
 			if (objMapped == nullptr)
 			{
 				return;
@@ -2953,11 +2925,11 @@ namespace demo
 					continue;
 				}
 
-				m_lastGPUCullingOverlayObjects.push_back(GPUCullOverlayObject{
+				m_visibilityResources.overlayObjects.push_back(GPUCullOverlayObject{
 					.center = glm::vec3(object.sphereCenterRadius),
 					.radius = object.sphereCenterRadius.w,
 					.flags = object.flags,
-					.result = frameUserData.gpuCullingResults[objectIndex],
+					.result = frameUserData.visibility.results[objectIndex],
 				});
 			}
 		}
@@ -2965,17 +2937,17 @@ namespace demo
 
 	void RenderDevice::drawGPUCullingOverlay(const RenderParams& params) const
 	{
-		ImGui::Text("Visible %u / %u", m_lastGPUCullingStats.visibleCount, m_lastGPUCullingStats.totalCount);
-		ImGui::Text("Opaque %u / %u", m_lastGPUCullingStats.opaqueVisibleCount, m_lastGPUCullingStats.opaqueCount);
+		ImGui::Text("Visible %u / %u", m_visibilityResources.stats.visibleCount, m_visibilityResources.stats.totalCount);
+		ImGui::Text("Opaque %u / %u", m_visibilityResources.stats.opaqueVisibleCount, m_visibilityResources.stats.opaqueCount);
 		ImGui::Text("Transparent %u / %u",
-		            m_lastGPUCullingStats.transparentVisibleCount,
-		            m_lastGPUCullingStats.transparentCount);
-		ImGui::Text("Frustum Culled %u", m_lastGPUCullingStats.frustumCulledCount);
-		ImGui::Text("Occlusion Culled %u", m_lastGPUCullingStats.occlusionCulledCount);
+		            m_visibilityResources.stats.transparentVisibleCount,
+		            m_visibilityResources.stats.transparentCount);
+		ImGui::Text("Frustum Culled %u", m_visibilityResources.stats.frustumCulledCount);
+		ImGui::Text("Occlusion Culled %u", m_visibilityResources.stats.occlusionCulledCount);
 		ImGui::Text("Hi-Z Tested %u / %u",
-		            m_lastGPUCullingStats.hizTestedCount,
-		            m_lastGPUCullingStats.hizCandidateCount);
-		ImGui::Text("Meshlet Cone Culled %u", m_lastGPUCullingStats.meshletConeCulledCount);
+		            m_visibilityResources.stats.hizTestedCount,
+		            m_visibilityResources.stats.hizCandidateCount);
+		ImGui::Text("Meshlet Cone Culled %u", m_visibilityResources.stats.meshletConeCulledCount);
 
 		ImGui::SeparatorText("Legend");
 		const struct LegendEntry
@@ -3005,12 +2977,12 @@ namespace demo
 	{
 		destroyPassGpuProfileResources();
 
-		if (m_device.device == nullptr)
+		if (m_runtime.devicePtr() == nullptr)
 		{
 			return;
 		}
 
-		m_passGpuProfile.timestampPeriodNs = m_device.device->getTimestampPeriodNs();
+		m_passGpuProfile.timestampPeriodNs = m_runtime.device().getTimestampPeriodNs();
 		m_passGpuProfile.queryCount = static_cast<uint32_t>(passExecutor.getPassCount() * 2);
 		m_passGpuProfile.passNames.clear();
 		m_passGpuProfile.latestCpuPassDurationsMs.clear();
@@ -3037,7 +3009,7 @@ namespace demo
 		m_passGpuProfile.frames.resize(m_perFrame.frameUserData.size());
 		for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
 		{
-			frame.queryPool = m_device.device->createQueryPool(m_passGpuProfile.queryCount);
+			frame.queryPool = m_runtime.device().createQueryPool(m_passGpuProfile.queryCount);
 			frame.cpuPassDurationsMs.assign(passExecutor.getPassCount(), 0.0);
 			frame.passDurationsMs.assign(passExecutor.getPassCount(), 0.0);
 			frame.valid = false;
@@ -3047,13 +3019,13 @@ namespace demo
 
 	void RenderDevice::destroyPassGpuProfileResources()
 	{
-		if (m_device.device != nullptr)
+		if (m_runtime.devicePtr() != nullptr)
 		{
 			for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
 			{
 				if (!frame.queryPool.isNull())
 				{
-					m_device.device->destroyQueryPool(frame.queryPool);
+					m_runtime.device().destroyQueryPool(frame.queryPool);
 					frame.queryPool = {};
 				}
 				frame.cpuPassDurationsMs.clear();
@@ -3087,7 +3059,7 @@ namespace demo
 		}
 
 		std::vector<uint64_t> queryData(static_cast<size_t>(m_passGpuProfile.queryCount) * 2u, 0ull);
-		if (!m_device.device->getQueryPoolResultsWithAvailability(frame.queryPool, 0, queryData))
+		if (!m_runtime.device().getQueryPoolResultsWithAvailability(frame.queryPool, 0, queryData))
 		{
 			frame.valid = false;
 			return;
@@ -3349,7 +3321,7 @@ namespace demo
 			m_device.gpuCullingArgumentTables[frameIndex] = createArgumentTable(ArgumentTableDesc{
 				.slot = ArgumentSlot::shaderSpecific,
 				.layout = cullingLayout,
-				.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cullingLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cullingLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 				.primaryLogicalIndex = 0,
 				.debugName = "gpu-culling",
 			});
@@ -3381,7 +3353,7 @@ namespace demo
 			m_device.shadowCullingArgumentTables[frameIndex] = createArgumentTable(ArgumentTableDesc{
 				.slot = ArgumentSlot::shaderSpecific,
 				.layout = shadowLayout,
-				.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = shadowLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = shadowLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 				.primaryLogicalIndex = 0,
 				.debugName = "shadow-culling",
 			});
@@ -3419,11 +3391,11 @@ namespace demo
 		if (objectHandle.isNull()
 			|| meshletHandle.isNull()
 			|| sceneObjectHandle.isNull()
-			|| frameUserData.gpuCullingIndirectBufferRHI.isNull()
-			|| frameUserData.gpuCullingDrawCountBufferRHI.isNull()
-			|| frameUserData.gpuCullingStatsBufferRHI.isNull()
+			|| frameUserData.visibility.indirectBufferRHI.isNull()
+			|| frameUserData.visibility.drawCountBufferRHI.isNull()
+			|| frameUserData.visibility.statsBufferRHI.isNull()
 			|| frameUserData.gpuCullingUniformBufferRHI.isNull()
-			|| frameUserData.gpuCullingResultBufferRHI.isNull())
+			|| frameUserData.visibility.resultBufferRHI.isNull())
 		{
 			return;
 		}
@@ -3441,21 +3413,21 @@ namespace demo
 			.binding = 0, .type = rhi::ArgumentType::storageBuffer, .buffer = objectHandle
 		});
 		writes.push_back(rhi::ArgumentWrite{
-			.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.gpuCullingIndirectBufferRHI,
+			.binding = 1, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.visibility.indirectBufferRHI,
 			.accessIntent = rhi::ArgumentAccessIntent::readWrite
 		});
 		writes.push_back(rhi::ArgumentWrite{
-			.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.gpuCullingStatsBufferRHI,
+			.binding = 2, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.visibility.statsBufferRHI,
 			.size = sizeof(shaderio::GPUCullStats),
 			.accessIntent = rhi::ArgumentAccessIntent::readWrite
 		});
 		writes.push_back(rhi::ArgumentWrite{
-			.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.gpuCullingResultBufferRHI,
+			.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = frameUserData.visibility.resultBufferRHI,
 			.accessIntent = rhi::ArgumentAccessIntent::readWrite
 		});
 		writes.push_back(rhi::ArgumentWrite{
 			.binding = 4, .type = rhi::ArgumentType::storageBuffer,
-			.buffer = frameUserData.gpuCullingDrawCountBufferRHI, .size = sizeof(shaderio::GPUCullDrawCounts),
+			.buffer = frameUserData.visibility.drawCountBufferRHI, .size = sizeof(shaderio::GPUCullDrawCounts),
 			.accessIntent = rhi::ArgumentAccessIntent::readWrite
 		});
 		for (uint32_t i = 0; i < static_cast<uint32_t>(shaderio::LDepthPyramidMaxMips); ++i)
@@ -3478,13 +3450,13 @@ namespace demo
 			.binding = 8, .type = rhi::ArgumentType::storageBuffer, .buffer = sceneObjectHandle
 		});
 
-		m_device.device->updateArgumentTable(m_device.gpuCullingArgumentTables[frameIndex], writes);
+		m_runtime.device().updateArgumentTable(m_device.gpuCullingArgumentTables[frameIndex], writes);
 	}
 
 	void RenderDevice::createLightResources()
 	{
 		const uint32_t frameCount = std::max<uint32_t>(1U, static_cast<uint32_t>(m_perFrame.frameUserData.size()));
-		m_lightResources.init(*m_device.device,
+		m_lightResources.init(m_runtime.device(),
 		                      LightResources::CreateInfo{
 			                      .maxPointLights = 256,
 			                      .maxSpotLights = 128,
@@ -3504,14 +3476,14 @@ namespace demo
 	void RenderDevice::configureFrameGeneration(bool enabled,
 		const rhi::Swapchain::FrameGenerationDesc& desc)
 	{
-		if (m_swapchainDependent.swapchain == nullptr)
+		if (m_presentation.swapchain == nullptr)
 		{
 			return;
 		}
-		m_swapchainDependent.swapchain->setFrameGenerationEnabled(enabled);
+		m_presentation.swapchain->setFrameGenerationEnabled(enabled);
 		if (enabled)
 		{
-			m_swapchainDependent.swapchain->setFrameGenerationInputs(desc);
+			m_presentation.swapchain->setFrameGenerationInputs(desc);
 		}
 	}
 
@@ -3522,24 +3494,19 @@ namespace demo
 		{
 			if (extentChanged(m_swapchainDependent.viewportSize, requestedViewportSize.value()))
 			{
-				m_swapchainDependent.swapchain->requestRebuild();
+				m_presentation.requestRebuild();
 			}
 			m_swapchainDependent.viewportSize = requestedViewportSize.value();
 		}
 
 		bool swapchainRebuilt = false;
-		if (m_swapchainDependent.swapchain->needsRebuild())
+		if (!m_headless && m_presentation.needsRebuild())
 		{
-			m_swapchainDependent.swapchain->rebuild();
+			m_presentation.rebuild();
 			// WR-08: update authoritative format after rebuild.
-			m_swapchainDependent.swapchainImageFormat = m_swapchainDependent.swapchain->getFormat();
-			const rhi::Extent2D extent = m_swapchainDependent.swapchain->getExtent();
+			m_swapchainDependent.swapchainImageFormat = m_presentation.swapchain->getFormat();
+			const rhi::Extent2D extent = m_presentation.swapchain->getExtent();
 			m_swapchainDependent.windowSize = extent;
-			m_swapchainDependent.currentImageIndex = 0;
-			m_swapchainDependent.hasAcquiredImage = false;
-			m_swapchainDependent.imageStates.assign(
-				m_swapchainDependent.swapchain->getMaxFramesInFlight(),
-				rhi::ResourceState::Undefined);
 			swapchainRebuilt = true;
 		}
 
@@ -3554,13 +3521,13 @@ namespace demo
 		// SceneResources are referenced by every graphics pass. Before destroying and
 		// recreating them, wait for every frame slot to retire so no in-flight command
 		// buffer can still reference the old attachments.
-		const uint32_t frameCount = m_perFrame.frameScheduler.frameCount();
+		const uint32_t frameCount = m_runtime.frameScheduler.frameCount();
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
-			m_perFrame.frameScheduler.waitForFrame(i);
+			m_runtime.frameScheduler.waitForFrame(i);
 		}
 
-		m_perFrame.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
+		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
 			m_swapchainDependent.sceneResources.update(rhiCmd, m_swapchainDependent.viewportSize, m_sceneRenderScale);
 		});
@@ -3742,8 +3709,12 @@ namespace demo
 	void RenderDevice::drawFrame(rhi::CommandBuffer& cmdBuffer, const RenderParams& params, PassExecutor& passExecutor)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.DrawFrame");
-		const uint32_t currentFrameIndex = m_perFrame.frameScheduler.currentFrameIndex();
+		const uint32_t currentFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
 		auto& frameUserData = m_perFrame.frameUserData[currentFrameIndex];
+		// The frame slot owns its transient allocator; FrameScheduler::beginFrame
+		// reset it after waiting this slot's submission token.
+		TransientAllocator& transientAllocator =
+			m_runtime.frameScheduler.transientAllocator(currentFrameIndex);
 
 		{
 			demo::profiling::ScopedCpuRange buildRenderItemsRange("BuildRenderItems");
@@ -3784,8 +3755,8 @@ namespace demo
 			updateGPUCullingBuffers(currentFrameIndex, params);
 			recordGPUCullingCounterReset(
 				cmdBuffer,
-				frameUserData.gpuCullingStatsBufferRHI,
-				frameUserData.gpuCullingDrawCountBufferRHI);
+				frameUserData.visibility.statsBufferRHI,
+				frameUserData.visibility.drawCountBufferRHI);
 			updateShadowCullingBuffers(currentFrameIndex, params);
 
 			// Route through pass executor to orchestrate multi-pass rendering
@@ -3794,7 +3765,7 @@ namespace demo
 			// Only bind dynamic per-frame resources here
 			passExecutor.bindBuffer({
 				.handle = kTransientAllocatorBufferHandle,
-				.rhiBuffer = frameUserData.transientAllocator.getBufferHandle(),
+				.rhiBuffer = transientAllocator.getBufferHandle(),
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassPointLightBufferHandle,
@@ -3824,11 +3795,11 @@ namespace demo
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassGPUCullIndirectBufferHandle,
-				.rhiBuffer = frameUserData.gpuCullingIndirectBuffer,
+				.rhiBuffer = frameUserData.visibility.indirectBuffer,
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassGPUCullStatsBufferHandle,
-				.rhiBuffer = frameUserData.gpuCullingStatsBuffer,
+				.rhiBuffer = frameUserData.visibility.statsBuffer,
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassGPUCullUniformBufferHandle,
@@ -3836,7 +3807,7 @@ namespace demo
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassGPUCullResultBufferHandle,
-				.rhiBuffer = frameUserData.gpuCullingResultBuffer,
+				.rhiBuffer = frameUserData.visibility.resultBuffer,
 			});
 			m_perPass.drawStream.clear();
 		}
@@ -3846,7 +3817,7 @@ namespace demo
 		const float viewportWidth = static_cast<float>(viewportExtent.width);
 		const float viewportHeight = static_cast<float>(viewportExtent.height);
 		TransientAllocator::Allocation cameraAlloc =
-			frameUserData.transientAllocator.allocate(sizeof(shaderio::CameraUniforms), 256);
+			transientAllocator.allocate(sizeof(shaderio::CameraUniforms), 256);
 		shaderio::CameraUniforms cameraData{};
 		if (params.cameraUniforms != nullptr)
 		{
@@ -3894,15 +3865,22 @@ namespace demo
 			}
 		}
 		std::memcpy(cameraAlloc.cpuPtr, &cameraData, sizeof(cameraData));
-		frameUserData.transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
+		transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 
 		demo::PassContext context{
-			&frameUserData.transientAllocator, currentFrameIndex, m_perFrame.frameCounter, 0, &params,
+			&transientAllocator, currentFrameIndex, m_perFrame.frameCounter, 0, &params,
 			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, &cmdBuffer
 		};
 		context.executor = &passExecutor;
 		context.rtSchedule = m_rtSchedule;
 		context.introSchedule = m_introSchedule;
+		// A314: the frame owner publishes its binding environment once per frame.
+		context.passBindings = m_passBindings;
+		// A301: the visibility module's frame input travels the same way.
+		context.visibility = m_visibilityFrame;
+		m_recordingStats = {.slot = currentFrameIndex, .frameNumber = context.frameNumber};
+		m_recordingStatsToken = {};
+		context.recordingStats = &m_recordingStats;
 		resetPassGpuProfileQueries(*context.commandBuffer, currentFrameIndex);
 
 		{
@@ -3918,10 +3896,10 @@ namespace demo
 			// Update swapchain image state after rendering if this frame actually wrote a
 			// presentable image. Late-acquire frames that skipped presentation leave the
 			// swapchain ring untouched.
-			if (m_swapchainDependent.hasAcquiredImage
-				&& m_swapchainDependent.currentImageIndex < m_swapchainDependent.imageStates.size())
+			if (m_presentation.hasAcquiredImage
+				&& m_presentation.currentImageIndex < m_presentation.imageStates.size())
 			{
-				m_swapchainDependent.imageStates[m_swapchainDependent.currentImageIndex] = rhi::ResourceState::Present;
+				m_presentation.imageStates[m_presentation.currentImageIndex] = rhi::ResourceState::Present;
 			}
 		}
 	}
@@ -3929,26 +3907,27 @@ namespace demo
 	void RenderDevice::endFrame(rhi::CommandBuffer& cmdBuffer)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.EndFrame");
-		ASSERT(m_perFrame.frameScheduler.frameCount() != 0,
+		ASSERT(m_runtime.frameScheduler.frameCount() != 0,
 		       "Per-frame FrameScheduler must be initialized");
 
-		if (m_swapchainDependent.hasAcquiredImage)
 		{
 			demo::profiling::ScopedCpuRange encodePresentRange("EncodePresent");
-			m_swapchainDependent.swapchain->encodePresent(cmdBuffer);
+			m_presentation.encodePresent(cmdBuffer);
 		}
 
 		{
 			demo::profiling::ScopedCpuRange queueSubmitRange("QueueSubmit");
-			const uint32_t submittedSlot = m_perFrame.frameScheduler.currentFrameIndex();
+			const uint32_t submittedSlot = m_runtime.frameScheduler.currentFrameIndex();
 			const rhi::SubmissionToken submitted =
-				m_perFrame.frameScheduler.submitFrame(
+				m_runtime.frameScheduler.submitFrame(
 				cmdBuffer,
-				m_swapchainDependent.acquireWaitPoint,
-				m_swapchainDependent.renderCompleteSignal);
+				m_presentation.acquireWaitPoint,
+				m_presentation.renderCompleteSignal);
 			if (submittedSlot < m_frameSlotSubmissions.size())
 			{
 				m_frameSlotSubmissions[submittedSlot] = submitted;
+				if (m_recordingStats.slot == submittedSlot)
+					m_recordingStatsToken = submitted;
 			}
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			m_lastSubmittedFrameToken = submitted;
@@ -3959,15 +3938,11 @@ namespace demo
 
 		{
 			demo::profiling::ScopedCpuRange presentRange("Present");
-			const bool hadAcquiredImage = m_swapchainDependent.hasAcquiredImage;
-			const rhi::PresentResult presentResult = m_swapchainDependent.swapchain->present();
-			m_swapchainDependent.hasAcquiredImage = false;
-			if (hadAcquiredImage
-				&& (presentResult.status == rhi::PresentResult::Status::suboptimal
-					|| presentResult.status == rhi::PresentResult::Status::outOfDate))
-			{
-				m_swapchainDependent.swapchain->requestRebuild();
-			}
+			// The submit above is already queued. A failed present (suboptimal or
+			// out-of-date) must not invalidate it: the command buffer and its
+			// resources retire through the submission token. present() only reports
+			// that the swapchain needs a rebuild.
+			(void)m_presentation.present();
 		}
 		m_perFrame.frameCounter++;
 	}
@@ -4459,9 +4434,9 @@ namespace demo
 		                                 params.debugOptions.enableGPUOcclusionCulling ? 1.0f : 0.0f,
 		                                 2e-3f);
 		const bool meshletCulling =
-			params.gpuDrivenSceneView != nullptr
-			&& params.gpuDrivenSceneView->gpuCullMeshletBuffer.isValid()
-			&& params.gpuDrivenSceneView->gpuCullSceneObjectBuffer.isValid();
+			params.visibilityInputs != nullptr
+			&& params.visibilityInputs->gpuCullMeshletBuffer.isValid()
+			&& params.visibilityInputs->gpuCullSceneObjectBuffer.isValid();
 		uniforms.cullingControls = glm::vec4(params.debugOptions.enableGPUFrustumCulling ? 1.0f : 0.0f,
 		                                     params.debugOptions.enableGPUOcclusionCulling ? 1.0f : 0.0f,
 		                                     meshletCulling ? 1.0f : 0.0f,
@@ -4492,10 +4467,10 @@ namespace demo
 				     "meshletBuf=%d sceneObjBuf=%d",
 				     uniforms.cullingInfo.x, uniforms.cullingControls.x, uniforms.cullingControls.y,
 				     uniforms.cullingControls.z, uniforms.cullingControls.w,
-				     (params.gpuDrivenSceneView != nullptr
-				      && params.gpuDrivenSceneView->gpuCullMeshletBuffer.isValid()) ? 1 : 0,
-				     (params.gpuDrivenSceneView != nullptr
-				      && params.gpuDrivenSceneView->gpuCullSceneObjectBuffer.isValid()) ? 1 : 0);
+				     (params.visibilityInputs != nullptr
+				      && params.visibilityInputs->gpuCullMeshletBuffer.isValid()) ? 1 : 0,
+				     (params.visibilityInputs != nullptr
+				      && params.visibilityInputs->gpuCullSceneObjectBuffer.isValid()) ? 1 : 0);
 			}
 		}
 		return uniforms;
@@ -4789,17 +4764,17 @@ namespace demo
 #endif
 
 		const rhi::ShaderLibraryHandle vertLibrary = loadEmbeddedSpirvLibrary(
-			*m_device.device, vertSpirvCode, vertSpirvSize, "prebuilt-raster-vertex");
+			m_runtime.device(), vertSpirvCode, vertSpirvSize, "prebuilt-raster-vertex");
 		const rhi::ShaderLibraryHandle fragLibrary =
 			vertSpirvCode == fragSpirvCode && vertSpirvSize == fragSpirvSize
 				? vertLibrary
 				: loadEmbeddedSpirvLibrary(
-					*m_device.device, fragSpirvCode, fragSpirvSize, "prebuilt-raster-fragment");
+					m_runtime.device(), fragSpirvCode, fragSpirvSize, "prebuilt-raster-fragment");
 
 		ASSERT(!m_perFrame.frameUserData.empty(), "Per-frame resources must exist before graphics pipeline creation");
 		const rhi::ArgumentLayoutHandle materialLayout =
-            m_device.device->getArgumentTableLayout(m_materials.materialArgumentTable);
-        const rhi::ArgumentLayoutHandle sceneLayout = m_device.device->getArgumentTableLayout(
+            m_runtime.device().getArgumentTableLayout(m_materials.materialArgumentTable);
+        const rhi::ArgumentLayoutHandle sceneLayout = m_runtime.device().getArgumentTableLayout(
             m_perFrame.frameUserData.front().sceneArgumentTable);
         ASSERT(materialLayout.isValid() && sceneLayout.isValid(),
 		       "Prebuilt graphics pipelines require argument tables");
@@ -4926,7 +4901,7 @@ namespace demo
 		graphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 		graphicsDesc.specializationVariant = 1;
-		const PipelineHandle graphicsPipelineWithTexture = m_device.device->createGraphicsPipeline(graphicsDesc);
+		const PipelineHandle graphicsPipelineWithTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
 		m_device.prebuiltPipelines.graphicsTextured = graphicsPipelineWithTexture;
 
 		graphicsDesc.specializationVariant = 0;
@@ -4938,7 +4913,7 @@ namespace demo
 		rhi::SpecializationData specDataFalse{std::as_bytes(std::span{&useTextureFalse, 1})};
 		shaderStages[1].specializationData = specDataFalse;
 		shaderStages[1].specializationConstants = std::span{&specConstantFalse, 1};
-		const PipelineHandle graphicsPipelineWithoutTexture = m_device.device->createGraphicsPipeline(graphicsDesc);
+		const PipelineHandle graphicsPipelineWithoutTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
 		m_device.prebuiltPipelines.graphicsNonTextured = graphicsPipelineWithoutTexture;
 		}
 
@@ -4974,7 +4949,7 @@ namespace demo
 			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
 			{
 				PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
-				const rhi::ArgumentTableHandle cameraTable = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cameraLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
+				const rhi::ArgumentTableHandle cameraTable = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cameraLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
 				fud.cameraArgumentTable = createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::shaderSpecific,
 					.layout = cameraLayout,
@@ -5004,7 +4979,7 @@ namespace demo
 						},
 					}
 				};
-				m_device.device->updateArgumentTable(cameraTable, cameraWrites);
+				m_runtime.device().updateArgumentTable(cameraTable, cameraWrites);
 			}
 
 			// Set 2: Draw uniform buffer (dynamic). One shared ArgumentLayout, per-frame table.
@@ -5023,7 +4998,7 @@ namespace demo
 			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
 			{
 				PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
-				const rhi::ArgumentTableHandle drawTable = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = drawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
+				const rhi::ArgumentTableHandle drawTable = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = drawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
 				fud.drawArgumentTable = createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::shaderSpecific,
 					.layout = drawLayout,
@@ -5044,7 +5019,7 @@ namespace demo
 					},
 				}};
 				const uint32_t drawWriteCount = m_backend == rhi::BackendType::metal ? 2u : 1u;
-				m_device.device->updateArgumentTable(
+				m_runtime.device().updateArgumentTable(
 					drawTable, rhi::ArgumentWriteBatch{drawWrites.data(), drawWriteCount});
 			}
 
@@ -5071,7 +5046,7 @@ namespace demo
 				const rhi::ArgumentTableHandle table = createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::shaderSpecific,
 					.layout = mdiDrawLayout,
-					.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = mdiDrawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = mdiDrawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 					.primaryLogicalIndex = shaderio::LBindDrawModelMdi,
 					.debugName = name,
 				});
@@ -5091,7 +5066,7 @@ namespace demo
 							.size = sizeof(shaderio::DrawUniforms),
 						},
 					}};
-					m_device.device->updateArgumentTable(table, dummyWrites);
+					m_runtime.device().updateArgumentTable(table, dummyWrites);
 				}
 				return table;
 			};
@@ -5114,7 +5089,7 @@ namespace demo
 			}
 
 			const rhi::ArgumentLayoutHandle materialLayout =
-                m_device.device->getArgumentTableLayout(m_materials.materialArgumentTable);
+                m_runtime.device().getArgumentTableLayout(m_materials.materialArgumentTable);
             ASSERT(materialLayout.isValid(), "Material argument table must exist before graphics pipelines");
 			m_device.gbufferArgumentLayouts = {materialLayout, geometryCameraLayout, drawLayout};
 			m_device.mdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
@@ -5145,7 +5120,7 @@ namespace demo
 			const uint32_t* depthPrepassSpirvCode = shader_depth_prepass_slang;
 			const size_t depthPrepassSpirvSize = std::size(shader_depth_prepass_slang) * sizeof(uint32_t);
 			const rhi::ShaderLibraryHandle depthPrepassLibrary = loadEmbeddedSpirvLibrary(
-				*m_device.device, depthPrepassSpirvCode, depthPrepassSpirvSize, "depth-prepass");
+				m_runtime.device(), depthPrepassSpirvCode, depthPrepassSpirvSize, "depth-prepass");
 
 			const std::array<rhi::VertexBindingDesc, 1> depthBindings{
 				{
@@ -5239,13 +5214,13 @@ namespace demo
 			depthShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 
 			depthDesc.specializationVariant = 10;
-			m_depthPrepassOpaquePipeline = m_device.device->createGraphicsPipeline(depthDesc);
+			m_depthPrepassOpaquePipeline = m_runtime.device().createGraphicsPipeline(depthDesc);
 
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			depthShaderStages[1].specializationData = specDataTrue;
 			depthDesc.specializationVariant = 11;
-			m_depthPrepassAlphaTestPipeline = m_device.device->createGraphicsPipeline(depthDesc);
+			m_depthPrepassAlphaTestPipeline = m_runtime.device().createGraphicsPipeline(depthDesc);
 
 			if (!m_device.mdiArgumentLayouts[0].isNull())
 			{
@@ -5260,11 +5235,11 @@ namespace demo
 				depthMdiShaderStages[1].specializationData = specDataFalse;
 				depthMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 				depthMdiDesc.specializationVariant = 13;
-				m_depthPrepassOpaqueMDIPipeline = m_device.device->createGraphicsPipeline(depthMdiDesc);
+				m_depthPrepassOpaqueMDIPipeline = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
 
 				depthMdiShaderStages[1].specializationData = specDataTrue;
 				depthMdiDesc.specializationVariant = 14;
-				m_depthPrepassAlphaTestMDIPipeline = m_device.device->createGraphicsPipeline(depthMdiDesc);
+				m_depthPrepassAlphaTestMDIPipeline = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
 			}
 		}
 
@@ -5273,7 +5248,7 @@ namespace demo
 			const uint32_t* gbufferSpirvCode = shader_gbuffer_slang;
 			const size_t gbufferSpirvSize = std::size(shader_gbuffer_slang) * sizeof(uint32_t);
 			const rhi::ShaderLibraryHandle gbufferLibrary = loadEmbeddedSpirvLibrary(
-				*m_device.device, gbufferSpirvCode, gbufferSpirvSize, "gbuffer");
+				m_runtime.device(), gbufferSpirvCode, gbufferSpirvSize, "gbuffer");
 
 			// GBuffer vertex input: Position(12) + Normal(12) + TexCoord(8) + Tangent(16) = 48 bytes
 			const std::array<rhi::VertexBindingDesc, 1> gbufferBindings{
@@ -5399,14 +5374,14 @@ namespace demo
 			gbufferShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 
 			gbufferGraphicsDesc.specializationVariant = 3; // GBuffer Opaque variant
-			m_gbufferOpaquePipeline = m_device.device->createGraphicsPipeline(gbufferGraphicsDesc);
+			m_gbufferOpaquePipeline = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
 
 			// Variant 1: AlphaTest (alphaTestEnabled = true)
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			gbufferShaderStages[1].specializationData = specDataTrue;
 			gbufferGraphicsDesc.specializationVariant = 4; // GBuffer AlphaTest variant
-			m_gbufferAlphaTestPipeline = m_device.device->createGraphicsPipeline(gbufferGraphicsDesc);
+			m_gbufferAlphaTestPipeline = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
 
 			if (!m_device.mdiArgumentLayouts[0].isNull())
 			{
@@ -5420,11 +5395,11 @@ namespace demo
 				gbufferMdiShaderStages[1].specializationData = specDataFalse;
 				gbufferMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 				gbufferMdiGraphicsDesc.specializationVariant = 15;
-				m_gbufferOpaqueMDIPipeline = m_device.device->createGraphicsPipeline(gbufferMdiGraphicsDesc);
+				m_gbufferOpaqueMDIPipeline = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
 
 				gbufferMdiShaderStages[1].specializationData = specDataTrue;
 				gbufferMdiGraphicsDesc.specializationVariant = 16;
-				m_gbufferAlphaTestMDIPipeline = m_device.device->createGraphicsPipeline(gbufferMdiGraphicsDesc);
+				m_gbufferAlphaTestMDIPipeline = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
 			}
 		}
 
@@ -5433,7 +5408,7 @@ namespace demo
 			const uint32_t* shadowSpirvCode = shader_shadow_slang;
 			const size_t shadowSpirvSize = std::size(shader_shadow_slang) * sizeof(uint32_t);
 			const rhi::ShaderLibraryHandle shadowLibrary = loadEmbeddedSpirvLibrary(
-				*m_device.device, shadowSpirvCode, shadowSpirvSize, "shadow");
+				m_runtime.device(), shadowSpirvCode, shadowSpirvSize, "shadow");
 
 			const std::array<rhi::VertexBindingDesc, 1> shadowBindings{
 				{
@@ -5503,7 +5478,7 @@ namespace demo
 			shadowDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			shadowDesc.specializationVariant = 6;
-			m_shadowPipeline = m_device.device->createGraphicsPipeline(shadowDesc);
+			m_shadowPipeline = m_runtime.device().createGraphicsPipeline(shadowDesc);
 
 			std::array<rhi::ShaderEntry, 2> shadowMdiStages{
 				{
@@ -5531,13 +5506,13 @@ namespace demo
 			shadowMdiStages[1].specializationData = specDataFalse;
 			shadowMdiStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 			shadowMdiDesc.specializationVariant = 18;
-			m_csmShadowOpaquePipeline = m_device.device->createGraphicsPipeline(shadowMdiDesc);
+			m_csmShadowOpaquePipeline = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
 
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			shadowMdiStages[1].specializationData = specDataTrue;
 			shadowMdiDesc.specializationVariant = 7;
-			m_csmShadowPipeline = m_device.device->createGraphicsPipeline(shadowMdiDesc);
+			m_csmShadowPipeline = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
 		}
 
 		// Create Forward pipeline for transparent objects
@@ -5545,7 +5520,7 @@ namespace demo
 			const uint32_t* forwardSpirvCode = shader_forward_slang;
 			const size_t forwardSpirvSize = std::size(shader_forward_slang) * sizeof(uint32_t);
 			const rhi::ShaderLibraryHandle forwardLibrary = loadEmbeddedSpirvLibrary(
-				*m_device.device, forwardSpirvCode, forwardSpirvSize, "forward");
+				m_runtime.device(), forwardSpirvCode, forwardSpirvSize, "forward");
 
 			// Same vertex input as GBuffer
 			const std::array<rhi::VertexBindingDesc, 1> forwardBindings{
@@ -5664,7 +5639,7 @@ namespace demo
 			forwardGraphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			forwardGraphicsDesc.specializationVariant = 5; // Forward variant
-			m_forwardPipeline = m_device.device->createGraphicsPipeline(forwardGraphicsDesc);
+			m_forwardPipeline = m_runtime.device().createGraphicsPipeline(forwardGraphicsDesc);
 
 			if (!m_device.mdiArgumentLayouts[0].isNull())
 			{
@@ -5677,7 +5652,7 @@ namespace demo
 				forwardMdiGraphicsDesc.supportsGpuGeneratedCommands = true;
 
 				forwardMdiGraphicsDesc.specializationVariant = 17;
-				m_forwardMDIPipeline = m_device.device->createGraphicsPipeline(forwardMdiGraphicsDesc);
+				m_forwardMDIPipeline = m_runtime.device().createGraphicsPipeline(forwardMdiGraphicsDesc);
 			}
 		}
 
@@ -5686,7 +5661,7 @@ namespace demo
 			const uint32_t* debugSpirvCode = shader_debug_slang;
 			const size_t debugSpirvSize = std::size(shader_debug_slang) * sizeof(uint32_t);
 			const rhi::ShaderLibraryHandle debugLibrary = loadEmbeddedSpirvLibrary(
-				*m_device.device, debugSpirvCode, debugSpirvSize, "debug");
+				m_runtime.device(), debugSpirvCode, debugSpirvSize, "debug");
 
 			const std::array<rhi::VertexBindingDesc, 1> debugBindings{
 				{
@@ -5776,7 +5751,7 @@ namespace demo
 			debugDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			debugDesc.specializationVariant = 7;
-			m_debugPipeline = m_device.device->createGraphicsPipeline(debugDesc);
+			m_debugPipeline = m_runtime.device().createGraphicsPipeline(debugDesc);
 
 			const std::array<rhi::ShaderEntry, 2> debugCullStages{
 				{
@@ -5812,7 +5787,7 @@ namespace demo
 			debugCullDesc.specializationVariant = 8;
 			if (m_backend != rhi::BackendType::d3d12)
 			{
-				m_gpuCullingDebugPipeline = m_device.device->createGraphicsPipeline(debugCullDesc);
+				m_gpuCullingDebugPipeline = m_runtime.device().createGraphicsPipeline(debugCullDesc);
 			}
 		}
 	}
@@ -5820,7 +5795,7 @@ namespace demo
 	void RenderDevice::initImGui(void* window)
 	{
 		ImGuiRhiRenderer::InitInfo rendererInfo{
-			.device = m_device.device.get(),
+			.device = m_runtime.devicePtr(),
 			.swapchainFormat = m_swapchainDependent.swapchainImageFormat,
 			.frameCount = getFrameResourceCount(),
 			.window = window,
@@ -5870,39 +5845,9 @@ namespace demo
 	void RenderDevice::createMaterialArgumentTable()
 	{
 		// Create per-frame material bind groups early - needed for pipeline layout creation
-		std::vector<rhi::ArgumentBinding> layoutEntries;
-		if (m_backend == rhi::BackendType::metal)
-		{
-			layoutEntries = {
-				rhi::ArgumentBinding{
-					.binding = kMaterialBindlessTexturesIndex,
-					.type = rhi::ArgumentType::sampledTexture,
-					.visibility = rhi::ShaderStage::allGraphics,
-					.arrayCount = m_materials.maxTextures,
-					.bindless = true,
-				},
-				rhi::ArgumentBinding{
-					.binding = shaderio::LBindSharedTextureSampler,
-					.type = rhi::ArgumentType::sampler,
-					.visibility = rhi::ShaderStage::allGraphics,
-					.arrayCount = 1,
-				},
-			};
-		}
-		else
-		{
-			layoutEntries.push_back(makeArgumentBinding(
-				kMaterialBindlessTexturesIndex, rhi::BindlessResourceType::sampledTexture,
-				m_materials.maxTextures, rhi::ResourceVisibility::allGraphics, true));
-		}
-
+		const auto layoutEntries = m_materials.buildLayout(m_backend == rhi::BackendType::metal);
 		const uint32_t frameCount = std::max<uint32_t>(1u, static_cast<uint32_t>(m_perFrame.frameUserData.size()));
-		m_materials.materialArgumentTables.clear();
-		m_materials.materialArgumentTables.reserve(frameCount);
-		m_materials.materialArgumentTableGenerations.assign(frameCount, 0);
-		m_materials.materialDescriptorViews.assign(m_materials.maxTextures, {});
-		m_materials.materialDescriptorValid.assign(m_materials.maxTextures, 0);
-		m_materials.materialDescriptorGeneration = 0;
+		m_materials.resetBindings(frameCount);
 
 		const rhi::ArgumentLayoutHandle materialLayout = createArgumentLayoutFromBindings(
 			layoutEntries, "material-texture-bind-group");
@@ -5911,7 +5856,7 @@ namespace demo
 			m_materials.materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
 				.slot = ArgumentSlot::material,
 				.layout = materialLayout,
-				.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 				.primaryLogicalIndex = kMaterialBindlessTexturesIndex,
 				.debugName = "material-texture-bind-group",
 			}));
@@ -5927,35 +5872,9 @@ namespace demo
 	{
 		if (m_materials.materialArgumentTables.size() < m_perFrame.frameUserData.size())
 		{
-			std::vector<rhi::ArgumentBinding> layoutEntries;
-			if (m_backend == rhi::BackendType::metal)
-			{
-				layoutEntries = {
-					rhi::ArgumentBinding{
-						.binding = kMaterialBindlessTexturesIndex,
-						.type = rhi::ArgumentType::sampledTexture,
-						.visibility = rhi::ShaderStage::allGraphics,
-						.arrayCount = m_materials.maxTextures,
-						.bindless = true,
-					},
-					rhi::ArgumentBinding{
-						.binding = shaderio::LBindSharedTextureSampler,
-						.type = rhi::ArgumentType::sampler,
-						.visibility = rhi::ShaderStage::allGraphics,
-						.arrayCount = 1,
-					},
-				};
-			}
-			else
-			{
-				layoutEntries.push_back(makeArgumentBinding(
-					kMaterialBindlessTexturesIndex, rhi::BindlessResourceType::sampledTexture,
-					m_materials.maxTextures, rhi::ResourceVisibility::allGraphics, true));
-			}
-
+			const auto layoutEntries = m_materials.buildLayout(m_backend == rhi::BackendType::metal);
 			const size_t existingCount = m_materials.materialArgumentTables.size();
-			m_materials.materialArgumentTables.reserve(m_perFrame.frameUserData.size());
-			m_materials.materialArgumentTableGenerations.resize(m_perFrame.frameUserData.size(), 0);
+			m_materials.reserveTables(m_perFrame.frameUserData.size());
 			const rhi::ArgumentLayoutHandle materialLayout = createArgumentLayoutFromBindings(
 				layoutEntries, "material-texture-bind-group");
 			for (size_t frameIndex = existingCount; frameIndex < m_perFrame.frameUserData.size(); ++frameIndex)
@@ -5963,7 +5882,7 @@ namespace demo
 				m_materials.materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::material,
 					.layout = materialLayout,
-					.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 					.primaryLogicalIndex = kMaterialBindlessTexturesIndex,
 					.debugName = "material-texture-bind-group",
 				}));
@@ -5984,7 +5903,7 @@ namespace demo
 				m_perFrame.frameUserData[i].sceneArgumentTable = createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::drawDynamic,
 					.layout = sceneLayout,
-					.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = sceneLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = sceneLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 					.primaryLogicalIndex = kSceneBindlessInfoIndex,
 					.debugName = "scene-dynamic-bind-group",
 				});
@@ -5998,7 +5917,7 @@ namespace demo
 		// through the RHI (linear mag/min/mip, repeat, full LOD range).
 		if (m_materials.materialSamplerHandle.isNull())
 		{
-			m_materials.materialSamplerHandle = m_device.device->createSampler(rhi::SamplerDesc{
+			m_materials.materialSamplerHandle = m_runtime.device().createSampler(rhi::SamplerDesc{
 				.magFilter = rhi::Filter::linear,
 				.minFilter = rhi::Filter::linear,
 				.mipmapMode = rhi::MipmapMode::linear,
@@ -6013,7 +5932,6 @@ namespace demo
 		// Demo material slots: Metal binds the textures and one shared sampler
 		// separately; Vulkan and D3D12 retain their combined descriptor contract.
 		const bool useSeparateSamplerBinding = m_backend == rhi::BackendType::metal;
-		std::vector<rhi::ArgumentWrite> materialWrites(kDemoMaterialSlotCount);
 		for (uint32_t slot = 0; slot < kDemoMaterialSlotCount; ++slot)
 		{
 			const MaterialHandle materialHandle = m_materials.sampleMaterials[slot];
@@ -6027,34 +5945,14 @@ namespace demo
 			ASSERT(textureHot->runtimeKind == MaterialResources::TextureRuntimeKind::materialSampled,
 			       "Material descriptor writes require material-sampled textures");
 
-			m_materials.materialDescriptorViews[material->descriptorIndex] = textureHot->sampledViewHandle;
-			m_materials.materialDescriptorValid[material->descriptorIndex] = 1;
-			materialWrites[material->descriptorIndex] = rhi::ArgumentWrite{
-				.binding = kMaterialBindlessTexturesIndex,
-				.arrayElement = material->descriptorIndex,
-				.type = useSeparateSamplerBinding
-					? rhi::ArgumentType::sampledTexture
-					: rhi::ArgumentType::combinedImageSampler,
-				.textureView = textureHot->sampledViewHandle,
-				.sampler = useSeparateSamplerBinding
-					? rhi::SamplerHandle{}
-					: m_materials.materialSamplerHandle,
-			};
+			m_materials.setTexture(material->descriptorIndex, textureHot->sampledViewHandle);
 		}
-		if (useSeparateSamplerBinding)
-		{
-			materialWrites.push_back(rhi::ArgumentWrite{
-				.binding = shaderio::LBindSharedTextureSampler,
-				.type = rhi::ArgumentType::sampler,
-				.sampler = m_materials.materialSamplerHandle,
-			});
-		}
-
+		const auto materialWrites = m_materials.buildWrites({}, useSeparateSamplerBinding);
 		for (uint32_t frameIndex = 0; frameIndex < m_materials.materialArgumentTables.size(); ++frameIndex)
 		{
 			updateArgumentTable(m_materials.materialArgumentTables[frameIndex], materialWrites.data(),
 			                    static_cast<uint32_t>(materialWrites.size()));
-			m_materials.materialArgumentTableGenerations[frameIndex] = m_materials.materialDescriptorGeneration;
+			m_materials.markUpdated(frameIndex);
 		}
 
 		for (auto& frameUserData : m_perFrame.frameUserData)
@@ -6164,16 +6062,8 @@ namespace demo
 			return;
 		}
 #endif
-		if (frameIndex >= m_materials.materialArgumentTables.size() || frameIndex >= m_materials.
-			materialArgumentTableGenerations.size())
-		{
+		if (!m_materials.needsUpdate(frameIndex))
 			return;
-		}
-
-		if (m_materials.materialArgumentTableGenerations[frameIndex] == m_materials.materialDescriptorGeneration)
-		{
-			return;
-		}
 
 		// Resolve a safe placeholder view for invalid/stale slots so the GPU never samples a
 		// destroyed view after scene switches or partial uploads.
@@ -6188,57 +6078,14 @@ namespace demo
 			}
 		}
 
-		std::vector<rhi::ArgumentWrite> writes;
-		const bool useSeparateSamplerBinding = m_backend == rhi::BackendType::metal;
-		writes.reserve(m_materials.materialDescriptorViews.size() +
-		               (useSeparateSamplerBinding ? 1u : 0u));
-		for (uint32_t index = 0; index < m_materials.materialDescriptorViews.size(); ++index)
-		{
-			rhi::TextureViewHandle view;
-			if (m_materials.materialDescriptorValid[index] == 0)
-			{
-				if (placeholderViewHandle.isNull())
-				{
-					continue;
-				}
-				view = placeholderViewHandle; // overwrite stale slots with a safe placeholder view
-			}
-			else
-			{
-				view = m_materials.materialDescriptorViews[index];
-				if (view.isNull())
-				{
-					continue;
-				}
-			}
-			writes.push_back(rhi::ArgumentWrite{
-				.binding = kMaterialBindlessTexturesIndex,
-				.arrayElement = index,
-				.type = useSeparateSamplerBinding
-					? rhi::ArgumentType::sampledTexture
-					: rhi::ArgumentType::combinedImageSampler,
-				.textureView = view,
-				.sampler = useSeparateSamplerBinding
-					? rhi::SamplerHandle{}
-					: m_materials.materialSamplerHandle,
-			});
-		}
-		if (useSeparateSamplerBinding)
-		{
-			writes.push_back(rhi::ArgumentWrite{
-				.binding = shaderio::LBindSharedTextureSampler,
-				.type = rhi::ArgumentType::sampler,
-				.sampler = m_materials.materialSamplerHandle,
-			});
-		}
-
+		const auto writes = m_materials.buildWrites(placeholderViewHandle, m_backend == rhi::BackendType::metal);
 		if (!writes.empty())
 		{
 			updateArgumentTable(m_materials.materialArgumentTables[frameIndex], writes.data(),
 			                    static_cast<uint32_t>(writes.size()));
 		}
 
-		m_materials.materialArgumentTableGenerations[frameIndex] = m_materials.materialDescriptorGeneration;
+		m_materials.markUpdated(frameIndex);
 	}
 
 	rhi::ArgumentTableHandle RenderDevice::getCurrentMaterialArgumentTable() const
@@ -6257,9 +6104,9 @@ namespace demo
 		}
 
 		uint32_t frameIndex = 0;
-		if (m_perFrame.frameScheduler.frameCount() != 0)
+		if (m_runtime.frameScheduler.frameCount() != 0)
 		{
-			frameIndex = m_perFrame.frameScheduler.currentFrameIndex();
+			frameIndex = m_runtime.frameScheduler.currentFrameIndex();
 		}
 		if (frameIndex >= m_materials.materialArgumentTables.size())
 		{
@@ -6314,8 +6161,8 @@ namespace demo
 			.bindings = bindings,
 			.debugName = debugName,
 		};
-		const rhi::ArgumentLayoutHandle layout = m_device.device->createArgumentLayout(layoutDesc);
-		m_materials.ownedArgumentLayouts.push_back(layout);
+		const rhi::ArgumentLayoutHandle layout = m_runtime.device().createArgumentLayout(layoutDesc);
+		m_device.ownedArgumentLayouts.push_back(layout);
 		return layout;
 	}
 
@@ -6340,14 +6187,14 @@ namespace demo
 			return;
 		}
 		// The source layout is owned separately and released during renderer teardown.
-		m_device.device->destroyArgumentTable(handle);
+		m_runtime.device().destroyArgumentTable(handle);
 	}
 
 	rhi::ArgumentTableHandle RenderDevice::createArgumentTable(ArgumentTableDesc desc)
 	{
 		ASSERT(isStableArgumentSlot(desc.slot), "ArgumentTableDesc slot must be one of stable set slots 0..3");
 		ASSERT(desc.table.isValid(), "ArgumentTableDesc table must be a valid ArgumentTable handle");
-		m_materials.ownedArgumentTables.push_back(desc.table);
+		m_device.ownedArgumentTables.push_back(desc.table);
 		return desc.table;
 	}
 
@@ -6358,7 +6205,7 @@ namespace demo
 		return createArgumentTable(ArgumentTableDesc{
 			.slot = ArgumentSlot::shaderSpecific,
 			.layout = layout,
-			.table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
+			.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
 			.primaryLogicalIndex = 0,
 			.debugName = debugName,
 		});
@@ -6376,10 +6223,10 @@ namespace demo
 
 		// Allocate a fresh ArgumentTable from the shared layout and write it now. The handle is
 		// recycled (destroyArgumentTable) when this frame index is recorded again.
-		const rhi::ArgumentTableHandle table = m_device.device->createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layoutHandle, .lifetime = rhi::ArgumentTableLifetime::frameLocal, .debugName = debugName});
+		const rhi::ArgumentTableHandle table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layoutHandle, .lifetime = rhi::ArgumentTableLifetime::frameLocal, .debugName = debugName});
 		if (writeCount > 0)
 		{
-			m_device.device->updateArgumentTable(table, rhi::ArgumentWriteBatch{writes, writeCount});
+			m_runtime.device().updateArgumentTable(table, rhi::ArgumentWriteBatch{writes, writeCount});
 		}
 
 		const uint32_t frameIndex = getCurrentFrameIndexHint();
@@ -6398,28 +6245,23 @@ namespace demo
 		{
 			return;
 		}
-		m_device.device->updateArgumentTable(handle, rhi::ArgumentWriteBatch{writes, writeCount});
+		m_runtime.device().updateArgumentTable(handle, rhi::ArgumentWriteBatch{writes, writeCount});
 	}
 
 	void RenderDevice::destroyArgumentTablesAndLayouts()
 	{
-		for (const rhi::ArgumentTableHandle table : m_materials.ownedArgumentTables)
+		for (const rhi::ArgumentTableHandle table : m_device.ownedArgumentTables)
 		{
-			m_device.device->destroyArgumentTable(table);
+			m_runtime.device().destroyArgumentTable(table);
 		}
-		m_materials.ownedArgumentTables.clear();
-		for (const rhi::ArgumentLayoutHandle layout : m_materials.ownedArgumentLayouts)
+		m_device.ownedArgumentTables.clear();
+		for (const rhi::ArgumentLayoutHandle layout : m_device.ownedArgumentLayouts)
 		{
-			m_device.device->destroyArgumentLayout(layout);
+			m_runtime.device().destroyArgumentLayout(layout);
 		}
-		m_materials.ownedArgumentLayouts.clear();
+		m_device.ownedArgumentLayouts.clear();
 
-		m_materials.materialArgumentTable = rhi::ArgumentTableHandle{};
-		m_materials.materialArgumentTables.clear();
-		m_materials.materialDescriptorViews.clear();
-		m_materials.materialDescriptorValid.clear();
-		m_materials.materialArgumentTableGenerations.clear();
-		m_materials.materialDescriptorGeneration = 0;
+		m_materials.resetBindings(0);
 		for (auto& frameUserData : m_perFrame.frameUserData)
 		{
 			frameUserData.sceneArgumentTable = rhi::ArgumentTableHandle{};
@@ -6472,7 +6314,7 @@ namespace demo
 			return {};
 		}
 
-		const rhi::TextureHandle imageHandle = m_device.device->createTexture(imageDesc);
+		const rhi::TextureHandle imageHandle = m_runtime.device().createTexture(imageDesc);
 		const rhi::TextureSubresourceRange imageRange{
 			.aspect = rhi::TextureAspect::color,
 			.baseMipLevel = 0,
@@ -6490,7 +6332,7 @@ namespace demo
 
 		BatchUploadContext upload;
 		const std::span<const std::byte> dataSpan = std::as_bytes(rgba8Pixels);
-		upload.init(*m_device.device, static_cast<uint64_t>(dataSpan.size_bytes()));
+		upload.init(m_runtime.device(), static_cast<uint64_t>(dataSpan.size_bytes()));
 		const BatchUploadContext::Slice slice = upload.allocate(static_cast<uint64_t>(dataSpan.size_bytes()), 4);
 		std::memcpy(slice.cpuPtr, dataSpan.data(), dataSpan.size_bytes());
 		const TextureUploadValidationResult recorded = upload.recordTextureUpload(
@@ -6512,7 +6354,7 @@ namespace demo
 			m_device.rhiStagingBuffers.push_back(staging);
 		}
 
-		const rhi::TextureViewHandle viewHandle = m_device.device->createTextureView(rhi::TextureViewCreateDesc{
+		const rhi::TextureViewHandle viewHandle = m_runtime.device().createTextureView(rhi::TextureViewCreateDesc{
 			.image = imageHandle,
 			.format = rhi::TextureFormat::rgba8Unorm,
 			.viewType = rhi::ImageViewType::e2D,
@@ -6543,7 +6385,7 @@ namespace demo
 		const char* computeEntryPoint = "main";
 #endif
 		const rhi::ShaderLibraryHandle computeLibrary = loadEmbeddedSpirvLibrary(
-			*m_device.device, computeSpirvCode, computeSpirvSize, "prebuilt-compute");
+			m_runtime.device(), computeSpirvCode, computeSpirvSize, "prebuilt-compute");
 
 		const std::array<rhi::RootBindingDesc, 1> computeRootBindings{{
 			rhi::RootBindingDesc{
@@ -6567,7 +6409,7 @@ namespace demo
 				.bindingSchema = computeBindingSchema.view(),
 				.threadgroupSize = {256, 1, 1},
 			};
-		m_device.prebuiltPipelines.compute = m_device.device->createComputePipeline(computeDesc);
+		m_device.prebuiltPipelines.compute = m_runtime.device().createComputePipeline(computeDesc);
 	}
 
 
@@ -6580,7 +6422,7 @@ namespace demo
 
 #ifdef USE_SLANG
 		const rhi::ArgumentLayoutHandle tableLayout =
-            m_device.device->getArgumentTableLayout(m_device.gpuCullingArgumentTables.front());
+            m_runtime.device().getArgumentTableLayout(m_device.gpuCullingArgumentTables.front());
         ASSERT(tableLayout.isValid(), "GPU culling pipeline requires an argument layout");
         const std::array<rhi::ArgumentLayoutHandle, 1> argumentLayouts{{tableLayout}};
 		const rhi::PipelineBindingSchemaStorage bindingSchema{argumentLayouts};
@@ -6590,14 +6432,14 @@ namespace demo
 			{
 				.stage = rhi::ShaderStage::compute,
 				.library = loadEmbeddedSpirvLibrary(
-					*m_device.device, shader_gpu_culling_slang, "gpu-culling"),
+					m_runtime.device(), shader_gpu_culling_slang, "gpu-culling"),
 				.entryPoint = "gpuCullingMain",
 				},
 				.bindingSchema = bindingSchema.view(),
 				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
 				.specializationVariant = 13,
 			};
-		m_gpuCullingPipeline = m_device.device->createComputePipeline(computeDesc);
+		m_visibilityResources.cullingPipeline = m_runtime.device().createComputePipeline(computeDesc);
 #endif
 	}
 
@@ -6610,7 +6452,7 @@ namespace demo
 
 #ifdef USE_SLANG
 		const rhi::ArgumentLayoutHandle tableLayout =
-            m_device.device->getArgumentTableLayout(m_device.shadowCullingArgumentTables.front());
+            m_runtime.device().getArgumentTableLayout(m_device.shadowCullingArgumentTables.front());
         ASSERT(tableLayout.isValid(), "Shadow culling pipeline requires an argument layout");
         const std::array<rhi::ArgumentLayoutHandle, 1> argumentLayouts{{tableLayout}};
 		const std::array<rhi::RootBindingDesc, 1> rootBindings{{
@@ -6629,14 +6471,14 @@ namespace demo
 			{
 				.stage = rhi::ShaderStage::compute,
 				.library = loadEmbeddedSpirvLibrary(
-					*m_device.device, shader_shadow_culling_slang, "shadow-culling"),
+					m_runtime.device(), shader_shadow_culling_slang, "shadow-culling"),
 				.entryPoint = "shadowCullingMain",
 				},
 				.bindingSchema = bindingSchema.view(),
 				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
 				.specializationVariant = 14,
 			};
-		m_shadowCullingPipeline = m_device.device->createComputePipeline(computeDesc);
+		m_shadowCullingPipeline = m_runtime.device().createComputePipeline(computeDesc);
 #endif
 	}
 
@@ -6644,12 +6486,12 @@ namespace demo
 	// forwards so existing RenderDevice-based callers (CSM, swapchain) keep working.
 	rhi::TextureViewHandle RenderDevice::createTextureView(const rhi::TextureViewCreateDesc& desc)
 	{
-		return m_device.device->createTextureView(desc);
+		return m_runtime.device().createTextureView(desc);
 	}
 
 	void RenderDevice::destroyTextureView(rhi::TextureViewHandle handle)
 	{
-		m_device.device->destroyTextureView(handle);
+		m_runtime.device().destroyTextureView(handle);
 	}
 	void RenderDevice::destroyPipelines()
 	{
@@ -6662,7 +6504,7 @@ namespace demo
 			m_depthPrepassAlphaTestPipeline,
 			m_depthPrepassOpaqueMDIPipeline,
 			m_depthPrepassAlphaTestMDIPipeline,
-			m_gpuCullingPipeline,
+			m_visibilityResources.cullingPipeline,
 			m_shadowCullingPipeline,
 			m_gbufferOpaquePipeline,
 			m_gbufferAlphaTestPipeline,
@@ -6686,7 +6528,7 @@ namespace demo
 		for (const PipelineHandle handle : handles)
 		{
 			if (!handle.isNull())
-				m_device.device->destroyPipeline(handle);
+				m_runtime.device().destroyPipeline(handle);
 		}
 		m_device.prebuiltPipelines.compute = kNullPipelineHandle;
 		m_device.prebuiltPipelines.graphicsTextured = kNullPipelineHandle;
@@ -6696,7 +6538,7 @@ namespace demo
 		m_depthPrepassAlphaTestPipeline = kNullPipelineHandle;
 		m_depthPrepassOpaqueMDIPipeline = kNullPipelineHandle;
 		m_depthPrepassAlphaTestMDIPipeline = kNullPipelineHandle;
-		m_gpuCullingPipeline = kNullPipelineHandle;
+		m_visibilityResources.cullingPipeline = kNullPipelineHandle;
 		m_shadowCullingPipeline = kNullPipelineHandle;
 		m_gbufferOpaquePipeline = kNullPipelineHandle;
 		m_gbufferAlphaTestPipeline = kNullPipelineHandle;
@@ -6718,7 +6560,7 @@ namespace demo
 		m_gpuCullingDebugPipeline = kNullPipelineHandle;
 	}
 
-	const RenderDevice::MaterialResources::TextureHotData* RenderDevice::tryGetTextureHot(TextureHandle handle) const
+	const MaterialResources::TextureHotData* RenderDevice::tryGetTextureHot(TextureHandle handle) const
 	{
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		const std::shared_ptr<SceneTransactionResources> transaction =
@@ -6738,7 +6580,7 @@ namespace demo
 		return textureRecord != nullptr ? &textureRecord->hot : nullptr;
 	}
 
-	const RenderDevice::MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle) const
+	const MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle) const
 	{
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		const std::shared_ptr<SceneTransactionResources> transaction =
@@ -6757,7 +6599,7 @@ namespace demo
 		return m_materials.materialPool.tryGet(handle);
 	}
 
-	RenderDevice::MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle)
+	MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle)
 	{
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		const std::shared_ptr<SceneTransactionResources> transaction =
@@ -6865,7 +6707,7 @@ namespace demo
 		}
 		else
 		{
-			++m_materials.materialDescriptorGeneration;
+			m_materials.markDescriptorsDirty();
 		}
 		return true;
 	}
@@ -6881,7 +6723,7 @@ namespace demo
 	}
 #endif
 
-	const RenderDevice::MaterialResources::TextureColdData* RenderDevice::tryGetTextureCold(TextureHandle handle) const
+	const MaterialResources::TextureColdData* RenderDevice::tryGetTextureCold(TextureHandle handle) const
 	{
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		const std::shared_ptr<SceneTransactionResources> transaction =
@@ -6904,32 +6746,34 @@ namespace demo
 	void RenderDevice::waitForIdle()
 	{
 		flushPendingUploadCommands(true);
-		m_device.device->waitIdle();
+		m_runtime.device().waitIdle();
 	}
 
 	void RenderDevice::executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.ExecuteUploadCommand");
 		// Upload cmd pool + fence lifecycle sunk into VulkanDevice (UPL-02).
-		m_perFrame.uploadManager.execute(std::move(uploadFn));
+		const uint64_t firstId = m_meshPool.nextRetirementId();
+		const auto token = m_runtime.uploadManager.execute(uploadFn);
+		m_meshPool.markUploadSubmitted(firstId, token);
 	}
 
 	void RenderDevice::flushPendingUploadCommands(bool waitForCompletion)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.FlushUploadCommands");
-		if (m_device.device == nullptr)
+		if (m_runtime.devicePtr() == nullptr)
 		{
 			return;
 		}
 		// Step 1: backend fence/cmd retirement — VulkanDevice polls or blocks on upload fences
 		// and recycles their cmd buffers (UPL-02/03 lifecycle preserved).
-		m_perFrame.uploadManager.flush(waitForCompletion);
+		m_runtime.uploadManager.flush(waitForCompletion);
 
 		// Step 2: render-layer staging buffer retirement.
 		// rhiStagingBuffers (rhi::BufferHandle retirement queue) stays here — VulkanDevice
 		// cannot hold render-layer handle vectors (D-05 UPL-03 fence-gated free).
-		freeRhiStagingBuffers(m_device.device.get(), m_device.rhiStagingBuffers);
-		m_meshPool.freeStagingBuffers();
+		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
+		m_meshPool.collectCompletedUploads();
 	}
 
 	GltfUploadResult RenderDevice::uploadGltfModel(const GltfModel& model, rhi::CommandBuffer& cmd)
@@ -7040,7 +6884,7 @@ namespace demo
 					.arrayLayers = 1u,
 					.debugName = "SceneAssetTexture",
 				};
-				if (!m_device.device->isFormatSupported(
+				if (!m_runtime.device().isFormatSupported(
 						prepared.ktx.format, rhi::FormatFeatureFlag::sampledImage))
 				{
 					LOGE("Rejecting SceneAsset KTX texture %u before RHI effects: unsupported format %s",
@@ -7097,6 +6941,15 @@ namespace demo
 		{
 			estimatedVertexUploadBytes += meshPlan.vertexByteSize;
 			estimatedIndexUploadBytes += meshPlan.indexByteSize;
+			// An asset built with buildMeshLod carries a derived LOD index chain per mesh.
+			// MeshPool stages those levels right after the source indices in the same batch
+			// context, so leaving them out under-sizes the staging buffer and aborts the upload.
+			if (meshPlan.meshIndex < asset.meshLodPayloads.size())
+			{
+				estimatedIndexUploadBytes +=
+					static_cast<uint64_t>(asset.meshLodPayloads[meshPlan.meshIndex].indexData.size())
+					* sizeof(uint32_t);
+			}
 		}
 
 		struct PendingTextureUploadState
@@ -7106,10 +6959,10 @@ namespace demo
 		};
 
 		BatchUploadContext textureBatchUpload;
-		textureBatchUpload.init(*m_device.device, static_cast<uint64_t>(estimatedTextureUploadBytes));
+		textureBatchUpload.init(m_runtime.device(), static_cast<uint64_t>(estimatedTextureUploadBytes));
 		std::vector<PendingTextureUploadState> textureUploadStates;
 		BatchUploadContext meshBatchUpload;
-		meshBatchUpload.init(*m_device.device,
+		meshBatchUpload.init(m_runtime.device(),
 		                     static_cast<uint64_t>(estimatedVertexUploadBytes + estimatedIndexUploadBytes));
 		m_meshPool.reserve(estimatedVertexUploadBytes, estimatedIndexUploadBytes, cmd);
 
@@ -7124,7 +6977,7 @@ namespace demo
 			const uint32_t width = prepared.textureDesc.extent.width;
 			const uint32_t height = prepared.textureDesc.extent.height;
 			const uint32_t mipLevels = prepared.textureDesc.mipLevels;
-			const rhi::TextureHandle imageHandle = m_device.device->createTexture(prepared.textureDesc);
+			const rhi::TextureHandle imageHandle = m_runtime.device().createTexture(prepared.textureDesc);
 			const rhi::TextureSubresourceRange imageRange{
 				.aspect = rhi::TextureAspect::color,
 				.baseMipLevel = 0,
@@ -7185,7 +7038,7 @@ namespace demo
 				ASSERT(recorded.valid(), "Preflighted SceneAsset RGBA8 upload changed before command recording");
 			}
 
-			const rhi::TextureViewHandle imageViewHandle = m_device.device->createTextureView(rhi::TextureViewCreateDesc{
+			const rhi::TextureViewHandle imageViewHandle = m_runtime.device().createTextureView(rhi::TextureViewCreateDesc{
 				.image = imageHandle,
 				.format = rhiFormat,
 				.viewType = rhi::ImageViewType::e2D,
@@ -7544,10 +7397,11 @@ namespace demo
 		{
 			m_device.rhiStagingBuffers.push_back(textureStagingBuffer);
 		}
+		const uint64_t meshStagingBytes = meshBatchUpload.capacityBytes();
 		rhi::BufferHandle meshStagingBuffer = meshBatchUpload.releaseStagingBuffer();
 		if (!meshStagingBuffer.isNull())
 		{
-			m_meshPool.deferStagingBuffer(meshStagingBuffer);
+			m_meshPool.deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
 		}
 
 		const uint32_t gltfTextureBaseIndex = getGltfTextureBaseIndex();
@@ -7622,7 +7476,7 @@ namespace demo
 			Ktx2Loader loader;
 			const bool loadedKtx = tryLoadKtx2Texture(
 				model, imageData, loader, prepared.ktx, &prepared.ktxPath);
-			prepared.isKtx = loadedKtx && m_device.device->isFormatSupported(
+			prepared.isKtx = loadedKtx && m_runtime.device().isFormatSupported(
 				prepared.ktx.format, rhi::FormatFeatureFlag::sampledImage);
 			if (loadedKtx && !prepared.isKtx)
 			{
@@ -7739,10 +7593,10 @@ namespace demo
 			uint32_t mipLevels{1};
 		};
 
-		textureBatchUpload.init(*m_device.device, static_cast<uint64_t>(estimatedTextureUploadBytes));
+		textureBatchUpload.init(m_runtime.device(), static_cast<uint64_t>(estimatedTextureUploadBytes));
 		std::vector<PendingTextureUploadState> textureUploadStates;
 		BatchUploadContext meshBatchUpload;
-		meshBatchUpload.init(*m_device.device, static_cast<uint64_t>(estimatedMeshUploadBytes));
+		meshBatchUpload.init(m_runtime.device(), static_cast<uint64_t>(estimatedMeshUploadBytes));
 
 		uint64_t selectedVertexBytes = 0;
 		uint64_t selectedIndexBytes = 0;
@@ -7770,7 +7624,7 @@ namespace demo
 			const uint32_t width = prepared.textureDesc.extent.width;
 			const uint32_t height = prepared.textureDesc.extent.height;
 			const uint32_t mipLevels = prepared.textureDesc.mipLevels;
-			const rhi::TextureHandle imageHandle = m_device.device->createTexture(prepared.textureDesc);
+			const rhi::TextureHandle imageHandle = m_runtime.device().createTexture(prepared.textureDesc);
 			const rhi::TextureSubresourceRange imageRange{
 				.aspect = rhi::TextureAspect::color,
 				.baseMipLevel = 0,
@@ -7843,7 +7697,7 @@ namespace demo
 				}
 			}
 
-			const rhi::TextureViewHandle imageViewHandle = m_device.device->createTextureView(rhi::TextureViewCreateDesc{
+			const rhi::TextureViewHandle imageViewHandle = m_runtime.device().createTextureView(rhi::TextureViewCreateDesc{
 				.image = imageHandle,
 				.format = rhiFormat,
 				.viewType = rhi::ImageViewType::e2D,
@@ -8014,10 +7868,11 @@ namespace demo
 		{
 			m_device.rhiStagingBuffers.push_back(textureStagingBuffer);
 		}
+		const uint64_t meshStagingBytes = meshBatchUpload.capacityBytes();
 		rhi::BufferHandle meshStagingBuffer = meshBatchUpload.releaseStagingBuffer();
 		if (!meshStagingBuffer.isNull())
 		{
-			m_meshPool.deferStagingBuffer(meshStagingBuffer);
+			m_meshPool.deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
 		}
 
 		const uint32_t gltfTextureBaseIndex = kDemoMaterialSlotCount;
@@ -8044,7 +7899,7 @@ namespace demo
 			return {};
 		}
 
-		const rhi::BufferHandle buffer = m_device.device->createBuffer(rhi::BufferDesc{
+		const rhi::BufferHandle buffer = m_runtime.device().createBuffer(rhi::BufferDesc{
 			.size = static_cast<uint64_t>(data.size_bytes()),
 			.usage = usage | rhi::BufferUsageFlags::transferDst | rhi::BufferUsageFlags::shaderDeviceAddress,
 			.memoryUsage = rhi::MemoryUsage::gpuOnly,
@@ -8053,7 +7908,7 @@ namespace demo
 		});
 
 		BatchUploadContext upload;
-		upload.init(*m_device.device, static_cast<uint64_t>(data.size_bytes()));
+		upload.init(m_runtime.device(), static_cast<uint64_t>(data.size_bytes()));
 		const BatchUploadContext::Slice slice = upload.allocate(static_cast<uint64_t>(data.size_bytes()), 16);
 		std::memcpy(slice.cpuPtr, data.data(), data.size_bytes());
 		upload.recordBufferUpload(slice, buffer, 0, static_cast<uint64_t>(data.size_bytes()));
@@ -8065,7 +7920,7 @@ namespace demo
 			m_device.rhiStagingBuffers.push_back(staging);
 		}
 
-		const rhi::GpuPtr address = m_device.device->getBufferGpuAddress(buffer);
+		const rhi::GpuPtr address = m_runtime.device().getBufferGpuAddress(buffer);
 		return UploadBufferRecord{
 			.buffer = buffer,
 			.address = address,
@@ -8079,8 +7934,8 @@ namespace demo
 		{
 			waitForAllFrameSlots();
 		}
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedVertexBuffer);
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedIndexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedVertexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedIndexBuffer);
 		result.shadowPackedMeshes.clear();
 
 		if (result.shadowCasterIndices.empty())
@@ -8206,8 +8061,8 @@ namespace demo
 		{
 			waitForAllFrameSlots();
 		}
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedVertexBuffer);
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedIndexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedVertexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedIndexBuffer);
 		result.shadowPackedMeshes.clear();
 
 		if (result.shadowCasterDrawIndices.empty() && result.shadowCasterIndices.empty())
@@ -8355,8 +8210,8 @@ namespace demo
 		VKDEMO_CPU_SCOPE("Renderer.Device.DestroyGltfResources");
 		const uint32_t gltfTextureBaseIndex = getGltfTextureBaseIndex();
 
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedVertexBuffer);
-		destroyUploadBufferRecord(m_device.device.get(), result.shadowPackedIndexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedVertexBuffer);
+		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedIndexBuffer);
 
 		// Destroy meshes
 		for (MeshHandle handle : result.meshes)
@@ -8380,11 +8235,11 @@ namespace demo
 			{
 				if (!cold->ownedTextureView.isNull())
 				{
-					m_device.device->destroyTextureView(cold->ownedTextureView);
+					m_runtime.device().destroyTextureView(cold->ownedTextureView);
 				}
 				if (!cold->ownedTexture.isNull())
 				{
-					m_device.device->destroyTexture(cold->ownedTexture);
+					m_runtime.device().destroyTexture(cold->ownedTexture);
 				}
 			}
 			m_materials.texturePool.destroy(handle);
@@ -8465,7 +8320,7 @@ namespace demo
 		{
 			return frameUserData.externalGPUCullingObjectBufferAddress;
 		}
-		return m_device.device->getBufferGpuAddress(frameUserData.gpuCullingObjectBuffer);
+		return m_runtime.device().getBufferGpuAddress(frameUserData.gpuCullingObjectBuffer);
 	}
 
 	rhi::GpuPtr RenderDevice::getGPUCullingResultBufferAddress(uint32_t frameIndex) const
@@ -8474,7 +8329,7 @@ namespace demo
 		{
 			return {};
 		}
-		return m_device.device->getBufferGpuAddress(m_perFrame.frameUserData[frameIndex].gpuCullingResultBuffer);
+		return m_runtime.device().getBufferGpuAddress(m_perFrame.frameUserData[frameIndex].visibility.resultBuffer);
 	}
 	uint32_t RenderDevice::getGPUCullingObjectCount(uint32_t frameIndex) const
 	{
@@ -8487,58 +8342,58 @@ namespace demo
 
 	uint32_t RenderDevice::getCurrentFrameIndexHint() const
 	{
-		if (m_perFrame.frameScheduler.frameCount() == 0)
+		if (m_runtime.frameScheduler.frameCount() == 0)
 		{
 			return 0;
 		}
-		return m_perFrame.frameScheduler.currentFrameIndex();
+		return m_runtime.frameScheduler.currentFrameIndex();
 	}
 	rhi::BufferHandle RenderDevice::getGPUCullingIndirectBufferRHIHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingIndirectBufferRHI;
+		return m_perFrame.frameUserData[frameIndex].visibility.indirectBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingDrawCountBufferRHIHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingDrawCountBufferRHI;
+		return m_perFrame.frameUserData[frameIndex].visibility.drawCountBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingStatsBufferRHIHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingStatsBufferRHI;
+		return m_perFrame.frameUserData[frameIndex].visibility.statsBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingResultBufferRHIHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingResultBufferRHI;
+		return m_perFrame.frameUserData[frameIndex].visibility.resultBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingStatsStagingHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingStatsStaging;
+		return m_perFrame.frameUserData[frameIndex].visibility.statsStaging;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingDrawCountStagingHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingDrawCountStaging;
+		return m_perFrame.frameUserData[frameIndex].visibility.drawCountStaging;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUCullingResultStagingHandle(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return {};
-		return m_perFrame.frameUserData[frameIndex].gpuCullingResultStaging;
+		return m_perFrame.frameUserData[frameIndex].visibility.resultStaging;
 	}
 
 	uint32_t RenderDevice::getGPUCullingResultCount(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size()) return 0u;
-		return static_cast<uint32_t>(m_perFrame.frameUserData[frameIndex].gpuCullingResults.size());
+		return static_cast<uint32_t>(m_perFrame.frameUserData[frameIndex].visibility.results.size());
 	}
 
 	rhi::BufferHandle RenderDevice::getPreviousGPUCullingIndirectBufferRHIHandle(uint32_t currentFrameIndex) const
@@ -8546,7 +8401,7 @@ namespace demo
 		const uint32_t frameCount = static_cast<uint32_t>(m_perFrame.frameUserData.size());
 		if (frameCount == 0 || currentFrameIndex >= frameCount || m_perFrame.frameCounter <= 1) return {};
 		const uint32_t previousFrameIndex = (currentFrameIndex + frameCount - 1u) % frameCount;
-		return m_perFrame.frameUserData[previousFrameIndex].gpuCullingIndirectBufferRHI;
+		return m_perFrame.frameUserData[previousFrameIndex].visibility.indirectBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getPreviousGPUCullingDrawCountBufferRHIHandle(uint32_t currentFrameIndex) const
@@ -8554,7 +8409,7 @@ namespace demo
 		const uint32_t frameCount = static_cast<uint32_t>(m_perFrame.frameUserData.size());
 		if (frameCount == 0 || currentFrameIndex >= frameCount || m_perFrame.frameCounter <= 1) return {};
 		const uint32_t previousFrameIndex = (currentFrameIndex + frameCount - 1u) % frameCount;
-		return m_perFrame.frameUserData[previousFrameIndex].gpuCullingDrawCountBufferRHI;
+		return m_perFrame.frameUserData[previousFrameIndex].visibility.drawCountBufferRHI;
 	}
 
 	rhi::BufferHandle RenderDevice::getGPUDrivenPersistentIndirectStreamBufferRHIHandle(uint32_t frameIndex) const
@@ -8683,7 +8538,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBuffer(*m_device.device, frameUserData.mdiDrawDataBuffer, drawData.data(),
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.mdiDrawDataBuffer, drawData.data(),
 		                       sizeof(shaderio::DrawUniforms) * drawData.size());
 	}
 
@@ -8702,7 +8557,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBufferRange(*m_device.device,
+		writeHostVisibleBufferRange(m_runtime.device(),
 		                            frameUserData.mdiDrawDataBuffer,
 		                            static_cast<uint64_t>(firstDrawIndex) * sizeof(shaderio::DrawUniforms),
 		                            drawData.data(),
@@ -8723,7 +8578,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBuffer(*m_device.device, frameUserData.gbufferMdiDrawDataBuffer, drawData.data(),
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.gbufferMdiDrawDataBuffer, drawData.data(),
 		                       sizeof(shaderio::DrawUniforms) * drawData.size());
 	}
 
@@ -8743,7 +8598,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBufferRange(*m_device.device,
+		writeHostVisibleBufferRange(m_runtime.device(),
 		                            frameUserData.gbufferMdiDrawDataBuffer,
 		                            static_cast<uint64_t>(firstDrawIndex) * sizeof(shaderio::DrawUniforms),
 		                            drawData.data(),
@@ -8764,7 +8619,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBuffer(*m_device.device, frameUserData.depthMdiDrawDataBuffer, drawData.data(),
+		writeHostVisibleBuffer(m_runtime.device(), frameUserData.depthMdiDrawDataBuffer, drawData.data(),
 		                       sizeof(shaderio::DrawUniforms) * drawData.size());
 	}
 
@@ -8784,7 +8639,7 @@ namespace demo
 			return;
 		}
 
-		writeHostVisibleBufferRange(*m_device.device,
+		writeHostVisibleBufferRange(m_runtime.device(),
 		                            frameUserData.depthMdiDrawDataBuffer,
 		                            static_cast<uint64_t>(firstDrawIndex) * sizeof(shaderio::DrawUniforms),
 		                            drawData.data(),
@@ -8810,9 +8665,9 @@ namespace demo
 	rhi::BufferHandle RenderDevice::getCurrentTransientBufferHandle() const
 	{
 		uint32_t frameIndex = 0;
-		if (m_perFrame.frameScheduler.frameCount() != 0)
+		if (m_runtime.frameScheduler.frameCount() != 0)
 		{
-			frameIndex = m_perFrame.frameScheduler.currentFrameIndex();
+			frameIndex = m_runtime.frameScheduler.currentFrameIndex();
 		}
 		if (frameIndex >= m_perFrame.frameUserData.size())
 		{
@@ -8942,28 +8797,11 @@ namespace demo
 			return;
 		}
 
-		// Wave 8: cache the adopted view handle; the shared materialSamplerHandle pairs with it
-		// through combinedImageSampler ArgumentWrites in syncMaterialArgumentTable.
-		if (index < m_materials.materialDescriptorViews.size())
-		{
-			m_materials.materialDescriptorViews[index] = textureHot->sampledViewHandle;
-			m_materials.materialDescriptorValid[index] = 1;
-			++m_materials.materialDescriptorGeneration;
-		}
+		m_materials.setTexture(index, textureHot->sampledViewHandle);
 	}
 
 	void RenderDevice::invalidateBindlessTexture(uint32_t index)
 	{
-		if (index >= m_materials.materialDescriptorViews.size() || index >= m_materials.materialDescriptorValid.size())
-		{
-			return;
-		}
-
-		m_materials.materialDescriptorViews[index] = {};
-		if (m_materials.materialDescriptorValid[index] != 0)
-		{
-			m_materials.materialDescriptorValid[index] = 0;
-			++m_materials.materialDescriptorGeneration;
-		}
+		m_materials.invalidateTexture(index);
 	}
 } // namespace demo

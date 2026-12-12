@@ -186,8 +186,7 @@ namespace demo
 				continue;
 			}
 
-			const uint64_t meshKey =
-				(static_cast<uint64_t>(rec.meshHandle.generation) << 32u) | static_cast<uint64_t>(rec.meshHandle.index);
+			const uint64_t meshKey = packMeshHandleKey(rec.meshHandle);
 			uint32_t blasIndex = 0u;
 			const auto found = meshKeyToBlas.find(meshKey);
 			if (found == meshKeyToBlas.end())

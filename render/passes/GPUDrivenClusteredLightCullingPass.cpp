@@ -1,6 +1,7 @@
 #include "GPUDrivenClusteredLightCullingPass.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
@@ -38,7 +39,8 @@ namespace demo
 
 	void GPUDrivenClusteredLightCullingPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
+		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
@@ -51,7 +53,8 @@ namespace demo
 		if (context.params->debugOptions.enableClusteredLighting && !pipeline.isNull() && !argumentTable.isNull())
 		{
 			const bool collectStats =
-				(m_renderer->getTemporalFrameCounter() % shaderio::LClusterStatsPeriod) == 0u;
+				// A314: binding environment comes from the frame, not from renderer getters.
+				(context.passBindings->temporalFrameCounter % shaderio::LClusterStatsPeriod) == 0u;
 			const rhi::BufferHandle statsBuffer = m_renderer->getClusterStatsBufferHandle(context.frameIndex);
 			if (collectStats && !statsBuffer.isNull())
 			{

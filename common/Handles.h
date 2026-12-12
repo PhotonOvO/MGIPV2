@@ -34,6 +34,12 @@ DEMO_DECLARE_TYPED_HANDLE(MaterialHandle);
 
 #undef DEMO_DECLARE_TYPED_HANDLE
 
+// Scoped to one scene owner. Re-resolve physical slices on scene publication or arena growth.
+[[nodiscard]] constexpr uint64_t packMeshHandleKey(MeshHandle handle) noexcept
+{
+  return (static_cast<uint64_t>(handle.generation) << 32u) | handle.index;
+}
+
 // Null handle constants for unified types
 inline constexpr rhi::BufferHandle   kNullBufferHandle{};
 inline constexpr rhi::TextureHandle  kNullTextureHandle{};

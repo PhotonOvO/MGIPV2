@@ -54,6 +54,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#if defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
@@ -115,6 +118,10 @@ public:
     bool noPost{false};
     bool noFrameGeneration{false};
     bool noDdgi{false};
+    // Headless-parity reference capture: the editor grid/axes/gizmo packet is a UI layer that
+    // draws into the output texture. Suppressing it lets a hidden-window capture be compared
+    // against the windowless renderer path, which never receives an overlay packet.
+    bool noEditorOverlay{false};
     bool rtgi{false};
     // IntroSample-style progression (feature 002). -1 = unset, use the mode default.
     int introStep{-1};
@@ -1116,7 +1123,7 @@ public:
     }
     if(!path.empty())
     {
-      openModelWithEditor(path);
+      m_startupOpenFailed = !openModelWithEditor(path);
     }
 
     if(isAutomationEnabled())
@@ -1155,6 +1162,9 @@ public:
 
   void run()
   {
+    // Report after construction so normal renderer teardown still runs.
+    if(m_startupOpenFailed && m_automationOptions.hiddenWindow && m_automationOptions.autoExit)
+      throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=scene-open");
     while(!glfwWindowShouldClose(m_window))
     {
       runFrame();
@@ -1454,8 +1464,6 @@ private:
         return;
       }
 
-      framePhase = "EditorTransactionAutomation";
-      advanceEditorTransaction();
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
       framePhase = "EditorLiveReplay";
       if(m_editorLiveEmptyStart)
@@ -1642,6 +1650,14 @@ private:
         }
         finishEditorViewportRuntimeFrame();
         publishPendingEditorProjection();
+      }
+
+      // Start after camera initialization and the last same-frame UI flush.
+      // The transaction protocol accepts this edit at the next frame boundary.
+      if(isEditorTransactionEnabled())
+      {
+        framePhase = "EditorTransactionAutomation";
+        advanceEditorTransaction();
       }
 
       glm::vec4 viewportImageRect{0.0f};
@@ -2028,6 +2044,9 @@ private:
             default:
               break;
           }
+          const auto& totals = gpuDrivenStats.logicalScene;
+          ImGui::Text("Scene: %u instances, %u meshes, %llu triangles, %u materials",
+                      totals.instances, totals.meshes, static_cast<unsigned long long>(totals.triangles), totals.materials);
           ImGui::Text("Persistent Objects: %u", gpuDrivenStats.objectCount);
           ImGui::Text("GPU Path: %s",
                       m_renderer.isExperimentalMeshletPathEnabled() ? "Experimental Meshlet" : "Object-Level Shipping");
@@ -2317,6 +2336,9 @@ private:
           ImGui::Text("Meshlets: %u", gpuDrivenStats.meshletCount);
           ImGui::Text("Meshlet Triangles: %u", gpuDrivenStats.meshletTriangleCount);
           ImGui::Text("Scene Uploads: %u", gpuDrivenStats.sceneUploadCount);
+          ImGui::Text("Last registry upload: %llu bytes / %u ranges",
+                      static_cast<unsigned long long>(gpuDrivenStats.lastSceneUpload.bytes),
+                      gpuDrivenStats.lastSceneUpload.rangeCount);
           ImGui::Text("Pending Scene Updates: %u", gpuDrivenStats.pendingSceneUpdates);
           ImGui::Text("Batch Builder: %u visible, %u sort passes",
                       gpuDrivenStats.batchStats.visibleCount,
@@ -2462,7 +2484,8 @@ private:
             m_editorViewportMetrics.valid() && !m_automationOptions.viewer
                 ? &m_editorViewportMetrics : nullptr;
         frameParams.editorOverlayFrame =
-            !m_automationOptions.viewer && m_editorGizmoAdapter != nullptr &&
+            !m_automationOptions.viewer && !m_automationOptions.noEditorOverlay &&
+                    m_editorGizmoAdapter != nullptr &&
                     m_editorGizmoAdapter->snapshot().has_value()
                 ? &*m_editorGizmoAdapter->snapshot()
                 : nullptr;
@@ -2550,6 +2573,13 @@ private:
       const auto phasePreSubmit = std::chrono::steady_clock::now();
       submitSceneFrame(frameParams);
       const auto phaseSubmit = std::chrono::steady_clock::now();
+      if(!m_automationOptions.metricsOutputPath.empty())
+      {
+        if(m_automationMetricsWindowStarted && m_lastAutomationSubmit)
+          m_automationFrameIntervals.push_back(std::chrono::duration<double, std::milli>(
+            phaseSubmit - *m_lastAutomationSubmit).count());
+        m_lastAutomationSubmit = phaseSubmit;
+      }
       recordAutomationMetricsFrame();
       const auto phasePost = std::chrono::steady_clock::now();
       // Opt-in frame-budget diagnostics (MGIP_PROFILE_FRAME=1): per-frame CPU wall
@@ -2880,6 +2910,8 @@ private:
   AutomationPose m_automationCurrentPose{};
   AutomationPose m_automationPreviousPose{};
   bool m_automationMetricsWindowStarted{false};
+  std::optional<std::chrono::steady_clock::time_point> m_lastAutomationSubmit;
+  std::vector<double> m_automationFrameIntervals;
   std::vector<double> m_automationCpuFrameMs;
   std::vector<double> m_automationGpuFrameMs;
   std::vector<std::string> m_automationPassNames;
@@ -3101,7 +3133,8 @@ private:
   bool m_runtimeProfilerInitialized{false};
   bool m_runtimeProfilerDisabled{false};
 
-  void openModelWithEditor(const std::string& path);
+  bool m_startupOpenFailed{false};
+  bool openModelWithEditor(const std::string& path);
   void handleDroppedScene(const std::filesystem::path& path, bool merge);
   void publishPendingEditorProjection();
   void reportEditorError(std::string_view message);
@@ -6276,6 +6309,7 @@ inline void MinimalLatestApp::beginAutomationMetricsWindow()
 
   m_renderer.resetRhiHotPathCounters();
   m_renderer.resetSubstituteCounters();
+  m_automationFrameIntervals.clear();
   m_automationCpuFrameMs.clear();
   m_automationGpuFrameMs.clear();
   m_automationPassNames.clear();
@@ -6421,9 +6455,20 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
          << "  " << std::quoted("warmup_frames") << ": "
          << m_automationOptions.warmupFrames << ',' << std::endl
          << "  " << std::quoted("timings") << ": {" << std::endl;
+  writeSummary("submit_interval", summarize(m_automationFrameIntervals), true);
   writeSummary("cpu_pass_sum", cpu, true);
   writeSummary("gpu_pass_sum", gpu, false);
   output << "  }," << std::endl;
+  // Submit-to-submit wall clock includes pacing and waits, not GPU duration.
+  output << "  \"submit_interval_ms\": [";
+  for(size_t i = 0; i < m_automationFrameIntervals.size(); ++i)
+    output << (i ? ", " : "") << m_automationFrameIntervals[i];
+  output << "]," << std::endl;
+#if defined(__APPLE__)
+  struct rusage usage{};
+  if(getrusage(RUSAGE_SELF, &usage) == 0)
+    output << "  \"process_peak_rss_bytes\": " << usage.ru_maxrss << "," << std::endl;
+#endif
   if(m_automationPassGpuSamples > 0u && m_automationPassNames.size() == m_automationPassGpuSumMs.size())
   {
     output << "  " << std::quoted("per_pass_gpu_ms") << ": {" << std::endl;
@@ -7591,6 +7636,19 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
            m_automationOptions.dumpFramePath.string().c_str(),
            static_cast<unsigned long long>(m_automationFrame));
     }
+    if(m_renderer.getBackend() == demo::RendererBackend::gpuDriven)
+    {
+      const auto stats = m_renderer.getGPUDrivenRuntimeStats();
+      const auto& totals = stats.logicalScene;
+      LOGI("[SceneStats] topology=%llu instances=%u meshes=%u triangles=%llu materials=%u active_meshlets=%u indirect_valid=%d indirect_draws=%u",
+           static_cast<unsigned long long>(stats.sceneTopologyVersion), totals.instances, totals.meshes,
+           static_cast<unsigned long long>(totals.triangles), totals.materials, stats.meshletCount,
+           m_renderer.isGPUCullingStatsValid() ? 1 : 0, stats.indirectDrawCount);
+    }
+    if(const char* check = std::getenv("MGIP_VALIDATE_SCENE_REGISTRY"); check && std::string_view(check) == "1")
+    {
+      m_renderer.validateSceneRegistry();
+    }
     LOGI("[CSM_AUTOMATION] marker=complete mode=%s frames=%llu",
          automationModeName(),
          static_cast<unsigned long long>(automationTotalFrames()));
@@ -7743,7 +7801,7 @@ inline demo::DirectionalLightSettings MinimalLatestApp::resolveSceneLightSetting
   return settings;
 }
 
-inline void MinimalLatestApp::openModelWithEditor(const std::string& path)
+inline bool MinimalLatestApp::openModelWithEditor(const std::string& path)
 {
   // Let the controller validate and prepare the candidate before touching the
   // active renderer publication.  A failed parse/projection must leave the
@@ -7752,17 +7810,18 @@ inline void MinimalLatestApp::openModelWithEditor(const std::string& path)
   if(!m_editorController)
   {
     reportEditorError("Editor controller is unavailable");
-    return;
+    return false;
   }
 
   std::string error;
   if(!m_editorController->open(path, &error))
   {
     reportEditorError(error);
-    return;
+    return false;
   }
   m_editorForceFreeCamera = false;
   m_editorDocumentCameraIndex.reset();
+  return true;
 }
 
 inline void MinimalLatestApp::handleDroppedScene(
@@ -7834,6 +7893,8 @@ inline void MinimalLatestApp::publishPendingEditorProjection()
             ? "renderer rejected the editor scene publication"
             : published.message);
       }
+      if(m_automationOptions.hiddenWindow && m_automationOptions.autoExit && !m_automationStarted)
+        throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=scene-publication");
       return;
     }
 

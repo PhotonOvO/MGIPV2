@@ -28,12 +28,12 @@ namespace demo
 		{
 			return;
 		}
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr)
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr)
 		{
 			return;
 		}
-		const rhi::Extent2D extent = sceneView->sceneDepthExtent;
+		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
 		if (extent.width == 0u || extent.height == 0u)
 		{
 			return;

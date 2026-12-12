@@ -3,6 +3,8 @@
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
+#include "../VisibilityFrame.h"
+#include "../PassBindings.h"
 #include "../DrawStreamRecorder.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
@@ -67,10 +69,15 @@ namespace demo
 
 	void GPUDrivenCSMShadowPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr)
+		if (m_renderer == nullptr || context.commandBuffer == nullptr
+			|| context.passBindings == nullptr || context.visibility == nullptr
+)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
+		const VisibilityFrameData& visibility = *context.visibility;
 		// The schedule, not the renderer, decides whether the ray-traced direct-light substitute is
 		// active (T022): a pass either appears in FeatureSchedule or it does not run.
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
@@ -89,7 +96,8 @@ namespace demo
 		const uint32_t shadowMeshCount = sceneView != nullptr ? sceneView->shadowPackedMeshCount : 0u;
 		const bool hasPassInputs = context.params != nullptr && context.transientAllocator != nullptr
 			&& context.executor != nullptr;
-		const bool hasShadowCasters = sceneView != nullptr && sceneView->usePersistentCullingObjects
+		const bool hasShadowCasters = sceneView != nullptr && context.params->visibilityInputs != nullptr
+			&& context.params->visibilityInputs->usePersistentCullingObjects
 			&& sceneView->shadowPackedMeshes != nullptr && shadowMeshCount > 0u
 			&& !sceneView->shadowPackedVertexBuffer.isNull() && !sceneView->shadowPackedIndexBuffer.isNull();
 		shaderio::ShadowUniforms* shadowData = m_renderer->getShadowUniformsData();
@@ -97,8 +105,8 @@ namespace demo
 		const PipelineHandle csmAlphaTestPipeline = m_renderer->getCSMShadowPipelineHandle();
 		const PipelineHandle computePipeline = m_renderer->getShadowCullingPipelineHandle();
 		const rhi::ArgumentTableHandle computeTable = m_renderer->getShadowCullingArgumentTable(frameIndex);
-		const rhi::ArgumentTableHandle materialTable = m_renderer->getGraphicsMaterialArgumentTable();
-		const rhi::ArgumentTableHandle cameraTable = m_renderer->getCameraArgumentTable(frameIndex);
+		const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
+		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
 		const rhi::BufferHandle shadowIndirectBufferRHI =
 			m_renderer->getShadowCullingIndirectBufferRHIHandle(frameIndex);
 		const rhi::BufferHandle vertexBufferRHI = m_renderer->getShadowPackedVertexBufferRHIHandle();
@@ -258,7 +266,7 @@ namespace demo
 			// consumed by drawIndexedIndirect below inside the same cascade pass.
 			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::commandInput,
 			                               rhi::HazardFlags::drawArguments);
-			const uint32_t indirectCommandStride = m_renderer->getGPUCullingIndirectCommandStride();
+			const uint32_t indirectCommandStride = visibility.indirectCommandStride;
 			const rhi::DrawIndirectDesc opaqueShadowDraw{
 				.argsBuffer = shadowIndirectBufferRHI,
 				.offset = 0,

@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -50,10 +51,12 @@ namespace demo
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
 			== nullptr || context.transientAllocator == nullptr || !context.cameraAllocValid
 			|| !context.params->debugOptions.enablePostProcessing
-			|| !context.params->debugOptions.enableBloom)
+			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
 		struct BloomStep
 		{
@@ -99,7 +102,7 @@ namespace demo
 		// substitutes those slots with the G-buffer base colour, which fed jittered,
 		// render-resolution albedo into the bloom chain, so bind the table with the real views.
 		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
-		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		const rhi::Extent2D bloomHalfExtent = m_renderer->getBloomHalfExtent();
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()
 			&& !inputTable.isNull() && !sceneTable.isNull()

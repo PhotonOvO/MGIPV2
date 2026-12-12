@@ -18,7 +18,23 @@ namespace demo
 	// Forward declared for the same reason as FeatureSchedule: PassContext carries a pointer and must
 	// not pull the whole intro pipeline header into every pass translation unit.
 	struct IntroFrameSchedule;
+	// A314/A319: explicit per-frame binding environment (argument tables,
+	// extents, temporal counter). Passes read it here instead of calling back
+	// into GPUDrivenRenderer.
+	struct PassBindings;
+	// A301: explicit Visibility module inputs (culling pipeline/tables/buffers).
+	struct VisibilityFrameData;
 	class PassExecutor;
+
+	// CPU recording evidence. GPU counts are read from the matching retired slot only.
+	struct PassRecordingStats
+	{
+		uint32_t slot{};
+		uint64_t frameNumber{};
+		uint32_t cullInputs{};
+		uint32_t gbufferDirectDraws{};
+		uint32_t gbufferIndirectLimit{};
+	};
 
 	struct PassContext
 	{
@@ -55,6 +71,15 @@ namespace demo
 		// this answers "which RTXPT IntroSample step is active and therefore which passes must run".
 		// Merging them would put two different ownership models behind one pointer.
 		const IntroFrameSchedule* introSchedule{nullptr};
+		// A314: binding environment for this frame. Null only for callers that do
+		// not own the frame (unit tests / contract checks); a pass that needs it
+		// must treat null as "no bindings provided" rather than reaching for a
+		// renderer singleton.
+		const PassBindings* passBindings{nullptr};
+		// A301: visibility module inputs for this frame. Null means the frame owner
+		// did not publish them; the culling pass then records nothing.
+		const VisibilityFrameData* visibility{nullptr};
+		PassRecordingStats* recordingStats{nullptr};
 	};
 
 	enum class ResourceAccess : uint8_t

@@ -3,6 +3,8 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../VisibilityFrame.h"
+#include "../PassBindings.h"
 #include "../DrawStreamRecorder.h"
 #include "../RenderDevice.h"
 #include "../MeshPool.h"
@@ -37,22 +39,26 @@ namespace demo
 	void GPUDrivenForwardPass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.params == nullptr || context.transientAllocator == nullptr
-			|| context.commandBuffer == nullptr || context.executor == nullptr)
+			|| context.commandBuffer == nullptr || context.executor == nullptr
+			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
+		const VisibilityFrameData& visibility = *context.visibility;
 
 		context.commandBuffer->beginEvent("GPUDrivenForwardPass");
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->sceneDepthView.isNull() || sceneView->sceneColorHdrView.isNull())
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull() || frameTargets->surface.sceneColorHdrView.isNull())
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
 
-		const rhi::TextureViewHandle outputImageView = sceneView->sceneColorHdrView;
-		const rhi::Extent2D renderExtent = sceneView->sceneDepthExtent;
+		const rhi::TextureViewHandle outputImageView = frameTargets->surface.sceneColorHdrView;
+		const rhi::Extent2D renderExtent = frameTargets->surface.sceneDepthExtent;
 		if (outputImageView.isNull() || renderExtent.width == 0 || renderExtent.height == 0)
 		{
 			context.commandBuffer->endEvent();
@@ -60,9 +66,9 @@ namespace demo
 		}
 
 		MeshPool& meshPool = m_renderer->getMeshPool();
-		const uint32_t objectCount = m_renderer->getGPUCullingObjectCount(context.frameIndex);
-		const rhi::BufferHandle indirectBuffer = m_renderer->getGPUCullingIndirectBufferRHIHandle(context.frameIndex);
-		const rhi::BufferHandle countBuffer = m_renderer->getGPUCullingDrawCountBufferRHIHandle(context.frameIndex);
+		const uint32_t objectCount = visibility.cullingObjectCount;
+		const rhi::BufferHandle indirectBuffer = visibility.indirectBufferRHI;
+		const rhi::BufferHandle countBuffer = visibility.drawCountBufferRHI;
 		if (objectCount == 0 || indirectBuffer.isNull() || countBuffer.isNull())
 		{
 			context.commandBuffer->endEvent();
@@ -78,7 +84,7 @@ namespace demo
 		};
 		const rhi::DepthTargetDesc depthTarget{
 			.texture = {},
-			.view = sceneView->sceneDepthView,
+			.view = frameTargets->surface.sceneDepthView,
 			.state = rhi::ResourceState::DepthStencilReadOnly,
 			.loadOp = rhi::LoadOp::load,
 			.storeOp = rhi::StoreOp::store,
@@ -99,7 +105,7 @@ namespace demo
 		}
 
 		const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
-		const rhi::ArgumentTableHandle cameraTable = m_renderer->getCameraArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
 
 		const rhi::ArgumentTableHandle drawTable = m_renderer->getMDIDrawArgumentTable(context.frameIndex);
 		if (drawTable.isNull())
@@ -155,7 +161,7 @@ namespace demo
 		const rhi::BufferHandle indexBuffer = m_renderer->isMeshletRenderingActive()
 			                                      ? m_renderer->getMeshletIndexBufferRHIHandle()
 			                                      : meshPool.getSharedIndexBufferRHIHandle();
-		const uint32_t indirectCommandStride = m_renderer->getGPUCullingIndirectCommandStride();
+		const uint32_t indirectCommandStride = visibility.indirectCommandStride;
 		const uint64_t transparentCommandOffset =
 			static_cast<uint64_t>(opaqueCapacity + alphaCapacity) * indirectCommandStride;
 		const rhi::DrawIndirectCountDesc transparentDraw{
@@ -191,7 +197,7 @@ namespace demo
 
 		// Pipeline + descriptor binds reordered after beginRenderPass (RenderEncoder owns them).
 		enc->setPipeline(forwardPipeline);
-		const rhi::ArgumentTableHandle materialTable = m_renderer->getGraphicsMaterialArgumentTable();
+		const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, materialTable);
 		if (!cameraTable.isNull())
 		{

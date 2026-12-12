@@ -3,6 +3,7 @@
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
@@ -28,10 +29,13 @@ namespace demo
 
 	void GPUDrivenAOPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
+		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 		// [1] enableAO=false is a legitimate off-switch; silent return.
 		if (!context.params->debugOptions.enableAO)
 			return;
@@ -89,7 +93,7 @@ namespace demo
 		}
 
 		const rhi::Extent2D halfExtent = m_renderer->getPhase7HalfExtent();
-		const rhi::Extent2D sceneExtent = m_renderer->getSceneExtent();
+		const rhi::Extent2D sceneExtent = bindings.sceneExtent;
 		const shaderio::GPUDrivenAOPushConstants push{
 			.params0 = glm::vec4(halfExtent.width, halfExtent.height, context.params->debugOptions.aoRadius,
 			                     context.params->debugOptions.aoIntensity),

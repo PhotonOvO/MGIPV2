@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -50,22 +51,22 @@ namespace demo
 	void GPUDrivenLightPass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr
-			|| context.transientAllocator == nullptr)
+			|| context.transientAllocator == nullptr || context.passBindings == nullptr)
 		{
 			return;
 		}
 
 		context.commandBuffer->beginEvent("GPUDrivenLightPass");
 
-		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
-		if (sceneView == nullptr || sceneView->sceneColorHdrView.isNull())
+		const GPUDrivenFrameTargets* frameTargets = context.params != nullptr ? context.params->frameTargets : nullptr;
+		if (frameTargets == nullptr || frameTargets->surface.sceneColorHdrView.isNull())
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
 
-		rhi::TextureViewHandle outputViewHandle = sceneView->sceneColorHdrView;
-		const rhi::Extent2D extent = sceneView->sceneDepthExtent;
+		rhi::TextureViewHandle outputViewHandle = frameTargets->surface.sceneColorHdrView;
+		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
 		if (outputViewHandle.isNull())
 		{
 			context.commandBuffer->endEvent();
@@ -115,7 +116,8 @@ namespace demo
 		}
 
 		const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
-		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+		// A314: the lighting-scene table is a per-frame binding, published with the frame.
+		const rhi::ArgumentTableHandle sceneTable = context.passBindings->lightingSceneArgumentTable;
 		if (!sceneTable.isNull())
 		{
 			enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {}, cameraAlloc.offset,

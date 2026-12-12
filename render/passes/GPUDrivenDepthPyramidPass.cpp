@@ -1,13 +1,19 @@
 #include "GPUDrivenDepthPyramidPass.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../HiZDepthPyramid.h"
+#include "../PassBindings.h"
+#include "../RenderTypes.h"
+#include "../VisibilityResources.h"
 
 #include <array>
 
 namespace demo
 {
-	GPUDrivenDepthPyramidPass::GPUDrivenDepthPyramidPass(GPUDrivenRenderer* renderer)
+	GPUDrivenDepthPyramidPass::GPUDrivenDepthPyramidPass(GPUDrivenRenderer* renderer,
+	                                                     HiZDepthPyramid* pyramid)
 		: m_renderer(renderer)
+		, m_pyramid(pyramid)
 	{
 	}
 
@@ -30,11 +36,38 @@ namespace demo
 
 	void GPUDrivenDepthPyramidPass::execute(const PassContext& context) const
 	{
-		if (m_renderer != nullptr && context.commandBuffer != nullptr && context.params != nullptr)
+		if (m_pyramid == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+			|| context.executor == nullptr || context.visibility == nullptr)
 		{
-			context.commandBuffer->beginEvent("GPUDrivenDepthPyramid");
-			m_renderer->executeDepthPyramidPass(*context.commandBuffer, *context.params);
-			context.commandBuffer->endEvent();
+			return;
 		}
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull())
+		{
+			return;
+		}
+
+		context.commandBuffer->beginEvent("GPUDrivenDepthPyramid");
+		const rhi::TextureHandle sourceDepthRHI =
+			context.executor->getTextureRHIHandle(kPassSceneDepthHandle);
+		m_pyramid->generate(context.frameIndex,
+		                    *context.commandBuffer,
+		                    frameTargets->surface.sceneDepthExtent,
+		                    frameTargets->surface.sceneDepthView,
+		                    kPassSceneDepthHandle,
+		                    sourceDepthRHI);
+
+		// Publish the chain into the culling bind group and mark it bound, exactly where the
+		// former renderer-side helper did it (same point in the pass graph).
+		rhi::Device* device = context.executor->getDevice();
+		const rhi::ArgumentTableHandle cullingTable = context.visibility->cullingArgumentTable;
+		if (device != nullptr && !cullingTable.isNull())
+		{
+			writeCullingDepthPyramidBinding(*device, cullingTable,
+			                                m_pyramid->getMipViewsData(), m_pyramid->getMipCount());
+			m_pyramid->markBoundForCulling(cullingTable, kCullingDepthPyramidBinding);
+		}
+
+		context.commandBuffer->endEvent();
 	}
 } // namespace demo

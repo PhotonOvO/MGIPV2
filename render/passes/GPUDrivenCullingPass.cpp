@@ -1,6 +1,7 @@
 #include "GPUDrivenCullingPass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include "../RenderTypes.h"
+#include "../VisibilityFrame.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
@@ -9,11 +10,6 @@
 
 namespace demo
 {
-	GPUDrivenCullingPass::GPUDrivenCullingPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
-	{
-	}
-
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenCullingPass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 6> dependencies = {
@@ -37,7 +33,7 @@ namespace demo
 
 	void GPUDrivenCullingPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
+		if (context.commandBuffer == nullptr || context.params == nullptr || context.visibility == nullptr)
 		{
 			return;
 		}
@@ -46,36 +42,37 @@ namespace demo
 		cmdBuffer->beginEvent("GPUDrivenCulling");
 
 		const RenderParams& params = *context.params;
-		const uint32_t safeObjectCount = m_renderer->getSafePersistentObjectCount();
+		// A301: the visibility module publishes its inputs once per frame.
+		const VisibilityFrameData& visibility = *context.visibility;
+		const uint32_t safeObjectCount = visibility.objectCount;
 		static const bool traceCull = std::getenv("MGIP_CULL_TRACE") != nullptr;
 		if (traceCull)
 		{
 			std::printf("[CullTrace] sceneView=%d persistent=%d objBuf=%d safeObjects=%u\n",
-			            params.gpuDrivenSceneView != nullptr ? 1 : 0,
-			            (params.gpuDrivenSceneView != nullptr && params.gpuDrivenSceneView->usePersistentCullingObjects) ? 1 : 0,
-			            (params.gpuDrivenSceneView != nullptr && params.gpuDrivenSceneView->gpuCullObjectBuffer.isValid()) ? 1 : 0,
-			            m_renderer->getSafePersistentObjectCount());
+			            params.visibilityInputs != nullptr ? 1 : 0,
+			            (params.visibilityInputs != nullptr && params.visibilityInputs->usePersistentCullingObjects) ? 1 : 0,
+			            (params.visibilityInputs != nullptr && params.visibilityInputs->gpuCullObjectBuffer.isValid()) ? 1 : 0,
+			            safeObjectCount);
 			std::fflush(stdout);
 		}
-		const bool useExternalPersistentObjects = params.gpuDrivenSceneView != nullptr
-			&& params.gpuDrivenSceneView->usePersistentCullingObjects
-			&& params.gpuDrivenSceneView->gpuCullObjectBuffer.isValid()
+		const bool useExternalPersistentObjects = params.visibilityInputs != nullptr
+			&& params.visibilityInputs->usePersistentCullingObjects
+			&& params.visibilityInputs->gpuCullObjectBuffer.isValid()
 			&& safeObjectCount > 0u;
 
-		if (params.cameraUniforms != nullptr && !m_renderer->getGPUCullingPipelineHandle().isNull())
+		if (params.cameraUniforms != nullptr && !visibility.cullingPipeline.isNull())
 		{
-			const uint32_t currentFrameIndex = context.frameIndex;
 			const uint32_t objectCount =
 				useExternalPersistentObjects
 					? safeObjectCount
 					: (params.gltfModel != nullptr ? static_cast<uint32_t>(params.gltfModel->meshes.size()) : 0u);
-			const rhi::ArgumentTableHandle argumentTable = m_renderer->getGPUCullingArgumentTable(currentFrameIndex);
-			const rhi::BufferHandle indirectBuffer = m_renderer->getGPUCullingIndirectBufferRHIHandle(currentFrameIndex);
-			const rhi::BufferHandle drawCountBuffer = m_renderer->getGPUCullingDrawCountBufferRHIHandle(currentFrameIndex);
+			const rhi::ArgumentTableHandle argumentTable = visibility.cullingArgumentTable;
+			const rhi::BufferHandle indirectBuffer = visibility.indirectBuffer;
+			const rhi::BufferHandle drawCountBuffer = visibility.drawCountBuffer;
 			if (objectCount != 0u && !argumentTable.isNull() && !indirectBuffer.isNull() && !drawCountBuffer.isNull())
 			{
 				rhi::ComputeEncoder* enc = cmdBuffer->beginComputePass();
-				enc->setPipeline(m_renderer->getGPUCullingPipelineHandle());
+				enc->setPipeline(visibility.cullingPipeline);
 				enc->setArgumentTable(0, argumentTable);
 				enc->dispatch(rhi::DispatchDesc{
 					.groupCountX = (objectCount + shaderio::LGPUCullingThreadCount - 1u) /
@@ -96,15 +93,15 @@ namespace demo
 				// visible to transfer reads, then the device-local buffers are copied to gpuToCpu staging.
 				// The stats/draw-count copies are unconditional (small). The result copy is always
 				// recorded because the overlay may be enabled on any frame.
-				const rhi::BufferHandle statsBuffer = m_renderer->getGPUCullingStatsBufferRHIHandle(currentFrameIndex);
-				const rhi::BufferHandle statsStaging = m_renderer->getGPUCullingStatsStagingHandle(currentFrameIndex);
-				const rhi::BufferHandle resultBuffer = m_renderer->getGPUCullingResultBufferRHIHandle(currentFrameIndex);
-				const rhi::BufferHandle resultStaging = m_renderer->getGPUCullingResultStagingHandle(currentFrameIndex);
-				const rhi::BufferHandle drawCountStaging = m_renderer->getGPUCullingDrawCountStagingHandle(currentFrameIndex);
+				const rhi::BufferHandle statsBuffer = visibility.statsBuffer;
+				const rhi::BufferHandle statsStaging = visibility.statsStaging;
+				const rhi::BufferHandle resultBuffer = visibility.resultBuffer;
+				const rhi::BufferHandle resultStaging = visibility.resultStaging;
+				const rhi::BufferHandle drawCountStaging = visibility.drawCountStaging;
 				if (!statsBuffer.isNull() && !statsStaging.isNull() && !resultBuffer.isNull()
 					&& !resultStaging.isNull() && !drawCountStaging.isNull())
 				{
-					const uint32_t resultCount = m_renderer->getGPUCullingResultCount(currentFrameIndex);
+					const uint32_t resultCount = visibility.previousResultCount;
 					cmdBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::transfer,
 					                   rhi::HazardFlags::bufferWrites);
 					const std::array<rhi::BufferBarrier, 3> toTransferSrc{
@@ -124,6 +121,8 @@ namespace demo
 						copy->copyBuffer(resultBuffer, 0u, resultStaging, 0u, sizeof(uint32_t) * resultCount);
 					}
 					cmdBuffer->endEncoding();
+					if (context.recordingStats)
+						context.recordingStats->cullInputs = objectCount;
 				}
 			}
 		}

@@ -2,7 +2,7 @@
 
 #include "ImGuiRhiRenderer.h"
 #include "../common/Handles.h"
-#include "../common/HandlePool.h"
+#include "scene/MaterialResources.h"
 #include "../common/AtomicSharedPtr.h"
 #include "ArgumentTables.h"
 #include "DrawStream.h"
@@ -20,8 +20,9 @@
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
 #include "RenderTypes.h"
-#include "FrameScheduler.h"
-#include "UploadManager.h"
+#include "VisibilityResources.h"
+#include "GPURuntime.h"
+#include "Presentation.h"
 #include "../rhi/RHIDevice.h"
 #include "../rhi/RHIFactory.h"
 #include "../rhi/RHIBindlessTypes.h"
@@ -43,6 +44,8 @@
 namespace demo
 {
 	struct FeatureSchedule;
+	struct PassBindings;
+	struct VisibilityFrameData;
 	class GPUDrivenSceneTransactionBridge;
 	class RenderDevice
 	{
@@ -62,7 +65,7 @@ namespace demo
 		using FrameSlotReadyCallback = std::function<void(uint32_t)>;
 
 		// Bindless slots 0/1 are renderer-owned defaults; glTF textures start at slot 2.
-		static constexpr uint32_t kDemoMaterialSlotCount = 2;
+		static constexpr uint32_t kDemoMaterialSlotCount = MaterialResources::defaultSlotCount;
 
 		explicit RenderDevice(rhi::BackendType backend = rhi::defaultBackend())
 			: m_backend(backend)
@@ -73,14 +76,21 @@ namespace demo
 				? sceneTransactionDevice->getBackendInfo().type
 				: rhi::defaultBackend())
 		{
-			m_device.device = std::move(sceneTransactionDevice);
+			if (sceneTransactionDevice)
+				m_runtime.adoptDevice(std::move(sceneTransactionDevice));
 		}
 
 		void init(void* window, rhi::Surface& surface, bool vSync);
+		// H04: initialize the full GPU pipeline set without a window, Surface,
+		// Swapchain or ImGui. Output is sized by `extent` and the caller reads
+		// SceneResources' offscreen targets.
+		void initHeadless(rhi::Extent2D extent, rhi::TextureFormat format);
 		[[nodiscard]] std::unique_ptr<rhi::Surface> createSurface() const;
 		void shutdown(rhi::Surface& surface);
+		void shutdownHeadless();
+		[[nodiscard]] bool isHeadless() const noexcept { return m_headless; }
 		void setVSync(bool enabled);
-		[[nodiscard]] bool getVSync() const { return m_swapchainDependent.vSync; }
+		[[nodiscard]] bool getVSync() const { return m_presentation.vSync; }
 		void setFullscreen(bool enabled, void* platformHandle = nullptr);
 		[[nodiscard]] const char* getSwapchainPresentModeName() const;
 		void resize(rhi::Extent2D size);
@@ -120,7 +130,7 @@ namespace demo
 		[[nodiscard]] rhi::BackendType sceneTransactionBackend() const noexcept { return m_backend; }
 		[[nodiscard]] bool sceneTransactionDeviceInitialized() const noexcept
 		{
-			return m_device.device != nullptr;
+			return m_runtime.devicePtr() != nullptr;
 		}
 		[[nodiscard]] bool isMaterialHandleLive(MaterialHandle handle) const noexcept;
 		[[nodiscard]] bool updateMaterialParameters(
@@ -231,15 +241,27 @@ namespace demo
 		}
 
 		[[nodiscard]] uint32_t getCurrentFrameIndexHint() const;
-		[[nodiscard]] const shaderio::GPUCullStats& getLastGPUCullingStats() const { return m_lastGPUCullingStats; }
+		[[nodiscard]] const shaderio::GPUCullStats& getLastGPUCullingStats() const
+		{
+			return m_visibilityResources.stats;
+		}
 
 		[[nodiscard]] const shaderio::GPUCullDrawCounts& getLastGPUCullingDrawCounts() const
 		{
-			return m_lastGPUCullingDrawCounts;
+			return m_visibilityResources.drawCounts;
 		}
 
-		[[nodiscard]] bool isGPUCullingStatsValid() const { return m_statsValid; }
-		[[nodiscard]] uint32_t getGPUCullingStatsReadFailureCount() const { return m_statsReadFailures; }
+		[[nodiscard]] bool isGPUCullingStatsValid() const { return m_visibilityResources.valid; }
+		// A301/M02-107: lifecycle counters for the visibility resources.
+		[[nodiscard]] VisibilityDiagnostics& getVisibilityDiagnostics() { return m_visibilityResources.diagnostics; }
+		[[nodiscard]] const VisibilityDiagnostics& getVisibilityDiagnostics() const
+		{
+			return m_visibilityResources.diagnostics;
+		}
+		[[nodiscard]] uint32_t getGPUCullingStatsReadFailureCount() const
+		{
+			return m_visibilityResources.readFailures;
+		}
 
 		// --dump-frame. requestOutputTextureDump records the path; flushPendingOutputTextureDump
 		// copies the final-color output through the upload manager's own submission, waits for
@@ -257,21 +279,21 @@ namespace demo
 
 		[[nodiscard]] const std::vector<GPUCullOverlayObject>& getLastGPUCullingOverlayObjects() const
 		{
-			return m_lastGPUCullingOverlayObjects;
+			return m_visibilityResources.overlayObjects;
 		}
 
 		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept
 		{
-			return m_device.device != nullptr
-				       ? m_device.device->getHotPathCounters()
+			return m_runtime.devicePtr() != nullptr
+				       ? m_runtime.device().getHotPathCounters()
 				       : rhi::RHIHotPathCounters{};
 		}
 		void resetRhiHotPathCounters() noexcept
 		{
-			if (m_device.device != nullptr)
+			if (m_runtime.devicePtr() != nullptr)
 			{
-				m_device.device->resetHotPathCounters();
+				m_runtime.device().resetHotPathCounters();
 			}
 		}
 
@@ -398,7 +420,15 @@ namespace demo
 			return {m_swapchainDependent.windowSize.width, m_swapchainDependent.windowSize.height};
 		}
 
-		uint32_t getSwapchainImageCount() const { return m_swapchainDependent.swapchain->getRequestedImageCount(); }
+		// 0 in headless mode: there is no swapchain, and the frame ring is what bounds
+		// in-flight images. Callers that print or size by swapchain images must not
+		// dereference a presentation object this device never created.
+		uint32_t getSwapchainImageCount() const
+		{
+			return m_presentation.swapchain != nullptr
+				? m_presentation.swapchain->getRequestedImageCount()
+				: 0u;
+		}
 		rhi::TextureHandle getCurrentSwapchainTextureHandle() const;
 		rhi::TextureViewHandle getOrRegisterSwapchainViewHandle(uint32_t idx) const;
 		rhi::TextureFormat getSceneDepthFormat() const { return m_swapchainDependent.sceneResources.getDepthFormat(); }
@@ -627,8 +657,8 @@ namespace demo
 
 		rhi::TextureViewHandle getShadowMapView() const;
 		shaderio::ShadowUniforms* getShadowUniformsData();
-		[[nodiscard]] rhi::Device& getRHIDevice() const { return *m_device.device; }
-		[[nodiscard]] bool hasRHIDevice() const { return m_device.device != nullptr; }
+		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_runtime.device(); }
+		[[nodiscard]] bool hasRHIDevice() const { return m_runtime.devicePtr() != nullptr; }
 		// Monotonic per-render() frame serial. Same value the PassContext exposes as frameNumber.
 		[[nodiscard]] uint64_t getFrameNumber() const { return m_perFrame.frameCounter; }
 		// The animated demo point lights (formerly only used by LightCoarseCulling). The RT direct
@@ -641,7 +671,7 @@ namespace demo
 		// how many frames must pass before a host-visible slot is guaranteed complete.
 		[[nodiscard]] uint32_t getFrameRingDepth() const
 		{
-			return m_perFrame.frameScheduler.frameCount();
+			return m_runtime.frameScheduler.frameCount();
 		}
 
 	private:
@@ -652,12 +682,21 @@ namespace demo
 		// pointer into PassContext so passes stop asking the renderer whether their effect is active.
 		const FeatureSchedule* m_rtSchedule{nullptr};
 		const IntroFrameSchedule* m_introSchedule{nullptr};
+		// A314: pass binding environment for the frame being recorded. Owned by
+		// GPUDrivenRenderer for the duration of one render() call; RenderDevice only
+		// forwards the pointer into PassContext.
+		const PassBindings* m_passBindings{nullptr};
+		// A301: visibility module inputs for the frame being recorded.
+		const VisibilityFrameData* m_visibilityFrame{nullptr};
 		// Created during RenderDevice::init() after feature negotiation.
 		// Destroyed during RenderDevice::shutdown() after the backend device is idle.
 		// Rebuild trigger: none while device is alive; recreated only on full renderer/device re-init.
 		struct DeviceLifetimeResources
 		{
-			std::unique_ptr<rhi::Device> device;
+			// All device-created argument tables, including non-material passes.
+			std::vector<rhi::ArgumentTableHandle> ownedArgumentTables;
+			std::vector<rhi::ArgumentLayoutHandle> ownedArgumentLayouts;
+			TextureHandle viewportTextureHandle{};
 			std::vector<rhi::BufferHandle> rhiStagingBuffers;
 			upload::StaticBufferUploadPolicy staticBufferUploadPolicy{};
 			// Shared samplers created through the RHI (rhi::Device::createSampler), held as handles.
@@ -699,17 +738,10 @@ namespace demo
 		// Rebuild trigger: WSI/surface resize, suboptimal/out-of-date acquire or explicit requestSwapchainRebuild().
 		struct SwapchainDependentResources
 		{
-			std::unique_ptr<rhi::Swapchain> swapchain;
 			SceneResources sceneResources;
 			rhi::Extent2D windowSize{1920, 1080};
 			rhi::Extent2D viewportSize{1920, 1080};
 			rhi::TextureFormat swapchainImageFormat{rhi::TextureFormat::bgra8Unorm};
-			uint32_t currentImageIndex{0};
-			bool hasAcquiredImage{false};
-			rhi::SubmitWaitPoint acquireWaitPoint{};
-			rhi::SubmitSignalPoint renderCompleteSignal{};
-			std::vector<rhi::ResourceState> imageStates; // Track per-image layout state
-			bool vSync{true};
 		};
 
 		// Created after swapchain frame-count is known.
@@ -717,14 +749,16 @@ namespace demo
 		// Recreated only if frame-count policy changes (future task) or full renderer re-init.
 		struct PerFrameResources
 		{
-			FrameScheduler frameScheduler;
-			UploadManager uploadManager;
 			rhi::CommandBuffer* activeCommandBuffer{nullptr};
 
 			struct FrameUserData
 			{
-				TransientAllocator transientAllocator{};
+				// Scene dynamic bind group (ArgumentSlot::drawDynamic). Shared with the
+				// culling dispatch; owned by the scene binding layer, not by visibility.
 				rhi::ArgumentTableHandle sceneArgumentTable{};
+				// A301: culling outputs, their staging copies and RHI mirrors. One owned
+				// bundle so the follow-up ownership tasks move a single member.
+				VisibilityFrameResources visibility{};
 				rhi::ArgumentTableHandle cameraArgumentTable{};
 				rhi::ArgumentTableHandle drawArgumentTable{};
 				rhi::ArgumentTableHandle mdiDrawArgumentTable{};
@@ -734,23 +768,13 @@ namespace demo
 				rhi::BufferHandle lightingBuffer{};
 				rhi::BufferHandle lightCullingBuffer{};
 				rhi::BufferHandle gpuCullingObjectBuffer{};
-				rhi::BufferHandle gpuCullingIndirectBuffer{};
-				rhi::BufferHandle gpuCullingDrawCountBuffer{};
-				rhi::BufferHandle gpuCullingStatsBuffer{};
 				rhi::BufferHandle gpuCullingUniformBuffer{};
-				rhi::BufferHandle gpuCullingResultBuffer{};
-				// gpuToCpu staging copies written by GPUDrivenCullingPass after culling. Readback reads these,
-				// never the device-local buffers above, and only once the owning submission is complete.
-				rhi::BufferHandle gpuCullingStatsStaging{};
-				rhi::BufferHandle gpuCullingDrawCountStaging{};
-				rhi::BufferHandle gpuCullingResultStaging{};
 				rhi::GpuPtr externalGPUCullingObjectBufferAddress{};
 				bool useExternalGPUCullingObjectBuffer{false};
 				bool useExternalGPUCullingMeshletData{false};
 				const SceneUploadResult* gpuCullingSourceModel{nullptr};
 				uint32_t gpuCullingObjectCount{0};
 				uint32_t gpuCullingMeshCapacity{0};
-				std::vector<uint32_t> gpuCullingResults;
 				std::vector<shaderio::GPUCullObject> gpuCullingScratchObjects;
 				rhi::BufferHandle shadowCullingObjectBuffer{};
 				rhi::BufferHandle shadowCullingIndirectBuffer{};
@@ -762,14 +786,10 @@ namespace demo
 				// Stable RHI handles mirroring the per-frame native buffers above (Option B:
 				// allocated once, rebound to the native buffer on each realloc). Consumed by
 				// RenderEncoder-based passes via getXxxBufferRHIHandle().
-				rhi::BufferHandle gpuCullingIndirectBufferRHI{};
-				rhi::BufferHandle gpuCullingDrawCountBufferRHI{};
 				// Wave 9 (gpuCulling step 2): stable RHI handles mirroring the remaining native
 				// culling buffers (binding 0/2/3/6 owned here, 7/8 the external variants). Rebound
 				// on realloc / per-frame external swap; consumed by step 3's updateArgumentTable.
 				rhi::BufferHandle gpuCullingObjectBufferRHI{};
-				rhi::BufferHandle gpuCullingStatsBufferRHI{};
-				rhi::BufferHandle gpuCullingResultBufferRHI{};
 				rhi::BufferHandle gpuCullingUniformBufferRHI{};
 				rhi::BufferHandle externalGPUCullingObjectBufferRHI{};
 				rhi::BufferHandle externalGPUCullingMeshletBufferRHI{};
@@ -828,7 +848,8 @@ namespace demo
 		PipelineHandle m_depthPrepassAlphaTestPipeline{};
 		PipelineHandle m_depthPrepassOpaqueMDIPipeline{};
 		PipelineHandle m_depthPrepassAlphaTestMDIPipeline{};
-		PipelineHandle m_gpuCullingPipeline{};
+		// A301/A317: session-lifetime visibility state (culling pipeline).
+		VisibilityResources m_visibilityResources{};
 		PipelineHandle m_shadowCullingPipeline{};
 		PipelineHandle m_gbufferOpaquePipeline{}; // GBuffer Opaque variant
 		PipelineHandle m_gbufferAlphaTestPipeline{}; // GBuffer AlphaTest variant
@@ -898,90 +919,6 @@ namespace demo
 			float intensityT{1.0f};
 		};
 
-		// Material/texture domain resources.
-		// Created during init(), updated when bound material texture set changes, destroyed during shutdown.
-		// Rebuild trigger: descriptor/layout recreation policy or material-set growth changes.
-		struct MaterialResources
-		{
-			enum class TextureRuntimeKind
-			{
-				materialSampled,
-				viewportAttachment,
-				outputTexture, // OutputTexture for PBR lighting result
-			};
-
-			struct TextureHotData
-			{
-				TextureRuntimeKind runtimeKind{TextureRuntimeKind::materialSampled};
-				uint32_t viewportAttachmentIndex{0};
-				// RHI view handle used for ArgumentWrite-based material (combinedImageSampler)
-				// bindless updates. For material-sampled textures this aliases the owning
-				// TextureColdData::ownedTextureView (single owning view, destroyed there).
-				rhi::TextureViewHandle sampledViewHandle{};
-			};
-
-			struct TextureColdData
-			{
-				rhi::TextureHandle ownedTexture{};
-				rhi::TextureViewHandle ownedTextureView{};
-				rhi::Extent2D sourceExtent{};
-				uint32_t mipLevels{1};
-			};
-
-			struct TextureRecord
-			{
-				TextureHotData hot{};
-				TextureColdData cold{};
-			};
-
-			struct MaterialRecord
-			{
-				// PBR Texture handles (each independent for sharing)
-				TextureHandle baseColorTexture{kNullTextureHandle};
-				TextureHandle metallicRoughnessTexture{kNullTextureHandle};
-				TextureHandle normalTexture{kNullTextureHandle};
-				TextureHandle occlusionTexture{kNullTextureHandle};
-				TextureHandle emissiveTexture{kNullTextureHandle};
-
-				// Legacy compatibility
-				TextureHandle sampledTexture{};
-
-				// PBR Factors (fallback when texture missing)
-				glm::vec4 baseColorFactor{1.0f};
-				float metallicFactor{1.0f};
-				float roughnessFactor{1.0f};
-				float normalScale{1.0f};
-				float occlusionStrength{1.0f};
-				glm::vec3 emissiveFactor{0.0f};
-
-				// Alpha properties
-				int32_t alphaMode = 0; // 0=OPAQUE, 1=MASK, 2=BLEND
-				float alphaCutoff = 0.5f; // for MASK mode
-				bool doubleSided{false};
-
-				// Bindless descriptor slot
-				rhi::ResourceIndex descriptorIndex{0};
-				const char* debugName{"material"};
-			};
-
-			HandlePool<TextureHandle, TextureRecord> texturePool;
-			HandlePool<MaterialHandle, MaterialRecord> materialPool;
-			// Track device-created tables and their layouts for deterministic teardown.
-			std::vector<rhi::ArgumentTableHandle> ownedArgumentTables;
-			std::vector<rhi::ArgumentLayoutHandle> ownedArgumentLayouts;
-			MaterialHandle sampleMaterials[kDemoMaterialSlotCount]{};
-			TextureHandle viewportTextureHandle{};
-			rhi::ArgumentTableHandle materialArgumentTable{};
-			rhi::SamplerHandle materialSamplerHandle{}; // Wave 8: shared sampler for combinedImageSampler ArgumentWrite
-			std::vector<rhi::ArgumentTableHandle> materialArgumentTables;
-			// Per-slot view handles for the bindless material array.
-			std::vector<rhi::TextureViewHandle> materialDescriptorViews;
-			std::vector<uint8_t> materialDescriptorValid;
-			std::vector<uint64_t> materialArgumentTableGenerations;
-			uint64_t materialDescriptorGeneration{0};
-			uint32_t maxTextures{10000};
-		};
-
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		// A complete resource generation constructed away from all legacy pools.
 		// The bridge publishes one shared pointer only after the immutable renderer
@@ -1042,6 +979,10 @@ namespace demo
 		void rebuildSwapchainDependentResources(std::optional<rhi::Extent2D> requestedViewportSize = std::nullopt);
 		bool prepareFrameResources();
 		bool acquireSwapchainImageForPresent();
+		// Shared init/shutdown halves used by both the WSI and headless paths.
+		void initDeviceBackend();
+		void initCommonResources(uint32_t imageCount, bool initUi, void* window);
+		void shutdownInternal(rhi::Surface* surface);
 		rhi::CommandBuffer& beginCommandRecording();
 		void drawFrame(rhi::CommandBuffer& cmdBuffer, const RenderParams& params, PassExecutor& passExecutor);
 		void endFrame(rhi::CommandBuffer& cmdBuffer);
@@ -1172,12 +1113,18 @@ namespace demo
 			RenderDevice* renderer{nullptr};
 		};
 
+		GPURuntime m_runtime; // Must outlive presentation and renderer resources.
 		DeviceLifetimeResources m_device;
 		rhi::BackendType m_backend{rhi::defaultBackend()};
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		std::array<uint64_t, editor::kSceneDeviceIdleReasonCount> m_sceneDeviceIdleCounts{};
 #endif
 		SwapchainDependentResources m_swapchainDependent;
+		// Surface/swapchain/acquire/present state lives independently of the
+		// GPURuntime. It is optional (headless) and never owns GPU work.
+		Presentation m_presentation;
+		// True when initHeadless() ran: no Surface, Swapchain or ImGui exists.
+		bool m_headless{false};
 		float m_sceneRenderScale{1.0f};
 		PerFrameResources m_perFrame;
 		PerPassResources m_perPass;
@@ -1190,20 +1137,15 @@ namespace demo
 		std::vector<shaderio::LightData> m_testSpotLights;
 		FrameLightingState m_frameLightingState;
 		DebugDrawList m_debugDrawList;
-		shaderio::GPUCullStats m_lastGPUCullingStats{};
-		shaderio::GPUCullDrawCounts m_lastGPUCullingDrawCounts{};
-		// m_statsValid: false until the first successful staging readback. While false, UI must show
-		// "No data" rather than zero. Failed reads keep the previous values and bump the failure counter.
-		bool m_statsValid{false};
-		uint32_t m_statsReadFailures{0};
 		// --dump-frame state: a pending path means the next flush copies and writes it.
 		std::string m_pendingFrameDumpPath;
 		std::string m_pendingFrameHdrDumpPath;
 		// Submit token of each frame slot's most recent submission. Used to gate staging readback.
 		std::vector<rhi::SubmissionToken> m_frameSlotSubmissions;
+		PassRecordingStats m_recordingStats{};
+		rhi::SubmissionToken m_recordingStatsToken{};
 		const shaderio::GPUCullObject* m_externalGPUCullingOverlayObjects{nullptr};
 		uint32_t m_externalGPUCullingOverlayObjectCount{0};
-		std::vector<GPUCullOverlayObject> m_lastGPUCullingOverlayObjects;
 		PassGpuProfileState m_passGpuProfile;
 		PassProfilingHooks m_passProfilingHooks{this};
 		ImGuiRhiRenderer m_imguiRenderer;

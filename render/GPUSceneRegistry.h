@@ -65,6 +65,25 @@ namespace demo
 	static_assert(std::is_standard_layout_v<GPUSceneObjectHandle>);
 	inline constexpr GPUSceneObjectHandle kNullGPUSceneObjectHandle{};
 
+	// Mutable instance state only. Geometry and draw ranges require structural registration.
+	struct GPUSceneDelta
+	{
+		GPUSceneObjectHandle handle{};
+		glm::mat4 transform{1.0f};
+		glm::vec4 boundsSphere{0.0f};
+		bool visible{true};
+		uint32_t materialIndex{UINT32_MAX};
+		uint32_t flags{};
+	};
+
+	struct GPUSceneTotals
+	{
+		uint32_t instances{};
+		uint32_t meshes{};
+		uint64_t triangles{}; // Source triangle lists, counted per instance before visibility and LOD.
+		uint32_t materials{}; // Referenced non-default material indices.
+	};
+
 	struct GPUSceneRemoveResult
 	{
 		bool removed{false};
@@ -89,9 +108,14 @@ namespace demo
 			uint32_t count{0};
 		};
 
-		void init(rhi::Device* rhiDevice);
+		void init(rhi::Device* rhiDevice, uint32_t updateSlotCount = 0);
 		void deinit();
 		void clear();
+		[[nodiscard]] bool applyDelta(const GPUSceneDelta& delta);
+		[[nodiscard]] GPUSceneTotals logicalTotals();
+		// Borrowed until the next mutation or plan. Used by recording and CPU diagnostics.
+		[[nodiscard]] std::span<const DirtyRange> plannedRanges(uint32_t capacity);
+		[[nodiscard]] static uint64_t stagingBytes(std::span<const DirtyRange> ranges);
 
 		[[nodiscard]] GPUSceneObjectHandle registerObject(const GPUSceneRegistrationDesc& desc);
 		// Registers a candidate object at the already-reserved renderer handle from
@@ -116,9 +140,21 @@ namespace demo
 			GPUSceneRegistrationDesc& outDesc) const;
 		[[nodiscard]] bool tryGetDenseIndex(GPUSceneObjectHandle object, uint32_t& outDenseIndex) const;
 
-		void syncToGpu(rhi::CommandBuffer& cmd);
+		// One-shot construction uses separate storage from subsequent updates.
+		void recordInitialUpload(rhi::CommandBuffer& cmd);
+		// Only after the owning scheduler has retired this physical slot.
+		// Keep the dirty journal intact until submission succeeds.
+		void recordUpdates(rhi::CommandBuffer& cmd, uint32_t retiredSlot);
+		void commitUpdates() noexcept;
+		struct UploadStats
+		{
+			uint64_t bytes{};
+			uint32_t rangeCount{};
+			bool full{};
+		};
+		[[nodiscard]] UploadStats lastUpload() const noexcept { return m_lastUpload; }
 		// Allocates the private GPU/staging storage before a transaction resource
-		// journal is sealed. syncToGpu() is then allocation-free for this state.
+		// journal is sealed. Recording is then allocation-free for this state.
 		void prepareGpuStorage();
 		// Reserves the CPU dirty journal before atomic publication so the
 		// post-publication record updates cannot allocate or fail.
@@ -149,7 +185,17 @@ namespace demo
 		[[nodiscard]] bool isLiveHandle(GPUSceneObjectHandle object) const;
 		[[nodiscard]] static uint32_t nextGeneration(uint32_t generation);
 		void ensureCapacity(uint32_t requiredCount);
-		void ensureStagingCapacity(uint64_t requiredBytes);
+		struct Staging
+		{
+			rhi::BufferHandle buffer{};
+			void* mapped{};
+			uint64_t capacity{};
+		};
+		void ensureStagingCapacity(Staging& staging, uint64_t requiredBytes);
+		void recordUpload(rhi::CommandBuffer& cmd, Staging& staging);
+		void prepareRegistration();
+		DirtyRange m_fullRange{};
+		std::vector<uint8_t> m_dirtyFlags;
 		void markDirtyDenseIndex(uint32_t denseIndex);
 		[[nodiscard]] std::span<const DirtyRange> buildDirtyRanges();
 		void rebuildPackedObject(uint32_t objectID);
@@ -159,11 +205,12 @@ namespace demo
 		rhi::Device* m_rhiDevice{nullptr};
 		rhi::BufferHandle m_objectBufferRHI{};
 		rhi::BufferHandle m_cullObjectBufferRHI{};
-		rhi::BufferHandle m_updateBufferRHI{};
+		Staging m_initialStaging{};
+		std::vector<Staging> m_updateSlots;
+		UploadStats m_pendingUpload{};
+		UploadStats m_lastUpload{};
 		rhi::GpuPtr m_objectBufferAddress{};
 		rhi::GpuPtr m_cullObjectBufferAddress{};
-		void* m_updateBufferMapped{nullptr};
-		uint64_t m_updateBufferCapacityBytes{0};
 		uint32_t m_capacity{0};
 		bool m_dirty{false};
 		bool m_requiresFullUpload{true};
@@ -171,6 +218,10 @@ namespace demo
 		std::vector<ObjectSlot> m_slots{1};
 		std::vector<uint32_t> m_freeList;
 		std::vector<uint32_t> m_denseSlotIds;
+		GPUSceneTotals m_totals{};
+		bool m_totalsDirty{true};
+		std::vector<uint64_t> m_meshKeys;
+		std::vector<uint32_t> m_materialKeys;
 		std::vector<uint32_t> m_dirtyDenseIndices;
 		std::vector<uint32_t> m_sortedDirtyIndices;
 		std::vector<DirtyRange> m_dirtyRanges;

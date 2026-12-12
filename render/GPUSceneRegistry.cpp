@@ -5,9 +5,12 @@
 #include "../rhi/RHIDevice.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <span>
 
@@ -81,9 +84,10 @@ namespace demo
 		}
 	} // namespace
 
-	void GPUSceneRegistry::init(rhi::Device* rhiDevice)
+	void GPUSceneRegistry::init(rhi::Device* rhiDevice, uint32_t updateSlotCount)
 	{
 		m_rhiDevice = rhiDevice;
+		m_updateSlots.resize(updateSlotCount);
 	}
 
 	void GPUSceneRegistry::deinit()
@@ -91,21 +95,27 @@ namespace demo
 		clear();
 		if (m_rhiDevice != nullptr)
 		{
-			if (!m_updateBufferRHI.isNull() && m_updateBufferMapped != nullptr)
+			const auto release = [this](Staging& staging)
 			{
-				m_rhiDevice->unmapBuffer(m_updateBufferRHI);
-			}
-			if (!m_updateBufferRHI.isNull()) m_rhiDevice->destroyBuffer(m_updateBufferRHI);
+				if (!staging.buffer.isNull())
+				{
+					if (staging.mapped)
+						m_rhiDevice->unmapBuffer(staging.buffer);
+					m_rhiDevice->destroyBuffer(staging.buffer);
+				}
+				staging = {};
+			};
+			release(m_initialStaging);
+			for (auto& slot : m_updateSlots)
+				release(slot);
 			if (!m_objectBufferRHI.isNull()) m_rhiDevice->destroyBuffer(m_objectBufferRHI);
 			if (!m_cullObjectBufferRHI.isNull()) m_rhiDevice->destroyBuffer(m_cullObjectBufferRHI);
 		}
-		m_updateBufferRHI = {};
+		m_updateSlots.clear();
 		m_objectBufferRHI = {};
 		m_cullObjectBufferRHI = {};
 		m_objectBufferAddress = {};
 		m_cullObjectBufferAddress = {};
-		m_updateBufferMapped = nullptr;
-		m_updateBufferCapacityBytes = 0;
 		m_capacity = 0;
 		m_gpuBuffersInitialized = false;
 		m_rhiDevice = nullptr;
@@ -113,6 +123,8 @@ namespace demo
 
 	void GPUSceneRegistry::clear()
 	{
+		m_pendingUpload = {};
+		m_lastUpload = {};
 		m_freeList.clear();
 		if (m_slots.empty())
 		{
@@ -133,7 +145,9 @@ namespace demo
 		{
 			m_freeList.push_back(objectID);
 		}
+		m_totalsDirty = true;
 		m_denseSlotIds.clear();
+		m_dirtyFlags.clear();
 		m_dirtyDenseIndices.clear();
 		m_sortedDirtyIndices.clear();
 		m_dirtyRanges.clear();
@@ -141,6 +155,18 @@ namespace demo
 		m_cullObjects.clear();
 		m_dirty = true;
 		m_requiresFullUpload = true;
+	}
+
+	void GPUSceneRegistry::prepareRegistration()
+	{
+		m_totalsDirty = true;
+		if (m_denseSlotIds.size() >= m_meshKeys.capacity() || m_denseSlotIds.size() >= m_materialKeys.capacity())
+		{
+			const auto capacity = std::max<size_t>(64u, m_denseSlotIds.size() * 2u);
+			m_meshKeys.reserve(capacity);
+			m_materialKeys.reserve(capacity);
+		}
+		m_dirtyFlags.push_back(0u);
 	}
 
 	GPUSceneObjectHandle GPUSceneRegistry::registerObject(const GPUSceneRegistrationDesc& desc)
@@ -163,6 +189,7 @@ namespace demo
 		{
 			slot.generation = 1u;
 		}
+		prepareRegistration();
 		slot.occupied = true;
 		slot.denseIndex = static_cast<uint32_t>(m_gpuObjects.size());
 		slot.desc = desc;
@@ -215,6 +242,8 @@ namespace demo
 		m_gpuObjects.pop_back();
 		m_cullObjects.pop_back();
 		m_denseSlotIds.pop_back();
+		m_dirtyFlags.pop_back();
+		m_totalsDirty = true;
 		m_dirtyDenseIndices.erase(
 			std::remove_if(
 				m_dirtyDenseIndices.begin(),
@@ -236,23 +265,58 @@ namespace demo
 		return result;
 	}
 
+	GPUSceneTotals GPUSceneRegistry::logicalTotals()
+	{
+		if (!m_totalsDirty) return m_totals;
+		m_meshKeys.clear();
+		m_materialKeys.clear();
+		m_totals = {.instances = getObjectCount()};
+		for (const auto id : m_denseSlotIds)
+		{
+			const auto& desc = m_slots[id].desc;
+			if (desc.meshHandle) m_meshKeys.push_back(packMeshHandleKey(desc.meshHandle));
+			if (desc.materialIndex != UINT32_MAX) m_materialKeys.push_back(desc.materialIndex);
+			m_totals.triangles += desc.indexCount / 3u;
+		}
+		const auto distinct = [](auto& keys)
+		{
+			std::sort(keys.begin(), keys.end());
+			return static_cast<uint32_t>(std::unique(keys.begin(), keys.end()) - keys.begin());
+		};
+		m_totals.meshes = distinct(m_meshKeys);
+		m_totals.materials = distinct(m_materialKeys);
+		m_totalsDirty = false;
+		return m_totals;
+	}
+
+	bool GPUSceneRegistry::applyDelta(const GPUSceneDelta& delta)
+	{
+		if (!isLiveHandle(delta.handle)) return false;
+		auto& slot = m_slots[delta.handle.index];
+		auto& desc = slot.desc;
+		if (desc.transform == delta.transform && desc.boundsSphere == delta.boundsSphere &&
+		    desc.visible == delta.visible && desc.materialIndex == delta.materialIndex &&
+		    desc.flags == delta.flags)
+			return true;
+		m_totalsDirty |= desc.materialIndex != delta.materialIndex;
+		desc.transform = delta.transform;
+		desc.boundsSphere = delta.boundsSphere;
+		desc.visible = delta.visible;
+		desc.materialIndex = delta.materialIndex;
+		desc.flags = delta.flags;
+		rebuildPackedObject(delta.handle.index);
+		markDirtyDenseIndex(slot.denseIndex);
+		m_dirty = true;
+		return true;
+	}
+
 	bool GPUSceneRegistry::updateTransform(GPUSceneObjectHandle object,
 	                                       const glm::mat4& newTransform,
 	                                       const glm::vec4& newBoundsSphere)
 	{
-		if (!isLiveHandle(object))
-		{
-			return false;
-		}
-
-		const uint32_t objectID = object.index;
-		ObjectSlot& slot = m_slots[objectID];
-		slot.desc.transform = newTransform;
-		slot.desc.boundsSphere = newBoundsSphere;
-		rebuildPackedObject(objectID);
-		markDirtyDenseIndex(slot.denseIndex);
-		m_dirty = true;
-		return true;
+		if (!isLiveHandle(object)) return false;
+		const auto& d = m_slots[object.index].desc;
+		return applyDelta({object, newTransform, newBoundsSphere, d.visible, d.materialIndex, d.flags});
 	}
 
 	bool GPUSceneRegistry::registerObjectAt(
@@ -273,6 +337,7 @@ namespace demo
 			return false;
 		}
 
+		prepareRegistration();
 		slot.occupied = true;
 		slot.generation = object.generation;
 		slot.denseIndex = static_cast<uint32_t>(m_gpuObjects.size());
@@ -321,38 +386,18 @@ namespace demo
 		return updateTransform(object, newTransform, transformedSphere);
 	}
 
-	bool GPUSceneRegistry::updateVisibility(GPUSceneObjectHandle object,
-	                                        bool visible)
+	bool GPUSceneRegistry::updateVisibility(GPUSceneObjectHandle object, bool visible)
 	{
-		if (!isLiveHandle(object))
-		{
-			return false;
-		}
-
-		ObjectSlot& slot = m_slots[object.index];
-		slot.desc.visible = visible;
-		rebuildPackedObject(object.index);
-		markDirtyDenseIndex(slot.denseIndex);
-		m_dirty = true;
-		return true;
+		if (!isLiveHandle(object)) return false;
+		const auto& d = m_slots[object.index].desc;
+		return applyDelta({object, d.transform, d.boundsSphere, visible, d.materialIndex, d.flags});
 	}
 
-	bool GPUSceneRegistry::updateMaterialBinding(GPUSceneObjectHandle object,
-	                                             uint32_t materialIndex,
-	                                             uint32_t flags)
+	bool GPUSceneRegistry::updateMaterialBinding(GPUSceneObjectHandle object, uint32_t materialIndex, uint32_t flags)
 	{
-		if (!isLiveHandle(object))
-		{
-			return false;
-		}
-
-		ObjectSlot& slot = m_slots[object.index];
-		slot.desc.materialIndex = materialIndex;
-		slot.desc.flags = flags;
-		rebuildPackedObject(object.index);
-		markDirtyDenseIndex(slot.denseIndex);
-		m_dirty = true;
-		return true;
+		if (!isLiveHandle(object)) return false;
+		const auto& d = m_slots[object.index].desc;
+		return applyDelta({object, d.transform, d.boundsSphere, d.visible, materialIndex, flags});
 	}
 
 	bool GPUSceneRegistry::isLiveObject(GPUSceneObjectHandle object) const
@@ -396,41 +441,43 @@ namespace demo
 		return generation == 0u ? 1u : generation;
 	}
 
-	void GPUSceneRegistry::syncToGpu(rhi::CommandBuffer& cmd)
+	void GPUSceneRegistry::recordInitialUpload(rhi::CommandBuffer& cmd)
 	{
-		if (!m_dirty)
-		{
-			return;
-		}
+		recordUpload(cmd, m_initialStaging);
+	}
 
+	void GPUSceneRegistry::recordUpdates(rhi::CommandBuffer& cmd, uint32_t retiredSlot)
+	{
+		ASSERT(retiredSlot < m_updateSlots.size(), "GPUSceneRegistry invalid staging slot");
+		recordUpload(cmd, m_updateSlots.at(retiredSlot));
+	}
+
+	std::span<const GPUSceneRegistry::DirtyRange> GPUSceneRegistry::plannedRanges(uint32_t capacity)
+	{
+		if (!m_dirty || getObjectCount() == 0u) return {};
+		if (!m_requiresFullUpload && getObjectCount() <= capacity) return buildDirtyRanges();
+		m_fullRange = {0u, getObjectCount()};
+		return {&m_fullRange, 1u};
+	}
+
+	uint64_t GPUSceneRegistry::stagingBytes(std::span<const DirtyRange> ranges)
+	{
+		const auto objects = requiredStagingBytesForRanges<shaderio::GPUSceneObject>(0u, ranges);
+		return requiredStagingBytesForRanges<shaderio::GPUCullObject>(objects, ranges);
+	}
+
+	void GPUSceneRegistry::recordUpload(rhi::CommandBuffer& cmd, Staging& staging)
+	{
+		m_pendingUpload = {};
 		const uint32_t objectCount = static_cast<uint32_t>(m_gpuObjects.size());
-		if (objectCount == 0)
-		{
-			m_dirty = false;
-			m_requiresFullUpload = false;
-			m_dirtyDenseIndices.clear();
+		if (!m_dirty || objectCount == 0)
 			return;
-		}
 
 		ensureCapacity(objectCount);
-		const std::array<DirtyRange, 1> fullRange{{DirtyRange{0u, objectCount}}};
-		std::span<const DirtyRange> dirtyRanges;
-		if (m_requiresFullUpload)
-		{
-			dirtyRanges = fullRange;
-		}
-		else if (!m_dirtyDenseIndices.empty())
-		{
-			dirtyRanges = buildDirtyRanges();
-		}
-
-		uint64_t requiredStagingBytes = 0;
-		requiredStagingBytes =
-			requiredStagingBytesForRanges<shaderio::GPUSceneObject>(requiredStagingBytes, dirtyRanges);
-		requiredStagingBytes =
-			requiredStagingBytesForRanges<shaderio::GPUCullObject>(requiredStagingBytes, dirtyRanges);
+		const auto dirtyRanges = plannedRanges(m_capacity);
+		const uint64_t requiredStagingBytes = stagingBytes(dirtyRanges);
 		ASSERT(requiredStagingBytes > 0u, "GPUSceneRegistry dirty upload must contain at least one staging slice");
-		ensureStagingCapacity(requiredStagingBytes);
+		ensureStagingCapacity(staging, requiredStagingBytes);
 
 		// executeImmediateUpload and the normal frame submit both target the graphics
 		// queue. A barrier at the head of this later submission therefore orders prior
@@ -447,18 +494,18 @@ namespace demo
 		uint64_t stagingOffset = 0;
 		stagingOffset = copyRangesToGpu(
 			*copy,
-			m_updateBufferMapped,
-			m_updateBufferCapacityBytes,
-			m_updateBufferRHI,
+			staging.mapped,
+			staging.capacity,
+			staging.buffer,
 			stagingOffset,
 			m_gpuObjects,
 			m_objectBufferRHI,
 			dirtyRanges);
 		stagingOffset = copyRangesToGpu(
 			*copy,
-			m_updateBufferMapped,
-			m_updateBufferCapacityBytes,
-			m_updateBufferRHI,
+			staging.mapped,
+			staging.capacity,
+			staging.buffer,
 			stagingOffset,
 			m_cullObjects,
 			m_cullObjectBufferRHI,
@@ -470,9 +517,25 @@ namespace demo
 		            rhi::StageFlags::compute | rhi::StageFlags::vertexShader,
 		            rhi::HazardFlags::bufferWrites);
 
+		const auto flush = m_rhiDevice->flushMappedBufferRange(staging.buffer, 0, stagingOffset);
+		ASSERT(flush || flush.error.code == rhi::RHIErrorCode::unsupported,
+		       "GPUSceneRegistry failed to flush staging writes");
+		m_pendingUpload = {stagingOffset, static_cast<uint32_t>(dirtyRanges.size()), m_requiresFullUpload};
+	}
+
+	void GPUSceneRegistry::commitUpdates() noexcept
+	{
+		m_lastUpload = m_pendingUpload;
+		if (std::getenv("MGIP_FRAME_TRACE") != nullptr)
+			std::fprintf(stderr, "[SceneUpload] committed objects=%zu ranges=%u bytes=%llu full=%d\n",
+			             m_gpuObjects.size(), m_lastUpload.rangeCount,
+			             static_cast<unsigned long long>(m_lastUpload.bytes), m_lastUpload.full ? 1 : 0);
+		m_pendingUpload = {};
 		m_dirty = false;
 		m_requiresFullUpload = false;
-		m_gpuBuffersInitialized = true;
+		if (m_lastUpload.bytes != 0)
+			m_gpuBuffersInitialized = true;
+		for (const auto dense : m_dirtyDenseIndices) m_dirtyFlags[dense] = 0u;
 		m_dirtyDenseIndices.clear();
 	}
 
@@ -485,12 +548,10 @@ namespace demo
 		}
 		ensureCapacity(objectCount);
 		const std::array<DirtyRange, 1> ranges{{DirtyRange{0u, objectCount}}};
-		uint64_t requiredStagingBytes = 0u;
-		requiredStagingBytes =
-			requiredStagingBytesForRanges<shaderio::GPUSceneObject>(requiredStagingBytes, ranges);
-		requiredStagingBytes =
-			requiredStagingBytesForRanges<shaderio::GPUCullObject>(requiredStagingBytes, ranges);
-		ensureStagingCapacity(requiredStagingBytes);
+		const uint64_t requiredStagingBytes = stagingBytes(ranges);
+		ensureStagingCapacity(m_initialStaging, requiredStagingBytes);
+		for (auto& slot : m_updateSlots)
+			ensureStagingCapacity(slot, requiredStagingBytes);
 	}
 
 	void GPUSceneRegistry::prepareUpdates(uint32_t updateCount)
@@ -514,7 +575,7 @@ namespace demo
 	std::vector<rhi::ResourceHandle> GPUSceneRegistry::ownedResourceHandles() const
 	{
 		std::vector<rhi::ResourceHandle> result;
-		result.reserve(3u);
+		result.reserve(3u + m_updateSlots.size());
 		const auto append = [&result](rhi::BufferHandle handle)
 		{
 			if (!handle.isNull())
@@ -528,7 +589,9 @@ namespace demo
 		};
 		append(m_objectBufferRHI);
 		append(m_cullObjectBufferRHI);
-		append(m_updateBufferRHI);
+		append(m_initialStaging.buffer);
+		for (const auto& slot : m_updateSlots)
+			append(slot.buffer);
 		return result;
 	}
 
@@ -548,7 +611,8 @@ namespace demo
 
 		m_objectBufferRHI = m_rhiDevice->createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUSceneObject) * static_cast<uint64_t>(newCapacity),
-			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferDst,
+			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferDst
+			         | rhi::BufferUsageFlags::transferSrc,
 			.memoryUsage = rhi::MemoryUsage::gpuOnly,
 			.allowGpuAddress = true,
 			.debugName = "GPUSceneRegistry.objects",
@@ -556,7 +620,8 @@ namespace demo
 		m_objectBufferAddress = m_rhiDevice->getBufferGpuAddress(m_objectBufferRHI);
 		m_cullObjectBufferRHI = m_rhiDevice->createBuffer(rhi::BufferDesc{
 			.size = sizeof(shaderio::GPUCullObject) * static_cast<uint64_t>(newCapacity),
-			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferDst,
+			.usage = rhi::BufferUsageFlags::storage | rhi::BufferUsageFlags::transferDst
+			         | rhi::BufferUsageFlags::transferSrc,
 			.memoryUsage = rhi::MemoryUsage::gpuOnly,
 			.allowGpuAddress = true,
 			.debugName = "GPUSceneRegistry.cullObjects",
@@ -567,11 +632,11 @@ namespace demo
 		m_gpuBuffersInitialized = false;
 	}
 
-	void GPUSceneRegistry::ensureStagingCapacity(uint64_t requiredBytes)
+	void GPUSceneRegistry::ensureStagingCapacity(Staging& staging, uint64_t requiredBytes)
 	{
-		if (requiredBytes <= m_updateBufferCapacityBytes
-			&& !m_updateBufferRHI.isNull()
-			&& m_updateBufferMapped != nullptr)
+		if (requiredBytes <= staging.capacity
+			&& !staging.buffer.isNull()
+			&& staging.mapped != nullptr)
 		{
 			return;
 		}
@@ -580,7 +645,7 @@ namespace demo
 		ASSERT(requiredBytes > 0u, "GPUSceneRegistry staging allocation must be non-empty");
 
 		uint64_t newCapacityBytes =
-			std::max(kMinimumStagingCapacity, m_updateBufferCapacityBytes);
+			std::max(kMinimumStagingCapacity, staging.capacity);
 		while (newCapacityBytes < requiredBytes)
 		{
 			if (newCapacityBytes > std::numeric_limits<uint64_t>::max() / 2u)
@@ -592,23 +657,24 @@ namespace demo
 		}
 		newCapacityBytes = alignStagingOffset(std::max(newCapacityBytes, requiredBytes));
 
-		if (!m_updateBufferRHI.isNull() && m_updateBufferMapped != nullptr)
+		if (!staging.buffer.isNull() && staging.mapped != nullptr)
 		{
-			m_rhiDevice->unmapBuffer(m_updateBufferRHI);
+			m_rhiDevice->unmapBuffer(staging.buffer);
 		}
-		if (!m_updateBufferRHI.isNull())
+		if (!staging.buffer.isNull())
 		{
-			m_rhiDevice->destroyBuffer(m_updateBufferRHI);
+			m_rhiDevice->destroyBuffer(staging.buffer);
 		}
-		m_updateBufferRHI = m_rhiDevice->createBuffer(rhi::BufferDesc{
+		staging = {};
+		staging.buffer = m_rhiDevice->createBuffer(rhi::BufferDesc{
 			.size = newCapacityBytes,
 			.usage = rhi::BufferUsageFlags::transferSrc,
 			.memoryUsage = rhi::MemoryUsage::cpuToGpu,
 			.debugName = "GPUSceneRegistry.staging",
 		});
-		m_updateBufferMapped = m_rhiDevice->mapBuffer(m_updateBufferRHI);
-		ASSERT(m_updateBufferMapped != nullptr, "GPUSceneRegistry staging buffer mapping failed");
-		m_updateBufferCapacityBytes = newCapacityBytes;
+		staging.mapped = m_rhiDevice->mapBuffer(staging.buffer);
+		ASSERT(staging.mapped != nullptr, "GPUSceneRegistry staging buffer mapping failed");
+		staging.capacity = newCapacityBytes;
 	}
 
 	void GPUSceneRegistry::markDirtyDenseIndex(uint32_t denseIndex)
@@ -618,9 +684,10 @@ namespace demo
 			return;
 		}
 
-		if (std::find(m_dirtyDenseIndices.begin(), m_dirtyDenseIndices.end(), denseIndex) == m_dirtyDenseIndices.end())
+		if (!m_dirtyFlags[denseIndex])
 		{
 			m_dirtyDenseIndices.push_back(denseIndex);
+			m_dirtyFlags[denseIndex] = 1u;
 		}
 	}
 

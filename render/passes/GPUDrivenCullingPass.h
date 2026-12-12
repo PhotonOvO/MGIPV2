@@ -4,18 +4,15 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
+	// A313: no GPUDrivenRenderer pointer. Every input this pass needs is an explicit
+	// frame input (VisibilityFrameData through PassContext) or the pass parameters.
 	class GPUDrivenCullingPass : public ComputePassNode
 	{
 	public:
-		explicit GPUDrivenCullingPass(GPUDrivenRenderer* renderer);
+		GPUDrivenCullingPass() = default;
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenCulling"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
-
-	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
 	};
 } // namespace demo

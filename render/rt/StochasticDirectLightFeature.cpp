@@ -525,8 +525,8 @@ namespace demo
 			return;
 		}
 		const auto& asManager = renderer.getASManager();
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (!asManager.isValid() || sceneView == nullptr || sceneView->sceneDepthView.isNull()
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (!asManager.isValid() || frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull()
 			|| m_extent.width == 0u || m_extent.height == 0u)
 		{
 			return;
@@ -617,9 +617,9 @@ namespace demo
 		RenderDevice& rd = renderer.getRenderDevice();
 		std::vector<rhi::ArgumentWrite> srvWrites;
 		srvWrites.reserve(11u + bindlessTexViews.size());
-		srvWrites.push_back({.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]});
-		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[1]});
-		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView});
+		srvWrites.push_back({.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[0]});
+		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]});
+		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.sceneDepthView});
 		if (!renderer.getRTGIInstanceBuffer().isNull())
 			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGIInstanceBuffer()});
 		if (!renderer.getRTGeometryVertexArena().isNull())
@@ -772,10 +772,10 @@ namespace demo
 		base.extent = m_extent;
 		base.historyReadIndex = readIdx;
 		base.historyWriteIndex = writeIdx;
-		base.depthView = sceneView->sceneDepthView;
-		base.gbuffer0View = sceneView->gbufferViews[0];
-		base.gbuffer1View = sceneView->gbufferViews[1];
-		base.velocityView = sceneView->velocityView;
+		base.depthView = frameTargets->surface.sceneDepthView;
+		base.gbuffer0View = frameTargets->surface.gbufferViews[0];
+		base.gbuffer1View = frameTargets->surface.gbufferViews[1];
+		base.velocityView = frameTargets->temporal.velocityView;
 		base.prevDepthView = surfaceHistory.getPrevDepthView();
 		base.prevNormalView = surfaceHistory.getPrevNormalView();
 		base.cameraBuffer = cameraBuffer;
@@ -838,8 +838,8 @@ namespace demo
 			return;
 		}
 		const auto& asManager = renderer.getASManager();
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (!asManager.isValid() || sceneView == nullptr || sceneView->sceneDepthView.isNull()
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (!asManager.isValid() || frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull()
 			|| m_extent.width == 0u || m_extent.height == 0u)
 		{
 			return;
@@ -878,8 +878,8 @@ namespace demo
 		RenderDevice& rd = renderer.getRenderDevice();
 		std::vector<rhi::ArgumentWrite> srvWrites;
 		srvWrites.reserve(10u + bindlessTexViews.size());
-		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[1]});
-		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView});
+		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]});
+		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.sceneDepthView});
 		if (!renderer.getRTGIInstanceBuffer().isNull())
 			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGIInstanceBuffer()});
 		if (!renderer.getRTGeometryVertexArena().isNull())
@@ -959,10 +959,10 @@ namespace demo
 		req.historyWriteImage = m_rtaoHistory[writeIdx];
 		req.resolvedView = m_rtaoResolvedView;
 		req.resolvedImage = m_rtaoResolved;
-		req.depthView = sceneView->sceneDepthView;
-		req.gbuffer0View = sceneView->gbufferViews[0];
-		req.gbuffer1View = sceneView->gbufferViews[1];
-		req.velocityView = sceneView->velocityView;
+		req.depthView = frameTargets->surface.sceneDepthView;
+		req.gbuffer0View = frameTargets->surface.gbufferViews[0];
+		req.gbuffer1View = frameTargets->surface.gbufferViews[1];
+		req.velocityView = frameTargets->temporal.velocityView;
 		req.prevDepthView = surfaceHistory.getPrevDepthView();
 		req.prevNormalView = surfaceHistory.getPrevNormalView();
 		req.cameraBuffer = cameraBuffer;

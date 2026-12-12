@@ -2,6 +2,8 @@
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
+#include "../VisibilityFrame.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
@@ -50,13 +52,15 @@ namespace demo
 		}
 
 		const uint32_t safeObjectCount = m_renderer->getSafePersistentObjectCount();
-		if (context.params == nullptr || context.transientAllocator == nullptr || !context.params->debugOptions.enabled)
+		if (context.params == nullptr || context.transientAllocator == nullptr || !context.params->debugOptions.enabled
+			|| context.passBindings == nullptr || context.visibility == nullptr
+			|| context.params->visibilityInputs == nullptr)
 		{
 			return;
 		}
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr)
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr)
 		{
 			return;
 		}
@@ -66,9 +70,9 @@ namespace demo
 		const bool hasLineDebug = !debugVertices.empty();
 		const bool hasGPUCullingDebug =
 			context.params->debugOptions.showGPUCullingOverlay && safeObjectCount > 0u
-			&& !m_renderer->getGPUCullingDebugPipelineHandle().isNull()
-			&& m_renderer->getGPUCullingObjectBufferAddress(context.frameIndex).isValid()
-			&& m_renderer->getGPUCullingResultBufferAddress(context.frameIndex).isValid();
+			&& !context.visibility->debugPipeline.isNull()
+			&& context.params->visibilityInputs->gpuCullObjectBufferAddress.isValid()
+			&& context.visibility->resultBufferAddress.isValid();
 		if (!hasLineDebug && !hasGPUCullingDebug)
 		{
 			return;
@@ -81,10 +85,10 @@ namespace demo
 
 		context.commandBuffer->beginEvent("GPUDrivenDebug");
 
-		const rhi::Extent2D extent{sceneView->sceneDepthExtent.width, sceneView->sceneDepthExtent.height};
+		const rhi::Extent2D extent{frameTargets->surface.sceneDepthExtent.width, frameTargets->surface.sceneDepthExtent.height};
 		rhi::RenderTargetDesc colorTarget{
 			.texture = {},
-			.view = sceneView->outputView,
+			.view = frameTargets->surface.outputView,
 			.state = rhi::ResourceState::ColorAttachment,
 			.loadOp = rhi::LoadOp::load,
 			.storeOp = rhi::StoreOp::store,
@@ -101,7 +105,7 @@ namespace demo
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
 		const PipelineHandle debugPipeline = m_renderer->getDebugPipelineHandle();
-		const PipelineHandle gpuCullingDebugPipeline = m_renderer->getGPUCullingDebugPipelineHandle();
+		const PipelineHandle gpuCullingDebugPipeline = context.visibility->debugPipeline;
 		if ((hasLineDebug && debugPipeline.isNull()) || (hasGPUCullingDebug && gpuCullingDebugPipeline.isNull()))
 		{
 			context.commandBuffer->endEncoding();
@@ -117,7 +121,8 @@ namespace demo
 		}
 
 		const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
-		const rhi::ArgumentTableHandle cameraArgumentTable = m_renderer->getCameraArgumentTable(context.frameIndex);
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const rhi::ArgumentTableHandle cameraArgumentTable = context.passBindings->cameraArgumentTable;
 		const rhi::BufferHandle transientBuffer = m_renderer->getTransientBufferHandle(context.frameIndex);
 
 		if (hasLineDebug)
@@ -160,8 +165,8 @@ namespace demo
 			}
 
 			const shaderio::PushConstantGPUCullDebug pushValues{
-				.objectBufferAddress = m_renderer->getGPUCullingObjectBufferAddress(context.frameIndex).value,
-				.resultBufferAddress = m_renderer->getGPUCullingResultBufferAddress(context.frameIndex).value,
+				.objectBufferAddress = context.params->visibilityInputs->gpuCullObjectBufferAddress.value,
+				.resultBufferAddress = context.visibility->resultBufferAddress.value,
 				.objectCount = safeObjectCount,
 				.segmentCount = kDebugCullSegmentCount,
 				._padding0 = 0u,

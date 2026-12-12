@@ -4,6 +4,7 @@
 #include "../rt/RTPipeline.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../rt/SignalReconstruction.h"
 
 #include <array>
@@ -35,14 +36,15 @@ namespace demo
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
 			|| context.rtSchedule == nullptr
-			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
+			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination)
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
 
 		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->sceneDepthView.isNull())
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull())
 		{
 			return;
 		}
@@ -51,7 +53,8 @@ namespace demo
 
 		const demo::DDGIConfig& cfg = m_renderer->getDDGIConfig();
 		const rhi::Extent2D extent = m_renderer->getRTGITraceExtent();
-		const uint32_t readIdx = static_cast<uint32_t>(m_renderer->getTemporalFrameCounter() & 1u);
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const uint32_t readIdx = static_cast<uint32_t>(context.passBindings->temporalFrameCounter & 1u);
 		const uint32_t writeIdx = readIdx ^ 1u;
 		const auto& surfaceHistory = m_renderer->getTemporalSurfaceHistory();
 		const rhi::BufferHandle cameraBuffer =
@@ -61,10 +64,10 @@ namespace demo
 		base.extent = extent;
 		base.historyReadIndex = readIdx;
 		base.historyWriteIndex = writeIdx;
-		base.depthView = sceneView->sceneDepthView;
-		base.gbuffer0View = sceneView->gbufferViews[0];
-		base.gbuffer1View = sceneView->gbufferViews[1];
-		base.velocityView = sceneView->velocityView;
+		base.depthView = frameTargets->surface.sceneDepthView;
+		base.gbuffer0View = frameTargets->surface.gbufferViews[0];
+		base.gbuffer1View = frameTargets->surface.gbufferViews[1];
+		base.velocityView = frameTargets->temporal.velocityView;
 		base.prevDepthView = surfaceHistory.getPrevDepthView();
 		base.prevNormalView = surfaceHistory.getPrevNormalView();
 		base.cameraBuffer = cameraBuffer;

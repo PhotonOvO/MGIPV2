@@ -3,7 +3,7 @@
 #include "../../rhi/RHICommandBuffer.h"
 #include "../../rhi/RHIDevice.h"
 #include "../../rhi/RHIHandles.h"
-#include "../MeshPool.h"
+#include "../scene/MeshRecord.h"
 #include "../RenderTypes.h"
 
 #include <glm/glm.hpp>

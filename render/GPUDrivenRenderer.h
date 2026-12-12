@@ -57,6 +57,9 @@
 #include "passes/EditorPickingPass.h"
 #include "passes/EditorOverlayPass.h"
 #endif
+#include "PassBindings.h"
+#include "VisibilityFrame.h"
+#include "VisibilityResources.h"
 #include "RenderDevice.h"
 
 #include "../common/AtomicSharedPtr.h"
@@ -299,6 +302,9 @@ namespace demo
 		uint32_t meshletCount{0};
 		uint32_t meshletTriangleCount{0};
 		uint32_t sceneUploadCount{0};
+		GPUSceneTotals logicalScene{};
+		uint64_t sceneTopologyVersion{};
+		GPUSceneRegistry::UploadStats lastSceneUpload{};
 		uint32_t pendingSceneUpdates{0};
 		GPUDrivenSceneAuthority authority{GPUDrivenSceneAuthority::none};
 		GPUDrivenIndirectSourceKind indirectSource{GPUDrivenIndirectSourceKind::none};
@@ -383,7 +389,11 @@ namespace demo
 
 		[[nodiscard]] std::unique_ptr<rhi::Surface> createSurface() const { return m_renderer.createSurface(); }
 		void init(void* window, rhi::Surface& surface, bool vSync);
+		// H04: initialize the full pipeline graph without a window/Surface/Swapchain;
+		// Present and ImGui passes are disabled.
+		void initHeadless(rhi::Extent2D extent, rhi::TextureFormat format);
 		void shutdown(rhi::Surface& surface);
+		void shutdownHeadless();
 		void setVSync(bool enabled) { m_renderer.setVSync(enabled); }
 		[[nodiscard]] bool getVSync() const { return m_renderer.getVSync(); }
 
@@ -508,7 +518,24 @@ namespace demo
 
 		void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn)
 		{
-			m_renderer.executeUploadCommand(std::move(uploadFn));
+			m_sceneUploadRecorded = false;
+			try
+			{
+				m_renderer.executeUploadCommand(std::move(uploadFn));
+			}
+			catch (...)
+			{
+				if (m_sceneUploadRecorded)
+					m_sceneUploadPending = true;
+				m_sceneUploadRecorded = false;
+				throw;
+			}
+			if (m_sceneUploadRecorded)
+			{
+				m_sceneRegistry.commitUpdates();
+				m_runtimeStats.lastSceneUpload = m_sceneRegistry.lastUpload();
+				m_sceneUploadRecorded = false;
+			}
 		}
 
 		void waitForIdle();
@@ -580,6 +607,8 @@ namespace demo
 			return m_renderer.getLastGPUCullingOverlayObjects();
 		}
 
+		// Capture only, after the measured window and before another frame can reuse its slot.
+		void reportSubmittedSceneStats() const;
 		[[nodiscard]] const GPUDrivenRuntimeStats& getRuntimeStats() const { return m_runtimeStats; }
 		[[nodiscard]] bool isTAAHistoryValid() const { return m_taaHistoryValid; }
 		[[nodiscard]] bool isMetalFxHistoryValid() const { return m_metalFxHistoryValid; }
@@ -625,7 +654,7 @@ namespace demo
 			return m_renderer.getCSMCascadeViewHandle(cascadeIndex);
 		}
 
-		[[nodiscard]] uint32_t getPersistentObjectCount() const { return m_sceneView.objectCount; }
+		[[nodiscard]] uint32_t getPersistentObjectCount() const { return m_visibilityInputs.objectCount; }
 		[[nodiscard]] bool isExperimentalMeshletPathEnabled() const { return m_enableExperimentalMeshletPath; }
 
 		[[nodiscard]] bool isMeshletRenderingActive() const
@@ -867,7 +896,7 @@ namespace demo
 			return rhi::Extent2D{m_phase7HalfExtent.width, m_phase7HalfExtent.height};
 		}
 
-		[[nodiscard]] rhi::Extent2D getSceneViewDepthExtent() const { return m_sceneView.sceneDepthExtent; }
+		[[nodiscard]] rhi::Extent2D getSceneViewDepthExtent() const { return m_frameTargets.surface.sceneDepthExtent; }
 		[[nodiscard]] rhi::TextureHandle getAORawImageHandle() const { return m_aoRawImage; }
 		[[nodiscard]] rhi::TextureHandle getAODenoisedImageHandle() const { return m_aoDenoisedImage; }
 
@@ -1619,7 +1648,7 @@ namespace demo
 			       : getLightingInputArgumentTable(frameIndex);
 		}
 		// rhi-typed render targets for the fullscreen screen-space passes (skybox, etc.),
-		// so passes consume only public RHI handles from m_sceneView.
+		// so passes consume only public RHI handles from m_frameTargets.
 		struct ScreenPassTargets
 		{
 			rhi::TextureViewHandle colorView{};
@@ -1632,17 +1661,17 @@ namespace demo
 		[[nodiscard]] ScreenPassTargets getScreenColorDepthTargets() const
 		{
 			ScreenPassTargets targets{};
-			const bool ready = !m_sceneView.sceneColorHdrImage.isNull() && !m_sceneView.sceneColorHdrView.isNull()
-				&& !m_sceneView.sceneDepthImage.isNull() && !m_sceneView.sceneDepthView.isNull()
-				&& m_sceneView.sceneDepthExtent.width != 0u && m_sceneView.sceneDepthExtent.height != 0u;
+			const bool ready = !m_frameTargets.surface.sceneColorHdrImage.isNull() && !m_frameTargets.surface.sceneColorHdrView.isNull()
+				&& !m_frameTargets.surface.sceneDepthImage.isNull() && !m_frameTargets.surface.sceneDepthView.isNull()
+				&& m_frameTargets.surface.sceneDepthExtent.width != 0u && m_frameTargets.surface.sceneDepthExtent.height != 0u;
 			if (!ready)
 			{
 				return targets;
 			}
-			targets.colorView = m_sceneView.sceneColorHdrView;
-			targets.depthView = m_sceneView.sceneDepthView;
-			targets.depthAspect = depthAspectForFormat(m_sceneView.sceneDepthFormat);
-			targets.extent = {m_sceneView.sceneDepthExtent.width, m_sceneView.sceneDepthExtent.height};
+			targets.colorView = m_frameTargets.surface.sceneColorHdrView;
+			targets.depthView = m_frameTargets.surface.sceneDepthView;
+			targets.depthAspect = depthAspectForFormat(m_frameTargets.surface.sceneDepthFormat);
+			targets.extent = {m_frameTargets.surface.sceneDepthExtent.width, m_frameTargets.surface.sceneDepthExtent.height};
 			targets.valid = true;
 			return targets;
 		}
@@ -1679,7 +1708,6 @@ namespace demo
 			m_renderer.ensureGPUDrivenPersistentIndirectStream(frameIndex, requiredDrawCount);
 		}
 
-		void executeDepthPyramidPass(rhi::CommandBuffer& cmdBuffer, const RenderParams& params);
 		void executeImGuiPass(rhi::CommandBuffer& cmdBuffer, const RenderParams& params)
 		{
 			m_renderer.executeImGuiPass(cmdBuffer, params);
@@ -1711,6 +1739,7 @@ namespace demo
 
 		[[nodiscard]] bool submitPassGraph(
 			const RenderParams& params,
+			GPUSceneRegistry*& recordedRegistry,
 			const RenderDevice::FrameSlotReadyCallback& onFrameSlotReady)
 		{
 #if !defined(__ANDROID__)
@@ -1728,15 +1757,28 @@ namespace demo
 					? m_sceneTransactionRendererStateLease->deviceResources
 					: nullptr);
 #endif
+			const auto commitRecorded = [&]() noexcept
+			{
+				if (recordedRegistry != nullptr)
+				{
+					recordedRegistry->commitUpdates();
+					m_runtimeStats.lastSceneUpload = recordedRegistry->lastUpload();
+				}
+			};
 			bool submitted = false;
 			try
 			{
 				submitted = m_renderer.renderWithPassExecutor(
 					params, m_passExecutor, onFrameSlotReady);
 			}
-				catch (...)
-				{
-	#if !defined(__ANDROID__)
+			catch (...)
+			{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+				// Reset on acquisition and set immediately after submit, before present.
+				if (m_renderer.m_lastSubmittedFrameToken.isValid())
+					commitRecorded();
+#endif
+#if !defined(__ANDROID__)
 					reconcileEditorOverlayFrameAfterRenderAttempt();
 					const rhi::SubmissionToken editorSubmissionAfter =
 					m_renderer.getRHIDevice().getQueue(rhi::QueueClass::graphics)
@@ -1768,6 +1810,8 @@ namespace demo
 				m_renderer.releaseSceneTransactionFrameResources({});
 			}
 #endif
+			if (submitted)
+				commitRecorded();
 			return submitted;
 		}
 
@@ -1779,16 +1823,13 @@ namespace demo
 			                                       uint32_t outputCapacity);
 
 	private:
+		void initRendererResources();
+		void shutdownInternal(rhi::Surface* surface);
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		friend class GPUDrivenSceneTransactionBridge;
 #endif
 		struct SceneTransactionRendererState
 		{
-			struct RegistryUpdate
-			{
-				GPUSceneObjectHandle handle{};
-				GPUSceneRegistrationDesc registration{};
-			};
 
 			uint64_t generation{0};
 			uint64_t descriptorGeneration{0};
@@ -1798,7 +1839,7 @@ namespace demo
 			rhi::BufferHandle cullBuffer{};
 			GPUSceneRegistry* registry{nullptr};
 			std::vector<shaderio::GPUCullObject> overlayObjects;
-			std::vector<RegistryUpdate> registryUpdates;
+			std::vector<GPUSceneDelta> registryUpdates;
 			SceneUploadResult upload;
 			std::vector<uint32_t> opaqueDrawIndices;
 			std::vector<uint32_t> alphaTestDrawIndices;
@@ -1924,28 +1965,12 @@ namespace demo
 			bool prefixReuseBarrierPending{false};
 		};
 
-		struct SortedBootstrapFrameState
-		{
-			uint32_t opaqueCapacity{0};
-			uint32_t alphaCapacity{0};
-			uint64_t sceneTopologyVersion{0};
-			bool valid{false};
-		};
-
-		struct RawCullingBootstrapFrameState
-		{
-			uint32_t objectCount{0};
-			uint64_t sceneTopologyVersion{0};
-			bool valid{false};
-		};
-
 		struct PersistentTextureState
 		{
 			rhi::TextureHandle texture{};
 			rhi::ResourceState state{rhi::ResourceState::General};
 		};
 
-		static uint64_t packMeshHandleKey(MeshHandle handle);
 		void initVisibilitySortResources();
 		void shutdownVisibilitySortResources();
 		void ensureVisibilitySortCapacity(uint32_t frameIndex, uint32_t requiredCount);
@@ -1985,6 +2010,7 @@ namespace demo
 			const SceneAsset& asset,
 			const std::vector<glm::mat4>& objectTransforms,
 			const std::vector<shaderio::GPUCullObject>& objectCullObjects);
+		void recordSceneUpload(rhi::CommandBuffer& cmd);
 		void flushPendingSceneUploads();
 		void advanceSceneTopologyVersion();
 		void advanceShadowContentVersion();
@@ -2098,14 +2124,30 @@ namespace demo
 		// Feature 002: built by the app (the single owner of CLI/settings) and published into the pass
 		// context each frame, exactly like m_rtSchedule.
 		IntroFrameSchedule m_introSchedule{};
+		// A314: binding environment for the frame being recorded, published into the pass context.
+		// Filled once per render() call from the frame-local argument tables and extents.
+		PassBindings m_passBindings{};
+		// A301: visibility module inputs for the frame being recorded.
+		VisibilityFrameData m_visibilityFrame{};
+		// A301/A317: bootstrap state for the culling temporal draw stream. The renderer only
+		// decides when to record or invalidate it; the ring itself is a visibility value type.
+		VisibilityBootstrapRing m_visibilityBootstrap;
+		// Slot has published at least once (diagnostics: distinguishes first use from reuse).
+		std::vector<bool> m_visibilityPublicationSeen;
 		uint32_t m_rtScheduleLoggedState{0xFFFFFFFFu};
 
 	public:
 		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_rtSchedule; }
 		// Feature 002: the app owns CLI/settings and builds the schedule once per settings change; the
 		// renderer only stores it and republishes it into the pass context each frame.
+		// A301: publish the visibility module inputs once the scene view for the frame is refreshed.
+		void publishVisibilityFrame(uint32_t frameIndex);
 		void setIntroSchedule(const IntroFrameSchedule& schedule);
 		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
+		// A314: the passes read this instead of asking this class for the binding environment.
+		[[nodiscard]] const PassBindings& getPassBindings() const { return m_passBindings; }
+		// A301: visibility module inputs for the frame being recorded.
+		[[nodiscard]] const VisibilityFrameData& getVisibilityFrame() const { return m_visibilityFrame; }
 		[[nodiscard]] bool isIntroReferenceAvailable() const;
 		[[nodiscard]] ReferenceAccumulatorState getIntroReferenceState() const { return m_introReferenceState; }
 		void setIntroReferenceTargetSamples(uint32_t samples);
@@ -2228,6 +2270,9 @@ namespace demo
 		std::unique_ptr<GPUDrivenPresentPass> m_presentPass;
 		std::unique_ptr<GPUDrivenImguiPass> m_imguiPass;
 		GPUDrivenSceneView m_sceneView{};
+		GPUDrivenVisibilityInputs m_visibilityInputs{};
+		GPUDrivenFrameTargets m_frameTargets{};
+		PostProcessTargets m_postProcessTargets{};
 		GPUDrivenRuntimeStats m_runtimeStats{};
 		SceneUploadResult m_activeUploadResultStorage{};
 		const SceneUploadResult* m_activeUploadResult{nullptr};
@@ -2431,8 +2476,6 @@ namespace demo
 		float m_cachedIBLEnvironmentIntensity{1.0f};
 		std::string m_iblEnvironmentPath;
 		std::string m_iblEnvironmentStatus{"Not initialized"};
-		std::vector<SortedBootstrapFrameState> m_sortedBootstrapFrames;
-		std::vector<RawCullingBootstrapFrameState> m_rawCullingBootstrapFrames;
 		uint64_t m_sceneTopologyVersion{1};
 		// Generation whose meshlet payloads currently back m_meshletBuffer. The GPU buffer is
 		// single-instance, so a new published snapshot has to rebuild it.
@@ -2447,6 +2490,7 @@ namespace demo
 		bool m_suspendSceneRendering{false};
 		bool m_meshletUploadDirty{false};
 		bool m_meshletMetadataFullRewriteDirty{false};
+		bool m_sceneUploadRecorded{false};
 		bool m_sceneUploadPending{false};
 		bool m_persistentDrawDataDirty{false};
 		bool m_previousTransformResetPending{false};

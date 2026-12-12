@@ -85,6 +85,9 @@ namespace demo
 		// Resolvable RHI handle mirroring a bound pass attachment (null if unbound
 		// or no resource table was set). Used by present to blit through the registry.
 		[[nodiscard]] rhi::TextureHandle getTextureRHIHandle(TextureHandle handle) const;
+		// Resource table device, when one was set. Passes that must update their own bind
+		// group use this instead of reaching back into RenderDevice.
+		[[nodiscard]] rhi::Device* getDevice() const { return m_device; }
 
 		void execute(const PassContext& context, const ExecutionHooks* hooks = nullptr) const;
 

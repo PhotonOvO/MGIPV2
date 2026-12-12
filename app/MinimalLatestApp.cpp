@@ -201,6 +201,10 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			options.noDdgi = true;
 		}
+		else if(argument == "--no-editor-overlay")
+		{
+			options.noEditorOverlay = true;
+		}
 		else if(argument == "--ddgi-smoke")
 		{
 			options.ddgiSmoke = true;
@@ -596,6 +600,7 @@ void printUsage()
 	    << "            [--fixed-dt=SECONDS] [--warmup-frames=N]\n"
 	    << "            [--motion-frames=N] [--hold-frames=N]\n"
 	    << "            [--no-ui] [--no-post|--taa] [--ssr] [--no-ddgi|--ddgi-smoke] [--auto-exit]\n"
+	    << "            [--no-editor-overlay]  (drop the editor grid/axes overlay from the capture)\n"
 	    << "            [--capture-sync-dir=PATH] [--capture-sync-timeout-ms=N]\n"
 	    << "            [--capture-control-frame] [--metrics-output=PATH]\n"
 	    << "            [--dump-frame=PATH]  (write the settled automation frame as a PNG)\n"
@@ -632,15 +637,22 @@ int main(int argc, char** argv)
 			return 0;
 		}
 
-		SdlSession sdl;
-		const demo::rhi::Extent2D initialWindowSize =
+		{
+			SdlSession sdl;
+			const demo::rhi::Extent2D initialWindowSize =
 #if defined(DEMO_PLATFORM_IOS)
-		    {1280, 720};
+			    {1280, 720};
 #else
-		    {1920, 1080};
+			    {1920, 1080};
 #endif
-		MinimalLatestApp app(initialWindowSize, automationOptions);
-		app.run();
+			MinimalLatestApp app(initialWindowSize, automationOptions);
+			app.run();
+			if(automationOptions.autoExit)
+				std::cerr << "[MGIP_SHUTDOWN] begin" << std::endl;
+		}
+		// Static destructors run later. The harness must still wait for process exit.
+		if(automationOptions.autoExit)
+			std::cerr << "[MGIP_SHUTDOWN] app-released" << std::endl;
 	}
 	catch (const std::exception& e)
 	{

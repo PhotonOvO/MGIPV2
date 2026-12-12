@@ -106,10 +106,19 @@ void UploadManager::destroyChannel(Channel& channel)
   channel = {};
 }
 
-void UploadManager::execute(
+rhi::SubmissionToken UploadManager::execute(
   const std::function<void(rhi::CommandBuffer&)>& record)
 {
-  executeOn(m_graphics, record, "UploadManager.Graphics", false);
+  return executeOn(m_graphics, record, "UploadManager.Graphics", false);
+}
+
+std::optional<uint32_t> UploadManager::graphicsRecordingSlot(const rhi::CommandBuffer& cmd) const
+{
+  if(m_graphics.slots.empty() ||
+     m_graphics.slots[m_graphics.nextSlot].commandBuffer.get() != &cmd ||
+     cmd.state() != rhi::CommandBufferState::recording)
+    return std::nullopt;
+  return m_graphics.nextSlot;
 }
 
 void UploadManager::executeTransfer(
@@ -178,13 +187,15 @@ void UploadManager::submitSlot(
     .commandBuffers = commandBuffers,
     .debugLabel = debugLabel,
   });
+  require(slot.submission.isValid() && slot.submission.queue == channel.queue->identity(),
+          "UploadManager received an invalid submission token");
   if(waitAfterSubmit)
     channel.queue->wait(slot.submission);
   channel.nextSlot = (channel.nextSlot + 1u)
     % static_cast<uint32_t>(channel.slots.size());
 }
 
-void UploadManager::executeOn(
+rhi::SubmissionToken UploadManager::executeOn(
   Channel& channel,
   const std::function<void(rhi::CommandBuffer&)>& record,
   const char* debugLabel, bool waitAfterSubmit)
@@ -196,6 +207,7 @@ void UploadManager::executeOn(
   slot.commandBuffer->begin(*slot.allocator);
   record(*slot.commandBuffer);
   submitSlot(channel, slot, debugLabel, waitAfterSubmit);
+  return slot.submission;
 }
 
 void UploadManager::stageAndExecuteTransfer(

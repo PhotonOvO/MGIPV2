@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -33,7 +34,9 @@ public:
   void init(rhi::Device& device, uint32_t slotCount,
             uint64_t stagingCapacityBytes = 1024u * 1024u);
   void shutdown();
-  void execute(const std::function<void(rhi::CommandBuffer&)>& record);
+  rhi::SubmissionToken execute(const std::function<void(rhi::CommandBuffer&)>& record);
+  // Available only inside the graphics recording callback, after prepareSlot waited.
+  [[nodiscard]] std::optional<uint32_t> graphicsRecordingSlot(const rhi::CommandBuffer& cmd) const;
   void executeTransfer(const std::function<void(rhi::CommandBuffer&)>& record);
   void stageAndExecuteTransfer(
     std::span<const std::byte> data,
@@ -69,7 +72,7 @@ private:
   void ensureStagingCapacity(Slot& slot, uint64_t requiredCapacity);
   void submitSlot(Channel& channel, Slot& slot, const char* debugLabel,
                   bool waitAfterSubmit);
-  void executeOn(Channel& channel,
+  rhi::SubmissionToken executeOn(Channel& channel,
                  const std::function<void(rhi::CommandBuffer&)>& record,
                  const char* debugLabel, bool waitAfterSubmit);
   static void flushChannel(Channel& channel, bool waitForCompletion);

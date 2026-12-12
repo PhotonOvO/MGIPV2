@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "description": "Pass boundary ratchet (A313/A314/A316/A319). Counts may only decrease.",
+  "signals": {
+    "binding_getter": {
+      "total": 0,
+      "files": {}
+    },
+    "renderer_deref": {
+      "total": 319,
+      "files": {
+        "render/passes/DDGIDebugPass.cpp": 12,
+        "render/passes/FlaxDDGIPass.cpp": 26,
+        "render/passes/GPUDrivenAOPass.cpp": 10,
+        "render/passes/GPUDrivenBloomDownsamplePass.cpp": 23,
+        "render/passes/GPUDrivenBloomPrefilterPass.cpp": 7,
+        "render/passes/GPUDrivenCSMShadowPass.cpp": 14,
+        "render/passes/GPUDrivenClusteredLightCullingPass.cpp": 4,
+        "render/passes/GPUDrivenDebugPass.cpp": 4,
+        "render/passes/GPUDrivenDepthPrepass.cpp": 22,
+        "render/passes/GPUDrivenFinalColorPass.cpp": 6,
+        "render/passes/GPUDrivenForwardPass.cpp": 14,
+        "render/passes/GPUDrivenGBufferPass.cpp": 20,
+        "render/passes/GPUDrivenImguiPass.cpp": 1,
+        "render/passes/GPUDrivenLightPass.cpp": 2,
+        "render/passes/GPUDrivenPresentPass.cpp": 3,
+        "render/passes/GPUDrivenSSRPass.cpp": 11,
+        "render/passes/GPUDrivenShadowAtlasPass.cpp": 17,
+        "render/passes/GPUDrivenSkyPass.cpp": 2,
+        "render/passes/GPUDrivenSkyboxPass.cpp": 3,
+        "render/passes/GPUDrivenTAAResolvePass.cpp": 16,
+        "render/passes/GPUDrivenVelocityPass.cpp": 3,
+        "render/passes/GlobalSDFPass.cpp": 3,
+        "render/passes/RTGIDenoisePass.cpp": 23,
+        "render/passes/RTGITracePass.cpp": 48,
+        "render/passes/SHaRCResolvePass.cpp": 4,
+        "render/passes/SHaRCUpdatePass.cpp": 18,
+        "render/passes/SurfaceHistoryCapturePass.cpp": 1,
+        "render/passes/UnifiedPathTracePass.cpp": 2
+      }
+    },
+    "renderer_include": {
+      "total": 30,
+      "files": {
+        "render/passes/DDGIDebugPass.cpp": 1,
+        "render/passes/FlaxDDGIPass.cpp": 1,
+        "render/passes/GPUDrivenAOPass.cpp": 1,
+        "render/passes/GPUDrivenBloomDownsamplePass.cpp": 1,
+        "render/passes/GPUDrivenBloomPrefilterPass.cpp": 1,
+        "render/passes/GPUDrivenCSMShadowPass.cpp": 1,
+        "render/passes/GPUDrivenClusteredLightCullingPass.cpp": 1,
+        "render/passes/GPUDrivenDebugPass.cpp": 1,
+        "render/passes/GPUDrivenDepthPrepass.cpp": 1,
+        "render/passes/GPUDrivenDepthPyramidPass.cpp": 1,
+        "render/passes/GPUDrivenFinalColorPass.cpp": 1,
+        "render/passes/GPUDrivenForwardPass.cpp": 1,
+        "render/passes/GPUDrivenGBufferPass.cpp": 1,
+        "render/passes/GPUDrivenImguiPass.cpp": 1,
+        "render/passes/GPUDrivenLightPass.cpp": 1,
+        "render/passes/GPUDrivenPresentPass.cpp": 1,
+        "render/passes/GPUDrivenSSRPass.cpp": 1,
+        "render/passes/GPUDrivenShadowAtlasPass.cpp": 1,
+        "render/passes/GPUDrivenSkyPass.cpp": 1,
+        "render/passes/GPUDrivenSkyboxPass.cpp": 1,
+        "render/passes/GPUDrivenTAAResolvePass.cpp": 1,
+        "render/passes/GPUDrivenVelocityPass.cpp": 1,
+        "render/passes/GPUDrivenVisibilitySortPass.cpp": 1,
+        "render/passes/GlobalSDFPass.cpp": 1,
+        "render/passes/RTGIDenoisePass.cpp": 1,
+        "render/passes/RTGITracePass.cpp": 1,
+        "render/passes/SHaRCResolvePass.cpp": 1,
+        "render/passes/SHaRCUpdatePass.cpp": 1,
+        "render/passes/SurfaceHistoryCapturePass.cpp": 1,
+        "render/passes/UnifiedPathTracePass.cpp": 1
+      }
+    },
+    "visibility_getter": {
+      "total": 0,
+      "files": {}
+    }
+  }
+}

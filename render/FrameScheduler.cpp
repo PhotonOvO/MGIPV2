@@ -22,7 +22,8 @@ FrameScheduler::~FrameScheduler()
   shutdown();
 }
 
-void FrameScheduler::init(rhi::Device& device, uint32_t requestedFrameCount)
+void FrameScheduler::init(rhi::Device& device, uint32_t requestedFrameCount,
+                          uint32_t transientBufferSize)
 {
   VKDEMO_CPU_SCOPE("RHI.FrameScheduler.Init");
   require(m_device == nullptr, "FrameScheduler::init called twice");
@@ -34,6 +35,7 @@ void FrameScheduler::init(rhi::Device& device, uint32_t requestedFrameCount)
 
   m_device = &device;
   m_queue = graphicsQueue;
+  m_transientBufferSize = transientBufferSize;
   m_frames.reserve(requestedFrameCount);
   for(uint32_t index = 0; index < requestedFrameCount; ++index)
   {
@@ -45,6 +47,12 @@ void FrameScheduler::init(rhi::Device& device, uint32_t requestedFrameCount)
     slot.commandBuffer = slot.allocator->createCommandBuffer();
     require(slot.commandBuffer != nullptr,
             "FrameScheduler failed to create a command buffer");
+    if(transientBufferSize != 0)
+    {
+      slot.transientAllocator.init(device, transientBufferSize);
+      require(!slot.transientAllocator.getBufferHandle().isNull(),
+              "FrameScheduler failed to create a transient allocator");
+    }
     m_frames.push_back(std::move(slot));
   }
 }
@@ -63,10 +71,13 @@ void FrameScheduler::shutdown()
     }
   }
   m_recording = false;
+  for(FrameSlot& frame : m_frames)
+    frame.transientAllocator.destroy();
   m_frames.clear();
   m_queue = nullptr;
   m_device = nullptr;
   m_currentFrameIndex = 0;
+  m_transientBufferSize = 0;
   m_recordingBaseline = {};
 }
 
@@ -90,6 +101,11 @@ rhi::CommandBuffer& FrameScheduler::beginFrame()
   if(trace)
     { std::printf("[FrameTrace] begin frame=%llu wait done\n", (unsigned long long)m_frameCounter); std::fflush(stdout); }
   frame.allocator->reset(frame.submission);
+  // transientBufferSize == 0 means the caller opted out of per-slot transient
+  // storage (for example a compute-only runtime); the allocator was never
+  // initialised, so it must not be reset as if it had a ring.
+  if(m_transientBufferSize != 0)
+    frame.transientAllocator.reset();
   m_device->collectGarbage();
   const rhi::SubmissionToken baseline = m_queue->lastSubmittedToken();
   frame.commandBuffer->begin(*frame.allocator);
@@ -131,6 +147,8 @@ rhi::SubmissionToken FrameScheduler::submitFrame(
     .debugLabel = "FrameScheduler.Graphics",
   };
   frame.submission = m_queue->submit(batch);
+  require(frame.submission.isValid() && frame.submission.queue == m_queue->identity(),
+          "FrameScheduler received an invalid submission token");
   if(std::getenv("MGIP_FRAME_TRACE") != nullptr)
     { std::printf("[FrameTrace] submit frame=%llu token=%llu\n", (unsigned long long)m_frameCounter, (unsigned long long)frame.submission.value); std::fflush(stdout); }
   ++m_frameCounter;
@@ -253,6 +271,15 @@ rhi::Queue& FrameScheduler::queue() const
 {
   require(m_queue != nullptr, "FrameScheduler::queue requires initialization");
   return *m_queue;
+}
+
+TransientAllocator& FrameScheduler::transientAllocator(uint32_t frameIndex)
+{
+  require(m_transientBufferSize != 0,
+          "FrameScheduler::transientAllocator requires a transient buffer size");
+  require(frameIndex < m_frames.size(),
+          "FrameScheduler::transientAllocator index out of range");
+  return m_frames[frameIndex].transientAllocator;
 }
 
 }  // namespace demo

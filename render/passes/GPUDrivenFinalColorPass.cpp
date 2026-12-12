@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../rt/intro/IntroHybridPipeline.h"
 #include "../../shaders/shader_io.h"
@@ -42,14 +43,16 @@ namespace demo
 	void GPUDrivenFinalColorPass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr)
+			== nullptr || context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
 		const rhi::TextureHandle outputImage = m_renderer->getOutputTextureImage();
 		const rhi::TextureViewHandle outputView = m_renderer->getOutputTextureView();
-		const rhi::Extent2D outputExtent = m_renderer->getDisplayExtent();
+		const rhi::Extent2D outputExtent = bindings.displayExtent;
 		if (outputImage.isNull() || outputView.isNull() || outputExtent.width == 0u || outputExtent.height == 0u)
 		{
 			return;
@@ -159,7 +162,7 @@ namespace demo
 				context.transientAllocator->allocate(sizeof(postProcessUniforms), 256);
 			std::memcpy(postProcessAlloc.cpuPtr, &postProcessUniforms, sizeof(postProcessUniforms));
 			context.transientAllocator->flushAllocation(postProcessAlloc, sizeof(postProcessUniforms));
-			const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+			const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 			if (!sceneTable.isNull())
 			{
 				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {},

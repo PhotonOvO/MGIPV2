@@ -129,6 +129,8 @@ namespace demo
 		[[nodiscard]] editor::RendererInstanceId editorRendererIdentity() const noexcept;
 		[[nodiscard]] editor::RendererDeviceId editorDeviceIdentity() const noexcept;
 #endif
+		// Explicit automation only. Waits for the diagnostic submissions before returning.
+		void validateSceneRegistry();
 		void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn);
 		void waitForIdle();
 		[[nodiscard]] bool loadDDGIMeshSDF(const std::filesystem::path& path, std::string& outError);

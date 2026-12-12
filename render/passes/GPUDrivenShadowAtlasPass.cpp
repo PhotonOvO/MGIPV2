@@ -4,6 +4,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -48,14 +49,17 @@ namespace demo
 		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		if (context.params == nullptr || context.transientAllocator == nullptr || context.commandBuffer == nullptr
 			|| context.executor == nullptr
-			|| !context.params->debugOptions.enableShadowAtlas || sceneView == nullptr || !sceneView->
-			usePersistentCullingObjects
+			|| !context.params->debugOptions.enableShadowAtlas || sceneView == nullptr
+			|| context.params->visibilityInputs == nullptr || !context.params->visibilityInputs->usePersistentCullingObjects
 			|| sceneView->shadowPackedMeshes == nullptr || sceneView->shadowPackedMeshCount == 0
 			|| sceneView->shadowPackedVertexBuffer.isNull() || sceneView->shadowPackedIndexBuffer.isNull()
-			|| m_renderer->getShadowAtlasImageHandle().isNull() || m_renderer->getShadowAtlasViewHandle().isNull())
+			|| m_renderer->getShadowAtlasImageHandle().isNull() || m_renderer->getShadowAtlasViewHandle().isNull()
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: camera/material tables are frame bindings, not renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
 		shaderio::ShadowUniforms* shadowData = m_renderer->getShadowUniformsData();
 		if (shadowData == nullptr)
@@ -83,14 +87,14 @@ namespace demo
 		}
 
 		const uint32_t frameIndex = context.frameIndex;
-		const rhi::ArgumentTableHandle cameraTable = m_renderer->getCameraArgumentTable(frameIndex);
+		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
 		const rhi::ArgumentTableHandle drawTable = m_renderer->getCSMShadowMDIDrawArgumentTable(frameIndex, 0);
 		if (cameraTable.isNull() || drawTable.isNull())
 		{
 			return;
 		}
 
-		const rhi::ArgumentTableHandle materialTable = m_renderer->getGraphicsMaterialArgumentTable();
+		const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
 		if (materialTable.isNull())
 		{
 			return;

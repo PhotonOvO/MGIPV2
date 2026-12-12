@@ -4,6 +4,7 @@
 
 #include "../FlaxDDGIResources.h"
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../ArgumentTables.h"
 #include "GlobalSDFPass.h"
 #include "GlobalSurfaceAtlasPass.h"
@@ -1042,7 +1043,8 @@ void FlaxDDGIPass::writeFlaxDDGIDataToBuffer(
 	std::memcpy(dst, &ddgi, sizeof(ddgi));
 }
 
-bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions) const
+bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions,
+                                         uint64_t temporalFrameCounter) const
 {
   if(!isReady() || m_frameCount == 0u || !m_renderer->isFlaxStyleDDGIRequested()
      || m_flaxResources->getCascadeCount() == 0u
@@ -1070,7 +1072,7 @@ bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions) c
     || !m_outputState.publishedSnapshot().isValid();
   return buildFlaxGICascadeSchedule(
     config, m_renderer->getFlaxDDGICascadeDescs(),
-    m_renderer->getTemporalFrameCounter(), m_flaxResources->getCascadeCount(),
+    temporalFrameCounter, m_flaxResources->getCascadeCount(),
     m_flaxResources->getMaxProbesPerCascade(), forceUpdate).hasUpdates();
 }
 
@@ -1083,21 +1085,14 @@ bool FlaxDDGIPass::hasPendingReset(const DebugPassOptions& debugOptions) const
 }
 
 FlaxGIOutputSnapshot FlaxDDGIPass::getLightingOutputSnapshot(
-  const DebugPassOptions& debugOptions) const
+  const DebugPassOptions& debugOptions, uint64_t temporalFrameCounter) const
 {
-  const bool willPublish = plansFullOutputUpdate(debugOptions);
+  const bool willPublish = plansFullOutputUpdate(debugOptions, temporalFrameCounter);
   const bool willInvalidate = hasPendingReset(debugOptions);
   const FlaxGISpatialSnapshot pendingSpatial = willPublish
     ? captureSpatialSnapshot() : FlaxGISpatialSnapshot{};
   return m_outputState.selectSnapshotForFrame(
     willPublish, willInvalidate, pendingSpatial);
-}
-
-FlaxGIOutputSelection FlaxDDGIPass::getLightingOutputSelection(
-  const DebugPassOptions& debugOptions) const
-{
-  const FlaxGIOutputSnapshot output = getLightingOutputSnapshot(debugOptions);
-  return {output.atlas.parity, output.isValid()};
 }
 
 FlaxGIDebugViewSet FlaxDDGIPass::getDebugViewSet() const
@@ -1191,7 +1186,8 @@ bool FlaxDDGIPass::recordDebugReadback(rhi::CommandBuffer& cmd, uint32_t frameIn
 }
 
 void FlaxDDGIPass::executeDebugViews(rhi::CommandBuffer& cmd, const PassContext& context,
-                                     rhi::ArgumentTableHandle table) const
+                                     rhi::ArgumentTableHandle table,
+                                     uint64_t temporalFrameCounter) const
 {
   if(context.params == nullptr || !context.params->debugOptions.flaxGIDebugOverlayEnabled
      || m_debugViewsPipeline.isNull() || table.isNull()) return;
@@ -1216,15 +1212,16 @@ void FlaxDDGIPass::executeDebugViews(rhi::CommandBuffer& cmd, const PassContext&
   cmd.barrier(rhi::StageFlags::compute, rhi::StageFlags::fragmentShader,
               rhi::HazardFlags::textureWrites);
   cmd.endEvent();
-  m_debugAtlasSourceFrame = m_renderer->getTemporalFrameCounter();
+  m_debugAtlasSourceFrame = temporalFrameCounter;
 }
 
-void FlaxDDGIPass::maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions) const
+void FlaxDDGIPass::maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions,
+                                          uint64_t temporalFrameCounter) const
 {
   const uint32_t targetFrame = debugOptions.ddgiTraceReadbackFrame;
   if(targetFrame == 0u || m_traceReadbackDone || m_flaxResources == nullptr)
     return;
-  const uint64_t counter = m_renderer->getTemporalFrameCounter();
+  const uint64_t counter = temporalFrameCounter;
   const rhi::Extent2D extent = m_flaxResources->getTraceExtent();
   if(m_traceReadbackPendingFrame == 0u)
   {
@@ -1309,7 +1306,8 @@ void FlaxDDGIPass::maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const Debug
 void FlaxDDGIPass::execute(const PassContext& context) const
 {
   if (!m_renderer || !m_device || !m_flaxResources || !m_flaxResources->isInitialized()
-      || !m_pipelinesCreated || m_frameCount == 0u || context.commandBuffer == nullptr)
+      || !m_pipelinesCreated || m_frameCount == 0u || context.commandBuffer == nullptr
+      || context.passBindings == nullptr)
   {
     return;
   }
@@ -1343,7 +1341,8 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   if(!updateRequested && !resetRequested) return;
 
   rhi::CommandBuffer& cmd = *context.commandBuffer;
-  const uint64_t sourceFrame = m_renderer->getTemporalFrameCounter();
+  // A314: the frame serial is a frame binding, not a renderer getter.
+  const uint64_t sourceFrame = context.passBindings->temporalFrameCounter;
   const uint32_t cascadeCount = m_flaxResources->getCascadeCount();
   const uint32_t totalProbes = m_flaxResources->getMaxProbesPerCascade();
   const bool forceUpdate = resetRequested || ddgiConfig.flaxGISingleStep
@@ -1595,7 +1594,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   bool debugReadbackRecorded = false;
   const auto finishPass = [&](bool recordReadback, bool advanceProbeWindow)
   {
-    executeDebugViews(cmd, context, debugViewsTable);
+    executeDebugViews(cmd, context, debugViewsTable, sourceFrame);
     if(debugTelemetryRequested && recordReadback && !debugReadbackRecorded)
       debugReadbackRecorded = recordDebugReadback(cmd, frameIndex, sourceFrame);
     cmd.barrier(rhi::StageFlags::compute,
@@ -1883,7 +1882,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   }
   cmd.endEncoding();
 
-  maybeRecordTraceReadback(cmd, debugOptions);
+  maybeRecordTraceReadback(cmd, debugOptions, sourceFrame);
 
   if(updateIrradianceRequested)
   {

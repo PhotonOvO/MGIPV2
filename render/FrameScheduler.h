@@ -4,6 +4,7 @@
 #include "../rhi/RHICommandBuffer.h"
 #include "../rhi/RHIDevice.h"
 #include "../rhi/RHIQueue.h"
+#include "TransientAllocator.h"
 
 #include <cstdint>
 #include <memory>
@@ -20,7 +21,7 @@ public:
   FrameScheduler(const FrameScheduler&) = delete;
   FrameScheduler& operator=(const FrameScheduler&) = delete;
 
-  void init(rhi::Device& device, uint32_t frameCount);
+  void init(rhi::Device& device, uint32_t frameCount, uint32_t transientBufferSize = 0);
   void shutdown();
 
   [[nodiscard]] rhi::CommandBuffer& beginFrame();
@@ -41,12 +42,18 @@ public:
   [[nodiscard]] rhi::SubmissionToken currentFrameToken() const noexcept;
   [[nodiscard]] bool isRecording() const noexcept;
   [[nodiscard]] rhi::Queue& queue() const;
+  // Per-slot transient memory. Bound to the slot's submission: beginFrame()
+  // waits the slot token, then resets that slot's allocator. Throws when the
+  // scheduler was created without a transient buffer size.
+  [[nodiscard]] TransientAllocator& transientAllocator(uint32_t frameIndex);
+  [[nodiscard]] bool hasTransientAllocator() const noexcept { return m_transientBufferSize != 0; }
 
 private:
   struct FrameSlot
   {
     std::unique_ptr<rhi::CommandAllocator> allocator;
     std::unique_ptr<rhi::CommandBuffer> commandBuffer;
+    TransientAllocator transientAllocator;
     rhi::SubmissionToken submission{};
   };
 
@@ -55,6 +62,7 @@ private:
   std::vector<FrameSlot> m_frames;
   uint32_t m_currentFrameIndex{0};
   uint64_t m_frameCounter{0}; // diagnostic only (MGIP_FRAME_TRACE)
+  uint32_t m_transientBufferSize{0};
   bool m_recording{false};
   rhi::SubmissionToken m_recordingBaseline{};
 };

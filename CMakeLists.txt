@@ -2410,6 +2410,7 @@ add_library(demo_core STATIC
   render/GPUDrivenLightResources.cpp
   render/GPUSceneRegistry.h
   render/GPUSceneRegistry.cpp
+  render/scene/SceneRegistryValidation.cpp
   render/HiZDepthPyramid.h
   render/HiZDepthPyramid.cpp
   render/MeshletConverter.h
@@ -2489,12 +2490,18 @@ add_library(demo_core STATIC
   render/passes/GPUDrivenVisibilitySortPass.cpp
   render/ArgumentTables.h
   render/Pass.h
+  render/PassBindings.h
+  render/VisibilityFrame.h
   render/TransientAllocator.cpp
   render/TransientAllocator.h
   render/PassExecutor.cpp
   render/PassExecutor.h
   render/FrameScheduler.h
   render/FrameScheduler.cpp
+  render/GPURuntime.h
+  render/FrameContext.h
+  render/Presentation.h
+  render/Presentation.cpp
   render/RenderThread.h
   render/RenderThread.cpp
   render/UploadManager.h
@@ -2597,6 +2604,9 @@ add_library(demo_core STATIC
   render/rt/intro/SHaRCRenderer.cpp
   render/rt/ui/IntroHybridUI.h
   render/rt/ui/IntroHybridUI.cpp
+  render/scene/MeshRecord.h
+  render/scene/MaterialResources.h
+  render/scene/MaterialResources.cpp
   render/scene/GPUGeometryMaterialDB.h
   render/scene/GPUGeometryMaterialDB.cpp
   render/scene/TemporalSurfaceHistory.h
@@ -2882,6 +2892,15 @@ else()
     app/editor/EditorTransactionPath.cpp
   )
   target_link_libraries(Demo PRIVATE demo_core)
+  if(APPLE AND DEMO_ENABLE_METAL4 AND USE_SLANG)
+    # Retired experiments remain available as explicit targets only.
+    add_executable(GPUHarness EXCLUDE_FROM_ALL tools/harness/GPUHarness.cpp)
+    target_link_libraries(GPUHarness PRIVATE demo_core)
+    add_dependencies(GPUHarness demo_metal_shader_libraries)
+    add_executable(RenderHarness EXCLUDE_FROM_ALL tools/harness/RenderHarness.cpp)
+    target_link_libraries(RenderHarness PRIVATE demo_core)
+    add_dependencies(RenderHarness demo_metal_shader_libraries)
+  endif()
   if(DEMO_ENABLE_TRACY)
     target_link_libraries(Demo PRIVATE TracyClient)
   endif()
@@ -2891,6 +2910,16 @@ else()
     # them. Staging the runtime beside the binary happens here as well.
     target_sources(Demo PRIVATE rhi/d3d12/D3D12AgilitySDK.cpp)
     demo_apply_d3d12_agility(Demo)
+  endif()
+endif()
+# Keep the registry model runnable on desktop checkouts without the full editor test suite.
+if(NOT ANDROID AND NOT DEMO_PLATFORM_IOS)
+  add_executable(gpu_scene_registry_model_tests tests/gpu_scene_registry_model_tests.cpp)
+  target_link_libraries(gpu_scene_registry_model_tests PRIVATE demo_core)
+  if(BUILD_TESTING)
+    add_test(NAME gpu_scene_registry_model COMMAND gpu_scene_registry_model_tests)
+  else()
+    set_target_properties(gpu_scene_registry_model_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
   endif()
 endif()
 if(BUILD_TESTING AND NOT ANDROID)
@@ -2973,12 +3002,6 @@ if(BUILD_TESTING AND NOT ANDROID)
   target_link_libraries(mesh_sdf_quality_tests PRIVATE glm)
   target_include_directories(mesh_sdf_quality_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
   add_test(NAME mesh_sdf_quality COMMAND mesh_sdf_quality_tests)
-
-  add_executable(gpu_scene_registry_model_tests
-    tests/gpu_scene_registry_model_tests.cpp
-  )
-  target_link_libraries(gpu_scene_registry_model_tests PRIVATE demo_core)
-  add_test(NAME gpu_scene_registry_model COMMAND gpu_scene_registry_model_tests)
 
   add_executable(csm_shadow_stability_tests
     tests/csm_shadow_stability_tests.cpp

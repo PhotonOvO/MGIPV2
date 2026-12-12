@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -32,7 +33,9 @@ namespace demo
 		const uint32_t target = context.params->debugOptions.velocityReadbackFrame;
 		if(target == 0u || m_velDone || velTex.isNull() || ext.width == 0u || m_renderer == nullptr)
 			return;
-		const uint64_t counter = m_renderer->getTemporalFrameCounter();
+		if (context.passBindings == nullptr)
+			return;
+		const uint64_t counter = context.passBindings->temporalFrameCounter;
 		rhi::Device& device = m_renderer->getRHIDevice();
 		const uint64_t texels = uint64_t(ext.width) * ext.height;
 		if(m_velPendingFrame == 0u)
@@ -85,26 +88,28 @@ namespace demo
 		if(!s_diag && context.params != nullptr && context.params->debugOptions.velocityReadbackFrame != 0u)
 		{
 			s_diag = true;
-			const GPUDrivenSceneView* sv = context.params->gpuDrivenSceneView;
-			LOGI("[VEL-DIAG] execute: renderer=%d cmd=%d exec=%d params=%d cameraAllocValid=%d sceneView=%d velImageNull=%d velViewNull=%d",
+			const GPUDrivenFrameTargets* sv = context.params->frameTargets;
+			LOGI("[VEL-DIAG] execute: renderer=%d cmd=%d exec=%d params=%d cameraAllocValid=%d frameTargets=%d velImageNull=%d velViewNull=%d",
 				m_renderer != nullptr, context.commandBuffer != nullptr, context.executor != nullptr,
 				context.params != nullptr, context.cameraAllocValid, sv != nullptr,
-				sv ? sv->velocityImage.isNull() : true, sv ? sv->velocityView.isNull() : true);
+				sv ? sv->temporal.velocityImage.isNull() : true, sv ? sv->temporal.velocityView.isNull() : true);
 		}
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
 			== nullptr
-			|| !context.cameraAllocValid)
+			|| !context.cameraAllocValid || context.passBindings == nullptr)
+		{
+			return;
+		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
+
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->temporal.velocityImage.isNull() || frameTargets->temporal.velocityView.isNull())
 		{
 			return;
 		}
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->velocityImage.isNull() || sceneView->velocityView.isNull())
-		{
-			return;
-		}
-
-		const rhi::Extent2D extent = m_renderer->getSceneExtent();
+		const rhi::Extent2D extent = bindings.sceneExtent;
 		if (extent.width == 0u || extent.height == 0u)
 		{
 			return;
@@ -113,7 +118,7 @@ namespace demo
 		context.commandBuffer->beginEvent("GPUDrivenVelocity");
 		const rhi::RenderTargetDesc colorTarget{
 			.texture = {},
-			.view = sceneView->velocityView,
+			.view = frameTargets->temporal.velocityView,
 			.state = rhi::ResourceState::ColorAttachment,
 			.loadOp = rhi::LoadOp::clear,
 			.storeOp = rhi::StoreOp::store,
@@ -133,7 +138,7 @@ namespace demo
 		// The velocity target is written here and never sampled, so it comes from the table
 		// whose attachment-era slots are read-only substitutes.
 		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
-		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		if (!pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull())
 		{
 			enc->setPipeline(pipelineHandle);
@@ -147,7 +152,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
-		maybeReadbackVelocity(context, sceneView->velocityImage, extent);
+		maybeReadbackVelocity(context, frameTargets->temporal.velocityImage, extent);
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

@@ -69,13 +69,13 @@ namespace demo
 		// Furnace mode comes from the schedule, not from a renderer predicate (contract C-F-2).
 		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		const AccelerationStructureManager& asManager = m_renderer->getASManager();
-		if (sceneView == nullptr || context.params->cameraUniforms == nullptr || !asManager.isValid())
+		if (frameTargets == nullptr || context.params->cameraUniforms == nullptr || !asManager.isValid())
 		{
 			return;
 		}
-		const rhi::Extent2D extent = sceneView->sceneDepthExtent;
+		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
 		if (extent.width == 0u || extent.height == 0u)
 		{
 			return;
@@ -188,7 +188,7 @@ namespace demo
 		// depth comparison to reject stale reprojections.
 		if (rtgiConfig.rtgiMultiBounce
 			&& m_renderer->didTAAResolveWriteHistoryThisFrame()
-			&& !sceneView->sceneColorHistoryReadView.isNull()
+			&& !frameTargets->temporal.sceneColorHistoryReadView.isNull()
 			&& !m_renderer->getRTGIPrevDepthView().isNull())
 		{
 			flags |= 1u;
@@ -362,15 +362,15 @@ namespace demo
 				context.frameIndex,
 				variantIndex,
 				envView,
-				sceneView->gbufferViews[1],
-				sceneView->sceneDepthView,
+				frameTargets->surface.gbufferViews[1],
+				frameTargets->surface.sceneDepthView,
 				instanceBuffer,
-				sceneView->gbufferViews[0],
+				frameTargets->surface.gbufferViews[0],
 				m_renderer->getRTGeometryVertexArena(),
 				m_renderer->getRTGeometryIndexArena(),
 				m_renderer->getRTGIPointLightBuffer(context.frameIndex),
 				m_renderer->getRTGISpotLightBuffer(context.frameIndex),
-				sceneView->sceneColorHistoryReadView,
+				frameTargets->temporal.sceneColorHistoryReadView,
 				asManager.getTLAS(),
 				m_renderer->getRTGIPrevDepthView(),
 				geomMatDB.getMaterialBuffer(),
@@ -462,8 +462,8 @@ namespace demo
 				context,
 				rhi::Extent2D{outputWidth, outputHeight},
 				rtgiConfig.rtgiReflectionRoughnessCutoff,
-				sceneView->gbufferViews[0],
-				sceneView->sceneDepthView,
+				frameTargets->surface.gbufferViews[0],
+				frameTargets->surface.sceneDepthView,
 				m_renderer->getRTReflectionRawView());
 			// Encode indirect tile-dispatch in params3.z (bit 128) so params4.w keeps the
 			// radiance-cache frame tag intact for rtQueryRadianceCache inside the reflection kernel.

@@ -6,6 +6,7 @@
 #include "../rhi/RHIDevice.h"
 #include "../rhi/RHIEncoder.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -130,8 +131,11 @@ namespace demo
 
 	void MeshPool::deinit()
 	{
-		// Free any remaining staging buffers
-		freeStagingBuffers();
+		// The host has drained the device. Include abandoned recordings that
+		// never acquired a token and therefore could not be collected earlier.
+		for (const auto& entry : m_deferredBuffers)
+			m_rhiDevice->destroyBuffer(entry.buffer);
+		m_deferredBuffers.clear();
 
 		// Destroy all remaining meshes
 		std::vector<MeshHandle> handles;
@@ -163,7 +167,8 @@ namespace demo
 		uint64_t newCapacity = arena.capacity == 0 ? requiredSize : arena.capacity;
 		while (newCapacity < requiredSize)
 		{
-			newCapacity = std::max(newCapacity * 2, requiredSize);
+			newCapacity = newCapacity > std::numeric_limits<uint64_t>::max() / 2u
+				? requiredSize : std::max(newCapacity * 2, requiredSize);
 		}
 
 		if (static_cast<uint32_t>(usage & rhi::BufferUsageFlags::vertex) != 0)
@@ -186,6 +191,8 @@ namespace demo
 		const bool replacingIndexArena = static_cast<uint32_t>(usage & rhi::BufferUsageFlags::index) != 0;
 		if (!arena.buffer.isNull() && arena.bytesUsed > 0)
 		{
+			// An earlier upload may have just populated this arena on the graphics queue.
+			cmd.barrier(rhi::StageFlags::transfer, rhi::StageFlags::transfer, rhi::HazardFlags::bufferWrites);
 			rhi::ComputeEncoder* copy = cmd.beginComputePass();
 			copy->copyBuffer(arena.buffer, 0, newHandle, 0, arena.bytesUsed);
 			cmd.endEncoding();
@@ -194,7 +201,7 @@ namespace demo
 		{
 			// Defer destruction until after GPU sync: the copy above (and any in-flight
 			// frame) may still read the old arena buffer.
-			m_rhiStagingBuffers.push_back(arena.buffer);
+			deferStagingBuffer(arena.buffer, arena.capacity);
 		}
 
 		arena.buffer = newHandle;
@@ -219,6 +226,9 @@ namespace demo
 	void MeshPool::reserve(uint64_t additionalVertexBytes, uint64_t additionalIndexBytes, rhi::CommandBuffer& cmd)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.MeshPool.Reserve");
+		ASSERT(additionalVertexBytes <= std::numeric_limits<uint64_t>::max() - m_sharedVertexBuffer.bytesUsed
+		       && additionalIndexBytes <= std::numeric_limits<uint64_t>::max() - m_sharedIndexBuffer.bytesUsed,
+		       "MeshPool shared buffer size overflow");
 		ensureSharedCapacity(m_sharedVertexBuffer,
 		                     m_sharedVertexBuffer.bytesUsed + additionalVertexBytes,
 		                     rhi::BufferUsageFlags::vertex | rhi::BufferUsageFlags::transferSrc,
@@ -227,6 +237,26 @@ namespace demo
 		                     m_sharedIndexBuffer.bytesUsed + additionalIndexBytes,
 		                     rhi::BufferUsageFlags::index | rhi::BufferUsageFlags::transferSrc,
 		                     cmd);
+	}
+
+	void MeshPool::prepareGeometry(MeshRecord& record, uint64_t vertexBytes, uint64_t indexBytes,
+	                               rhi::CommandBuffer& cmd)
+	{
+		ASSERT(vertexBytes == uint64_t(record.vertexCount) * kInterleavedVertexStride
+		       && indexBytes % sizeof(uint32_t) == 0 && indexBytes >= uint64_t(record.indexCount) * sizeof(uint32_t),
+		       "MeshPool invalid geometry payload");
+		ASSERT(m_sharedVertexBuffer.bytesUsed / kInterleavedVertexStride <= std::numeric_limits<int32_t>::max()
+		       && m_sharedIndexBuffer.bytesUsed / sizeof(uint32_t) <= std::numeric_limits<uint32_t>::max(),
+		       "MeshPool draw offsets exceed the indexed draw ABI");
+		// Growing either arena may replace its buffer. Capture handles only after reserve.
+		reserve(vertexBytes, indexBytes, cmd);
+		record.firstIndex = static_cast<uint32_t>(m_sharedIndexBuffer.bytesUsed / sizeof(uint32_t));
+		record.vertexOffset = static_cast<int32_t>(m_sharedVertexBuffer.bytesUsed / kInterleavedVertexStride);
+		record.vertexStride = kInterleavedVertexStride;
+		record.vertexBufferOffset = m_sharedVertexBuffer.bytesUsed;
+		record.indexBufferOffset = m_sharedIndexBuffer.bytesUsed;
+		record.vertexBuffer = m_sharedVertexBuffer.buffer;
+		record.indexBuffer = m_sharedIndexBuffer.buffer;
 	}
 
 	MeshHandle MeshPool::uploadMesh(const GltfMeshData& meshData, rhi::CommandBuffer& cmd,
@@ -242,9 +272,6 @@ namespace demo
 		MeshRecord record;
 		record.vertexCount = static_cast<uint32_t>(meshData.positions.size() / 3);
 		record.indexCount = static_cast<uint32_t>(meshData.indices.size());
-		record.firstIndex = static_cast<uint32_t>(m_sharedIndexBuffer.bytesUsed / sizeof(uint32_t));
-		record.vertexOffset = static_cast<int32_t>(m_sharedVertexBuffer.bytesUsed / kInterleavedVertexStride);
-		record.vertexStride = kInterleavedVertexStride;
 		record.transform = meshData.transform;
 		record.materialIndex = meshData.materialIndex;
 		record.localBoundsMin = glm::vec3(std::numeric_limits<float>::max());
@@ -253,12 +280,7 @@ namespace demo
 		const size_t vertexDataSize = static_cast<size_t>(record.vertexCount) * kInterleavedVertexStride;
 		const size_t indexDataSize = static_cast<size_t>(record.indexCount) * sizeof(uint32_t);
 
-		reserve(vertexDataSize, indexDataSize, cmd);
-
-		record.vertexBufferOffset = m_sharedVertexBuffer.bytesUsed;
-		record.indexBufferOffset = m_sharedIndexBuffer.bytesUsed;
-		record.vertexBuffer = m_sharedVertexBuffer.buffer;
-		record.indexBuffer = m_sharedIndexBuffer.buffer;
+		prepareGeometry(record, vertexDataSize, indexDataSize, cmd);
 
 		if (batchUpload != nullptr)
 		{
@@ -298,8 +320,8 @@ namespace demo
 			copy->copyBuffer(indexStagingBuffer, 0, m_sharedIndexBuffer.buffer, record.indexBufferOffset, indexDataSize);
 			cmd.endEncoding();
 
-			m_rhiStagingBuffers.push_back(vertexStagingBuffer);
-			m_rhiStagingBuffers.push_back(indexStagingBuffer);
+			deferStagingBuffer(vertexStagingBuffer, vertexDataSize);
+			deferStagingBuffer(indexStagingBuffer, indexDataSize);
 		}
 
 		m_sharedVertexBuffer.bytesUsed += vertexDataSize;
@@ -322,9 +344,6 @@ namespace demo
 		MeshRecord record;
 		record.vertexCount = meshData.vertexCount;
 		record.indexCount = static_cast<uint32_t>(meshData.indices.size());
-		record.firstIndex = static_cast<uint32_t>(m_sharedIndexBuffer.bytesUsed / sizeof(uint32_t));
-		record.vertexOffset = static_cast<int32_t>(m_sharedVertexBuffer.bytesUsed / kInterleavedVertexStride);
-		record.vertexStride = kInterleavedVertexStride;
 		record.transform = meshData.transform;
 		record.materialIndex = meshData.materialIndex;
 		record.localBoundsMin = glm::vec3(std::numeric_limits<float>::max());
@@ -337,12 +356,7 @@ namespace demo
 		// address them through the same index buffer, at firstIndex + indexCount + levelOffset.
 		const size_t indexDataSize = sourceIndexBytes + derivedIndexBytes;
 
-		reserve(vertexDataSize, indexDataSize, cmd);
-
-		record.vertexBufferOffset = m_sharedVertexBuffer.bytesUsed;
-		record.indexBufferOffset = m_sharedIndexBuffer.bytesUsed;
-		record.vertexBuffer = m_sharedVertexBuffer.buffer;
-		record.indexBuffer = m_sharedIndexBuffer.buffer;
+		prepareGeometry(record, vertexDataSize, indexDataSize, cmd);
 		updateLocalBoundsFromInterleavedVertices(record, meshData.interleavedVertexData);
 
 		if (batchUpload != nullptr)
@@ -392,8 +406,8 @@ namespace demo
 			copy->copyBuffer(indexStagingBuffer, 0, m_sharedIndexBuffer.buffer, record.indexBufferOffset, indexDataSize);
 			cmd.endEncoding();
 
-			m_rhiStagingBuffers.push_back(vertexStagingBuffer);
-			m_rhiStagingBuffers.push_back(indexStagingBuffer);
+			deferStagingBuffer(vertexStagingBuffer, vertexDataSize);
+			deferStagingBuffer(indexStagingBuffer, indexDataSize);
 		}
 
 		m_sharedVertexBuffer.bytesUsed += vertexDataSize;
@@ -484,14 +498,15 @@ namespace demo
 
 	size_t MeshPool::getDeferredStagingBufferCount() const
 	{
-		return m_rhiStagingBuffers.size();
+		return m_deferredBuffers.size();
 	}
 
 	uint64_t MeshPool::getDeferredStagingBufferBytes() const
 	{
-		// The RHI does not expose allocation sizes; this debug-only statistic is now an
-		// approximation based on the deferred buffer count.
-		return static_cast<uint64_t>(m_rhiStagingBuffers.size()) * kInitialSharedVertexCapacity;
+		uint64_t bytes = 0;
+		for (const auto& entry : m_deferredBuffers)
+			bytes += entry.bytes;
+		return bytes;
 	}
 
 	void MeshPool::resetSharedBuffers()
@@ -505,27 +520,41 @@ namespace demo
 		m_sharedIndexBuffer = {};
 	}
 
-	void MeshPool::deferStagingBuffer(rhi::BufferHandle buffer)
+	void MeshPool::deferStagingBuffer(rhi::BufferHandle buffer, uint64_t bytes)
 	{
 		if (!buffer.isNull())
+			m_deferredBuffers.push_back({buffer, bytes, m_nextRetirementId++});
+	}
+
+	void MeshPool::markUploadSubmitted(uint64_t firstId, rhi::SubmissionToken token)
+	{
+		for (auto it = m_deferredBuffers.rbegin(); it != m_deferredBuffers.rend() && it->id >= firstId; ++it)
 		{
-			m_rhiStagingBuffers.push_back(buffer);
+			if (!it->submission.isValid())
+				it->submission = token;
 		}
 	}
 
-	void MeshPool::freeStagingBuffers()
+	void MeshPool::collectCompletedUploads()
 	{
-		VKDEMO_CPU_SCOPE("Renderer.MeshPool.FreeStagingBuffers");
-		if (m_rhiDevice != nullptr)
+		if (m_deferredBuffers.empty())
+			return;
+		rhi::Queue* queue = m_rhiDevice->getQueue(rhi::QueueClass::graphics);
+		ASSERT(queue != nullptr, "MeshPool requires the graphics upload queue");
+		rhi::SubmissionToken checked{};
+		bool complete = false;
+		std::erase_if(m_deferredBuffers, [&](const DeferredBuffer& entry)
 		{
-			for (rhi::BufferHandle buffer : m_rhiStagingBuffers)
+			if (!entry.submission.isValid() || entry.submission.queue != queue->identity())
+				return false;
+			if (entry.submission != checked)
 			{
-				if (!buffer.isNull())
-				{
-					m_rhiDevice->destroyBuffer(buffer);
-				}
+				checked = entry.submission;
+				complete = queue->isComplete(checked);
 			}
-		}
-		m_rhiStagingBuffers.clear();
+			if (complete)
+				m_rhiDevice->destroyBuffer(entry.buffer);
+			return complete;
+		});
 	}
 } // namespace demo

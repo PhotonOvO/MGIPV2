@@ -64,6 +64,132 @@ def buffer_desc_block(source: str, assignment: str) -> str:
     raise AssertionError(f"unterminated BufferDesc for {assignment}")
 
 
+class GeometryMaterialContractTests(unittest.TestCase):
+    def test_scene_records_are_independent_of_renderer_and_uploads(self):
+        for name in ("MeshRecord.h", "MaterialResources.h", "MaterialResources.cpp"):
+            source = read("render/scene/" + name)
+            self.assertNotRegex(source, r'#include.*(?:RenderDevice|GPUDrivenRenderer|MeshPool|ImGui|GBuffer|UploadManager)')
+        for name in ("scene/GPUGeometryMaterialDB.h", "rt/AccelerationStructureManager.h"):
+            source = read("render/" + name)
+            self.assertIn("MeshRecord.h", source)
+            self.assertNotIn("MeshPool.h", source)
+        self.assertNotIn("struct MaterialResources", read("render/RenderDevice.h"))
+        self.assertNotIn("RenderDevice::MaterialResources", read("render/GPUDrivenRenderer.cpp"))
+
+    def test_geometry_resolves_new_buffers_after_arena_growth(self):
+        pool = read("render/MeshPool.cpp")
+        self.assertEqual(pool.count("prepareGeometry(record, vertexDataSize, indexDataSize, cmd)"), 2)
+        bind = function_source(pool, "void MeshPool::prepareGeometry(")
+        for field in ("record.vertexBuffer =", "record.indexBuffer ="):
+            self.assertLess(bind.index("reserve("), bind.index(field))
+        grow = function_source(pool, "void MeshPool::ensureSharedCapacity(")
+        self.assertLess(grow.index("copy->copyBuffer("), grow.index("deferStagingBuffer("))
+        self.assertIn("m_pool.forEachActive", grow)
+
+    def test_mesh_retirement_requires_completed_graphics_submission(self):
+        device = read("render/RenderDevice.cpp")
+        upload = function_source(device, "void RenderDevice::executeUploadCommand(")
+        self.assertLess(upload.index("nextRetirementId"), upload.index("uploadManager.execute"))
+        self.assertLess(upload.index("uploadManager.execute"), upload.index("markUploadSubmitted"))
+        collect = function_source(read("render/MeshPool.cpp"), "void MeshPool::collectCompletedUploads(")
+        for guard in ("!entry.submission.isValid()", "entry.submission.queue != queue->identity()",
+                      "queue->isComplete(checked)", "if (complete)"):
+            self.assertLess(collect.index(guard), collect.index("destroyBuffer("))
+        self.assertNotRegex(collect, r"waitIdle|->wait\(")
+
+    def test_material_table_version_is_per_slot_and_preserves_private_tables(self):
+        materials = read("render/scene/MaterialResources.cpp")
+        self.assertIn("m_tableGenerations[slot] != m_generation", materials)
+        self.assertIn("descriptor.valid ? descriptor.view : placeholder", materials)
+        for binding in ("sampledTexture", "sampler", "combinedImageSampler"):
+            self.assertIn("rhi::ArgumentType::" + binding, materials)
+        sync = function_source(read("render/RenderDevice.cpp"), "void RenderDevice::syncMaterialArgumentTable(")
+        self.assertLess(sync.index("loadPublishedSceneTransactionResources"), sync.index("needsUpdate(frameIndex)"))
+        self.assertLess(sync.index("updateArgumentTable("), sync.index("markUpdated(frameIndex)"))
+
+
+class SceneUploadContractTests(unittest.TestCase):
+    def test_runtime_delta_is_independent_of_editor_and_render_features(self):
+        for path in ("render/GPUSceneRegistry.h", "render/GPUSceneRegistry.cpp"):
+            src = read(path)
+            self.assertNotRegex(src, r"editor::|ImGui|GBuffer|Bloom|History|GPUDrivenRenderer|SceneDocument")
+        renderer = read("render/GPUDrivenRenderer.cpp")
+        self.assertIn("registry.applyDelta(update)", renderer)
+        self.assertIn("std::vector<GPUSceneDelta> registryUpdates", read("render/GPUDrivenRenderer.h"))
+
+    def test_geometry_consumers_share_generation_key(self):
+        for path in ("render/GPUDrivenRenderer.cpp", "render/GPUSceneRegistry.cpp",
+                     "render/rt/AccelerationStructureManager.cpp", "render/scene/GPUGeometryMaterialDB.cpp"):
+            self.assertIn("packMeshHandleKey(", read(path))
+
+    def test_recording_keeps_dirty_journal_until_submit(self):
+        src = read("render/GPUSceneRegistry.cpp")
+        record = function_source(src, "void GPUSceneRegistry::recordUpload(")
+        commit = function_source(src, "void GPUSceneRegistry::commitUpdates(")
+        for expression in ("m_dirtyDenseIndices.clear()", "m_dirty = false", "m_requiresFullUpload = false"):
+            self.assertNotIn(expression, record)
+            self.assertIn(expression, commit)
+        self.assertEqual(record.count("copyRangesToGpu("), 2)
+        self.assertLess(record.rindex("copyRangesToGpu("), record.index("flushMappedBufferRange"))
+        self.assertIn("m_pendingUpload = {stagingOffset", record)
+
+    def test_private_upload_and_retired_slots_do_not_alias(self):
+        src = read("render/GPUSceneRegistry.cpp")
+        self.assertIn("recordUpload(cmd, m_initialStaging)", function_source(src, "::recordInitialUpload("))
+        self.assertIn("m_updateSlots.at(retiredSlot)", function_source(src, "::recordUpdates("))
+        for method in ("prepareGpuStorage", "ownedResourceHandles", "deinit"):
+            body = function_source(src, "GPUSceneRegistry::" + method + "(")
+            self.assertIn("m_updateSlots", body)
+            self.assertIn("m_initialStaging", body)
+        renderer = read("render/GPUDrivenRenderer.cpp")
+        self.assertIn("recordUpdates(m_renderer.beginCommandRecording(), frameIndex)", renderer)
+        self.assertIn("graphicsRecordingSlot(cmd)", renderer)
+        self.assertIn("m_sceneRegistry.recordUpdates(cmd, *slot)", renderer)
+
+    def test_present_exception_keeps_submitted_updates(self):
+        body = function_source(read("render/GPUDrivenRenderer.h"), "bool submitPassGraph(")
+        self.assertRegex(body, r"if \(m_renderer\.m_lastSubmittedFrameToken\.isValid\(\)\)\s+commitRecorded\(\);")
+        self.assertRegex(body, r"if \(submitted\)\s+commitRecorded\(\);")
+        device = read("render/RenderDevice.cpp")
+        self.assertLess(device.index("m_lastSubmittedFrameToken = submitted;"),
+                        device.index("m_presentation.present()"))
+
+
+class SceneViewContractTests(unittest.TestCase):
+    def test_scene_has_no_frame_or_visibility_resources(self):
+        types = read("render/RenderTypes.h")
+        scene = function_source(types, "struct GPUDrivenSceneView")
+        for field in ("meshHandles", "sceneBoundsMin", "shadowContentVersion"):
+            self.assertIn(field, scene)
+        self.assertNotRegex(scene, r"Texture|[Tt]argets|[Hh]istory|[Bb]loom|[Gg][Bb]uffer|"
+                                   r"depthPyramid|gpuCull|[Vv]isibility|overlayObjects")
+        for name, field in (("SurfaceTargets", "gbufferViews"),
+                            ("TemporalTargets", "sceneColorHistoryWriteView"),
+                            ("PostProcessTargets", "bloomOutputView"),
+                            ("GPUDrivenVisibilityInputs", "gpuCullObjectBuffer")):
+            self.assertIn(field, function_source(types, "struct " + name))
+
+    def test_publish_and_reset_borrowed_views_together(self):
+        renderer = read("render/GPUDrivenRenderer.cpp")
+        self.assertIn("!sceneRenderingSuspended && m_visibilityInputs.usePersistentCullingObjects", renderer)
+        for field, member in (("gpuDrivenSceneView", "m_sceneView"),
+                              ("visibilityInputs", "m_visibilityInputs"),
+                              ("frameTargets", "m_frameTargets")):
+            self.assertIn(f"gpuParams.{field} = publishViews ? &{member} : nullptr;", renderer)
+            self.assertIn(member + " = {};", renderer)
+        self.assertIn("m_postProcessTargets = {};", renderer)
+
+    def test_passes_read_frame_targets_without_scene(self):
+        for name in ("GPUDrivenGBufferPass", "GPUDrivenVelocityPass", "GPUDrivenTAAResolvePass",
+                     "RTGITracePass", "RTGIDenoisePass", "SurfaceHistoryCapturePass"):
+            source = read(f"render/passes/{name}.cpp")
+            self.assertIn("context.params->frameTargets", source, name)
+            self.assertNotIn("gpuDrivenSceneView", source, name)
+        culling = read("render/passes/GPUDrivenCullingPass.cpp")
+        self.assertIn("params.visibilityInputs", culling)
+        self.assertNotIn("gpuDrivenSceneView", culling)
+
+
 class GPUCullingReadbackContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -73,10 +199,12 @@ class GPUCullingReadbackContractTests(unittest.TestCase):
         # Defect 1: mapBuffer only returns a mapped pointer for cpuToGpu/gpuToCpu memory
         # (rhi/vulkan/VulkanDevice.cpp isCpuVisible). A gpuOnly buffer therefore maps to
         # null and the readback silently yields zeros.
+        # A301 moved the culling output/readback handles into the named
+        # VisibilityFrameResources bundle, so the contract follows the new member path.
         staging_pairs = (
-            ("frameUserData.gpuCullingStatsStaging =", "gpuCullingStatsStaging"),
-            ("frameUserData.gpuCullingDrawCountStaging =", "gpuCullingDrawCountStaging"),
-            ("frameUserData.gpuCullingResultStaging =", "gpuCullingResultStaging"),
+            ("frameUserData.visibility.statsStaging =", "statsStaging"),
+            ("frameUserData.visibility.drawCountStaging =", "drawCountStaging"),
+            ("frameUserData.visibility.resultStaging =", "resultStaging"),
         )
         for assignment, name in staging_pairs:
             with self.subTest(staging=name):
@@ -86,9 +214,9 @@ class GPUCullingReadbackContractTests(unittest.TestCase):
                 self.assertNotIn("rhi::MemoryUsage::gpuOnly", block)
 
         device_local = (
-            ("frameUserData.gpuCullingStatsBuffer =", "gpuCullingStatsBuffer"),
-            ("frameUserData.gpuCullingDrawCountBuffer =", "gpuCullingDrawCountBuffer"),
-            ("frameUserData.gpuCullingResultBuffer =", "gpuCullingResultBuffer"),
+            ("frameUserData.visibility.statsBuffer =", "statsBuffer"),
+            ("frameUserData.visibility.drawCountBuffer =", "drawCountBuffer"),
+            ("frameUserData.visibility.resultBuffer =", "resultBuffer"),
         )
         for assignment, name in device_local:
             with self.subTest(device_local=name):
@@ -116,9 +244,11 @@ class GPUCullingReadbackContractTests(unittest.TestCase):
         self.assertNotIn("waitForFrame(", body)
         self.assertNotIn("waitForAllFrames(", body)
         # Failure must preserve the previous values and count the miss, not zero them.
-        self.assertIn("++m_statsReadFailures;", body)
-        self.assertNotIn("m_lastGPUCullingStats = {};", body)
-        self.assertNotIn("m_lastGPUCullingDrawCounts = {};", body)
+        # A301 moved the snapshot into the session visibility bundle, so the contract
+        # follows the new member path.
+        self.assertIn("++m_visibilityResources.readFailures;", body)
+        self.assertNotIn("m_visibilityResources.stats = {};", body)
+        self.assertNotIn("m_visibilityResources.drawCounts = {};", body)
 
     def test_staging_copy_is_recorded_after_the_culling_dispatch(self) -> None:
         # Defect 3: the staging copy is only correct if every culling write happens first.

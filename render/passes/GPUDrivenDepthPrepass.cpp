@@ -6,6 +6,8 @@
 #include "../GPUDrivenRenderer.h"
 #include "../DrawStreamRecorder.h"
 #include "../MeshPool.h"
+#include "../VisibilityFrame.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -33,24 +35,29 @@ namespace demo
 	void GPUDrivenDepthPrepass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.params == nullptr || context.transientAllocator == nullptr
-			|| context.commandBuffer == nullptr || context.executor == nullptr)
+			|| context.commandBuffer == nullptr || context.executor == nullptr
+			|| context.passBindings == nullptr || context.visibility == nullptr
+)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
+		const VisibilityFrameData& visibility = *context.visibility;
 
 		context.commandBuffer->beginEvent("GPUDrivenDepthPrepass");
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->sceneDepthView.isNull())
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull())
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
-		const rhi::Extent2D extent = sceneView->sceneDepthExtent;
+		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
 
 		const rhi::DepthTargetDesc depthTarget{
 			.texture = {},
-			.view = sceneView->sceneDepthView,
+			.view = frameTargets->surface.sceneDepthView,
 			.state = rhi::ResourceState::DepthStencilAttachment,
 			.loadOp = rhi::LoadOp::clear,
 			.storeOp = rhi::StoreOp::store,
@@ -74,8 +81,8 @@ namespace demo
 		rhi::DrawIndirectCountDesc alphaDraw{};
 		if (context.drawStream != nullptr && context.cameraAllocValid)
 		{
-			cameraTable = m_renderer->getCameraArgumentTable(context.frameIndex);
-			drawTable = m_renderer->getDrawArgumentTable(context.frameIndex);
+			cameraTable = bindings.cameraArgumentTable;
+			drawTable = bindings.drawArgumentTable;
 			MeshPool& meshPool = m_renderer->getMeshPool();
 
 			directDrawReady = m_renderer->hasActiveSceneTransactionState();
@@ -100,7 +107,7 @@ namespace demo
 				                                         : previousRawBootstrap.indirectBuffer;
 			const rhi::BufferHandle countBuffer = previousRawBootstrap.countBuffer;
 			const uint32_t previousIndirectObjectCount = previousRawBootstrap.objectCount;
-			const uint32_t indirectCommandStride = m_renderer->getGPUCullingIndirectCommandStride();
+			const uint32_t indirectCommandStride = visibility.indirectCommandStride;
 			mdiDrawTable = m_renderer->getDepthMDIDrawArgumentTable(context.frameIndex);
 			if (!directDrawReady && previousRawBootstrap.valid && !indirectBuffer.isNull() && !countBuffer.isNull()
 				&& previousIndirectObjectCount > 0u && !drawTable.isNull() && !mdiDrawTable.isNull())
@@ -195,8 +202,8 @@ namespace demo
 
 		else if (directDrawReady)
 		{
-			cameraTable = m_renderer->getCameraArgumentTable(context.frameIndex);
-			drawTable = m_renderer->getDrawArgumentTable(context.frameIndex);
+			cameraTable = bindings.cameraArgumentTable;
+			drawTable = bindings.drawArgumentTable;
 		}
 
 		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(passDesc);
@@ -213,7 +220,7 @@ namespace demo
 			const auto drawRecords = m_renderer->getActiveSceneTransactionDrawRecords();
 			const auto drawUniforms = m_renderer->getActivePersistentDrawUniforms();
 			const rhi::BufferHandle transientBuffer = context.transientAllocator->getBufferHandle();
-			const rhi::ArgumentTableHandle materialTable = m_renderer->getGraphicsMaterialArgumentTable();
+			const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
 			const auto recordDirectDepth = [&](std::span<const uint32_t> indices,
 			                                  PipelineHandle pipeline)
 			{
@@ -298,7 +305,7 @@ namespace demo
 			enc->bindVertexBuffer(0, vertexBuffer, 0);
 			enc->bindIndexBuffer(indexBuffer, 0, rhi::IndexFormat::uint32);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
-			                      m_renderer->getGraphicsMaterialArgumentTable());
+			                      bindings.materialArgumentTable);
 			if (!cameraTable.isNull())
 			{
 				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {},

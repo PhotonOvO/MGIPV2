@@ -2651,7 +2651,7 @@ namespace demo
 						}
 						if (resources.registry != nullptr)
 						{
-							resources.registry->syncToGpu(*commandBuffer);
+							resources.registry->recordInitialUpload(*commandBuffer);
 						}
 						if (!resources.textureEndBarriers.empty())
 						{
@@ -2736,6 +2736,8 @@ namespace demo
 					m_lastSubmissionToken = token;
 					return rhi::Result<rhi::SubmissionToken>::ok(token);
 				}
+				if (submissionIndex == 0u && resources.registry != nullptr)
+					resources.registry->commitUpdates();
 				resources.submittedQueues.emplace_back(token.queue, queue);
 				const auto existingToken = std::find_if(
 					resources.lastUseTokens.begin(), resources.lastUseTokens.end(),
@@ -3175,7 +3177,7 @@ namespace demo
 			{
 				throw std::runtime_error("material upload plan has no concrete material handle");
 			}
-			RenderDevice::MaterialResources::MaterialRecord record{};
+			MaterialResources::MaterialRecord record{};
 			const auto textureHandleAt = [&](int32_t textureIndex,
 			                                 editor::SceneTextureSemantic semantic)
 				-> TextureHandle
@@ -4358,7 +4360,11 @@ namespace demo
 				{
 					state.registryUpdates.push_back({
 						.handle = {object.handle.index, object.handle.generation},
-						.registration = object.registration,
+						.transform = object.registration.transform,
+						.boundsSphere = object.registration.boundsSphere,
+						.visible = object.registration.visible,
+						.materialIndex = object.registration.materialIndex,
+						.flags = object.registration.flags,
 					});
 				}
 			}
@@ -4698,7 +4704,7 @@ namespace demo
 					textureRecordAssignmentPriorities[textureRecordIndex] =
 						assignmentPriority;
 					textureRecord.record.hot.runtimeKind =
-						RenderDevice::MaterialResources::TextureRuntimeKind::materialSampled;
+						MaterialResources::TextureRuntimeKind::materialSampled;
 					textureRecord.record.hot.sampledViewHandle = view;
 					textureRecord.record.cold.ownedTexture = texture;
 					textureRecord.record.cold.ownedTextureView = view;
@@ -4708,7 +4714,7 @@ namespace demo
 			}
 
 			resources->registry = std::make_unique<GPUSceneRegistry>();
-			resources->registry->init(resources->device);
+			resources->registry->init(resources->device, m_owner.getFrameSlotCount());
 			for (const ConcreteObjectRecord& object : m_candidateConcrete->objects)
 			{
 				if (object.handle.index > kMaxReasonableGPUDrivenObjectCount ||
@@ -6505,7 +6511,7 @@ namespace demo
 			}
 
 			const auto color = getSceneExtent();
-			const auto depth = m_sceneView.sceneDepthExtent;
+			const auto depth = m_frameTargets.surface.sceneDepthExtent;
 			const EditorOverlayFrameSnapshot* editorFrame = params.editorOverlayFrame;
 			if (editorFrame != nullptr &&
 				(editorFrame->frameSerial <= m_lastEditorOverlayInputSerial ||
@@ -6591,13 +6597,13 @@ namespace demo
 				.gizmoVisible = snapshot.gizmoVisible,
 				.gizmo = snapshot.gizmo,
 				.targets = {
-					.outputTexture = m_sceneView.outputImage,
-					.outputView = m_sceneView.outputView,
+					.outputTexture = m_frameTargets.surface.outputImage,
+					.outputView = m_frameTargets.surface.outputView,
 					.outputFormat = getOutputTextureFormat(),
 					.outputSamples = rhi::SampleCount::count1,
-					.sceneDepthTexture = m_sceneView.sceneDepthImage,
-					.sceneDepthView = m_sceneView.sceneDepthView,
-					.sceneDepthFormat = m_sceneView.sceneDepthFormat,
+					.sceneDepthTexture = m_frameTargets.surface.sceneDepthImage,
+					.sceneDepthView = m_frameTargets.surface.sceneDepthView,
+					.sceneDepthFormat = m_frameTargets.surface.sceneDepthFormat,
 					.sceneDepthSamples = rhi::SampleCount::count1,
 				},
 			};
@@ -6747,7 +6753,7 @@ namespace demo
 			bool abandoned = true;
 			if (m_renderer.m_perFrame.activeCommandBuffer != nullptr)
 			{
-				abandoned = m_renderer.m_perFrame.frameScheduler.abandonFrame(
+				abandoned = m_renderer.m_runtime.frameScheduler.abandonFrame(
 					*m_renderer.m_perFrame.activeCommandBuffer);
 				if (abandoned)
 				{
@@ -7251,10 +7257,25 @@ namespace demo
 		m_editorDeviceIdentityInitialized = true;
 #endif
 		m_renderer.init(window, surface, vSync);
+		initRendererResources();
+	}
+
+	void GPUDrivenRenderer::initHeadless(rhi::Extent2D extent, rhi::TextureFormat format)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.InitHeadless");
+		m_renderer.initHeadless(extent, format);
+		initRendererResources();
+		// No WSI: the present and ImGui passes must never record acquire/present.
+		(void)m_passExecutor.setPassEnabled(*m_presentPass, false);
+		(void)m_passExecutor.setPassEnabled(*m_imguiPass, false);
+	}
+
+	void GPUDrivenRenderer::initRendererResources()
+	{
 		resetTemporalAndPersistentTextureStates();
 		const uint32_t frameSlotCount = getFrameSlotCount();
 		ASSERT(frameSlotCount > 0u, "GPU-driven renderer requires at least one frame resource slot");
-		m_sceneRegistry.init(&m_renderer.getRHIDevice());
+		m_sceneRegistry.init(&m_renderer.getRHIDevice(), frameSlotCount);
 		initLightingResources();
 		initIBLResources();
 		m_enableExperimentalMeshletPath = kEnableExperimentalMeshletPath;
@@ -7265,8 +7286,8 @@ namespace demo
 		m_hiZDepthPyramid.init(getRHIDevice(), frameSlotCount, getSceneExtent());
 
 		m_depthPrepass = std::make_unique<GPUDrivenDepthPrepass>(this);
-		m_depthPyramidPass = std::make_unique<GPUDrivenDepthPyramidPass>(this);
-		m_gpuCullingPass = std::make_unique<GPUDrivenCullingPass>(this);
+		m_depthPyramidPass = std::make_unique<GPUDrivenDepthPyramidPass>(this, &m_hiZDepthPyramid);
+		m_gpuCullingPass = std::make_unique<GPUDrivenCullingPass>();
 		if (kEnableShippingVisibilitySort)
 		{
 			m_visibilitySortPass = std::make_unique<GPUDrivenVisibilitySortPass>(this);
@@ -7382,8 +7403,7 @@ namespace demo
 		bindPhase7PassResources();
 		m_globalSDFPass->initResources(getRHIDevice(), frameSlotCount);
 		initDDGIResources();
-		m_sortedBootstrapFrames.assign(frameSlotCount, SortedBootstrapFrameState{});
-		m_rawCullingBootstrapFrames.assign(frameSlotCount, RawCullingBootstrapFrameState{});
+		m_visibilityBootstrap.reset(frameSlotCount);
 		if (kEnableShippingVisibilitySort)
 		{
 			initVisibilitySortResources();
@@ -7393,6 +7413,16 @@ namespace demo
 	}
 
 	void GPUDrivenRenderer::shutdown(rhi::Surface& surface)
+	{
+		shutdownInternal(&surface);
+	}
+
+	void GPUDrivenRenderer::shutdownHeadless()
+	{
+		shutdownInternal(nullptr);
+	}
+
+	void GPUDrivenRenderer::shutdownInternal(rhi::Surface* surface)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Shutdown");
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
@@ -7460,8 +7490,7 @@ namespace demo
 		{
 			m_globalSDFPass->shutdownResources();
 		}
-			m_sortedBootstrapFrames.clear();
-			m_rawCullingBootstrapFrames.clear();
+			m_visibilityBootstrap.clear();
 				m_passExecutor.clearResourceBindings();
 #if !defined(__ANDROID__)
 				if (m_editorOverlayPass != nullptr)
@@ -7515,7 +7544,10 @@ namespace demo
 		shutdownIBLResources();
 		shutdownLightingResources();
 		m_sceneRegistry.deinit();
-		m_renderer.shutdown(surface);
+		if (surface != nullptr)
+			m_renderer.shutdown(*surface);
+		else
+			m_renderer.shutdownHeadless();
 		resetTemporalAndPersistentTextureStates();
 	}
 
@@ -9183,9 +9215,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return;
 		}
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->sceneDepthView.isNull()
-		    || sceneView->gbufferViews[0].isNull() || sceneView->gbufferViews[1].isNull())
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull()
+		    || frameTargets->surface.gbufferViews[0].isNull() || frameTargets->surface.gbufferViews[1].isNull())
 		{
 			return;
 		}
@@ -9230,20 +9262,20 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return;
 		}
 
-		const rhi::TextureViewHandle fallbackColor = sceneView->gbufferViews[0];
+		const rhi::TextureViewHandle fallbackColor = frameTargets->surface.gbufferViews[0];
 		const rhi::TextureViewHandle giView = !m_rtgiDiffuseResolvedView.isNull()
 			? m_rtgiDiffuseResolvedView : fallbackColor;
 		const rhi::TextureViewHandle reflView = !m_rtReflectionResolvedView.isNull()
 			? m_rtReflectionResolvedView : fallbackColor;
 		const rhi::TextureViewHandle directView = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
 			? m_stochasticDirectLightFeature.getDirectDiffuseResolvedView() : fallbackColor;
-		const rhi::TextureViewHandle velView = !sceneView->velocityView.isNull()
-			? sceneView->velocityView : fallbackColor;
+		const rhi::TextureViewHandle velView = !frameTargets->temporal.velocityView.isNull()
+			? frameTargets->temporal.velocityView : fallbackColor;
 		const rhi::TextureViewHandle directSpecView =
 			!m_stochasticDirectLightFeature.getDirectSpecularResolvedView().isNull()
 				? m_stochasticDirectLightFeature.getDirectSpecularResolvedView() : fallbackColor;
-		const rhi::TextureViewHandle sceneHdrView = !sceneView->sceneColorHdrView.isNull()
-			? sceneView->sceneColorHdrView : fallbackColor;
+		const rhi::TextureViewHandle sceneHdrView = !frameTargets->surface.sceneColorHdrView.isNull()
+			? frameTargets->surface.sceneColorHdrView : fallbackColor;
 
 		if (context.transientAllocator == nullptr || !context.cameraAllocValid)
 		{
@@ -9299,9 +9331,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		const std::array<rhi::ArgumentWrite, 21> writes{{
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_ptDebugQuadView},
-			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->sceneDepthView},
-			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[0]},
-			{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView->gbufferViews[1]},
+			{.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.sceneDepthView},
+			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[0]},
+			{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]},
 			{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = giView,
 			 .accessIntent = !m_rtgiDiffuseResolvedView.isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
@@ -9443,6 +9475,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Forward into the pass context so passes consult the schedule rather than the renderer.
 		getRenderDevice().m_rtSchedule = &m_rtSchedule;
 		getRenderDevice().m_introSchedule = &m_introSchedule;
+		// A314/A316: publish the frame's binding environment once, so passes stop reading the
+		// argument tables/extents back off this renderer through per-feature getters.
+		{
+			const uint32_t bindingFrameIndex = getCurrentFrameIndexHint();
+			m_passBindings.cameraArgumentTable = getCameraArgumentTable(bindingFrameIndex);
+			m_passBindings.drawArgumentTable = getDrawArgumentTable(bindingFrameIndex);
+			m_passBindings.materialArgumentTable = getGraphicsMaterialArgumentTable();
+			m_passBindings.lightingSceneArgumentTable = getLightingSceneArgumentTable(bindingFrameIndex);
+			m_passBindings.sceneExtent = getSceneExtent();
+			m_passBindings.displayExtent = getDisplayExtent();
+			m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
+			getRenderDevice().m_passBindings = &m_passBindings;
+		}
 		// Consume the transient editor material preview before preparing draw data.
 		if (m_editorMaterialColorPreview != params.editorMaterialColorPreview)
 		{
@@ -9513,12 +9558,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		{
 					const rhi::TextureHandle sceneOutputBeforeRefresh =
-						m_sceneView.outputImage;
+						m_frameTargets.surface.outputImage;
 					const rhi::TextureHandle sceneDepthBeforeRefresh =
-						m_sceneView.sceneDepthImage;
+						m_frameTargets.surface.sceneDepthImage;
 					refreshSceneView();
-					if (sceneOutputBeforeRefresh != m_sceneView.outputImage ||
-						sceneDepthBeforeRefresh != m_sceneView.sceneDepthImage)
+					if (sceneOutputBeforeRefresh != m_frameTargets.surface.outputImage ||
+						sceneDepthBeforeRefresh != m_frameTargets.surface.sceneDepthImage)
 					{
 						// RenderDevice may rebuild swapchain-dependent images inside
 						// renderWithPassExecutor after GPUDrivenRenderer::resize returned.
@@ -9840,8 +9885,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_lastHiZCameraPosition = cameraPosition;
 				m_hiZCameraHistoryValid = true;
 			}
-			gpuParams.gpuDrivenSceneView =
-				(!sceneRenderingSuspended && m_sceneView.usePersistentCullingObjects) ? &m_sceneView : nullptr;
+			const bool publishViews = !sceneRenderingSuspended && m_visibilityInputs.usePersistentCullingObjects;
+			gpuParams.gpuDrivenSceneView = publishViews ? &m_sceneView : nullptr;
+			gpuParams.visibilityInputs = publishViews ? &m_visibilityInputs : nullptr;
+			gpuParams.frameTargets = publishViews ? &m_frameTargets : nullptr;
 			if (sceneRenderingSuspended || gpuParams.gpuDrivenSceneView != nullptr)
 			{
 				gpuParams.gltfModel = nullptr;
@@ -9859,8 +9906,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		rhi::TextureHandle preparedVelocityImage{};
 		bool preparedClusterStatsProducer = false;
 		rhi::TextureHandle preparedCSMImage{};
+		GPUSceneRegistry* recordedRegistry = nullptr;
 		const bool frameSubmitted = submitPassGraph(
-			gpuParams,
+			gpuParams, recordedRegistry,
 			[&](uint32_t frameIndex)
 			{
 				ASSERT(preparedFrameIndex == std::numeric_limits<uint32_t>::max(),
@@ -9892,21 +9940,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				// callback. Refresh every scene handle and then rewrite all pass bindings so no
 				// descriptor or PassExecutor entry can retain a destroyed pre-resize view.
 				refreshSceneView();
+				// A301: scene-derived visibility inputs are only final after refreshSceneView().
+				// This callback is not resize-only: RenderDevice::renderWithPassExecutor calls
+				// onFrameSlotReady() once per recorded frame, after prepareFrameResources(), so
+				// every frame republishes both the scene view and these visibility inputs.
+				publishVisibilityFrame(frameIndex);
 				for (size_t gbufferIndex = 0; gbufferIndex < preparedGBufferImages.size(); ++gbufferIndex)
 				{
-					preparedGBufferImages[gbufferIndex] = m_sceneView.gbufferImages[gbufferIndex];
+					preparedGBufferImages[gbufferIndex] = m_frameTargets.surface.gbufferImages[gbufferIndex];
 				}
-				preparedSceneColorHdrImage = m_sceneView.sceneColorHdrImage;
-				preparedVelocityImage = m_sceneView.velocityImage;
+				preparedSceneColorHdrImage = m_frameTargets.surface.sceneColorHdrImage;
+				preparedVelocityImage = m_frameTargets.temporal.velocityImage;
 				preparedCSMImage = getCSMShadowResources().getCascadeImage();
 				const uint32_t historyWriteIndex = m_taaHistoryWriteIndex;
 				const uint32_t historyReadIndex = historyWriteIndex ^ 1u;
 				preparedHistoryReadIndex = historyReadIndex;
 				preparedHistoryWriteIndex = historyWriteIndex;
-				m_sceneView.sceneColorHistoryReadImage = getSceneColorHistoryImage(historyReadIndex);
-				m_sceneView.sceneColorHistoryReadView = getSceneColorHistoryView(historyReadIndex);
-				m_sceneView.sceneColorHistoryWriteImage = getSceneColorHistoryImage(historyWriteIndex);
-				m_sceneView.sceneColorHistoryWriteView = getSceneColorHistoryView(historyWriteIndex);
+				m_frameTargets.temporal.sceneColorHistoryReadImage = getSceneColorHistoryImage(historyReadIndex);
+				m_frameTargets.temporal.sceneColorHistoryReadView = getSceneColorHistoryView(historyReadIndex);
+				m_frameTargets.temporal.sceneColorHistoryWriteImage = getSceneColorHistoryImage(historyWriteIndex);
+				m_frameTargets.temporal.sceneColorHistoryWriteView = getSceneColorHistoryView(historyWriteIndex);
 				bindStaticPassResources();
 				m_passExecutor.bindTexture({
 					.handle = kPassDepthPyramidHandle,
@@ -9947,8 +10000,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					m_sceneTransactionRendererStateLease->registry != nullptr &&
 					m_sceneTransactionRendererStateLease->registry->isDirty())
 				{
-					m_sceneTransactionRendererStateLease->registry->syncToGpu(
-						m_renderer.beginCommandRecording());
+					auto* registry = m_sceneTransactionRendererStateLease->registry;
+					registry->recordUpdates(m_renderer.beginCommandRecording(), frameIndex);
+					recordedRegistry = registry;
 				}
 #endif
 				preparePersistentDrawData();
@@ -9960,13 +10014,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					getPreviousGPUCullingObjectCount(frameIndex);
 				m_passExecutor.bindTexture({
 					.handle = kPassVelocityHandle,
-					.rhiTexture = m_sceneView.velocityImage,
+					.rhiTexture = m_frameTargets.temporal.velocityImage,
 					.aspect = rhi::TextureAspect::color,
 					.initialState = m_velocityResourceState.state,
 					.isSwapchain = false,
 				});
-				const rhi::TextureHandle historyReadTexture = m_sceneView.sceneColorHistoryReadImage;
-				const rhi::TextureHandle historyWriteTexture = m_sceneView.sceneColorHistoryWriteImage;
+				const rhi::TextureHandle historyReadTexture = m_frameTargets.temporal.sceneColorHistoryReadImage;
+				const rhi::TextureHandle historyWriteTexture = m_frameTargets.temporal.sceneColorHistoryWriteImage;
 				preparedHistoryReadBound = !historyReadTexture.isNull();
 				preparedHistoryWriteBound = !historyWriteTexture.isNull();
 				m_passExecutor.bindTexture({
@@ -10116,12 +10170,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_lightResources.markClusterStatsProducerSubmitted(frameIndex, preparedClusterStatsProducer);
 		const rhi::ArgumentTableHandle gpuCullingArgumentTable = getGPUCullingArgumentTable(frameIndex);
 		{
-			m_sceneView.depthPyramidImage = m_hiZDepthPyramid.getImageHandle();
-			m_sceneView.depthPyramidMipViews = m_hiZDepthPyramid.getMipViewsData();
-			m_sceneView.depthPyramidMipCount = m_hiZDepthPyramid.getMipCount();
-			m_sceneView.depthPyramidSourceDepth = m_hiZDepthPyramid.getSourceDepth();
-			m_sceneView.depthPyramidGeneration = m_hiZDepthPyramid.getGenerationCount();
-			m_sceneView.depthPyramidValid = m_hiZDepthPyramid.isValid();
 			m_runtimeStats.indirectDrawCount = m_runtimeStats.batchStats.visibleCount;
 			m_runtimeStats.indirectCommandStride = getGPUCullingIndirectCommandStride();
 			m_runtimeStats.ownsFullRenderChain = true;
@@ -10201,12 +10249,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.renderScale = gpuParams.debugOptions.renderScale,
 				.upscaleMode = static_cast<uint32_t>(std::max(0, gpuParams.debugOptions.upscalingMode)),
 				.hdrSceneColorActive = sceneColorFormat == kRecommendedMobileHdrFormat
-				&& !m_sceneView.sceneColorHdrImage.isNull()
+				&& !m_frameTargets.surface.sceneColorHdrImage.isNull()
 				&& !getGPUDrivenLightHdrPipelineHandle().isNull(),
 				.mobileHdrRecommended = true,
 				.toneMapInLightPass = false,
 				.finalColorPassActive = !getFinalColorPipelineHandle().isNull(),
-				.velocityBufferActive = !m_sceneView.velocityImage.isNull()
+				.velocityBufferActive = !m_frameTargets.temporal.velocityImage.isNull()
 				&& !getVelocityPipelineHandle().isNull(),
 				.taaPassActive = gpuParams.debugOptions.enablePostProcessing
 				&& gpuParams.debugOptions.enableTAA
@@ -10225,7 +10273,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.colorGradingLutActive = gpuParams.debugOptions.enablePostProcessing
 				&& gpuParams.debugOptions.enableColorGrading
 				&& gpuParams.debugOptions.colorLutStrength > 0.0f
-				&& !m_sceneView.colorGradingLutView.isNull(),
+				&& !m_postProcessTargets.colorGradingLutView.isNull(),
 				.lensEffectsActive = gpuParams.debugOptions.enablePostProcessing
 				&& gpuParams.debugOptions.enableLensEffects,
 			};
@@ -10300,7 +10348,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			CSMShadowResources& shadowAtlasCsm = getCSMShadowResources();
 			const bool shadowAtlasReady = !m_shadowAtlasView.isNull() && !m_shadowAtlasImage.isNull()
 				&& !getCSMShadowPipelineHandle().isNull();
-			const bool shadowAtlasHasScene = m_sceneView.usePersistentCullingObjects
+			const bool shadowAtlasHasScene = m_visibilityInputs.usePersistentCullingObjects
 				&& m_sceneView.shadowPackedMeshes != nullptr
 				&& m_sceneView.shadowPackedMeshCount > 0
 				&& !m_sceneView.shadowPackedVertexBuffer.isNull()
@@ -10330,7 +10378,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.fallbackToCSM = true,
 				.status = shadowAtlasStatus,
 			};
-			if (m_sceneView.usePersistentCullingObjects
+			if (m_visibilityInputs.usePersistentCullingObjects
 				&& getGPUCullingObjectCount(frameIndex) == safeObjectCount && safeObjectCount > 0u)
 			{
 				m_runtimeStats.visibilityOwnership = GPUDrivenVisibilityOwnership::gpuOwned;
@@ -10346,34 +10394,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_taaHistoryValid = gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA
 			&& !getTAAResolvePipelineHandle().isNull();
 		++m_temporalFrameCounter;
-	}
-
-	void GPUDrivenRenderer::executeDepthPyramidPass(rhi::CommandBuffer& cmdBuffer, const RenderParams&)
-	{
-		const uint32_t frameIndex = getCurrentFrameIndexHint();
-		const rhi::TextureViewHandle sourceDepthView = m_sceneView.sceneDepthView;
-		const rhi::TextureHandle sourceDepthRHI = m_passExecutor.getTextureRHIHandle(kPassSceneDepthHandle);
-		m_hiZDepthPyramid.generate(frameIndex,
-		                           cmdBuffer,
-		                           m_sceneView.sceneDepthExtent,
-		                           sourceDepthView,
-		                           kPassSceneDepthHandle,
-		                           sourceDepthRHI);
-		const rhi::ArgumentTableHandle gpuCullingArgumentTable = getGPUCullingArgumentTable(frameIndex);
-		if (!gpuCullingArgumentTable.isNull())
-		{
-			m_renderer.updateGPUCullingDepthPyramidArgumentTable(frameIndex,
-			                                                     m_hiZDepthPyramid.getMipViewsData(),
-			                                                     m_hiZDepthPyramid.getMipCount());
-			m_hiZDepthPyramid.markBoundForCulling(gpuCullingArgumentTable, 5);
-		}
-		m_passExecutor.bindTexture({
-			.handle = kPassDepthPyramidHandle,
-			.rhiTexture = m_hiZDepthPyramid.getImageHandle(),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::Undefined,
-			.isSwapchain = false,
-		});
 	}
 
 	GltfUploadResult GPUDrivenRenderer::uploadGltfModel(const GltfModel& model, rhi::CommandBuffer& cmd)
@@ -10989,11 +11009,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		return {};
 	}
 
-	uint64_t GPUDrivenRenderer::packMeshHandleKey(MeshHandle handle)
-	{
-		return (static_cast<uint64_t>(handle.generation) << 32u) | static_cast<uint64_t>(handle.index);
-	}
-
 	GPUGeometryMaterialDB::MaterialResolve GPUDrivenRenderer::resolveRTMaterialForDraw(
 		const SceneUploadResult::SceneDrawRecord& drawRecord, const MeshRecord& mesh,
 		const SceneUploadResult* upload) const
@@ -11258,7 +11273,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (appendedObjects)
 		{
 			advanceSceneTopologyVersion();
-			m_sceneRegistry.syncToGpu(cmd);
+			recordSceneUpload(cmd);
 		}
 		if (m_enableExperimentalMeshletPath && appendedMeshlets)
 		{
@@ -11554,7 +11569,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			if (appendedObjects)
 			{
 				advanceSceneTopologyVersion();
-				m_sceneRegistry.syncToGpu(cmd);
+				recordSceneUpload(cmd);
 			}
 			m_sceneUploadPending = false;
 			m_persistentDrawDataDirty = true;
@@ -11690,7 +11705,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			if (appendedObjects)
 			{
 				advanceSceneTopologyVersion();
-				m_sceneRegistry.syncToGpu(cmd);
+				recordSceneUpload(cmd);
 			}
 			if (appendedMeshlets)
 			{
@@ -11832,7 +11847,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (appendedObjects)
 		{
 			advanceSceneTopologyVersion();
-			m_sceneRegistry.syncToGpu(cmd);
+			recordSceneUpload(cmd);
 		}
 		if (m_enableExperimentalMeshletPath && appendedMeshlets)
 		{
@@ -11880,6 +11895,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_alphaTestDrawIndices.clear();
 		m_transparentDrawIndices.clear();
 		m_sceneView = {};
+		m_visibilityInputs = {};
+		m_frameTargets = {};
+		m_postProcessTargets = {};
 		m_runtimeStats = {};
 		m_activeUploadResult = nullptr;
 		m_meshletUploadDirty = false;
@@ -12024,6 +12042,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		return true;
 	}
 
+	void GPUDrivenRenderer::recordSceneUpload(rhi::CommandBuffer& cmd)
+	{
+		const auto slot = m_renderer.m_runtime.uploadManager.graphicsRecordingSlot(cmd);
+		if (!slot)
+			throw std::logic_error("Scene uploads require a graphics executeUploadCommand slot");
+		ASSERT(!m_sceneUploadRecorded, "Only one registry upload per graphics upload slot");
+		m_sceneRegistry.recordUpdates(cmd, *slot);
+		m_sceneUploadRecorded = true;
+	}
+
 	void GPUDrivenRenderer::flushPendingSceneUploads()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.FlushSceneUploads");
@@ -12038,9 +12066,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return;
 		}
 
-		m_renderer.executeUploadCommand([this](rhi::CommandBuffer& cmdBuffer)
+		executeUploadCommand([this](rhi::CommandBuffer& cmdBuffer)
 		{
-			m_sceneRegistry.syncToGpu(cmdBuffer);
+			recordSceneUpload(cmdBuffer);
 		});
 		m_sceneUploadPending = false;
 		m_persistentDrawDataDirty = true;
@@ -12069,18 +12097,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::invalidateSortedBootstrapStates()
 	{
-		for (SortedBootstrapFrameState& frameState : m_sortedBootstrapFrames)
-		{
-			frameState = {};
-		}
+		m_visibilityBootstrap.invalidateAllSorted();
 	}
 
 	void GPUDrivenRenderer::invalidateSortedBootstrapState(uint32_t frameIndex)
 	{
-		if (frameIndex < m_sortedBootstrapFrames.size())
-		{
-			m_sortedBootstrapFrames[frameIndex] = {};
-		}
+		m_visibilityBootstrap.invalidateSorted(frameIndex);
 	}
 
 	void GPUDrivenRenderer::recordSortedBootstrapState(uint32_t frameIndex, uint32_t opaqueCapacity,
@@ -12093,17 +12115,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return;
 		}
-		if (m_sortedBootstrapFrames.size() != frameSlotCount)
-		{
-			m_sortedBootstrapFrames.resize(frameSlotCount, SortedBootstrapFrameState{});
-		}
-
-		m_sortedBootstrapFrames[frameIndex] = SortedBootstrapFrameState{
-			.opaqueCapacity = opaqueCapacity,
-			.alphaCapacity = alphaCapacity,
-			.sceneTopologyVersion = m_sceneTopologyVersion,
-			.valid = true,
-		};
+		m_visibilityBootstrap.ensureSlots(frameSlotCount);
+		m_visibilityBootstrap.recordSorted(frameIndex, opaqueCapacity, alphaCapacity,
+		                                   m_sceneTopologyVersion);
 	}
 
 	bool GPUDrivenRenderer::getPreviousSortedBootstrapState(uint32_t frameIndex,
@@ -12112,42 +12126,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	{
 		outOpaqueCapacity = 0u;
 		outAlphaCapacity = 0u;
-		if (m_sortedBootstrapFrames.empty())
-		{
-			return false;
-		}
-
 		const uint32_t previousFrameIndex = getPreviousFrameIndex(frameIndex);
-		if (previousFrameIndex >= m_sortedBootstrapFrames.size())
-		{
-			return false;
-		}
-
-		const SortedBootstrapFrameState& frameState = m_sortedBootstrapFrames[previousFrameIndex];
-		if (!frameState.valid || frameState.sceneTopologyVersion != m_sceneTopologyVersion)
-		{
-			return false;
-		}
-
-		outOpaqueCapacity = frameState.opaqueCapacity;
-		outAlphaCapacity = frameState.alphaCapacity;
-		return outOpaqueCapacity + outAlphaCapacity > 0u;
+		return m_visibilityBootstrap.previousSorted(previousFrameIndex, m_sceneTopologyVersion,
+		                                            outOpaqueCapacity, outAlphaCapacity);
 	}
 
 	void GPUDrivenRenderer::invalidateRawCullingBootstrapStates()
 	{
-		for (RawCullingBootstrapFrameState& frameState : m_rawCullingBootstrapFrames)
-		{
-			frameState = {};
-		}
+		m_visibilityBootstrap.invalidateAllRaw();
 	}
 
 	void GPUDrivenRenderer::invalidateRawCullingBootstrapState(uint32_t frameIndex)
 	{
-		if (frameIndex < m_rawCullingBootstrapFrames.size())
-		{
-			m_rawCullingBootstrapFrames[frameIndex] = {};
-		}
+		m_visibilityBootstrap.invalidateRaw(frameIndex);
 	}
 
 	void GPUDrivenRenderer::recordRawCullingBootstrapState(uint32_t frameIndex, uint32_t objectCount)
@@ -12164,16 +12155,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			invalidateRawCullingBootstrapState(frameIndex);
 			return;
 		}
-		if (m_rawCullingBootstrapFrames.size() != frameSlotCount)
-		{
-			m_rawCullingBootstrapFrames.resize(frameSlotCount, RawCullingBootstrapFrameState{});
-		}
-
-		m_rawCullingBootstrapFrames[frameIndex] = RawCullingBootstrapFrameState{
-			.objectCount = objectCount,
-			.sceneTopologyVersion = m_sceneTopologyVersion,
-			.valid = true,
-		};
+		m_visibilityBootstrap.ensureSlots(frameSlotCount);
+		m_visibilityBootstrap.recordRaw(frameIndex, objectCount, m_sceneTopologyVersion);
 	}
 
 	GPUDrivenRenderer::PreviousRawCullingBootstrap GPUDrivenRenderer::getPreviousRawCullingBootstrap(
@@ -12181,16 +12164,18 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	{
 		PreviousRawCullingBootstrap bootstrap{};
 		const uint32_t frameSlotCount = getFrameSlotCount();
+		// Resize-safety gate: the raw ring must describe exactly the current frame ring.
+		// A stale ring from a different depth would map previousSlot onto the wrong entry.
 		if (frameSlotCount == 0u || frameIndex >= frameSlotCount
-			|| m_rawCullingBootstrapFrames.size() != frameSlotCount)
+			|| m_visibilityBootstrap.rawSlots() != frameSlotCount)
 		{
 			return bootstrap;
 		}
 
 		const uint32_t previousFrameIndex = getPreviousFrameIndex(frameIndex);
-		const RawCullingBootstrapFrameState& frameState = m_rawCullingBootstrapFrames[previousFrameIndex];
-		if (!frameState.valid || frameState.objectCount == 0u
-			|| frameState.sceneTopologyVersion != m_sceneTopologyVersion)
+		uint32_t previousObjectCount = 0u;
+		if (!m_visibilityBootstrap.previousRaw(previousFrameIndex, m_sceneTopologyVersion,
+		                                       previousObjectCount))
 		{
 			return bootstrap;
 		}
@@ -12208,9 +12193,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		bootstrap = PreviousRawCullingBootstrap{
 			.indirectBuffer = indirectBuffer,
 			.countBuffer = countBuffer,
-			.objectCount = frameState.objectCount,
+			.objectCount = previousObjectCount,
 			.valid = true,
-		};		return bootstrap;
+		};
+		return bootstrap;
 	}
 
 	void GPUDrivenRenderer::markPersistentDrawDirty(uint32_t drawIndex)
@@ -12254,7 +12240,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::preparePersistentDrawData()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.PreparePersistentDrawData");
-		if (!m_sceneView.usePersistentCullingObjects)
+		if (!m_visibilityInputs.usePersistentCullingObjects)
 		{
 			return;
 		}
@@ -12265,12 +12251,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 
 		const bool resetPreviousTransforms = m_previousTransformResetPending && !m_persistentDrawDataDirty;
-		const bool needsFullUpload = m_persistentDrawData.size() != m_sceneView.objectCount || m_persistentDrawData.
+		const bool needsFullUpload = m_persistentDrawData.size() != m_visibilityInputs.objectCount || m_persistentDrawData.
 			empty()
 			|| m_dirtyPersistentDrawIndices.empty() || resetPreviousTransforms;
 		if (needsFullUpload)
 		{
-			m_persistentDrawData.assign(m_sceneView.objectCount, shaderio::DrawUniforms{});
+			m_persistentDrawData.assign(m_visibilityInputs.objectCount, shaderio::DrawUniforms{});
 		}
 		if (resetPreviousTransforms)
 		{
@@ -12513,7 +12499,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::uploadPersistentDrawData(uint32_t frameIndex)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.UploadPersistentDrawData");
-		if (!m_sceneView.usePersistentCullingObjects)
+		if (!m_visibilityInputs.usePersistentCullingObjects)
 		{
 			return;
 		}
@@ -12619,19 +12605,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			GPUSceneRegistry& registry =
 				*m_sceneTransactionRendererStateLease->registry;
-			for (const SceneTransactionRendererState::RegistryUpdate& update :
-			     m_sceneTransactionRendererStateLease->registryUpdates)
+			for (const auto& update : m_sceneTransactionRendererStateLease->registryUpdates)
 			{
-				const bool transformUpdated = registry.updateTransform(
-					update.handle, update.registration.transform,
-					update.registration.boundsSphere);
-				const bool visibilityUpdated = registry.updateVisibility(
-					update.handle, update.registration.visible);
-				const bool materialUpdated = registry.updateMaterialBinding(
-					update.handle, update.registration.materialIndex,
-					update.registration.flags);
-				ASSERT(transformUpdated && visibilityUpdated && materialUpdated,
-				       "published scene registry update references a stale handle");
+				const bool applied = registry.applyDelta(update);
+				ASSERT(applied, "published scene registry update references a stale handle");
 			}
 			m_sceneTransactionAppliedRegistryGeneration =
 				m_sceneTransactionRendererStateLease->generation;
@@ -12640,13 +12617,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 #endif
 		m_sceneView.gpuSceneObjectBufferAddress = transactionState != nullptr
 			? transactionState->objectBufferAddress : m_sceneRegistry.getBufferAddress();
-		m_sceneView.gpuCullObjectBufferAddress = transactionState != nullptr
+		m_visibilityInputs.gpuCullObjectBufferAddress = transactionState != nullptr
 			? transactionState->cullBufferAddress : m_sceneRegistry.getCullBufferAddress();
-		m_sceneView.gpuCullObjectBuffer = transactionState != nullptr
+		m_visibilityInputs.gpuCullObjectBuffer = transactionState != nullptr
 			? transactionState->cullBuffer : m_sceneRegistry.getCullBufferHandle();
-		m_sceneView.gpuCullSceneObjectBuffer = transactionState != nullptr
+		m_visibilityInputs.gpuCullSceneObjectBuffer = transactionState != nullptr
 			? transactionState->objectBuffer : m_sceneRegistry.getBufferHandle();
-		m_sceneView.gpuCullMeshletBuffer = {};
+		m_visibilityInputs.gpuCullMeshletBuffer = {};
 		// The cluster draw path needs the meshlet buffers, which are global. Rebuild them when
 		// the published generation changes, then expose them through the scene view so the
 		// culling shader sees a cluster-level cull object stream.
@@ -12706,29 +12683,29 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			transactionState != nullptr
 				? std::span<const shaderio::GPUCullObject>{transactionState->overlayObjects}
 				: std::span<const shaderio::GPUCullObject>{m_sceneRegistry.getOverlayObjects()};
-		m_sceneView.objectCount = transactionState != nullptr
+		m_visibilityInputs.objectCount = transactionState != nullptr
 			? static_cast<uint32_t>(transactionState->overlayObjects.size())
 			: m_sceneRegistry.getObjectCount();
-		m_sceneView.overlayObjects = overlayObjects.empty() ? nullptr : overlayObjects.data();
-		m_sceneView.overlayObjectCount = static_cast<uint32_t>(overlayObjects.size());
-		if (m_sceneView.overlayObjectCount > m_sceneView.objectCount)
+		m_visibilityInputs.overlayObjects = overlayObjects.empty() ? nullptr : overlayObjects.data();
+		m_visibilityInputs.overlayObjectCount = static_cast<uint32_t>(overlayObjects.size());
+		if (m_visibilityInputs.overlayObjectCount > m_visibilityInputs.objectCount)
 		{
-			m_sceneView.overlayObjectCount = m_sceneView.objectCount;
+			m_visibilityInputs.overlayObjectCount = m_visibilityInputs.objectCount;
 		}
-		m_sceneView.usePersistentCullingObjects =
-			m_sceneView.gpuCullObjectBuffer.isValid() && m_sceneView.objectCount > 0;
+		m_visibilityInputs.usePersistentCullingObjects =
+			m_visibilityInputs.gpuCullObjectBuffer.isValid() && m_visibilityInputs.objectCount > 0;
 		if (std::getenv("MGIP_DISABLE_GPU_CULL") != nullptr)
 		{
-			m_sceneView.usePersistentCullingObjects = false; // DIAG: classic draw path
+			m_visibilityInputs.usePersistentCullingObjects = false; // DIAG: classic draw path
 		}
-		m_sceneView.authority = m_sceneView.usePersistentCullingObjects
+		m_visibilityInputs.authority = m_visibilityInputs.usePersistentCullingObjects
 			                        ? GPUDrivenSceneAuthority::persistentCullObjects
 			                        : GPUDrivenSceneAuthority::none;
-		m_sceneView.indirectSource = m_sceneView.usePersistentCullingObjects
+		m_visibilityInputs.indirectSource = m_visibilityInputs.usePersistentCullingObjects
 			                             ? GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect
 			                             : GPUDrivenIndirectSourceKind::none;
-		m_sceneView.indirectCommandStride =
-			m_sceneView.usePersistentCullingObjects ? m_renderer.getGPUCullingIndirectCommandStride() : 0;
+		m_visibilityInputs.indirectCommandStride =
+			m_visibilityInputs.usePersistentCullingObjects ? m_renderer.getGPUCullingIndirectCommandStride() : 0;
 		// meshletViewActive is set above for the transaction path, which is the one Sponza uses;
 		// the non-transaction path is decided inline. Either way the view must expose the cluster
 		// stream, otherwise the culling shader never enables meshlet culling.
@@ -12736,13 +12713,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_meshletBuffer.getMeshletCount() > 0u
 			&& m_meshletBuffer.getMeshletCullObjectBuffer().isValid())
 		{
-			m_sceneView.gpuCullObjectBufferAddress = m_meshletBuffer.getMeshletCullObjectAddress();
-			m_sceneView.gpuCullObjectBuffer = m_meshletBuffer.getMeshletCullObjectBuffer();
-			m_sceneView.gpuCullMeshletBuffer = m_meshletBuffer.getMeshletDataBuffer();
-			m_sceneView.objectCount = m_meshletBuffer.getMeshletCount();
-			m_sceneView.overlayObjects = m_meshletCullObjectsCpu.empty() ? nullptr : m_meshletCullObjectsCpu.data();
-			m_sceneView.overlayObjectCount = static_cast<uint32_t>(m_meshletCullObjectsCpu.size());
-			m_sceneView.usePersistentCullingObjects = true;
+			m_visibilityInputs.gpuCullObjectBufferAddress = m_meshletBuffer.getMeshletCullObjectAddress();
+			m_visibilityInputs.gpuCullObjectBuffer = m_meshletBuffer.getMeshletCullObjectBuffer();
+			m_visibilityInputs.gpuCullMeshletBuffer = m_meshletBuffer.getMeshletDataBuffer();
+			m_visibilityInputs.objectCount = m_meshletBuffer.getMeshletCount();
+			m_visibilityInputs.overlayObjects = m_meshletCullObjectsCpu.empty() ? nullptr : m_meshletCullObjectsCpu.data();
+			m_visibilityInputs.overlayObjectCount = static_cast<uint32_t>(m_meshletCullObjectsCpu.size());
+			m_visibilityInputs.usePersistentCullingObjects = true;
 			if (std::getenv("MGIP_MESHLET_TRACE") != nullptr)
 			{
 				static int logged = 0;
@@ -12762,9 +12739,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					}
 				}
 			}
-			m_sceneView.authority = GPUDrivenSceneAuthority::persistentCullObjects;
-			m_sceneView.indirectSource = GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect;
-			m_sceneView.indirectCommandStride = m_renderer.getGPUCullingIndirectCommandStride();
+			m_visibilityInputs.authority = GPUDrivenSceneAuthority::persistentCullObjects;
+			m_visibilityInputs.indirectSource = GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect;
+			m_visibilityInputs.indirectCommandStride = m_renderer.getGPUCullingIndirectCommandStride();
 		}
 		if (transactionState != nullptr)
 		{
@@ -12831,61 +12808,35 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_sceneView.sceneBoundsMin = glm::vec3(0.0f);
 		m_sceneView.sceneBoundsMax = glm::vec3(0.0f);
 		m_sceneView.sceneBoundsValid = false;
-		m_sceneView.sceneDepthFormat = getSceneDepthFormat();
-		m_sceneView.sceneDepthImage = getSceneDepthImage();
-		m_sceneView.sceneDepthView = getSceneDepthImageView();
-		m_sceneView.sceneDepthExtent = getSceneExtent();
+		m_frameTargets.surface.sceneDepthFormat = getSceneDepthFormat();
+		m_frameTargets.surface.sceneDepthImage = getSceneDepthImage();
+		m_frameTargets.surface.sceneDepthView = getSceneDepthImageView();
+		m_frameTargets.surface.sceneDepthExtent = getSceneExtent();
 		for (uint32_t i = 0; i < kPackedGBufferTargetCount; ++i)
 		{
-			m_sceneView.gbufferImages[i] = getSceneGBufferImage(i);
-			m_sceneView.gbufferViews[i] = getSceneGBufferImageView(i);
+			m_frameTargets.surface.gbufferImages[i] = getSceneGBufferImage(i);
+			m_frameTargets.surface.gbufferViews[i] = getSceneGBufferImageView(i);
 		}
-		m_sceneView.outputImage = getOutputTextureImage();
-		m_sceneView.outputView = getOutputTextureView();
-		m_sceneView.sceneColorHdrImage = getSceneColorHdrImage();
-		m_sceneView.sceneColorHdrView = getSceneColorHdrView();
-		m_sceneView.bloomHalfImage = getBloomHalfImage();
-		m_sceneView.bloomHalfView = getBloomHalfView();
-		m_sceneView.bloomHalfExtent = getBloomHalfExtent();
-		m_sceneView.bloomQuarterImage = getBloomQuarterImage();
-		m_sceneView.bloomQuarterView = getBloomQuarterView();
-		m_sceneView.bloomQuarterExtent = getBloomQuarterExtent();
-		m_sceneView.bloomEighthImage = getBloomEighthImage();
-		m_sceneView.bloomEighthView = getBloomEighthView();
-		m_sceneView.bloomEighthExtent = getBloomEighthExtent();
-		m_sceneView.bloomSixteenthImage = getBloomSixteenthImage();
-		m_sceneView.bloomSixteenthView = getBloomSixteenthView();
-		m_sceneView.bloomSixteenthExtent = getBloomSixteenthExtent();
-		m_sceneView.bloomThirtySecondImage = getBloomThirtySecondImage();
-		m_sceneView.bloomThirtySecondView = getBloomThirtySecondView();
-		m_sceneView.bloomThirtySecondExtent = getBloomThirtySecondExtent();
-		m_sceneView.bloomUpsampleSixteenthImage = getBloomUpsampleSixteenthImage();
-		m_sceneView.bloomUpsampleSixteenthView = getBloomUpsampleSixteenthView();
-		m_sceneView.bloomUpsampleSixteenthExtent = getBloomUpsampleSixteenthExtent();
-		m_sceneView.bloomUpsampleEighthImage = getBloomUpsampleEighthImage();
-		m_sceneView.bloomUpsampleEighthView = getBloomUpsampleEighthView();
-		m_sceneView.bloomUpsampleEighthExtent = getBloomUpsampleEighthExtent();
-		m_sceneView.bloomUpsampleQuarterImage = getBloomUpsampleQuarterImage();
-		m_sceneView.bloomUpsampleQuarterView = getBloomUpsampleQuarterView();
-		m_sceneView.bloomUpsampleQuarterExtent = getBloomUpsampleQuarterExtent();
-		m_sceneView.bloomOutputImage = getBloomOutputImage();
-		m_sceneView.bloomOutputView = getBloomOutputView();
-		m_sceneView.bloomOutputExtent = getBloomOutputExtent();
-		m_sceneView.colorGradingLutImage = getColorGradingLutImage();
-		m_sceneView.colorGradingLutView = getColorGradingLutView();
-		m_sceneView.colorGradingLutExtent = getColorGradingLutExtent();
-		m_sceneView.velocityImage = getVelocityImage();
-		m_sceneView.velocityView = getVelocityView();
-		m_sceneView.sceneColorHistoryReadImage = getSceneColorHistoryImage(1);
-		m_sceneView.sceneColorHistoryReadView = getSceneColorHistoryView(1);
-		m_sceneView.sceneColorHistoryWriteImage = getSceneColorHistoryImage(0);
-		m_sceneView.sceneColorHistoryWriteView = getSceneColorHistoryView(0);
-		m_sceneView.depthPyramidImage = m_hiZDepthPyramid.getImageHandle();
-		m_sceneView.depthPyramidMipViews = m_hiZDepthPyramid.getMipViewsData();
-		m_sceneView.depthPyramidMipCount = m_hiZDepthPyramid.getMipCount();
-		m_sceneView.depthPyramidSourceDepth = m_hiZDepthPyramid.getSourceDepth();
-		m_sceneView.depthPyramidGeneration = m_hiZDepthPyramid.getGenerationCount();
-		m_sceneView.depthPyramidValid = m_hiZDepthPyramid.isValid();
+		m_frameTargets.surface.outputImage = getOutputTextureImage();
+		m_frameTargets.surface.outputView = getOutputTextureView();
+		m_frameTargets.surface.sceneColorHdrImage = getSceneColorHdrImage();
+		m_frameTargets.surface.sceneColorHdrView = getSceneColorHdrView();
+		m_postProcessTargets.bloomHalfView = getBloomHalfView();
+		m_postProcessTargets.bloomQuarterView = getBloomQuarterView();
+		m_postProcessTargets.bloomEighthView = getBloomEighthView();
+		m_postProcessTargets.bloomSixteenthView = getBloomSixteenthView();
+		m_postProcessTargets.bloomThirtySecondView = getBloomThirtySecondView();
+		m_postProcessTargets.bloomUpsampleSixteenthView = getBloomUpsampleSixteenthView();
+		m_postProcessTargets.bloomUpsampleEighthView = getBloomUpsampleEighthView();
+		m_postProcessTargets.bloomUpsampleQuarterView = getBloomUpsampleQuarterView();
+		m_postProcessTargets.bloomOutputView = getBloomOutputView();
+		m_postProcessTargets.colorGradingLutView = getColorGradingLutView();
+		m_frameTargets.temporal.velocityImage = getVelocityImage();
+		m_frameTargets.temporal.velocityView = getVelocityView();
+		m_frameTargets.temporal.sceneColorHistoryReadImage = getSceneColorHistoryImage(1);
+		m_frameTargets.temporal.sceneColorHistoryReadView = getSceneColorHistoryView(1);
+		m_frameTargets.temporal.sceneColorHistoryWriteImage = getSceneColorHistoryImage(0);
+		m_frameTargets.temporal.sceneColorHistoryWriteView = getSceneColorHistoryView(0);
 		if (m_activeUploadResult != nullptr)
 		{
 			glm::vec3 boundsMin(std::numeric_limits<float>::max());
@@ -12935,11 +12886,16 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_sceneView.sceneBoundsValid = true;
 			}
 		}
-		m_runtimeStats.objectCount = m_sceneView.objectCount;
-		m_runtimeStats.authority = m_sceneView.authority;
-		m_runtimeStats.indirectSource = m_sceneView.indirectSource;
-		m_runtimeStats.indirectCommandStride = m_sceneView.indirectCommandStride;
-		m_runtimeStats.usesPersistentCullObjects = m_sceneView.usePersistentCullingObjects;
+		auto& activeRegistry = transactionState != nullptr && transactionState->registry != nullptr
+			? *transactionState->registry : m_sceneRegistry;
+		m_runtimeStats.logicalScene = activeRegistry.logicalTotals();
+		m_runtimeStats.sceneTopologyVersion = m_sceneTopologyVersion;
+		m_runtimeStats.lastSceneUpload = activeRegistry.lastUpload();
+		m_runtimeStats.objectCount = m_visibilityInputs.objectCount;
+		m_runtimeStats.authority = m_visibilityInputs.authority;
+		m_runtimeStats.indirectSource = m_visibilityInputs.indirectSource;
+		m_runtimeStats.indirectCommandStride = m_visibilityInputs.indirectCommandStride;
+		m_runtimeStats.usesPersistentCullObjects = m_visibilityInputs.usePersistentCullingObjects;
 		m_runtimeStats.meshletCount = m_enableExperimentalMeshletPath ? m_meshletBuffer.getMeshletCount() : 0u;
 		m_runtimeStats.ownsFullRenderChain = true;
 		m_runtimeStats.ownsHiZVisibilityChain = false;
@@ -12972,12 +12928,56 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		};
 	}
 
+	void GPUDrivenRenderer::publishVisibilityFrame(uint32_t frameIndex)
+	{
+		// A301/A314: one snapshot per frame so the culling pass stops reading its
+		// pipeline, tables, ring buffers and object counts back off the renderer.
+		m_visibilityFrame.cullingPipeline = getGPUCullingPipelineHandle();
+		m_visibilityFrame.cullingArgumentTable = getGPUCullingArgumentTable(frameIndex);
+		m_visibilityFrame.indirectBuffer = getGPUCullingIndirectBufferRHIHandle(frameIndex);
+		m_visibilityFrame.drawCountBuffer = getGPUCullingDrawCountBufferRHIHandle(frameIndex);
+		m_visibilityFrame.statsBuffer = getGPUCullingStatsBufferRHIHandle(frameIndex);
+		m_visibilityFrame.statsStaging = getGPUCullingStatsStagingHandle(frameIndex);
+		m_visibilityFrame.resultBuffer = getGPUCullingResultBufferRHIHandle(frameIndex);
+		m_visibilityFrame.resultStaging = getGPUCullingResultStagingHandle(frameIndex);
+		m_visibilityFrame.drawCountStaging = getGPUCullingDrawCountStagingHandle(frameIndex);
+		m_visibilityFrame.indirectBufferRHI = getGPUCullingIndirectBufferRHIHandle(frameIndex);
+		m_visibilityFrame.drawCountBufferRHI = getGPUCullingDrawCountBufferRHIHandle(frameIndex);
+		m_visibilityFrame.resultBufferAddress = getGPUCullingResultBufferAddress(frameIndex);
+		m_visibilityFrame.debugPipeline = getGPUCullingDebugPipelineHandle();
+		m_visibilityFrame.indirectCommandStride = getGPUCullingIndirectCommandStride();
+		m_visibilityFrame.cullingObjectCount = getGPUCullingObjectCount(frameIndex);
+		m_visibilityFrame.objectCount = getSafePersistentObjectCount();
+		// Lifecycle observability (M02-107): republishing a slot whose previous submission
+		// already retired is a reuse; every publication ages the last readback by one frame.
+		// A ring depth change resets the bookkeeping, otherwise the first publication of a
+		// resized ring would be counted as a reuse.
+		const uint32_t ringDepth = getFrameSlotCount();
+		if (m_visibilityPublicationSeen.size() != ringDepth)
+		{
+			m_visibilityPublicationSeen.assign(ringDepth, false);
+		}
+		if (frameIndex < m_visibilityPublicationSeen.size())
+		{
+			if (m_visibilityPublicationSeen[frameIndex])
+			{
+				++getRenderDevice().getVisibilityDiagnostics().slotReuse;
+			}
+			m_visibilityPublicationSeen[frameIndex] = true;
+		}
+		++getRenderDevice().getVisibilityDiagnostics().readbackAgeFrames;
+		// Readback metadata for this slot is complete: prepareFrameResources() already
+		// waited for the submission that owned the slot.
+		m_visibilityFrame.previousResultCount = getGPUCullingResultCount(frameIndex);
+		getRenderDevice().m_visibilityFrame = &m_visibilityFrame;
+	}
+
 	uint32_t GPUDrivenRenderer::getSafePersistentObjectCount() const
 	{
-		uint32_t safeCount = m_sceneView.objectCount;
+		uint32_t safeCount = m_visibilityInputs.objectCount;
 		const bool meshletCullStreamActive =
 			m_enableExperimentalMeshletPath && m_meshletBuffer.getMeshletCount() > 0u
-			&& m_sceneView.gpuCullObjectBuffer == m_meshletBuffer.getMeshletCullObjectBuffer();
+			&& m_visibilityInputs.gpuCullObjectBuffer == m_meshletBuffer.getMeshletCullObjectBuffer();
 		if (!meshletCullStreamActive && m_sceneView.drawMeshHandleCount > 0u)
 		{
 			safeCount = std::min(safeCount, m_sceneView.drawMeshHandleCount);
@@ -12986,9 +12986,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			safeCount = std::min(safeCount, m_sceneView.meshHandleCount);
 		}
-		if (m_sceneView.overlayObjectCount > 0u)
+		if (m_visibilityInputs.overlayObjectCount > 0u)
 		{
-			safeCount = std::min(safeCount, m_sceneView.overlayObjectCount);
+			safeCount = std::min(safeCount, m_visibilityInputs.overlayObjectCount);
 		}
 		safeCount = std::min(safeCount, kMaxReasonableGPUDrivenObjectCount);
 		return safeCount;
@@ -14209,9 +14209,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 			// Snapshot the lit scene color (last completed light-pass output) so the
 			// actual GI result can be inspected visually, not just via statistics.
-			if (!m_sceneView.sceneColorHdrImage.isNull())
+			if (!m_frameTargets.surface.sceneColorHdrImage.isNull())
 			{
-				const rhi::Extent2D sceneExt = m_sceneView.sceneDepthExtent;
+				const rhi::Extent2D sceneExt = m_frameTargets.surface.sceneDepthExtent;
 				if (m_rtgiFurnaceColorBuffer.isNull())
 				{
 					m_rtgiFurnaceColorBuffer = getRHIDevice().createBuffer(rhi::BufferDesc{
@@ -14225,7 +14225,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{
 					rhi::BufferTextureCopyDesc colorCopy{};
 					colorCopy.buffer = m_rtgiFurnaceColorBuffer;
-					colorCopy.texture = m_sceneView.sceneColorHdrImage;
+					colorCopy.texture = m_frameTargets.surface.sceneColorHdrImage;
 					colorCopy.width = sceneExt.width;
 					colorCopy.height = sceneExt.height;
 					copy->copyTextureToBuffer(colorCopy);
@@ -14388,7 +14388,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (!m_rtgiFurnaceColorBuffer.isNull())
 		{
 			const auto* cdata = static_cast<const uint16_t*>(getRHIDevice().mapBuffer(m_rtgiFurnaceColorBuffer));
-			const rhi::Extent2D sceneExt = m_sceneView.sceneDepthExtent;
+			const rhi::Extent2D sceneExt = m_frameTargets.surface.sceneDepthExtent;
 			if (cdata != nullptr && sceneExt.width > 0u && sceneExt.height > 0u)
 			{
 				const uint32_t w = sceneExt.width, h = sceneExt.height;
@@ -14759,8 +14759,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return;
 		}
-		const GPUDrivenSceneView& sceneView = m_sceneView;
-		if (sceneView.sceneDepthView.isNull() || sceneView.gbufferViews[1].isNull()
+		if (m_frameTargets.surface.sceneDepthView.isNull() || m_frameTargets.surface.gbufferViews[1].isNull()
 			|| m_aoRawView.isNull() || m_aoDenoisedView.isNull())
 		{
 			return;
@@ -14773,10 +14772,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const std::array<rhi::ArgumentWrite, 3> aoWrites{
 			{
 				rhi::ArgumentWrite{
-					.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+					.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.sceneDepthView
 				},
 				rhi::ArgumentWrite{
-					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.gbufferViews[1],
+					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.gbufferViews[1],
 					.accessIntent = rhi::ArgumentAccessIntent::readWrite
 				},
 				rhi::ArgumentWrite{.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = aoRawView},
@@ -14793,7 +14792,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					.accessIntent = rhi::ArgumentAccessIntent::readWrite
 				},
 				rhi::ArgumentWrite{
-					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.sceneDepthView
 				},
 				rhi::ArgumentWrite{
 					.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = aoDenoisedView
@@ -14816,7 +14815,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 						.accessIntent = rhi::ArgumentAccessIntent::readWrite
 					},
 					rhi::ArgumentWrite{
-						.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+						.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.sceneDepthView
 					},
 					rhi::ArgumentWrite{
 						.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = m_ssrDenoisedView
@@ -14828,7 +14827,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 
 		m_temporalSurfaceHistory.updateDescriptors(
-			frameIndex, sceneView.sceneDepthView, sceneView.gbufferViews[1]);
+			frameIndex, m_frameTargets.surface.sceneDepthView, m_frameTargets.surface.gbufferViews[1]);
 	}
 
 	rhi::ArgumentTableHandle GPUDrivenRenderer::acquireSSRTempArgumentTable(
@@ -14845,12 +14844,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return rhi::ArgumentTableHandle{};
 		}
-		const GPUDrivenSceneView& sceneView = m_sceneView;
-		const rhi::TextureViewHandle historyView = !sceneView.sceneColorHistoryReadView.isNull()
-			                                           ? sceneView.sceneColorHistoryReadView
-			                                           : sceneView.sceneColorHdrView;
-		if (historyView.isNull() || sceneView.sceneDepthView.isNull()
-			|| sceneView.gbufferViews[0].isNull() || sceneView.gbufferViews[1].isNull()
+		const rhi::TextureViewHandle historyView = !m_frameTargets.temporal.sceneColorHistoryReadView.isNull()
+			                                           ? m_frameTargets.temporal.sceneColorHistoryReadView
+			                                           : m_frameTargets.surface.sceneColorHdrView;
+		if (historyView.isNull() || m_frameTargets.surface.sceneDepthView.isNull()
+			|| m_frameTargets.surface.gbufferViews[0].isNull() || m_frameTargets.surface.gbufferViews[1].isNull()
 			|| m_ssrRawView.isNull())
 		{
 			return rhi::ArgumentTableHandle{};
@@ -14860,13 +14858,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{
 				rhi::ArgumentWrite{.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = historyView},
 				rhi::ArgumentWrite{
-					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.sceneDepthView
+					.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.sceneDepthView
 				},
 				rhi::ArgumentWrite{
-					.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.gbufferViews[1]
+					.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.gbufferViews[1]
 				},
 				rhi::ArgumentWrite{
-					.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = sceneView.gbufferViews[0]
+					.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.gbufferViews[0]
 				},
 				rhi::ArgumentWrite{
 					.binding = 4, .type = rhi::ArgumentType::storageTexture, .textureView = m_ssrRawView
@@ -14894,7 +14892,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.type = rhi::ArgumentType::sampledTexture,
 				.textureView = pyramidUsable
 					               ? pyramidMipViews[std::min(i, pyramidMipCount - 1u)]
-					               : sceneView.sceneDepthView,
+					               : m_frameTargets.surface.sceneDepthView,
 				.accessIntent = rhi::ArgumentAccessIntent::readWrite,
 			};
 		}
@@ -14907,9 +14905,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const bool sameSignature =
 			!cache.table.isNull()
 			&& cache.historyView == historyView
-			&& cache.depthView == sceneView.sceneDepthView
-			&& cache.gbufferView0 == sceneView.gbufferViews[0]
-			&& cache.gbufferView1 == sceneView.gbufferViews[1]
+			&& cache.depthView == m_frameTargets.surface.sceneDepthView
+			&& cache.gbufferView0 == m_frameTargets.surface.gbufferViews[0]
+			&& cache.gbufferView1 == m_frameTargets.surface.gbufferViews[1]
 			&& cache.rawView == m_ssrRawView
 			&& cache.cameraBuffer == cameraBuffer
 			&& cache.cameraOffset == cameraOffset;
@@ -14936,9 +14934,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_renderer.updateArgumentTable(cache.table, writes.data(), static_cast<uint32_t>(writes.size()));
 		}
 		cache.historyView = historyView;
-		cache.depthView = sceneView.sceneDepthView;
-		cache.gbufferView0 = sceneView.gbufferViews[0];
-		cache.gbufferView1 = sceneView.gbufferViews[1];
+		cache.depthView = m_frameTargets.surface.sceneDepthView;
+		cache.gbufferView0 = m_frameTargets.surface.gbufferViews[0];
+		cache.gbufferView1 = m_frameTargets.surface.gbufferViews[1];
 		cache.rawView = m_ssrRawView;
 		cache.cameraBuffer = cameraBuffer;
 		cache.cameraOffset = cameraOffset;
@@ -15357,7 +15355,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const float rtgiFlag = isRTGIEnabled() ? 1.0f : 0.0f;
 		lightingUniforms.light.ddgiParams2 = glm::vec4(0.0f, flaxGIDebugMode, flaxGIDebugScale, rtgiFlag);
 		const FlaxGIOutputSnapshot flaxOutput = m_flaxDDGIPass != nullptr
-			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions)
+			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions, m_temporalFrameCounter)
 			: FlaxGIOutputSnapshot{};
 		const bool flaxTexturesReady = isDDGIProbeDataPathEnabled() && m_flaxDDGIPass != nullptr
 			&& m_flaxDDGIPass->isReady() && flaxOutput.isValid()
@@ -15453,14 +15451,13 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			return;
 		}
 
-		const GPUDrivenSceneView& sceneView = m_sceneView;
-		if (sceneView.sceneDepthView.isNull() || sceneView.sceneColorHdrView.isNull())
+		if (m_frameTargets.surface.sceneDepthView.isNull() || m_frameTargets.surface.sceneColorHdrView.isNull())
 		{
 			return;
 		}
 		for (uint32_t i = 0; i < kPackedGBufferTargetCount; ++i)
 		{
-			if (sceneView.gbufferViews[i].isNull())
+			if (m_frameTargets.surface.gbufferViews[i].isNull())
 			{
 				return;
 			}
@@ -15468,31 +15465,31 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 
 		const auto viewOr = [](rhi::TextureViewHandle h, rhi::TextureViewHandle fb) { return h.isNull() ? fb : h; };
 
-		const rhi::TextureViewHandle fallbackColor = sceneView.gbufferViews[0];
-		const rhi::TextureViewHandle fallbackDepth = sceneView.sceneDepthView;
+		const rhi::TextureViewHandle fallbackColor = m_frameTargets.surface.gbufferViews[0];
+		const rhi::TextureViewHandle fallbackDepth = m_frameTargets.surface.sceneDepthView;
 		std::array<rhi::TextureViewHandle, kGPUDrivenLightPassTextureCount> texViews{};
 		for (uint32_t i = 0; i < kPackedGBufferTargetCount; ++i)
 		{
-			texViews[i] = sceneView.gbufferViews[i];
+			texViews[i] = m_frameTargets.surface.gbufferViews[i];
 		}
-		texViews[kGPUDrivenLightPassDepthTextureIndex] = sceneView.sceneDepthView;
-		texViews[kGPUDrivenLightPassSceneColorHdrIndex] = sceneView.sceneColorHdrView;
-		texViews[kGPUDrivenLightPassBloomHalfIndex] = viewOr(sceneView.bloomHalfView, fallbackColor);
-		texViews[kGPUDrivenLightPassBloomQuarterIndex] = viewOr(sceneView.bloomQuarterView, fallbackColor);
-		texViews[kGPUDrivenLightPassBloomEighthIndex] = viewOr(sceneView.bloomEighthView, fallbackColor);
-		texViews[kGPUDrivenLightPassBloomSixteenthIndex] = viewOr(sceneView.bloomSixteenthView, fallbackColor);
-		texViews[kGPUDrivenLightPassBloomThirtySecondIndex] = viewOr(sceneView.bloomThirtySecondView, fallbackColor);
+		texViews[kGPUDrivenLightPassDepthTextureIndex] = m_frameTargets.surface.sceneDepthView;
+		texViews[kGPUDrivenLightPassSceneColorHdrIndex] = m_frameTargets.surface.sceneColorHdrView;
+		texViews[kGPUDrivenLightPassBloomHalfIndex] = viewOr(m_postProcessTargets.bloomHalfView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomQuarterIndex] = viewOr(m_postProcessTargets.bloomQuarterView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomEighthIndex] = viewOr(m_postProcessTargets.bloomEighthView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomSixteenthIndex] = viewOr(m_postProcessTargets.bloomSixteenthView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomThirtySecondIndex] = viewOr(m_postProcessTargets.bloomThirtySecondView, fallbackColor);
 		texViews[kGPUDrivenLightPassBloomUpsampleSixteenthIndex] = viewOr(
-			sceneView.bloomUpsampleSixteenthView, fallbackColor);
+			m_postProcessTargets.bloomUpsampleSixteenthView, fallbackColor);
 		texViews[kGPUDrivenLightPassBloomUpsampleEighthIndex] =
-			viewOr(sceneView.bloomUpsampleEighthView, fallbackColor);
-		texViews[kGPUDrivenLightPassBloomUpsampleQuarterIndex] = viewOr(sceneView.bloomUpsampleQuarterView,
+			viewOr(m_postProcessTargets.bloomUpsampleEighthView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomUpsampleQuarterIndex] = viewOr(m_postProcessTargets.bloomUpsampleQuarterView,
 		                                                                fallbackColor);
-		texViews[kGPUDrivenLightPassBloomOutputIndex] = viewOr(sceneView.bloomOutputView, fallbackColor);
-		texViews[kGPUDrivenLightPassColorGradingLutIndex] = viewOr(sceneView.colorGradingLutView, fallbackColor);
-		texViews[kGPUDrivenLightPassVelocityIndex] = viewOr(sceneView.velocityView, fallbackColor);
-		texViews[kGPUDrivenLightPassHistoryReadIndex] = viewOr(sceneView.sceneColorHistoryReadView, fallbackColor);
-		texViews[kGPUDrivenLightPassHistoryWriteIndex] = viewOr(sceneView.sceneColorHistoryWriteView, fallbackColor);
+		texViews[kGPUDrivenLightPassBloomOutputIndex] = viewOr(m_postProcessTargets.bloomOutputView, fallbackColor);
+		texViews[kGPUDrivenLightPassColorGradingLutIndex] = viewOr(m_postProcessTargets.colorGradingLutView, fallbackColor);
+		texViews[kGPUDrivenLightPassVelocityIndex] = viewOr(m_frameTargets.temporal.velocityView, fallbackColor);
+		texViews[kGPUDrivenLightPassHistoryReadIndex] = viewOr(m_frameTargets.temporal.sceneColorHistoryReadView, fallbackColor);
+		texViews[kGPUDrivenLightPassHistoryWriteIndex] = viewOr(m_frameTargets.temporal.sceneColorHistoryWriteView, fallbackColor);
 		texViews[kGPUDrivenLightPassIBLEnvironmentIndex] = viewOr(m_iblEnvironmentView, fallbackColor);
 		texViews[kGPUDrivenLightPassAOIndex] = isRTAOActive()
 			? viewOr(m_stochasticDirectLightFeature.getRTAOResolvedView(), fallbackDepth)
@@ -15900,21 +15897,21 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 	                                                   bool sceneRenderingSuspended,
 	                                                   uint32_t safeObjectCount)
 	{
-		const bool hasSceneAttachments = !m_sceneView.sceneDepthImage.isNull()
-			&& !m_sceneView.sceneDepthView.isNull()
-			&& !m_sceneView.outputImage.isNull()
-			&& !m_sceneView.outputView.isNull()
-			&& !m_sceneView.sceneColorHdrImage.isNull()
-			&& !m_sceneView.sceneColorHdrView.isNull()
-			&& !m_sceneView.gbufferImages[0].isNull()
-			&& !m_sceneView.gbufferViews[0].isNull();
+		const bool hasSceneAttachments = !m_frameTargets.surface.sceneDepthImage.isNull()
+			&& !m_frameTargets.surface.sceneDepthView.isNull()
+			&& !m_frameTargets.surface.outputImage.isNull()
+			&& !m_frameTargets.surface.outputView.isNull()
+			&& !m_frameTargets.surface.sceneColorHdrImage.isNull()
+			&& !m_frameTargets.surface.sceneColorHdrView.isNull()
+			&& !m_frameTargets.surface.gbufferImages[0].isNull()
+			&& !m_frameTargets.surface.gbufferViews[0].isNull();
 		const bool hasLightingResources = !getGPUDrivenLightHdrPipelineHandle().isNull()
 			&& frameIndex < m_lightingInputArgumentTables.size()
 			&& !m_lightingInputArgumentTables[frameIndex].isNull();
 		const bool hasShadowResources = !getCSMShadowPipelineHandle().isNull()
 			&& !getCSMShadowResources().getCascadeImage().isNull();
 		const bool hasMaterialDescriptors = !getGraphicsMaterialArgumentTable().isNull();
-		const bool hasCurrentVisibility = m_sceneView.usePersistentCullingObjects
+		const bool hasCurrentVisibility = m_visibilityInputs.usePersistentCullingObjects
 			&& getGPUCullingObjectCount(frameIndex) == safeObjectCount
 			&& safeObjectCount > 0u;
 		m_runtimeStats.visibilityDiagnostics.currentGPUCullingObjectCount = getGPUCullingObjectCount(frameIndex);
@@ -15929,7 +15926,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_runtimeStats.resourceOwnership.visibility =
 			hasCurrentVisibility
 				? GPUDrivenOwnershipState::gpuOwned
-				: (m_sceneView.usePersistentCullingObjects
+				: (m_visibilityInputs.usePersistentCullingObjects
 					   ? GPUDrivenOwnershipState::bridged
 					   : GPUDrivenOwnershipState::disabled);
 		m_runtimeStats.resourceOwnership.lightingResources =
@@ -16673,7 +16670,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			sceneObjectCount = static_cast<uint32_t>(m_sceneTransactionRendererStateLease->overlayObjects.size());
 		}
 #endif
-		updateVisibilitySortKeygenArgumentTable(frameIndex, m_sceneView.gpuCullSceneObjectBuffer);
+		updateVisibilitySortKeygenArgumentTable(frameIndex, m_visibilityInputs.gpuCullSceneObjectBuffer);
 		if (frameResources.boundKeygenSceneObjectBuffer.isNull())
 		{
 			frameResources.activeElementCount = 0;

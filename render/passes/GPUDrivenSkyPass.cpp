@@ -2,6 +2,7 @@
 
 #include "../ArgumentTables.h"
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -34,14 +35,16 @@ namespace demo
 	void GPUDrivenSkyPass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr)
+			== nullptr || context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		if (sceneView == nullptr || sceneView->outputImage.isNull() || sceneView->outputView.isNull()
-			|| sceneView->sceneDepthExtent.width == 0 || sceneView->sceneDepthExtent.height == 0)
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		if (frameTargets == nullptr || frameTargets->surface.outputImage.isNull() || frameTargets->surface.outputView.isNull()
+			|| frameTargets->surface.sceneDepthExtent.width == 0 || frameTargets->surface.sceneDepthExtent.height == 0)
 		{
 			return;
 		}
@@ -56,13 +59,13 @@ namespace demo
 
 		rhi::RenderTargetDesc colorTarget{
 			.texture = {},
-			.view = sceneView->outputView,
+			.view = frameTargets->surface.outputView,
 			.state = rhi::ResourceState::ColorAttachment,
 			.loadOp = rhi::LoadOp::load,
 			.storeOp = rhi::StoreOp::store,
 		};
 
-		const rhi::Extent2D extent{sceneView->sceneDepthExtent.width, sceneView->sceneDepthExtent.height};
+		const rhi::Extent2D extent{frameTargets->surface.sceneDepthExtent.width, frameTargets->surface.sceneDepthExtent.height};
 		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(rhi::RenderPassDesc{
 			.renderArea = {{0, 0}, extent},
 			.colorTargets = std::span{&colorTarget, 1},
@@ -80,7 +83,7 @@ namespace demo
 
 		if (context.cameraAllocValid)
 		{
-			const rhi::ArgumentTableHandle cameraTable = m_renderer->getCameraArgumentTable(context.frameIndex);
+			const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
 			if (!cameraTable.isNull())
 			{
 				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {},

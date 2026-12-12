@@ -109,8 +109,7 @@ namespace demo
 				continue;
 			}
 
-			const uint64_t meshKey =
-				(static_cast<uint64_t>(rec.meshHandle.generation) << 32u) | static_cast<uint64_t>(rec.meshHandle.index);
+			const uint64_t meshKey = packMeshHandleKey(rec.meshHandle);
 			uint32_t sliceIndex = 0u;
 			const auto found = meshKeyToSlice.find(meshKey);
 			if (found == meshKeyToSlice.end())

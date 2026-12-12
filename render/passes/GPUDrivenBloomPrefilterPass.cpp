@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -35,10 +36,12 @@ namespace demo
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
 			== nullptr
 			|| !context.params->debugOptions.enablePostProcessing
-			|| !context.params->debugOptions.enableBloom)
+			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
 		const rhi::TextureHandle bloomImage = m_renderer->getBloomHalfImage();
 		const rhi::TextureViewHandle bloomView = m_renderer->getBloomHalfView();
@@ -88,7 +91,7 @@ namespace demo
 			// The resolved history (TAA or MetalFX) is display-resolution; the raw HDR
 			// scene color is render-resolution.
 			const rhi::Extent2D sourceExtent = readResolvedHistory
-				? m_renderer->getDisplayExtent() : m_renderer->getSceneExtent();
+				? bindings.displayExtent : bindings.sceneExtent;
 			const shaderio::PostProcessUniforms postProcessUniforms{
 				.params0 = glm::vec4(context.params->debugOptions.postExposure,
 				                     context.params->debugOptions.bloomIntensity,
@@ -112,7 +115,7 @@ namespace demo
 				context.transientAllocator->allocate(sizeof(postProcessUniforms), 256);
 			std::memcpy(postProcessAlloc.cpuPtr, &postProcessUniforms, sizeof(postProcessUniforms));
 			context.transientAllocator->flushAllocation(postProcessAlloc, sizeof(postProcessUniforms));
-			const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+			const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 			if (!sceneTable.isNull())
 			{
 				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {},

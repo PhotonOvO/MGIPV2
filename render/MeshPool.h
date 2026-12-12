@@ -4,7 +4,9 @@
 #include "../common/Handles.h"
 #include "../common/HandlePool.h"
 #include "../rhi/RHICommandBuffer.h"
+#include "../rhi/RHIQueue.h"
 #include "UploadUtils.h"
+#include "scene/MeshRecord.h"
 
 #include <exception>
 #include <cstdint>
@@ -20,48 +22,6 @@ namespace demo
 	class BatchUploadContext;
 	struct GltfMeshData; // Forward declaration
 	struct SceneMeshData;
-
-	struct MeshRecord
-	{
-		rhi::BufferHandle vertexBuffer{};
-		rhi::BufferHandle indexBuffer{};
-		uint32_t vertexCount = 0;
-		uint32_t indexCount = 0;
-		uint32_t firstIndex = 0;
-		int32_t vertexOffset = 0;
-		uint32_t vertexStride = 48; // Position(12) + Normal(12) + TexCoord(8) + Tangent(16)
-		uint64_t vertexBufferOffset = 0;
-		uint64_t indexBufferOffset = 0;
-		glm::mat4 transform = glm::mat4(1.0f);
-		int32_t materialIndex = -1; // -1 = default material
-		// Pre-computed alpha mode from material - avoids per-frame per-pass lookup
-		// 0=OPAQUE, 1=MASK, 2=BLEND (matches shaderio::LAlphaOpaque/Mask/Blend)
-		int32_t alphaMode = 0;
-		float alphaCutoff = 0.5f;
-
-		// Pre-computed material texture indices (bindless)
-		int32_t baseColorTextureIndex = -1;
-		int32_t normalTextureIndex = -1;
-		int32_t metallicRoughnessTextureIndex = -1;
-		int32_t occlusionTextureIndex = -1;
-		int32_t emissiveTextureIndex = -1;
-
-		// Pre-computed material factors
-		glm::vec4 baseColorFactor = glm::vec4(1.0f);
-		float metallicFactor = 1.0f;
-		float roughnessFactor = 1.0f;
-		float normalScale = 1.0f;
-		float occlusionStrength = 1.0f;
-		glm::vec4 emissiveFactor = glm::vec4(0.0f);
-		int32_t materialWorkflow = 0;
-
-		glm::vec3 localBoundsMin = glm::vec3(0.0f);
-		glm::vec3 localBoundsMax = glm::vec3(0.0f);
-		glm::vec3 worldBoundsMin = glm::vec3(0.0f);
-		glm::vec3 worldBoundsMax = glm::vec3(0.0f);
-		glm::vec3 worldBoundsCenter = glm::vec3(0.0f);
-		float worldBoundsRadius = 0.0f;
-	};
 
 	class MeshPool
 	{
@@ -102,9 +62,12 @@ namespace demo
 		[[nodiscard]] size_t getDeferredStagingBufferCount() const;
 		[[nodiscard]] uint64_t getDeferredStagingBufferBytes() const;
 
-		// Free staging buffers after GPU sync (call after command buffer completes)
-		void deferStagingBuffer(rhi::BufferHandle buffer);
-		void freeStagingBuffers();
+		// An upload may collect earlier batches while recording. Use a stable
+		// serial rather than a vector index to identify the buffers it produces.
+		[[nodiscard]] uint64_t nextRetirementId() const noexcept { return m_nextRetirementId; }
+		void deferStagingBuffer(rhi::BufferHandle buffer, uint64_t bytes);
+		void markUploadSubmitted(uint64_t firstId, rhi::SubmissionToken token);
+		void collectCompletedUploads();
 
 		template <typename Fn>
 		void forEachActive(Fn&& fn)
@@ -120,6 +83,8 @@ namespace demo
 			uint64_t bytesUsed{0};
 		};
 
+		void prepareGeometry(MeshRecord& record, uint64_t vertexBytes, uint64_t indexBytes,
+		                     rhi::CommandBuffer& cmd);
 		void ensureSharedCapacity(SharedBufferArena& arena,
 		                          uint64_t requiredSize,
 		                          rhi::BufferUsageFlags usage,
@@ -131,6 +96,14 @@ namespace demo
 		HandlePool<MeshHandle, MeshRecord> m_pool;
 		SharedBufferArena m_sharedVertexBuffer{};
 		SharedBufferArena m_sharedIndexBuffer{};
-		std::vector<rhi::BufferHandle> m_rhiStagingBuffers; // Deferred deletion after GPU sync
+		struct DeferredBuffer
+		{
+			rhi::BufferHandle buffer;
+			uint64_t bytes;
+			uint64_t id;
+			rhi::SubmissionToken submission{};
+		};
+		uint64_t m_nextRetirementId{0};
+		std::vector<DeferredBuffer> m_deferredBuffers;
 	};
 } // namespace demo

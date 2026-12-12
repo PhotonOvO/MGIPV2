@@ -58,14 +58,15 @@ public:
   {
     return (parity & 1u) == 0u ? m_probesIrradianceViewA : m_probesIrradianceViewB;
   }
+  // A314: the frame serial is an explicit input, so this predicate no longer reads it
+  // back off GPUDrivenRenderer (it is evaluated outside pass execution, see
+  // tools/check_pass_boundary.py).
   [[nodiscard]] FlaxGIOutputSnapshot getLightingOutputSnapshot(
-    const DebugPassOptions& debugOptions) const;
+    const DebugPassOptions& debugOptions, uint64_t temporalFrameCounter) const;
   [[nodiscard]] FlaxGIOutputSnapshot getPublishedOutputSnapshot() const
   {
     return m_outputState.publishedSnapshot();
   }
-  [[nodiscard]] FlaxGIOutputSelection getLightingOutputSelection(
-    const DebugPassOptions& debugOptions) const;
   [[nodiscard]] FlaxGIOutputSelection getPublishedOutputSelection() const
   {
     const FlaxGIOutputSnapshot output = getPublishedOutputSnapshot();
@@ -146,7 +147,8 @@ private:
 	mutable rhi::BufferHandle m_traceReadbackBuffer{};
 	mutable uint64_t m_traceReadbackPendingFrame{0};
 	mutable bool m_traceReadbackDone{false};
-	void maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions) const;
+	void maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const DebugPassOptions& debugOptions,
+	                              uint64_t temporalFrameCounter) const;
 	mutable uint64_t m_debugAtlasSourceFrame{0};
 	mutable FlaxGIDebugSnapshot m_debugSnapshot{};
 	mutable FlaxGIOutputState m_outputState{};
@@ -158,7 +160,8 @@ private:
 	void writeFlaxDDGIDataToBuffer(
 		uint32_t frameIndex, const FlaxGISpatialSnapshot& spatialSnapshot,
 		const std::array<uint32_t, FlaxDDGIResources::kMaxCascades>& cascadeBudgets) const;
-	[[nodiscard]] bool plansFullOutputUpdate(const DebugPassOptions& debugOptions) const;
+	[[nodiscard]] bool plansFullOutputUpdate(const DebugPassOptions& debugOptions,
+	                                         uint64_t temporalFrameCounter) const;
 	[[nodiscard]] bool hasPendingReset(const DebugPassOptions& debugOptions) const;
 	[[nodiscard]] uint32_t frameCascadeTableIndex(
 		uint32_t frameIndex, uint32_t cascadeIndex) const
@@ -176,7 +179,7 @@ private:
 	                                      uint64_t sourceFrame,
 	                                      rhi::ComputeEncoder* activeEncoder = nullptr) const;
 	void executeDebugViews(rhi::CommandBuffer& cmd, const PassContext& context,
-	                       rhi::ArgumentTableHandle table) const;
+	                       rhi::ArgumentTableHandle table, uint64_t temporalFrameCounter) const;
 	void markDebugStage(FlaxGIDebugStage stage, FlaxGIDebugStageState state,
 	                    uint64_t frame, std::string_view reason = {}) const;
 

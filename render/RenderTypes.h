@@ -262,22 +262,12 @@ namespace demo
 		packedMesh.drawData.prevModelMatrix = packedMesh.drawData.modelMatrix;
 	}
 
+	// Borrowed data for the current frame. Scene identity and geometry survive
+	// target changes. Neither the scene nor visibility inputs own any textures.
 	struct GPUDrivenSceneView
 	{
 		// Future phases will promote this buffer to be the authoritative scene-object source.
 		rhi::GpuPtr gpuSceneObjectBufferAddress{};
-		// Phase 1 authoritative object source for GPU culling and indirect command generation.
-		rhi::GpuPtr gpuCullObjectBufferAddress{};
-		rhi::BufferHandle gpuCullObjectBuffer{};
-		rhi::BufferHandle gpuCullMeshletBuffer{};
-		rhi::BufferHandle gpuCullSceneObjectBuffer{};
-		uint32_t objectCount{0};
-		const shaderio::GPUCullObject* overlayObjects{nullptr};
-		uint32_t overlayObjectCount{0};
-		bool usePersistentCullingObjects{false};
-		GPUDrivenSceneAuthority authority{GPUDrivenSceneAuthority::none};
-		GPUDrivenIndirectSourceKind indirectSource{GPUDrivenIndirectSourceKind::none};
-		uint32_t indirectCommandStride{0};
 		const MeshHandle* meshHandles{nullptr};
 		uint32_t meshHandleCount{0};
 		const MeshHandle* drawMeshHandles{nullptr};
@@ -294,6 +284,26 @@ namespace demo
 		glm::vec3 sceneBoundsMin{0.0f};
 		glm::vec3 sceneBoundsMax{0.0f};
 		bool sceneBoundsValid{false};
+	};
+
+	struct GPUDrivenVisibilityInputs
+	{
+		// Phase 1 authoritative object source for GPU culling and indirect command generation.
+		rhi::GpuPtr gpuCullObjectBufferAddress{};
+		rhi::BufferHandle gpuCullObjectBuffer{};
+		rhi::BufferHandle gpuCullMeshletBuffer{};
+		rhi::BufferHandle gpuCullSceneObjectBuffer{};
+		uint32_t objectCount{0};
+		const shaderio::GPUCullObject* overlayObjects{nullptr};
+		uint32_t overlayObjectCount{0};
+		bool usePersistentCullingObjects{false};
+		GPUDrivenSceneAuthority authority{GPUDrivenSceneAuthority::none};
+		GPUDrivenIndirectSourceKind indirectSource{GPUDrivenIndirectSourceKind::none};
+		uint32_t indirectCommandStride{0};
+	};
+
+	struct SurfaceTargets
+	{
 		rhi::TextureFormat sceneDepthFormat{rhi::TextureFormat::undefined};
 		rhi::TextureHandle sceneDepthImage{};
 		rhi::TextureViewHandle sceneDepthView{};
@@ -304,48 +314,36 @@ namespace demo
 		rhi::TextureViewHandle outputView{};
 		rhi::TextureHandle sceneColorHdrImage{};
 		rhi::TextureViewHandle sceneColorHdrView{};
-		rhi::TextureHandle bloomHalfImage{};
-		rhi::TextureViewHandle bloomHalfView{};
-		rhi::Extent2D bloomHalfExtent{};
-		rhi::TextureHandle bloomQuarterImage{};
-		rhi::TextureViewHandle bloomQuarterView{};
-		rhi::Extent2D bloomQuarterExtent{};
-		rhi::TextureHandle bloomEighthImage{};
-		rhi::TextureViewHandle bloomEighthView{};
-		rhi::Extent2D bloomEighthExtent{};
-		rhi::TextureHandle bloomSixteenthImage{};
-		rhi::TextureViewHandle bloomSixteenthView{};
-		rhi::Extent2D bloomSixteenthExtent{};
-		rhi::TextureHandle bloomThirtySecondImage{};
-		rhi::TextureViewHandle bloomThirtySecondView{};
-		rhi::Extent2D bloomThirtySecondExtent{};
-		rhi::TextureHandle bloomUpsampleSixteenthImage{};
-		rhi::TextureViewHandle bloomUpsampleSixteenthView{};
-		rhi::Extent2D bloomUpsampleSixteenthExtent{};
-		rhi::TextureHandle bloomUpsampleEighthImage{};
-		rhi::TextureViewHandle bloomUpsampleEighthView{};
-		rhi::Extent2D bloomUpsampleEighthExtent{};
-		rhi::TextureHandle bloomUpsampleQuarterImage{};
-		rhi::TextureViewHandle bloomUpsampleQuarterView{};
-		rhi::Extent2D bloomUpsampleQuarterExtent{};
-		rhi::TextureHandle bloomOutputImage{};
-		rhi::TextureViewHandle bloomOutputView{};
-		rhi::Extent2D bloomOutputExtent{};
-		rhi::TextureHandle colorGradingLutImage{};
-		rhi::TextureViewHandle colorGradingLutView{};
-		rhi::Extent2D colorGradingLutExtent{};
+	};
+
+	struct TemporalTargets
+	{
 		rhi::TextureHandle velocityImage{};
 		rhi::TextureViewHandle velocityView{};
 		rhi::TextureHandle sceneColorHistoryReadImage{};
 		rhi::TextureViewHandle sceneColorHistoryReadView{};
 		rhi::TextureHandle sceneColorHistoryWriteImage{};
 		rhi::TextureViewHandle sceneColorHistoryWriteView{};
-		rhi::TextureHandle depthPyramidImage{};
-		const rhi::TextureViewHandle* depthPyramidMipViews{nullptr};
-		uint32_t depthPyramidMipCount{0};
-		TextureHandle depthPyramidSourceDepth{};
-		uint64_t depthPyramidGeneration{0};
-		bool depthPyramidValid{false};
+	};
+
+	struct GPUDrivenFrameTargets
+	{
+		SurfaceTargets surface{};
+		TemporalTargets temporal{};
+	};
+
+	struct PostProcessTargets
+	{
+		rhi::TextureViewHandle bloomHalfView{};
+		rhi::TextureViewHandle bloomQuarterView{};
+		rhi::TextureViewHandle bloomEighthView{};
+		rhi::TextureViewHandle bloomSixteenthView{};
+		rhi::TextureViewHandle bloomThirtySecondView{};
+		rhi::TextureViewHandle bloomUpsampleSixteenthView{};
+		rhi::TextureViewHandle bloomUpsampleEighthView{};
+		rhi::TextureViewHandle bloomUpsampleQuarterView{};
+		rhi::TextureViewHandle bloomOutputView{};
+		rhi::TextureViewHandle colorGradingLutView{};
 	};
 
 #if !defined(__ANDROID__)
@@ -400,6 +398,8 @@ namespace demo
 		// This stays backend-agnostic and does not require RenderDoc headers.
 		std::string automationDebugMarker{};
 		const GPUDrivenSceneView* gpuDrivenSceneView{nullptr};
+		const GPUDrivenVisibilityInputs* visibilityInputs{nullptr};
+		const GPUDrivenFrameTargets* frameTargets{nullptr};
 #if !defined(__ANDROID__)
 		const editor::EditorViewportMetrics* editorViewportMetrics{nullptr};
 		const EditorOverlayFrameSnapshot* editorOverlayFrame{nullptr};

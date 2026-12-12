@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -39,10 +40,12 @@ namespace demo
 	void GPUDrivenTAAResolvePass::maybeRecordTemporalDiff(const PassContext& context, rhi::TextureHandle output) const
 	{
 		const uint32_t target = context.params->debugOptions.temporalDiffFrame;
-		if(target == 0u || m_diffStage >= 3u || output.isNull() || m_renderer == nullptr)
+		if(target == 0u || m_diffStage >= 3u || output.isNull() || m_renderer == nullptr
+			|| context.passBindings == nullptr)
 			return;
-		const uint64_t counter = m_renderer->getTemporalFrameCounter();
-		const rhi::Extent2D ext = m_renderer->getDisplayExtent();
+		// A314: frame bindings, not renderer getters.
+		const uint64_t counter = context.passBindings->temporalFrameCounter;
+		const rhi::Extent2D ext = context.passBindings->displayExtent;
 		if(ext.width == 0u || ext.height == 0u)
 			return;
 		const uint64_t texels = uint64_t(ext.width) * ext.height;
@@ -110,33 +113,35 @@ namespace demo
 	void GPUDrivenTAAResolvePass::execute(const PassContext& context) const
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr || context.transientAllocator == nullptr || !context.cameraAllocValid)
+			== nullptr || context.transientAllocator == nullptr || !context.cameraAllocValid
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
+		const PassBindings& bindings = *context.passBindings;
 
 		const DebugPassOptions& options = context.params->debugOptions;
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 
 		// MetalFX temporal upscaling replaces the internal TAA resolve: it reconstructs
 		// the display-resolution image from render-res color+depth+motion and writes it
 		// into the history texture the post chain already reads.
 		if (m_renderer->metalFxTemporalActive())
 		{
-			const rhi::Extent2D renderExtent = m_renderer->getSceneExtent();
-			const rhi::Extent2D displayExtent = m_renderer->getDisplayExtent();
-			if (sceneView != nullptr && !sceneView->sceneColorHdrImage.isNull()
-				&& !sceneView->velocityImage.isNull()
-				&& !sceneView->sceneColorHistoryWriteImage.isNull()
+			const rhi::Extent2D renderExtent = bindings.sceneExtent;
+			const rhi::Extent2D displayExtent = bindings.displayExtent;
+			if (frameTargets != nullptr && !frameTargets->surface.sceneColorHdrImage.isNull()
+				&& !frameTargets->temporal.velocityImage.isNull()
+				&& !frameTargets->temporal.sceneColorHistoryWriteImage.isNull()
 				&& !m_renderer->getSceneDepthImage().isNull()
 				&& renderExtent.width > 0u && renderExtent.height > 0u
 				&& displayExtent.width > 0u && displayExtent.height > 0u)
 			{
 				rhi::Device::TemporalUpscaleDesc upscaleDesc{};
-				upscaleDesc.color = sceneView->sceneColorHdrImage;
+				upscaleDesc.color = frameTargets->surface.sceneColorHdrImage;
 				upscaleDesc.depth = m_renderer->getSceneDepthImage();
-				upscaleDesc.motion = sceneView->velocityImage;
-				upscaleDesc.output = sceneView->sceneColorHistoryWriteImage;
+				upscaleDesc.motion = frameTargets->temporal.velocityImage;
+				upscaleDesc.output = frameTargets->temporal.sceneColorHistoryWriteImage;
 				upscaleDesc.inputWidth = renderExtent.width;
 				upscaleDesc.inputHeight = renderExtent.height;
 				upscaleDesc.outputWidth = displayExtent.width;
@@ -161,21 +166,21 @@ namespace demo
 					m_renderer->setMetalFxHistoryValid(true);
 				}
 			}
-			maybeRecordTemporalDiff(context, sceneView != nullptr ? sceneView->sceneColorHistoryWriteImage : rhi::TextureHandle{});
+			maybeRecordTemporalDiff(context, frameTargets != nullptr ? frameTargets->temporal.sceneColorHistoryWriteImage : rhi::TextureHandle{});
 			return;
 		}
 
-		const rhi::Extent2D renderExtent = m_renderer->getSceneExtent();
-		const rhi::Extent2D displayExtent = m_renderer->getDisplayExtent();
+		const rhi::Extent2D renderExtent = bindings.sceneExtent;
+		const rhi::Extent2D displayExtent = bindings.displayExtent;
 		const PipelineHandle pipelineHandle = m_renderer->getTAAResolveExecutionPipelineHandle();
 		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
-		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		const bool taaWritesHistoryThisFrame = options.enablePostProcessing && options.enableTAA
-			&& sceneView != nullptr
-			&& !sceneView->sceneColorHdrImage.isNull() && !sceneView->sceneColorHdrView.isNull()
-			&& !sceneView->velocityImage.isNull() && !sceneView->velocityView.isNull()
-			&& !sceneView->sceneColorHistoryReadImage.isNull() && !sceneView->sceneColorHistoryReadView.isNull()
-			&& !sceneView->sceneColorHistoryWriteImage.isNull() && !sceneView->sceneColorHistoryWriteView.isNull()
+			&& frameTargets != nullptr
+			&& !frameTargets->surface.sceneColorHdrImage.isNull() && !frameTargets->surface.sceneColorHdrView.isNull()
+			&& !frameTargets->temporal.velocityImage.isNull() && !frameTargets->temporal.velocityView.isNull()
+			&& !frameTargets->temporal.sceneColorHistoryReadImage.isNull() && !frameTargets->temporal.sceneColorHistoryReadView.isNull()
+			&& !frameTargets->temporal.sceneColorHistoryWriteImage.isNull() && !frameTargets->temporal.sceneColorHistoryWriteView.isNull()
 			&& renderExtent.width > 0u && renderExtent.height > 0u
 			&& displayExtent.width > 0u && displayExtent.height > 0u
 			&& !pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull()
@@ -191,7 +196,7 @@ namespace demo
 		context.commandBuffer->beginEvent("GPUDrivenTAAResolve");
 		const rhi::RenderTargetDesc colorTarget{
 			.texture = {},
-			.view = sceneView->sceneColorHistoryWriteView,
+			.view = frameTargets->temporal.sceneColorHistoryWriteView,
 			.state = rhi::ResourceState::ColorAttachment,
 			.loadOp = rhi::LoadOp::clear,
 			.storeOp = rhi::StoreOp::store,

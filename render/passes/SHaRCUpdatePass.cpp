@@ -31,7 +31,7 @@ namespace demo
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
 		    || context.transientAllocator == nullptr
-		    || context.params->gpuDrivenSceneView == nullptr
+		    || context.params->frameTargets == nullptr
 		    || context.params->cameraUniforms == nullptr
 		    || !m_renderer->isSHaRCActive())
 		{
@@ -48,8 +48,8 @@ namespace demo
 		{
 			return;
 		}
-		const GPUDrivenSceneView* sceneView = context.params->gpuDrivenSceneView;
-		const rhi::Extent2D extent = sceneView->sceneDepthExtent;
+		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
+		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
 		if (extent.width == 0u || extent.height == 0u)
 		{
 			return;
@@ -87,9 +87,9 @@ namespace demo
 		inputs.sunColor[2] = context.params->lightSettings.color.b;
 		inputs.environmentIntensity = rtgiConfig.rtgiEnvironmentIntensity;
 		inputs.environmentView = envView;
-		inputs.depthView = sceneView->sceneDepthView;
-		inputs.gbuffer0View = sceneView->gbufferViews[0];
-		inputs.gbuffer1View = sceneView->gbufferViews[1];
+		inputs.depthView = frameTargets->surface.sceneDepthView;
+		inputs.gbuffer0View = frameTargets->surface.gbufferViews[0];
+		inputs.gbuffer1View = frameTargets->surface.gbufferViews[1];
 		inputs.linearSampler = m_renderer->getLinearRepeatSampler();
 		// Local analytic lights: the training pass and the reference tracer must see the same list so
 		// cache voxels and reference pixels converge to the same radiometry (FR-003).

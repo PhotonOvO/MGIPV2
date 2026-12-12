@@ -3,6 +3,7 @@
 #include "../ArgumentTables.h"
 
 #include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
 #include "../PassExecutor.h"
 #include "../../shaders/shader_io.h"
 
@@ -31,11 +32,13 @@ namespace demo
 	{
 		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
 			== nullptr
-			|| !context.params->debugOptions.enableIBL || context.params->gpuDrivenSceneView == nullptr
-			|| !context.cameraAllocValid)
+			|| !context.params->debugOptions.enableIBL || context.params->frameTargets == nullptr
+			|| !context.cameraAllocValid || context.passBindings == nullptr)
 		{
 			return;
 		}
+		// A314: binding environment comes from the frame, not from renderer getters.
+		const PassBindings& bindings = *context.passBindings;
 
 		const GPUDrivenRenderer::ScreenPassTargets targets = m_renderer->getScreenColorDepthTargets();
 		const PipelineHandle skyboxPipeline = m_renderer->getGPUDrivenSkyboxPipelineHandle();
@@ -82,7 +85,7 @@ namespace demo
 
 		// Point the lighting-scene set at this frame's transient camera allocation, then
 		// bind it (with its 2 dynamic UBOs, flushed in binding order) through the RHI.
-		const rhi::ArgumentTableHandle sceneTable = m_renderer->getLightingSceneArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {},
 		                      context.cameraAlloc.offset, 0);
 		enc->setDynamicBuffer(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, {}, 0, 0);
