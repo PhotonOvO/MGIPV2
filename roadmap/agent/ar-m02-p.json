@@ -1,0 +1,36 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "c5bf6f1396c4e6b93de65bdc4b55784eca93cd13",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-P",
+      "objective": "Validate the supplied candidate (M02-107, which completes A301). VisibilityDiagnostics (ringAllocations, slotReuse, readbacks, readbacksPending, readbackAgeFrames) is bumped where the events happen: the ring rebuild in RenderDevice, the readback consumption in cacheGPUCullingStats and every publication in publishVisibilityFrame. RenderHarness --legacy-device prints the counters and tools/validation/legacy.py requires the ring to be built, the slots to be reused and any skipped readback to be accounted for in the reported age. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the counters cannot perturb behaviour (no extra wait, no allocation, no ordering change), that the age accounting cannot silently reset on a failed readback, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3. The candidate also documents that the windowless path never consumes a readback (readbacks=0, pending=40, age=41) - check that claim against the code path rather than treating it as expected.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

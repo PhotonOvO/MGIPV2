@@ -1,0 +1,35 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "cdf5642a7e0df0874239ab4aa8257b488d6cf3e7",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-G",
+      "objective": "Validate the supplied candidate (M02-101, A301/A317 first ownership step): the culling descriptor set, seven device-local buffers, three gpuToCpu staging buffers and four RHI mirrors now live in VisibilityFrameResources (render/VisibilityResources.h), one instance per frame slot inside RenderDevice::FrameUserData; the accessors forward to the bundle and no call site changed behaviour. The GPU-driven core contract test (tools/test_gpu_driven_core_contract.py) follows the new member path and must still assert gpuToCpu staging vs gpuOnly device-local usage. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the rename did not change any lifetime, resize/retire or barrier behaviour, that the RHI mirrors are still rebound on realloc, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md",
+        "roadmap/slices/AR-M02.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

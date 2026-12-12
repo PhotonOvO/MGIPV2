@@ -1,82 +1,110 @@
-# Agent 执行系统（Pi）
+# MGIP 本地 Agent 执行系统
 
-本仓库的 AI 改动由 `tools/agent` 的本地编排器驱动：owner 写授权合同，Pi 只负责生成补丁，
-确定性 check 与独立审查决定是否通过。默认模型 `deepseek/deepseek-flash`；凭据放在 Pi 自己的
-`~/.pi/agent/auth.json`（或 `DEEPSEEK_API_KEY`），不写进合同。
+从仓库根目录使用 Python 3.10+、Git 和 Pi。已用 macOS、Python 3.14 与 Pi 1.10.0 做本地测试。核心编排只用 Python 标准库。图像比较及相关测试需要 NumPy 和 Pillow。
 
-## 目录地图
+## 重构主线
 
-| 路径 | 作用 |
-|---|---|
-| [`tools/agent/orchestrator.py`](tools/agent/orchestrator.py) | CLI：`plan` / `run` / `resume` / `pause` / `status` / `report` |
-| [`tools/agent/core.py`](tools/agent/core.py) | 合同校验、SQLite 状态机、严格 gate |
-| [`tools/agent/pi.py`](tools/agent/pi.py) | Pi 1.9.1 print 适配器（无工具，只收 JSON） |
-| [`tools/agent/workspace.py`](tools/agent/workspace.py) | worktree、补丁路径校验、候选提交 |
-| [`roadmap/agent/pilot.json`](roadmap/agent/pilot.json) | 未授权 preview 合同（M09 / PILOT-001） |
-| [`validation/policies/local.json`](validation/policies/local.json) | owner 维护的 check 与 policy |
-| [`validation/schemas/`](validation/schemas) | 合同、任务、结果的 JSON Schema |
-| [`tests/agent/`](tests/agent) | 标准库 unittest，模型用 FakePi |
-| [`tools/agent/examples/imgui-decoupling/`](tools/agent/examples/imgui-decoupling/README.md) | 已落地的示例案例 |
+Agent 使用完整工程构建出的 Demo，以隐藏窗口运行固定场景，检查 PNG、日志、超时和析构退出。图像回归另需已批准的参考图与阈值。GPU Scene 和 Pass 迁移不再依赖独立 Harness。[历史实验](roadmap/headless/README.md) 仅供追溯。
 
-## 流程
+## 使用入口
 
-```text
-owner 合同（authorized）+ 受信任 policy
-  -> 从 base 提交创建 detached worktree
-  -> Pi（无工具）返回单个 unified diff
-  -> Git 先解析路径 -> 字面 allowlist -> 候选提交
-  -> 确定性 check -> 证据与哈希封存
-  -> 独立 Pi 会话审查 base..candidate
-  -> 严格 gate -> checkpoint ref -> 报告（不合并、不 push）
+```sh
+python3 -B -m unittest discover -s tests/agent -v
+python3 -m tools.validation.cli audit --output out/audit-001
+python3 -m tools.validation.cli check --case architecture.rhi --output out/rhi-001
+python3 -m tools.agent.orchestrator plan --state out/preview-001
+python3 -m tools.agent.orchestrator status --state out/preview-001
 ```
 
-1. **合同**：目标、精确 `allowed_paths`、`required_checks`、修复预算、`authorized: true`。`run` 拒绝 preview。
-2. **隔离**：worktree 从 base 提交创建，主 checkout 不被写入。
-3. **提案**：Pi 只返回 `{"patch": "..."}`，没有 shell、文件或验证工具。
-4. **落盘**：Git 解析补丁路径后，受保护路径（`tests/`、`tools/`、`validation/`、`roadmap/`）与字面 allowlist 才允许提交。
-5. **证据**：每个 check 记录真实 argv、退出码、耗时、环境和产物哈希。
-6. **审查**：独立 Pi 会话审完整 diff，要求 `approved` 且无 critical/high。
-7. **Gate**：缺 check、过期 SHA、哈希不符、BLOCKED 都不会变成 PASS；通过后只建 `refs/agent-checkpoints/...`。
+为每次 audit、check 或新 plan 选择未占用的目录。plan 和 status 不调用模型。当前 [M09 合同](roadmap/agent/pilot.json) 已标记 authorized，run 或 resume 可执行该合同，授权范围不包含 HEADLESS。预览合同应使用 authorized=false。READY 仅表示任务已登记。
 
-## 快速开始
+在可信仓库根目录启动交互式 Pi 扩展。
 
-```powershell
-# 不调用模型：记录 checkout、工具、缺失测试源
-python -m tools.validation.cli audit --output out/agent-audit-001
-
-# 不调用模型：检查合同/policy 并生成初始状态（pilot 是未授权 preview）
-python -m tools.agent.orchestrator plan --plan roadmap/agent/pilot.json --policy validation/policies/local.json --state out/pi-agent-preview
-python -m tools.agent.orchestrator status --plan roadmap/agent/pilot.json --policy validation/policies/local.json --state out/pi-agent-preview
-
-# 正式任务：owner 另存合同并置 authorized: true
-python -m tools.agent.orchestrator run --plan <approved.json> --policy <policy.json> --state <new-dir> --model deepseek/deepseek-flash
+```sh
+pi -e ./tools/agent/mgip.ts
 ```
 
-`run/resume` 只有在全部 required check 通过、独立审查批准、证据哈希一致时才返回 0；
-`BLOCKED` 或 `REPAIRING` 返回非零。状态目录、日志和 worktree 都在被忽略的 `out/` 下。
+可使用 `/mgip audit`、`/mgip check contract.gpu`、`/mgip plan preview-002`、`/mgip status preview-002`、`/mgip verify preview-002`、`/mgip report preview-002`、`/mgip pause preview-002`。扩展使用默认合同和策略。执行授权任务使用下面的 owner CLI。
 
-## 信任边界
+## 授权与恢复
 
-- Pi 无工具：它不写源码、不跑验证，补丁由 Git 解析并受 allowlist 约束。
-- worktree 是隔离，不是 OS sandbox；Pi 运行时、构建脚本和候选可执行文件都属于受信任环境。
-- 不支持 glob、rename、binary、symlink、submodule 和 mode 修改。
-- 不 merge、不 push；checkpoint 只把候选提交钉在 ref 上。
-- 阈值：源码上下文 192 KiB、prompt 256 KiB、补丁 1 MiB、单次调用默认 300 秒。
+1. 在仓库外准备 [plan](validation/schemas/plan.json) 和 [policy](validation/schemas/policy.json)。参照 [local.json](validation/policies/local.json) 定义固定 argv。每项检查需要非空步骤或明确阻塞原因。占位符为 `{root}`、`{out}`、`{python}`。outputs 为本次检查目录内必须存在且非空的输出。策略具备执行本地命令的权限，只使用主人审阅过的版本。
+2. 确认模型、审查模型及其数据传输范围。Pi 会将任务、选定源码、AGENTS.md、错误摘要或 diff 发给所选提供方。示例模型仅为占位，凭据由 Pi 配置管理。确定允许修改的逐文件清单、只读上下文和必需检查，固定 40 位 base SHA，获授权后设置 authorized 为 true。模型不得编辑 tests、tools、roadmap、validation、resources、代理规则或隐藏路径。新增验收用例由维护者独立审阅。
+3. 通过 CLI 创建新状态并执行。以下命令假定手动批准的配置已经存在于 out 下。
 
-## 当前状态
+```sh
+python3 -m tools.agent.orchestrator plan --plan out/approved.json --policy out/policy.json --state out/run-001
+python3 -m tools.agent.orchestrator run --plan out/approved.json --policy out/policy.json --state out/run-001
+```
 
-| 路线图 | 已实现 | 未验收 |
-|---|---|---|
-| M00/M01 | audit、argv runner、preflight、超时、日志、边界检查 | Vulkan baseline 与 runbook marker |
-| M03/M04 | SQLite DAG、worktree、范围 guard、有限重试、恢复；Pi 真实完成合成任务 | 真实渲染工程构建与 GPU 验收 |
-| M05 | 独立审查与严格本地 gate | OS 隔离、全平台 milestone gate |
-| M09 | ImGui 解耦已提交 `b9250d5`，TU 编译与 RHI 边界已复核 | 完整链接、Vulkan smoke、图像回归（check 仍 BLOCKED，gate PENDING） |
+用相同参数将 run 换成 pause、resume、status、report 或 verify。pause 在任务和验证边界协作停止，不能中止已运行的模型或构建。resume 会重新验证中断的候选，保留已封存的 checkpoint。实现调用中断会消耗一次尝试。相同失败文本出现两次或预算耗尽时停止。串行提交链在首个阻塞处停止。修改合同、策略、编排代码或 Python 版本后需新建状态。
 
-已知缺口：`deepseek-flash` 在 99 KB 上下文下多次产出非法 unified diff（hunk 计数错误），
-框架目前没有 apply 失败回灌；把 diff 单元拆小、补充 apply 重试、补齐测试源与 MSVC 环境是下一步。
+## 验收与证据
 
-## 参考
+- [编排器](tools/agent/orchestrator.py) 读取 SQLite，创建独立 clone 和每次尝试的 detached worktree。只读取提交内容，不包含工作区未提交文件或未初始化的子模块资产。保留每次尝试的目录，需预留空间。
+- [Pi 适配器](tools/agent/pi.py) 通过标准输入发送有界上下文。实现和审查使用两个无工具、无 MCP、无扩展、无历史的 Pi 进程。精确替换要求旧文本唯一匹配，新增文件要求旧文本为空。超大任务需拆分。独立会话可以使用同一模型。
+- 每个任务在候选提交运行必需检查并审查完整任务 diff。最终 SHA 重新执行全部任务检查与阶段检查。只有 verify 返回 0 才表示当前本地链完整。status/report 返回 0 仅表示查询成功。环境阻塞、失败、未完成或证据损坏均不能通过 verify。
+- 状态目录包含 contract.json、state.sqlite、report.md、report.json、repo 以及 attempt-*。从报告的 folder 可定位 manifest.json、review.json、检查 result.json 和原始日志。用 `git -C out/run-001/repo show refs/agent-checkpoints/PILOT-001` 查看候选。没有自动合并、推送或改动主仓库引用。
+- 工作树隔离和哈希校验适用于可信本机。构建脚本及候选程序仍具有当前用户权限，SQLite 和证据目录也由该用户控制。只运行经过信任评估的内容。未实现操作系统级隔离、远程 Worker、设备调度、费用计量或自动合并。
 
-- 框架细节与自测：[`tools/agent/README.md`](tools/agent/README.md)
-- 案例复盘：[`tools/agent/examples/imgui-decoupling/README.md`](tools/agent/examples/imgui-decoupling/README.md)
-- 仓库代理规则：[`AGENTS.md`](AGENTS.md)
+## 当前验证范围
+
+- [Validator](tools/validation/cli.py) 支持独立审计、静态合同、显式 CMake/CTest 步骤、超时和产物哈希。audit 列出 CMake 直接引用但未找到的测试文件，未计算平台条件。当前策略保守阻断测试清单不全的构建。RHI 边界 baseline 缺失时保留原脚本警告。
+- [CSM 检查](tools/validation/vulkan.py) 使用 `python3 -m tools.validation.vulkan --exe <Demo.exe> --expected <SHA256> --output <新目录>`。仅用于 Windows Ninja Debug，要求 Sponza。执行五组固定场景并核对日志、SDF 与程序哈希，仍需按 [Vulkan 手册](tools/VULKAN_SMOKE_RUNBOOK.md) 核查构建来源、验证层和其他验收项。
+- [图像检查](tools/validation/image.py) 使用 `python3 -m tools.validation.image reference.png candidate.png --expected <参考图SHA256> --tolerance 0 --fraction 0 --output <新目录>`。示例要求完全相同。PNG 使用归一化 RGBA，PFM 使用单位比例小端线性 RGB。仅比较同配置同色域的非黑图，输出逐像素最大通道差热图及 metrics.json。门限和参考图需另行批准。
+- `PYTHONPATH=. python3 -B tests/agent/pi_integration.py` 用临时配置、合成仓库及回环模拟服务运行真实 Pi CLI，检查扩展注册、两个无工具请求及完整 checkpoint。该测试不访问外部模型。
+- [历史 ImGui 案例](tools/agent/examples/imgui-decoupling/README.md) 属于另一分支，旧版的 unified diff 流程与当前适配器不同。当前 M09 尚未验收。默认策略明确阻塞未接通的 Windows Vulkan、Metal 和图像采集，需提供实际平台与受保护资产后才能替换这些条目。
+
+## Agent 静默截图
+
+在 Pi 中执行 `/mgip capture metal`。默认使用 `build-macos-xcode26/Release/Demo`。通过环境变量 `MGIP_DEMO` 指定可信 Demo 路径，选择 Vulkan 或 D3D12 时必须设置。也可以从仓库根目录直接调用。
+
+```sh
+python3 -B -m tools.validation.capture --backend metal --exe build-macos-xcode26/Release/Demo --output out/sponza-001
+```
+
+[截图入口](tools/validation/capture.py) 使用现有隐藏窗口模式，仍需桌面会话，仍创建 GLFW 窗口、Swapchain 并初始化 ImGui。固定 Sponza、TAA、禁用 DDGI、无 UI 绘制，预热 8 帧、运动 24 帧、停留 8 帧。默认平移，可选 `--motion rotate`。可用 `--expected` 固定 Demo SHA-256，超时默认 180 秒。
+
+每次使用新目录。控制台只输出一行 JSON。成功时读取 png 字段指向的 final.png，其他文件为 runtime.log、metrics.json 和 result.json。退出码 0 表示第 39 帧 PNG 可解码、非全黑，日志与指标符合截图协议。1 表示运行或产物校验失败，2 表示环境或输入阻塞。只有成功时才消费 PNG。截图不证明画质达标、源码与构建一致或验证层无错误。调用前自行确认构建来源，正式回归另需受保护参考图和验收策略。
+
+### 退出与超时验收
+
+`/mgip capture metal 600 60` 将 Demo 总时限设为 600 秒，渲染完成后的退出时限设为 60 秒。两项可省略，默认分别为 180、30 秒。Python 截图和 Vulkan 验证入口均接受 `--timeout` 和 `--shutdown-timeout`。按每个 Demo 进程计时，两个截止时间取较早者，外层任务时限还需覆盖整个矩阵。超时仅说明进程未按期退出，不能据此判定 GPU Hang。
+
+使用带 `[MGIP_SHUTDOWN]` 标记的新构建。验证器要求依次观测到渲染 complete、主循环退出后的 begin、应用与 SDL 析构后的 app-released，再等待操作系统确认进程正常退出。任一标记缺失、顺序错误、异常信号、非零退出、超时或已识别的退出期致命错误日志都会失败。即使 PNG 已写入也不例外。旧 Demo 需要重新构建。
+
+结果的 shutdown 字段包含 PID、最后的渲染标记、阶段、相对时间和退出耗时。render、leaving_loop、app_shutdown、process_exit 分别表示尚未完成渲染、等待离开主循环、应用资源释放中、等待进程最终退出。时间是父进程从合并日志观测的近似值，轮询间隔约 10 毫秒，不作为 GPU 计时。进程退出后才发布的系统崩溃报告未纳入自动采集。
+
+## Phase 0/1 隐藏窗口验收
+
+本地策略为每个 CMake 任务和阶段加入 `architecture.runtime_boundary`。使用新状态目录，旧候选如缺少检查脚本，须生成包含验证工具的新候选。历史证据仍按原策略保留。见 [重复采样与场景限制](roadmap/phase0/A002-A003-sponza.md) 和 [Runtime 验收范围](roadmap/phase1/README.md)。
+
+## H01 完整工程与运行产物绑定
+
+CMake 工程的每个任务和最终阶段都会先执行内置 `build.project`。即使合同只列出源码检查也会补上完整构建。策略缺失该内置项或试图替换成任意命令时，规划失败。构建执行 Ninja 默认目标图 `all`，检查 Demo 链接产物、CMakeCache、工具链配置和生成的 shader。配置为 BUILD_TESTING=OFF，独立的 CTest 合同、平台验证层和画质回归仍按策略另行验收。
+
+macOS 使用仓库本地策略时，每个 CMake 任务及最终阶段自动加入 `runtime.bound.metal`，复用本次构建的 Demo。显式列出同名检查只执行一次。此检查只接受 macOS Metal Release。既有合同中的独立 smoke 和 image 检查仍需通过，历史报告不追补证据。工具或策略变动后使用新的状态目录，旧报告保留作历史证据。
+
+也可在受信任的工具仓库中单独执行，指定干净且包含退出标记的候选 checkout，输出目录必须不存在。
+
+```sh
+python3 -B -m tools.validation.cli check --case runtime.bound.metal \
+  --candidate-root /path/to/clean-candidate --output out/h01-run
+python3 -B -m tools.validation.verify --output out/h01-run \
+  --sha <candidate_sha> --expected <manifest_sha256>
+```
+
+- MGIP_CMAKE 可指定 CMake 程序。MGIP_DEPENDENCY_CACHE 指向包含 _deps 与 stb_image.h 的依赖缓存根目录。默认探测本机 build-macos-xcode26。运行阶段不读 MGIP_DEMO。
+- MGIP_RESOURCES 指向已初始化并展开 LFS 的 resources 仓库，默认使用工具仓库中的 resources。按候选 gitlink 读取 Sponza 和指定 IBL 的 LFS 指针，只将哈希一致的文件复制到独立运行目录。缺资产会阻塞，不会自动下载或覆盖用户资源。
+- 运行前后核对同一候选、构建记录、Demo 和 shader。运行使用隐藏窗口，按原截图及退出协议验收。输出包含 build.project、runtime.bound.metal、environment.json、manifest.json 及 result.json。保留整个目录，另在可信位置记录候选 SHA 和 result.json 中的 manifest_sha256，供离线复核。不要从待复核目录重新推导期望哈希。
+- 独立验证只证明产物与运行一致。阶段审批、独立审查及图像参考基线仍需另外完成。
+
+## Phase 2 编辑事务隐藏窗口复验
+
+在已核对构建摘要的 Demo 上运行，输出目录必须不存在。普通截图仍按 H01 执行，事务测试为额外检查。
+
+```sh
+python3 -B -m tools.validation.capture --backend metal --exe build-macos-xcode26/Release/Demo --expected <Demo_SHA256> --output <新目录> --editor-transaction
+```
+
+固定使用 Sponza，核对帧 1/2/3 的重命名、撤销与重做发布，检查 Save As 重载语义、GLB 长度和摘要、PNG、超时和进程退出。测试 GLB 写入输出目录下的 transaction 子目录，需额外约 132 MB。保留此证据与独立的图像对比结果。覆盖范围见 [Phase 2 记录](roadmap/phase2/README.md)。

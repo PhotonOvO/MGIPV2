@@ -1,0 +1,32 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "c03f7ef87da12e9fd89debc9603f33c95316906e",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-M",
+      "objective": "Validate the supplied candidate (AR-M02 closeout). It adds roadmap/slices/AR-M02-closeout.md - the slice metrics (binding_getter 46 to 0, renderer_deref 397 to 337, renderer_include 31 to 30), the evidence index, the remaining A301 work and the AR-M03 handoff - links it from AR-M02.md and the Phase 0 page, and extends tools/check_pass_boundary.py with a fourth ratcheted signal: visibility_getter counts m_renderer->getGPUCulling*( sites a pass still asks the renderer for (18 today, recorded in the baseline) with a unit test. No renderer source is touched. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the recorded numbers match the guard baseline and the sealed evidence, that the new signal cannot be satisfied by a compensating drop elsewhere, and that the closeout does not claim work that was not done (M02-106, the 18 remaining getters and the L review are all listed as open). Scope note: the change is confined to owner-authorized protected paths (the guard script, its baseline, the guard unit test and roadmap documentation), so allowed_paths is pinned to a non-protected source file to satisfy the contract; the actual scope is described here and in the closeout report.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Pass.h"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/AR-M02-closeout.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

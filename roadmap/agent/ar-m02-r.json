@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "eb2724aabb56609981a2209e02150f282fd84aa8",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-R",
+      "objective": "Validate the supplied candidate: final review follow-up on M02-107. The per-slot publication flags are now a std::vector<bool> sized from getFrameSlotCount() instead of a hard-coded depth of eight, so a deeper ring cannot silently stop counting reuses; the slotReuse comment states what is measured (reuse of an already-published slot, with slot retirement guaranteed by prepareFrameResources rather than re-verified by the counter); the folded task row is a valid table row again. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the vector resize cannot itself generate a spurious reuse (first publication of a slot after a depth change stays a first use), that nothing allocates per frame after the ring stabilises, and that the settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

@@ -54,4 +54,4 @@ owner 合同（authorized JSON）+ 受信任 policy
 - 缩到可执行 scope 后：`deepseek-flash` 两次补丁 hunk 计数非法，`deepseek-v4-pro` 上下文不匹配，三次都停在 `git apply`。
 - 需要的改进：apply 失败回灌、把 diff 单元拆小（接口 / 继承 / 调用点分任务）、补齐测试源与 MSVC 环境、接入 GPU 与图像基线。
 
-合同、状态目录、命令与当前覆盖表见 [`../../README.md`](../../README.md)。
+以上记录来自 dev_agent 的历史实验。当前合同、精确文本编辑协议、状态目录和验证范围见 [AGENT.md](../../../../AGENT.md)。

@@ -1,0 +1,36 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "5c383daa22e64bd72fe8637f8ca0061c83c4132a",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-F",
+      "objective": "Validate the supplied candidate (AR-M02 part F: remove the last binding-getter exception and add the A301 ownership plan). FlaxDDGIPass::plansFullOutputUpdate / getLightingOutputSnapshot now take the temporal frame serial as an explicit argument instead of reading it from GPUDrivenRenderer, the dead getLightingOutputSelection accessor is removed, and the ratchet baseline drops binding_getter to 0. The candidate also adds roadmap/slices/A301-visibility-ownership.md (a plan, no code) and reconciles the slice record with the audited counts. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the frame serial cannot go stale (caller passes the same m_temporalFrameCounter the rest of the frame uses), that no behaviour changed (hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3), and that the plan document does not claim work that was not done. Scope note: this candidate is also the first one whose tree contains the complete repository documentation set. The earlier chain commits (AR-M02-A..E) were assembled from explicit file groups and therefore omitted roadmap/*.md, roadmap/agent/pilot.json and validation/schemas/*.json; none of the required checks depend on them (the policy cases and guard baseline were present), but the F diff re-adds them, which shows up as unrelated additions. Treat them as tree completion, not as new work, and confirm they match the files described by AR-M02.md.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/passes/FlaxDDGIPass.h",
+        "render/passes/FlaxDDGIPass.cpp",
+        "render/GPUDrivenRenderer.cpp",
+        "render/GPUDrivenRenderer.h"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/AR-M02.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

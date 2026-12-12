@@ -1,0 +1,32 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "b820e95164bacf3a14d1b42a03262cdc295485d2",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-N",
+      "objective": "Validate the supplied candidate: AR-M02 closeout section 3b, which records a full gate re-run against the current worktree as the concurrent A302 refactor left it. The recorded results are: default-target build plus explicit harness build PASS, hidden-window frame 39 still byte-identical to 76dc0c24...16e4b3, pass-boundary ratchet at 0/337/30/18 with the new visibility_getter signal, runtime boundary PASS, architecture.rhi/contract.gpu/contract.rt PASS, GPUHarness exit 0, 31 unit tests OK and the windowless legacy equivalence within tolerance (max delta 18, mean 0.00074). Only documentation changes in this candidate. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that every recorded number matches the evidence files it cites and that the section does not overstate coverage (M02-106, the 18 culling accessors and the L review stay open).",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Pass.h"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/AR-M02-closeout.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

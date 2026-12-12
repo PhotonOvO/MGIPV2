@@ -1,0 +1,38 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "c766b293ce46a5369d4e764852196964fa7a9fbd",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-L",
+      "objective": "Validate the supplied candidate (M02-105). GPUDrivenDepthPyramidPass now generates the Hi-Z pyramid and publishes it into the culling bind group itself, so GPUDrivenRenderer::executeDepthPyramidPass() is deleted. Inputs are explicit: HiZDepthPyramid* via the constructor, the depth view/extent from params.frameTargets, the device and RHI depth handle from context.executor, and the culling table from context.visibility. The binding-layout write moves to writeCullingDepthPyramidBinding() in render/VisibilityResources.h (kCullingDepthPyramidBinding) and RenderDevice's same-named API calls it. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the pass still runs at the same graph position with the same ordering guarantees (pyramid generated before culling consumes it, binding written after generate), that dropping the redundant bindTexture cannot stale the bound handle (the frame-slot callback binds it every frame), and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3. Scope note: this candidate is taken from the current worktree, so it also carries the lead model's concurrent A302 work (render/scene MaterialResources/MeshRecord, GPUSceneRegistry, MeshPool, UploadManager) and the CMake change that makes the harness targets EXCLUDE_FROM_ALL; the owner declared those authoritative. tools/validation/project.py was updated to build GPUHarness and RenderHarness explicitly, because with EXCLUDE_FROM_ALL 'target all' no longer proves they link.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/passes/GPUDrivenDepthPyramidPass.h",
+        "render/passes/GPUDrivenDepthPyramidPass.cpp",
+        "render/VisibilityResources.h",
+        "render/PassExecutor.h",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp",
+        "render/RenderDevice.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

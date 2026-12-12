@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "b96dd93fb8ba699dc6d4804853c4615b62a83989",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-J",
+      "objective": "Validate the supplied candidate (M02-103). The culling readback snapshot (stats, draw counts, validity flag, failure counter), the overlay visible-object list and the per-slot visible-id mirror move into VisibilityResources / VisibilityFrameResources; RenderDevice loses m_lastGPUCullingStats, m_lastGPUCullingDrawCounts, m_statsValid, m_statsReadFailures, m_lastGPUCullingOverlayObjects and gpuCullingResults, and its accessors forward to the bundle. The GPU-driven core contract test now asserts the new member paths and must still require the non-blocking completion gate, preserved values on failure and the ++readFailures accounting. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that a failed or pending read still cannot zero the snapshot, that the overlay list cannot alias GPU memory, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

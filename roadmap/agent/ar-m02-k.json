@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "bb1f2cfaf1a2535d878af898d8c5006bc502d2c3",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-K",
+      "objective": "Validate the supplied candidate (M02-104). The culling bootstrap state machine - sorted and raw per-frame-slot state plus the scene-topology generation check - moves into VisibilityBootstrapRing (render/VisibilityResources.h) as a plain value type with explicit slot/generation inputs. GPUDrivenRenderer deletes m_sortedBootstrapFrames and m_rawCullingBootstrapFrames and delegates invalidateAll/invalidateSorted/invalidateRaw/ensureSlots/recordSorted/recordRaw/previousSorted/previousRaw, so a topology change must still refuse to expose stale draw-stream handles. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the generation semantics did not shift (previousSorted still requires valid + matching generation + non-zero capacity, previousRaw additionally rejects a zero object count), that a resize still resets both rings, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

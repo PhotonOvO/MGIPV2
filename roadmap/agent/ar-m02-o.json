@@ -1,0 +1,39 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "355a8c24eebb0c8bf98a6700edfe03ee2fa93d52",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-O",
+      "objective": "Validate the supplied candidate (M02-106): the last 18 m_renderer->getGPUCulling* sites are gone. Ownership split: VisibilityFrameData now supplies the culling pipeline, argument table, per-frame ring buffers (native plus RHI mirrors), readback staging, the compacted result buffer address, the debug pipeline and the per-slot upload object count; the scene-side source (indirect command stride, culling input object buffer address, authority, overlay objects) keeps using RenderParams::visibilityInputs introduced by the concurrent A302 work, so the same fact is not published twice. Passes that dereference visibilityInputs guard it explicitly, as do passes that require context.visibility. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that no pass can now observe a stale or mismatched stride / object address / object count, that the new null guards cannot silently drop a draw that used to happen (same early-out predicates), and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityFrame.h",
+        "render/passes/GPUDrivenGBufferPass.cpp",
+        "render/passes/GPUDrivenForwardPass.cpp",
+        "render/passes/GPUDrivenDepthPrepass.cpp",
+        "render/passes/GPUDrivenCSMShadowPass.cpp",
+        "render/passes/GPUDrivenDebugPass.cpp",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md",
+        "roadmap/slices/AR-M02-closeout.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

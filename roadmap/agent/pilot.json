@@ -1,0 +1,35 @@
+{
+  "milestone": "M09",
+  "authorized": true,
+  "base": "533d55de5aa628a540705ed795174011fe642655",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "PILOT-001",
+      "objective": "Decouple GPUDrivenImguiPass from GPUDrivenRenderer. Replace its GPUDrivenRenderer* member and constructor parameter with RenderDevice*, forward-declare RenderDevice in the header, include ../RenderDevice.h in the .cpp, and call m_device->executeImGuiPass(cmdBuffer, params) directly. Update the single construction site in GPUDrivenRenderer::init from `(this)` to `(&m_renderer)`. Keep GPUDrivenRenderer::executeImGuiPass in the header untouched. Do not change the pass dependency declaration, the barrier comments, or any runtime behaviour. Exact edits only; no reformatting of untouched code.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/passes/GPUDrivenImguiPass.h",
+        "render/passes/GPUDrivenImguiPass.cpp",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "render/RenderDevice.h",
+        "render/GPUDrivenRenderer.h",
+        "render/Pass.h"
+      ],
+      "required_checks": [
+        "architecture.imgui",
+        "architecture.rhi",
+        "contract.gpu",
+        "build.project"
+      ],
+      "max_repairs": 3
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

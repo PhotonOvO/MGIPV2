@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "e3e77dca0a19c8eccfd8c86eafee96717b776fc2",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-H",
+      "objective": "Validate the supplied candidate (review follow-up on M02-101). FrameUserData::sceneArgumentTable is the shared scene dynamic bind group (ArgumentSlot::drawDynamic, scene bindless-info UBO) bound by the culling dispatch; it was wrongly folded into VisibilityFrameResources as cullingArgumentTable. The candidate restores it to FrameUserData under its original name, so the bundle now holds only the four culling output buffers, three gpuToCpu staging buffers and four RHI mirrors, and the roadmap records state that split. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the ownership boundary is now stated correctly, that no call site changed behaviour (hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3) and that the contract test still asserts gpuToCpu staging vs gpuOnly device-local usage.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

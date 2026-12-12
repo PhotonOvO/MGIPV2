@@ -1,0 +1,133 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "533d55de5aa628a540705ed795174011fe642655",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-A",
+      "objective": "Validate the supplied candidate (part 1: render/PassBindings.h, render/VisibilityFrame.h, PassContext inputs, RenderDevice/GPUDrivenRenderer publication, renderer-free GPUDrivenCullingPass, the runtime/presentation split they build on, harness CMake targets). The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0; tools/harness is a protected path and only the build file is listed. Review binding correctness (per-frame handles, no implicit lifetime extension), resource lifetime and synchronization. Behaviour must not change: the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3. Note for the reviewer: publishVisibilityFrame() sits in the RenderDevice frame-slot callback, which RenderDevice::renderWithPassExecutor invokes once per recorded frame after prepareFrameResources (see render/RenderDevice.cpp), not only on resize; PassBindings is published at the top of render() for the same frame index that the callback asserts against.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/PassBindings.h",
+        "render/VisibilityFrame.h",
+        "render/Pass.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp",
+        "render/FrameScheduler.h",
+        "render/FrameScheduler.cpp",
+        "render/FrameContext.h",
+        "render/GPURuntime.h",
+        "render/Presentation.h",
+        "render/Presentation.cpp",
+        "app/MinimalLatestApp.h",
+        "app/MinimalLatestApp.cpp",
+        "CMakeLists.txt",
+        "render/passes/GPUDrivenCullingPass.h",
+        "render/passes/GPUDrivenCullingPass.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/AR-M02.md"
+      ],
+      "required_checks": [
+        "architecture.rhi",
+        "contract.gpu"
+      ],
+      "max_repairs": 0
+    },
+    {
+      "id": "AR-M02-B",
+      "objective": "Validate the supplied candidate (part 2: the remaining pass migration). No pass may keep a renderer getter for the binding environment outside the recorded baseline exception (FlaxDDGIPass::plansFullOutputUpdate, evaluated outside pass execution); early-outs and barriers must be unchanged. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/passes/FlaxDDGIPass.cpp",
+        "render/passes/FlaxDDGIPass.h",
+        "render/passes/GPUDrivenAOPass.cpp",
+        "render/passes/GPUDrivenBloomDownsamplePass.cpp",
+        "render/passes/GPUDrivenBloomPrefilterPass.cpp",
+        "render/passes/GPUDrivenCSMShadowPass.cpp",
+        "render/passes/GPUDrivenClusteredLightCullingPass.cpp",
+        "render/passes/GPUDrivenDebugPass.cpp",
+        "render/passes/GPUDrivenDepthPrepass.cpp",
+        "render/passes/GPUDrivenFinalColorPass.cpp",
+        "render/passes/GPUDrivenForwardPass.cpp",
+        "render/passes/GPUDrivenGBufferPass.cpp",
+        "render/passes/GPUDrivenLightPass.cpp",
+        "render/passes/GPUDrivenPresentPass.cpp",
+        "render/passes/GPUDrivenShadowAtlasPass.cpp",
+        "render/passes/GPUDrivenSkyPass.cpp",
+        "render/passes/GPUDrivenSkyboxPass.cpp",
+        "render/passes/GPUDrivenTAAResolvePass.cpp",
+        "render/passes/GPUDrivenVelocityPass.cpp",
+        "render/passes/RTGIDenoisePass.cpp"
+      ],
+      "context": [
+        "AGENTS.md"
+      ],
+      "required_checks": [
+        "architecture.rhi",
+        "contract.gpu"
+      ],
+      "max_repairs": 0
+    },
+    {
+      "id": "AR-M02-C",
+      "objective": "Validate the supplied candidate (part 3: tools/check_pass_boundary.py, .pass-boundary-baseline.json and the architecture.pass_boundary policy case). Validation-only checkpoint for owner-authorized protected paths; allowed_paths is pinned to a non-protected source file so the contract validates and no implementation step is expected (max_repairs is 0). Review the ratchet: counts may only decrease, a per-file increase must fail even when the signal total is flat, a missing baseline must fail closed, and --update-baseline must refuse increases.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Pass.h"
+      ],
+      "context": [
+        "tools/check_pass_boundary.py"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi"
+      ],
+      "max_repairs": 0
+    },
+    {
+      "id": "AR-M02-D",
+      "objective": "Validate the supplied candidate (part 4: the windowless compute/render/legacy-capture validation drivers, the agent runner refinements and the unit tests covering both). Validation-only checkpoint for owner-authorized protected paths; allowed_paths is pinned to a non-protected source file so the contract validates and no implementation step is expected (max_repairs is 0). Review the drivers against the zero-WSI contract, evidence sealing, and that the tests assert failure modes rather than pass-through.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Pass.h"
+      ],
+      "context": [
+        "AGENTS.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    },
+    {
+      "id": "AR-M02-E",
+      "objective": "Validate the supplied candidate (part 5: repository documentation - frozen roadmap documents, Phase 0 audit, headless milestone record, AR-M02 slice record and the AR-M02 agent plan). Validation-only checkpoint for owner-authorized documentation paths; allowed_paths is pinned to a non-protected source file so the contract validates and no implementation step is expected (max_repairs is 0). Review that records match the measured evidence (hashes, check names, paths) and keep BLOCKED/PENDING where nothing was verified.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Pass.h"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/AR-M02.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

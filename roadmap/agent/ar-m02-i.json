@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "fcaf457a81340a4228ea8599ae634906c3530272",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-I",
+      "objective": "Validate the supplied candidate (M02-102). VisibilityResources (render/VisibilityResources.h) is the session-lifetime visibility owner and now holds the culling pipeline; RenderDevice::m_gpuCullingPipeline is removed so creation, the shutdown reset and getGPUCullingPipelineHandle() all forward to the bundle. The previous-frame bootstrap state is deliberately deferred to M02-103 with that reasoning recorded, because it is produced and consumed together with the culling readback. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the pipeline is still created after its argument tables, that the shutdown reset cannot leave a dangling handle, that no per-frame state leaked into the session struct, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/RenderDevice.h",
+        "render/RenderDevice.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}

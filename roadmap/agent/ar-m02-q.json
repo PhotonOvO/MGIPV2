@@ -1,0 +1,34 @@
+{
+  "milestone": "AR-M02",
+  "authorized": true,
+  "base": "2f136cb0184682ab88170b540cfffaf02d739792",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-pro-responses",
+  "tasks": [
+    {
+      "id": "AR-M02-Q",
+      "objective": "Validate the supplied candidate: review follow-up on M02-107 (visibility lifecycle counters). readbacksPending is now documented as cumulative, the per-slot publication flags reset when the frame ring depth changes so a resized ring's first publication is not counted as a reuse, the validator's staleness check states the rule it enforces (publications = ring allocations + reuses) and the duplicated task row is folded into M02-107. The candidate SHA is supplied by the driver, so no implementation step is expected and max_repairs is 0. Review that the reset cannot itself miscount (compare against getFrameSlotCount only, no allocation in the hot path), that the counter semantics match their documentation, and that the hidden-window settled frame stays byte-identical to 76dc0c24...16e4b3.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/VisibilityResources.h",
+        "render/GPUDrivenRenderer.h",
+        "render/GPUDrivenRenderer.cpp"
+      ],
+      "context": [
+        "AGENTS.md",
+        "roadmap/slices/A301-visibility-ownership.md"
+      ],
+      "required_checks": [
+        "architecture.pass_boundary",
+        "architecture.rhi",
+        "contract.gpu",
+        "contract.rt"
+      ],
+      "max_repairs": 0
+    }
+  ],
+  "milestone_checks": [
+    "smoke.macos.metal",
+    "image.macos.metal"
+  ]
+}
