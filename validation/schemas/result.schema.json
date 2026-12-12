@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MGIP deterministic check result V0.1",
+  "type": "object",
+  "required": ["schema_version", "check_id", "status", "candidate_sha", "policy_hash", "case_hash", "run_id", "argv", "exit_code", "duration_s", "environment", "artifacts"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "check_id": {"type": "string"},
+    "status": {"enum": ["PASS", "FAIL", "BLOCKED"]},
+    "candidate_sha": {"type": "string", "pattern": "^[a-f0-9]{40,64}$"},
+    "policy_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "case_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "run_id": {"type": "string"},
+    "argv": {"type": "array", "items": {"type": "string"}},
+    "exit_code": {"type": ["integer", "null"]},
+    "duration_s": {"type": "number", "minimum": 0},
+    "environment": {"type": "object"},
+    "artifacts": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+  }
+}

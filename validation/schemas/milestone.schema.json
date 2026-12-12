@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MGIP local milestone V0.6",
+  "type": "object",
+  "required": ["id", "tasks"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "authorized": {"type": "boolean", "default": false},
+    "owner_charter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline", "tasks"],
+      "properties": {
+        "baseline": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+        "tasks": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "extra_paths": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+              "extra_checks": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+            }
+          }
+        }
+      }
+    },
+    "incremental": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline"],
+      "properties": {
+        "baseline": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+        "max_slices": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}
+      }
+    },
+    "tasks": {"type": "array", "minItems": 1, "items": {"$ref": "task.schema.json"}}
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "analyst": {"runtime": "codex", "model": "gpt-6.3-astra", "effort": "max"},
+  "executor": {"runtime": "pi", "model": "deepseek/deepseek-flash"},
+  "verifier": {"runtime": "pi", "model": "deepseek/deepseek-flash"},
+  "reviewer": {"runtime": "codex", "model": "gpt-6.3-astra", "effort": "max"}
+}

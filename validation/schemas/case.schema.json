@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MGIP local validation case V0.1",
+  "type": "object",
+  "required": ["id", "argv", "timeout"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+    "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600},
+    "requires": {"type": "array", "items": {"type": "string"}},
+    "tools": {"type": "array", "items": {"type": "string"}},
+    "outputs": {"type": "array", "items": {"type": "string"}},
+    "required_markers": {"type": "array", "items": {"type": "string"}},
+    "forbidden_markers": {"type": "array", "items": {"type": "string"}},
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "availability": {"const": "BLOCKED"},
+    "reason": {"type": "string"}
+  }
+}

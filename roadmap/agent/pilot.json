@@ -1,0 +1,16 @@
+{
+  "id": "M09-PREVIEW",
+  "authorized": false,
+  "tasks": [
+    {
+      "id": "PILOT-001",
+      "objective": "Decouple GPUDrivenImguiPass from concrete GPUDrivenRenderer while preserving UI and no-UI behavior. This is a preview contract; run only after M00/M01 baseline evidence and a scope review.",
+      "depends_on": [],
+      "allowed_paths": ["render/passes/GPUDrivenImguiPass.cpp", "render/passes/GPUDrivenImguiPass.h"],
+      "context_paths": ["render/GPUDrivenRenderer.h", "render/Pass.h"],
+      "required_checks": ["architecture.rhi", "build.windows.debug", "contract.rhi", "smoke.windows.vulkan", "image.no_ui_regression", "image.imgui_overlay_smoke"],
+      "max_repairs": 3,
+      "same_failure_limit": 2
+    }
+  ]
+}

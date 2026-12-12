@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "description": "Owner-controlled local checks. Unconfigured GPU/image checks stay BLOCKED.",
+  "cases": [
+    {
+      "id": "architecture.rhi",
+      "argv": ["{python}", "{trusted_root}/tools/check_rhi_boundary.py", "--root", "{root}"],
+      "timeout": 60,
+      "required_markers": ["PASS [backend_include]", "PASS [vk_token]", "PASS [native_getter]"],
+      "forbidden_markers": ["FAIL ["]
+    },
+    {
+      "id": "build.windows.debug",
+      "argv": ["{python}", "{trusted_root}/tools/validation/cmake_check.py", "--root", "{root}", "--build", "{output}/build", "--kind", "demo"],
+      "timeout": 300,
+      "tools": ["cmake", "ninja", "cl"],
+      "requires": ["tests/rhi_public_contract_tests.cpp"]
+    },
+    {
+      "id": "contract.rhi",
+      "argv": ["{python}", "{trusted_root}/tools/validation/cmake_check.py", "--root", "{root}", "--build", "{output}/build", "--kind", "contract"],
+      "timeout": 300,
+      "tools": ["cmake", "ctest", "ninja", "cl"],
+      "requires": ["tests/rhi_public_contract_tests.cpp"],
+      "outputs": ["ctest.xml"]
+    },
+    {
+      "id": "smoke.windows.vulkan",
+      "argv": ["{python}", "-c", "raise SystemExit('Vulkan worker not configured: follow tools/VULKAN_SMOKE_RUNBOOK.md')"],
+      "timeout": 1,
+      "availability": "BLOCKED",
+      "reason": "M00 baseline build/runtime and the runbook marker validator are not integrated yet"
+    },
+    {
+      "id": "image.no_ui_regression",
+      "argv": ["{python}", "-c", "raise SystemExit('Approved image baseline unavailable')"],
+      "timeout": 1,
+      "availability": "BLOCKED",
+      "reason": "Reference image hashes and comparison policy need a real baseline"
+    },
+    {
+      "id": "image.imgui_overlay_smoke",
+      "argv": ["{python}", "-c", "raise SystemExit('Overlay worker unavailable')"],
+      "timeout": 1,
+      "availability": "BLOCKED",
+      "reason": "Overlay validation has not been configured"
+    }
+  ]
+}
