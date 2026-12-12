@@ -1484,6 +1484,12 @@ validateFullSnapshot(const SceneChangeHeader &header,
         "full snapshot reason or complete-remap declaration is invalid");
   }
   ImmutableSceneSnapshotRef &target = fullSnapshot.immutableTarget;
+  if (target.bytes.size() > kMaximumSceneChangePayloadBytes) {
+    return failure(SceneChangeValidationError::InvalidFullSnapshot,
+                   "immutable target exceeds snapshot byte limit: " +
+                       std::to_string(target.bytes.size()) + " > " +
+                       std::to_string(kMaximumSceneChangePayloadBytes));
+  }
   if (target.schemaVersion != kImmutableSceneSnapshotSchemaVersion ||
       !enumAtMost(target.encoding,
                   ImmutableSceneSnapshotEncoding::CanonicalBinary) ||
@@ -1494,8 +1500,7 @@ validateFullSnapshot(const SceneChangeHeader &header,
       target.activeScene != header.targetActiveScene ||
       target.documentDigest != header.targetDocumentDigest ||
       target.projectionDigest != header.targetProjectionDigest ||
-      target.bytes.empty() ||
-      target.bytes.size() > kMaximumSceneChangePayloadBytes) {
+      target.bytes.empty()) {
     return failure(
         SceneChangeValidationError::InvalidFullSnapshot,
         "immutable target does not carry the complete target envelope");

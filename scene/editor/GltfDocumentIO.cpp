@@ -1708,8 +1708,14 @@ GltfLoadResult GltfDocumentIO::loadCandidate(
 		GltfValidationReport validation = GltfValidator::validateModel(*model, options.limits);
 		if(!validation.valid())
 		{
+			std::string reason = "parsed glTF failed bounded document validation";
+			if(!validation.issues().empty())
+			{
+				const auto& issue = validation.issues().front();
+				reason += " at " + issue.path + ": " + issue.message;
+			}
 			return failure(GltfLoadError::validationFailed,
-			               "parsed glTF failed bounded document validation",
+			               std::move(reason),
 			               std::move(warnings),
 			               std::move(validation));
 		}
