@@ -1,9 +1,40 @@
 """Pi never receives a working directory containing the candidate or any write tools."""
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 from tools.validation.cli import execute, git
+
+# Windows installs Pi as a cmd shim, and CreateProcess does not resolve the PATHEXT
+# entries that `shutil.which` accepts, so an unqualified "pi" would fail there with
+# WinError 2 before the model is ever asked anything. Resolve the shim explicitly and
+# go through the command interpreter for script shims only; a native binary stays a
+# direct child. MGIP_PI selects an explicit Pi entry point when several are installed.
+def pi_command():
+    resolved = os.environ.get("MGIP_PI") or shutil.which("pi")
+    if not resolved:
+        raise RuntimeError("Pi executable not found on PATH")
+    if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", resolved]
+    return [resolved]
+
+
+def no_mcp_flag(command):
+    """Report whether this Pi build accepts --no-mcp.
+
+    The flag is absent from older releases, where Pi had no built-in MCP support to
+    disable and MCP arrived only through extensions that --no-extensions already
+    blocks. Passing an unsupported option aborts the process before the model is
+    asked anything, so the flag is offered only to a CLI that lists it.
+    """
+    try:
+        probe = subprocess.run([*command, "--help"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--no-mcp" in (probe.stdout + probe.stderr)
 
 
 def context(root, task):
@@ -63,9 +94,12 @@ def ask(out, model, payload):
     prompt = json.dumps(payload, ensure_ascii=False).encode()
     if len(prompt) > 262144:
         raise ValueError("prompt exceeds 256 KiB, split task")
-    argv = ["pi", "--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
+    command = pi_command()
+    argv = [*command, "--print", "--no-session", "--no-tools", "--no-extensions",
             "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve",
             "--offline", "--model", model]
+    if no_mcp_flag(command):
+        argv.insert(len(command) + 2, "--no-mcp")
     # One retry on a non-JSON reply. Models occasionally answer a review prompt with a
     # tool-call sketch instead of the contract object; that is a formatting failure, not
     # a review verdict, so re-ask once with an explicit reminder before failing the
