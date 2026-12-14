@@ -130,6 +130,9 @@ struct GPURuntime
   {
     if(m_device == nullptr)
       throw std::runtime_error("GPURuntime::frameContext called before init");
+    if(!frameScheduler.ownsRecording(commandBuffer))
+      throw std::logic_error(
+        "GPURuntime::frameContext requires the active recording command buffer");
     return FrameContext{
       .device = m_device,
       .queue = &frameScheduler.queue(),

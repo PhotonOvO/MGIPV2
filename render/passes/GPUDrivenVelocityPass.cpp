@@ -19,8 +19,15 @@ namespace demo
 
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenVelocityPass::getDependencies() const
 	{
-		static const std::array<PassResourceDependency, 2> dependencies = {
+		// Velocity binds the lighting opaque input table, which references all 3 GBuffer color attachments.
+		static const std::array<PassResourceDependency, 5> dependencies = {
 			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
+			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
+			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
+			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer2Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
 			                                rhi::ResourceState::ShaderRead),
 			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
 			                                rhi::ResourceState::ColorAttachment),

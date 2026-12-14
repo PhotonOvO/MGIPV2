@@ -21,10 +21,12 @@
 #if DEMO_HAS_RTGI_KERNEL
 #include "_autogen/rtgi_trace.metallib.h"
 #include "_autogen/rt_reflection_trace.metallib.h"
-#include "_autogen/intro_reference_pt.metallib.h"
 #if defined(DEMO_HAS_INTRO_INDIRECT_KERNEL) && DEMO_HAS_INTRO_INDIRECT_KERNEL
 #include "_autogen/intro_indirect_pt.metallib.h"
 #endif
+#endif
+#if defined(DEMO_HAS_INTRO_REFERENCE_KERNEL) && DEMO_HAS_INTRO_REFERENCE_KERNEL
+#include "_autogen/intro_reference_pt.metallib.h"
 #endif
 #include "_autogen/shader.bitonic_sort.slang.h"
 #include "_autogen/shader.light_gpu_driven.slang.h"
@@ -8348,7 +8350,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	bool GPUDrivenRenderer::isIntroReferenceAvailable() const
 	{
-#if defined(DEMO_HAS_RTGI_KERNEL) && DEMO_HAS_RTGI_KERNEL
+#if defined(DEMO_HAS_INTRO_REFERENCE_KERNEL) && DEMO_HAS_INTRO_REFERENCE_KERNEL
 		return m_renderer.hasRHIDevice() && getRHIDevice().queryCapabilities().rayQueryInCompute;
 #else
 		return false;
@@ -8426,6 +8428,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	bool GPUDrivenRenderer::initIntroReferenceResources()
 	{
+#if !defined(DEMO_HAS_INTRO_REFERENCE_KERNEL) || !DEMO_HAS_INTRO_REFERENCE_KERNEL
+		return false;
+#else
 		rhi::Device& device = getRHIDevice();
 
 		// Binding order is fixed by the shader (see shaders/intro/intro_reference_pt.slang): the MSC
@@ -8508,6 +8513,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		LOGI("[IntroRef] reference path trace ready (8x8 threadgroups)");
 		return true;
+#endif
 	}
 
 	bool GPUDrivenRenderer::recordIntroReference(const PassContext& context)
@@ -13264,7 +13270,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// bindings are written per-frame in updateLightingArgumentTable (views change on resize).
 		m_lightingInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_lightOpaqueInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
+		m_taaResolveInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_bloomPrefilterArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
+		m_bloomStepInputArgumentTables.assign(frameCount, std::array<rhi::ArgumentTableHandle, 4>{});
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_lightingInputArgumentTables[i] =
@@ -13272,9 +13280,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_lightOpaqueInputArgumentTables[i] =
 				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
 				                                        "gpu-driven-lighting-opaque-input");
+			m_taaResolveInputArgumentTables[i] =
+				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+				                                        "gpu-driven-taa-resolve-input");
 			m_bloomPrefilterArgumentTables[i] =
 				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
                                         "gpu-driven-lighting-bloom-prefilter-input");
+
+			for (uint32_t step = 0; step < 4u; ++step)
+			{
+				m_bloomStepInputArgumentTables[i][step] =
+					m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+					                                        "gpu-driven-bloom-step-input");
+			}
 
 			// Buffer bindings 2-8 come from stable light-resource buffers; register + write once.
 			const std::array<rhi::BufferHandle, 7> inputBuffers{
@@ -13311,6 +13329,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					.binding = inputBindings[b], .type = inputTypes[b], .buffer = inputBuffers[b], .size = inputSizes[b]
 				};
 			}
+			for (uint32_t step = 0; step < 4u; ++step)
+			{
+				m_renderer.updateArgumentTable(m_bloomStepInputArgumentTables[i][step], inputWrites.data(),
+				                               static_cast<uint32_t>(inputWrites.size()));
+			}
+			m_renderer.updateArgumentTable(m_taaResolveInputArgumentTables[i], inputWrites.data(),
+			                               static_cast<uint32_t>(inputWrites.size()));
 			m_renderer.updateArgumentTable(m_lightingInputArgumentTables[i], inputWrites.data(),
 			                               static_cast<uint32_t>(inputWrites.size()));
 			m_renderer.updateArgumentTable(m_lightOpaqueInputArgumentTables[i], inputWrites.data(),
@@ -13429,6 +13454,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_lightingInputArgumentTables.clear();
 		m_lightOpaqueInputArgumentTables.clear();
 		m_bloomPrefilterArgumentTables.clear();
+		m_bloomStepInputArgumentTables.clear();
+		m_taaResolveInputArgumentTables.clear();
 		m_finalColorInputArgumentTables.clear();
 		m_lightingArgumentLayout = {};
 		m_finalColorInputArgumentLayout = {};
@@ -15626,7 +15653,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 
 		// Lighting-pass copy: swap the live colour target view for a read-only one so the
 		// descriptor stays legal while the pass renders into that target. Only this pass
-		// uses the copy, so the shared table keeps the real view for TAA resolve.
+		// uses the copy, so the shared table keeps the real view for downstream passes.
 		if (frameIndex < m_lightOpaqueInputArgumentTables.size()
 			&& !m_lightOpaqueInputArgumentTables[frameIndex].isNull())
 		{
@@ -15706,6 +15733,71 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				m_renderer.updateArgumentTable(m_bloomPrefilterArgumentTables[frameIndex], bloomWrites.data(),
 				                               static_cast<uint32_t>(bloomWrites.size()));
 			}
+		}
+
+		if (frameIndex < m_bloomStepInputArgumentTables.size())
+		{
+			constexpr std::array<std::array<uint32_t, 2>, 4> bloomStepInputSources{{
+				{{kGPUDrivenLightPassBloomHalfIndex, ~0u}},
+				{{kGPUDrivenLightPassBloomQuarterIndex, ~0u}},
+				{{kGPUDrivenLightPassBloomQuarterIndex, kGPUDrivenLightPassBloomEighthIndex}},
+				{{kGPUDrivenLightPassBloomHalfIndex, kGPUDrivenLightPassBloomUpsampleQuarterIndex}},
+			}};
+			for (uint32_t step = 0; step < 4u; ++step)
+			{
+				const rhi::ArgumentTableHandle stepTable = m_bloomStepInputArgumentTables[frameIndex][step];
+				if (stepTable.isNull())
+				{
+					continue;
+				}
+				std::array<rhi::ArgumentWrite, kGPUDrivenLightPassTextureCount + 5> stepWrites{};
+				for (size_t writeIndex = 0; writeIndex < writes.size(); ++writeIndex)
+				{
+					stepWrites[writeIndex] = writes[writeIndex];
+				}
+				const uint32_t sourceIndex = bloomStepInputSources[step][0];
+				const uint32_t lowerIndex = bloomStepInputSources[step][1];
+				const rhi::ArgumentWrite sourceWrite = writes[sourceIndex];
+				for (uint32_t textureIndex = 0; textureIndex < kGPUDrivenLightPassTextureCount; ++textureIndex)
+				{
+					if (textureIndex == sourceIndex || textureIndex == lowerIndex)
+					{
+						continue;
+					}
+					stepWrites[textureIndex] = sourceWrite;
+					stepWrites[textureIndex].arrayElement = textureIndex;
+				}
+				m_renderer.updateArgumentTable(stepTable, stepWrites.data(),
+				                               static_cast<uint32_t>(writes.size()));
+			}
+		}
+
+		// TAA binds only its declared inputs. Reuse the scene colour descriptor for
+		// every other texture slot, including the live history attachment. The shared
+		// table already has its full set of views for downstream passes.
+		if (frameIndex < m_taaResolveInputArgumentTables.size()
+			&& !m_taaResolveInputArgumentTables[frameIndex].isNull())
+		{
+			std::array<rhi::ArgumentWrite, kGPUDrivenLightPassTextureCount + 5> taaWrites{};
+			for (size_t writeIndex = 0; writeIndex < writes.size(); ++writeIndex)
+			{
+				taaWrites[writeIndex] = writes[writeIndex];
+			}
+			for (uint32_t i = 0; i < kGPUDrivenLightPassTextureCount; ++i)
+			{
+				if (i == kGPUDrivenLightPassDepthTextureIndex
+					|| i == kGPUDrivenLightPassSceneColorHdrIndex
+					|| i == kGPUDrivenLightPassHistoryReadIndex
+					|| i == kGPUDrivenLightPassVelocityIndex)
+				{
+					continue;
+				}
+
+				taaWrites[i] = writes[kGPUDrivenLightPassSceneColorHdrIndex];
+				taaWrites[i].arrayElement = i;
+			}
+			m_renderer.updateArgumentTable(m_taaResolveInputArgumentTables[frameIndex], taaWrites.data(),
+			                               static_cast<uint32_t>(writes.size()));
 		}
 
 		if (frameIndex < m_finalColorInputArgumentTables.size()

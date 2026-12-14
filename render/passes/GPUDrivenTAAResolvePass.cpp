@@ -173,7 +173,8 @@ namespace demo
 		const rhi::Extent2D renderExtent = bindings.sceneExtent;
 		const rhi::Extent2D displayExtent = bindings.displayExtent;
 		const PipelineHandle pipelineHandle = m_renderer->getTAAResolveExecutionPipelineHandle();
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable =
+			m_renderer->getTAAResolveInputArgumentTable(context.frameIndex);
 		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		const bool taaWritesHistoryThisFrame = options.enablePostProcessing && options.enableTAA
 			&& frameTargets != nullptr

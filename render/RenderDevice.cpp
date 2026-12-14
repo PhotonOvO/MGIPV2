@@ -3709,7 +3709,8 @@ namespace demo
 	void RenderDevice::drawFrame(rhi::CommandBuffer& cmdBuffer, const RenderParams& params, PassExecutor& passExecutor)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.DrawFrame");
-		const uint32_t currentFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
+		const FrameContext frame = m_runtime.frameContext(cmdBuffer);
+		const uint32_t currentFrameIndex = frame.frameIndex;
 		auto& frameUserData = m_perFrame.frameUserData[currentFrameIndex];
 		// The frame slot owns its transient allocator; FrameScheduler::beginFrame
 		// reset it after waiting this slot's submission token.
@@ -3869,7 +3870,7 @@ namespace demo
 
 		demo::PassContext context{
 			&transientAllocator, currentFrameIndex, m_perFrame.frameCounter, 0, &params,
-			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, &cmdBuffer
+			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, frame.commandBuffer
 		};
 		context.executor = &passExecutor;
 		context.rtSchedule = m_rtSchedule;
@@ -3910,19 +3911,21 @@ namespace demo
 		ASSERT(m_runtime.frameScheduler.frameCount() != 0,
 		       "Per-frame FrameScheduler must be initialized");
 
+		FrameContext frame = m_runtime.frameContext(cmdBuffer);
+
 		{
 			demo::profiling::ScopedCpuRange encodePresentRange("EncodePresent");
-			m_presentation.encodePresent(cmdBuffer);
+			m_presentation.encodePresent(*frame.commandBuffer);
 		}
 
 		{
 			demo::profiling::ScopedCpuRange queueSubmitRange("QueueSubmit");
-			const uint32_t submittedSlot = m_runtime.frameScheduler.currentFrameIndex();
-			const rhi::SubmissionToken submitted =
-				m_runtime.frameScheduler.submitFrame(
-				cmdBuffer,
+			const uint32_t submittedSlot = frame.frameIndex;
+			frame.submission = m_runtime.frameScheduler.submitFrame(
+				*frame.commandBuffer,
 				m_presentation.acquireWaitPoint,
 				m_presentation.renderCompleteSignal);
+			const rhi::SubmissionToken submitted = frame.submission;
 			if (submittedSlot < m_frameSlotSubmissions.size())
 			{
 				m_frameSlotSubmissions[submittedSlot] = submitted;

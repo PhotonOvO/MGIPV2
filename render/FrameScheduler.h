@@ -41,6 +41,14 @@ public:
   [[nodiscard]] uint32_t currentFrameIndex() const noexcept;
   [[nodiscard]] rhi::SubmissionToken currentFrameToken() const noexcept;
   [[nodiscard]] bool isRecording() const noexcept;
+  // A108: true only while this scheduler is recording the exact active slot
+  // command buffer and that buffer has not left the recording state.
+  [[nodiscard]] bool ownsRecording(const rhi::CommandBuffer& commandBuffer) const noexcept
+  {
+    return m_recording && m_currentFrameIndex < m_frames.size() &&
+           m_frames[m_currentFrameIndex].commandBuffer.get() == &commandBuffer &&
+           commandBuffer.state() == rhi::CommandBufferState::recording;
+  }
   [[nodiscard]] rhi::Queue& queue() const;
   // Per-slot transient memory. Bound to the slot's submission: beginFrame()
   // waits the slot token, then resets that slot's allocator. Throws when the

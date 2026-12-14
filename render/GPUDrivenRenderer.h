@@ -1617,6 +1617,15 @@ namespace demo
 				       : rhi::ArgumentTableHandle{};
 		}
 
+		// During TAA resolve the history write image is a colour
+		// attachment during that pass, so that slot samples the scene colour view instead.
+		[[nodiscard]] rhi::ArgumentTableHandle getTAAResolveInputArgumentTable(uint32_t frameIndex) const
+		{
+			return frameIndex < m_taaResolveInputArgumentTables.size()
+			       ? m_taaResolveInputArgumentTables[frameIndex]
+			       : rhi::ArgumentTableHandle{};
+		}
+
 		// Same layout as getLightingInputArgumentTable, except that the view at
 		// kGPUDrivenLightPassSceneColorHdrIndex is a read-only substitute. The lighting
 		// pass renders into that target, and its fragment entry point (fragmentHdrMain)
@@ -1639,6 +1648,17 @@ namespace demo
 			return frameIndex < m_bloomPrefilterArgumentTables.size()
 				       ? m_bloomPrefilterArgumentTables[frameIndex]
 				       : getLightingOpaqueInputArgumentTable(frameIndex);
+		}
+
+		[[nodiscard]] rhi::ArgumentTableHandle getBloomStepInputArgumentTable(uint32_t frameIndex,
+		                                                                  uint32_t stepIndex) const
+		{
+			if (frameIndex >= m_bloomStepInputArgumentTables.size()
+				|| stepIndex >= m_bloomStepInputArgumentTables[frameIndex].size())
+			{
+				return rhi::ArgumentTableHandle{};
+			}
+			return m_bloomStepInputArgumentTables[frameIndex][stepIndex];
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getFinalColorInputArgumentTable(uint32_t frameIndex) const
@@ -2316,6 +2336,8 @@ namespace demo
 		std::vector<rhi::ArgumentTableHandle> m_lightingInputArgumentTables;
 		std::vector<rhi::ArgumentTableHandle> m_lightOpaqueInputArgumentTables;
 		std::vector<rhi::ArgumentTableHandle> m_bloomPrefilterArgumentTables;
+		std::vector<std::array<rhi::ArgumentTableHandle, 4>> m_bloomStepInputArgumentTables;
+		std::vector<rhi::ArgumentTableHandle> m_taaResolveInputArgumentTables;
 		rhi::ArgumentLayoutHandle m_finalColorInputArgumentLayout{};
 		std::vector<rhi::ArgumentTableHandle> m_finalColorInputArgumentTables;
 		rhi::SamplerHandle m_linearClampSamplerHandle{};

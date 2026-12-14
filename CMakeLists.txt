@@ -52,6 +52,10 @@ else()
   set(DEMO_PROJECT_NAME Demo)
 endif()
 
+if(POLICY CMP0184 AND CMAKE_HOST_WIN32)
+  cmake_policy(SET CMP0184 NEW)
+endif()
+
 project(${DEMO_PROJECT_NAME} VERSION 1.0 LANGUAGES C CXX)
 
 # Keep the editor transaction serialization sources explicit for bounded build
@@ -328,6 +332,32 @@ target_include_directories(scene_editor_document
 )
 target_compile_features(scene_editor_document PUBLIC cxx_std_20)
 target_link_libraries(scene_editor_document PRIVATE tinygltf)
+if(WIN32
+   AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"
+   AND POLICY CMP0184
+   AND NOT DEFINED CMAKE_MSVC_RUNTIME_CHECKS
+   AND NOT CMAKE_CXX_FLAGS_DEBUG MATCHES "[-/]RTC"
+   AND NOT CMAKE_CXX_FLAGS MATCHES "[-/]RTC")
+  # Windows Debug editor saves took 75.160 s and 73.787 s. Fresh Windows
+  # MSVC CMake 4+ builds reject /RTC1 with /O2 (D8016), and /RTC- does not
+  # work. Clear runtime checks only for this target, then restore /RTC1 per
+  # source; TinyGLTF alone gets /O2 in Debug to keep editor saves usable.
+  # Existing caches and custom runtime-check flags bypass this block.
+  set_target_properties(scene_editor_document PROPERTIES
+    MSVC_RUNTIME_CHECKS "")
+  get_target_property(scene_editor_document_sources scene_editor_document SOURCES)
+  foreach(source IN LISTS scene_editor_document_sources)
+    if(source STREQUAL "loader/TinyGltfImplementation.cpp"
+       OR source MATCHES "/loader/TinyGltfImplementation[.]cpp$")
+      set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<CONFIG:Debug>:/O2>"
+        "$<$<CONFIG:Debug>:/Ob2>")
+    elseif(source MATCHES "[.]cpp$")
+      set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<CONFIG:Debug>:/RTC1>")
+    endif()
+  endforeach()
+endif()
 if(BUILD_TESTING)
   target_compile_definitions(scene_editor_document PRIVATE
     MGIF_EDITOR_TESTING=1)

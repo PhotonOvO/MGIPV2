@@ -677,6 +677,10 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 	  // Hardware-RT variant: MSC inline-RayQuery kernel using standard 3-slot
 	  // ArgumentTables (slot 0=SRV t0..t10, slot 1=UAV u0..u1, slot 2=Sampler s0..s4)
 	  // plus root constants (b0 = cascade push). Lowered transparently via MetalMscDescriptorBridge.
+	  // Optional hardware RT: needs ray-query-in-compute and real (non-stub) kernels.
+	  if(device.queryCapabilities().rayQueryInCompute
+	     && std::size(ddgi_flax_trace_rays_rt_metallib) > 1u
+	     && std::size(ddgi_flax_trace_rays_sdfmatch_metallib) > 1u)
 	  {
 		  const std::array<rhi::ArgumentBinding, 9> rtSrvBindings{{
 			  {0,  rhi::ArgumentType::sampledTexture,        rhi::ShaderStage::compute, 1},

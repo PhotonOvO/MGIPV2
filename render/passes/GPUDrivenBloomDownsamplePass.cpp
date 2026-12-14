@@ -101,11 +101,17 @@ namespace demo
 		// Every step samples bloom slots (source / lower level). The opaque lighting table
 		// substitutes those slots with the G-buffer base colour, which fed jittered,
 		// render-resolution albedo into the bloom chain, so bind the table with the real views.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingInputArgumentTable(context.frameIndex);
+		std::array<rhi::ArgumentTableHandle, 4> stepInputTables{};
+		bool bloomStepTablesValid = true;
+		for (uint32_t step = 0; step < static_cast<uint32_t>(stepInputTables.size()); ++step)
+		{
+			stepInputTables[step] = m_renderer->getBloomStepInputArgumentTable(context.frameIndex, step);
+			bloomStepTablesValid = bloomStepTablesValid && !stepInputTables[step].isNull();
+		}
 		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		const rhi::Extent2D bloomHalfExtent = m_renderer->getBloomHalfExtent();
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()
-			&& !inputTable.isNull() && !sceneTable.isNull()
+			&& bloomStepTablesValid && !sceneTable.isNull()
 			&& !m_renderer->getBloomHalfImage().isNull() && !m_renderer->getBloomHalfView().isNull()
 			&& bloomHalfExtent.width > 0u && bloomHalfExtent.height > 0u
 			&& !context.executor->getTextureRHIHandle(kPassBloomHalfHandle).isNull();
@@ -140,8 +146,9 @@ namespace demo
 			// color target, then publishes that level for the next sampled read.
 			context.commandBuffer->resourceBarrier(std::span{&barrier, 1}, {});
 		};
-		const auto renderStep = [&](const BloomStep& step)
+		const auto renderStep = [&](uint32_t stepIndex)
 		{
+			const BloomStep& step = steps[stepIndex];
 			transitionStep(step, rhi::ResourceState::ShaderRead, rhi::ResourceState::ColorAttachment);
 
 			rhi::RenderTargetDesc colorTarget{
@@ -163,7 +170,8 @@ namespace demo
 			});
 			enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 			enc->setPipeline(step.pipeline);
-			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
+			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
+			                      stepInputTables[stepIndex]);
 
 			const shaderio::PostProcessUniforms postProcessUniforms{
 				.params0 = glm::vec4(context.params->debugOptions.postExposure,
@@ -203,9 +211,9 @@ namespace demo
 			transitionStep(step, rhi::ResourceState::ColorAttachment, rhi::ResourceState::ShaderRead);
 		};
 
-		for (const BloomStep& step : steps)
+		for (uint32_t stepIndex = 0; stepIndex < static_cast<uint32_t>(steps.size()); ++stepIndex)
 		{
-			renderStep(step);
+			renderStep(stepIndex);
 		}
 		context.commandBuffer->endEvent();
 	}
