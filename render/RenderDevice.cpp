@@ -3508,6 +3508,7 @@ namespace demo
 			const rhi::Extent2D extent = m_presentation.swapchain->getExtent();
 			m_swapchainDependent.windowSize = extent;
 			swapchainRebuilt = true;
+			LOGI("Swapchain rebuilt after rebuild request: %ux%u", extent.width, extent.height);
 		}
 
 		const rhi::Extent2D gBufferSize = m_swapchainDependent.sceneResources.getSize();
