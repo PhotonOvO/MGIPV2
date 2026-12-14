@@ -166,8 +166,10 @@ def main(argv=None):
     # The orchestrator gives each check its own directory under the attempt root, so the
     # project build of the same attempt is always the sibling build.project.
     build = (args.build_result or output.parent / "build.project").resolve()
-    return run(Path.cwd().resolve(), output, build, args.reference.resolve(),
-               args.reference_sha256, args.mode)
+    if args.mode == "capture" and not (args.reference and args.reference_sha256):
+        parser.error("--reference and --reference-sha256 are required for --mode capture")
+    reference = args.reference.resolve() if args.reference else None
+    return run(Path.cwd().resolve(), output, build, reference, args.reference_sha256, args.mode)
 
 
 if __name__ == "__main__":
