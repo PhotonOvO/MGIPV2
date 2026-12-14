@@ -8,6 +8,10 @@
 # endings alone.  Pinning normalization here keeps future adds and checkouts LF.
 * text=auto eol=lf
 
+# Windows command scripts must keep CRLF to stay executable by cmd.exe.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
 # The parity ledger tree is hash-bound.  Validators recompute SHA-256 over these
 # exact bytes, and two of them currently contain CRLF
 # (docs/editor-parity/manifest.json is bound as
