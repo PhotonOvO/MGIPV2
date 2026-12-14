@@ -1,13 +1,13 @@
 #include "GPUDrivenImguiPass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include "../RenderDevice.h"
 
 #include <array>
 
 namespace demo
 {
-	GPUDrivenImguiPass::GPUDrivenImguiPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenImguiPass::GPUDrivenImguiPass(RenderDevice* device)
+		: m_device(device)
 	{
 	}
 
@@ -28,12 +28,12 @@ namespace demo
 
 	void GPUDrivenImguiPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
+		if (m_device == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
 		{
 			return;
 		}
 
-		m_renderer->executeImGuiPass(*context.commandBuffer, *context.params);
+		m_device->executeImGuiPass(*context.commandBuffer, *context.params);
 		// No trailing barrier here. The pass's dependency (readWrite + General) already
 		// makes the graph leave the offscreen output in the persistent General layout, and
 		// PresentPass blits from it afterwards. A second explicit transition to General

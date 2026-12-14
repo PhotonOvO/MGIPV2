@@ -4,18 +4,18 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
+	class RenderDevice;
 
 	class GPUDrivenImguiPass : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenImguiPass(GPUDrivenRenderer* renderer);
+		explicit GPUDrivenImguiPass(RenderDevice* device);
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenImgui"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		RenderDevice* m_device{nullptr};
 	};
 } // namespace demo
