@@ -35,6 +35,7 @@ from tools.validation.image import compare
 from tools.validation.project import build_inventory
 
 CHECK = "image.bound.vulkan"
+TRANSACTION_CHECK = "runtime.bound.transaction"
 # The profile is the whole GLTF_Sponza tree (minus decoder caches) plus the IBL the
 # fixed scene uses. The approved manifest lists every file, so staging cannot pick up
 # a new texture without a new approved manifest.
@@ -92,7 +93,7 @@ def stage_assets(source, manifest, destination):
     return dict(manifest)
 
 
-def run(root, output, build_folder, reference, reference_sha256):
+def run(root, output, build_folder, reference, reference_sha256, mode="capture"):
     output.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     sha = git(root, "rev-parse", "HEAD")
@@ -107,13 +108,28 @@ def run(root, output, build_folder, reference, reference_sha256):
         result["assets"] = stage_assets(resources_root(), manifest, sandbox / "resources")
         result["status"] = "FAIL"
         captured = capture(sandbox, build_folder / "build" / "Demo.exe", output / "capture",
-                           "vulkan", "translate", 240, exe_hash)
+                           "vulkan", "translate", 300, exe_hash,
+                           editor_transaction=mode == "transaction",
+                           registry_check=mode == "transaction")
         result["commands"].append(dict(argv=captured["argv"], exit_code=captured.get("exit_code"),
                                        log="capture/runtime.log", cwd=str(sandbox)))
         result["shutdown"] = captured.get("shutdown")
         if captured["status"] != "PASS":
             raise ValueError("capture did not pass: " + str(captured.get("reason")))
-        if not compare(reference, output / "capture" / "final.png", reference_sha256,
+        if mode == "transaction":
+            # The transaction run proves submission/rollback and GPU scene readback; its
+            # frame is not the settled static frame, so it is not compared to the approved
+            # reference. check_transaction() and check_registry() inside capture() are the
+            # assertions, plus the validation layer staying silent.
+            verify_build(root, build_folder, sha)
+            for name, expected in result["assets"].items():
+                if digest(sandbox / "resources" / name) != expected:
+                    raise ValueError("runtime asset changed: " + name)
+            result["status"] = "PASS"
+            result["mode"] = mode
+            result["scene_statistics"] = captured.get("scene_statistics")
+            result["registry_upload_bytes"] = captured.get("registry_upload_bytes")
+        elif not compare(reference, output / "capture" / "final.png", reference_sha256,
                        0.0, 0.0, output / "compare"):
             result["reason"] = "captured frame differs from the approved reference"
             result["status"] = "FAIL"
@@ -139,10 +155,11 @@ def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("capture", "transaction"), default="capture")
     parser.add_argument("--build-result", type=Path,
                         help="sealed build.project directory; defaults to the sibling check directory")
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--reference-sha256", required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--reference-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     output = args.output.resolve()
@@ -150,7 +167,7 @@ def main(argv=None):
     # project build of the same attempt is always the sibling build.project.
     build = (args.build_result or output.parent / "build.project").resolve()
     return run(Path.cwd().resolve(), output, build, args.reference.resolve(),
-               args.reference_sha256)
+               args.reference_sha256, args.mode)
 
 
 if __name__ == "__main__":

@@ -115,6 +115,21 @@
 - 根因修复：参考资产统一放 `F:\Temp\mgif-agent\ref`，策略路径随之提交更新
 - 建议测试：断言策略中每个绝对路径存在且内容哈希匹配，若不匹配则在 `gates.py` 阶段以非零退出；即"批准一次门禁前先自证一遍"。
 
+## E-009 · `blocking` · rhi-barrier defect (被新门禁抓到)
+
+- 时间：2026-12-14 15:54:31
+- 阶段：check（`runtime.bound.transaction` 预演）
+- 触发点：隐藏窗口事务运行 `--editor-transaction --registry-check`，走到 `[SceneRegistryGPU] case=initial` 之后
+- 症状：进程 `exit 0x80000003`（STATUS_BREAKPOINT），日志末尾：
+  `Validation Error: [ VUID-VkMemoryBarrier2-srcAccessMask-03905 ] ... pMemoryBarriers[0].srcAccessMask (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_TRANSFER_BIT)`
+- 分类：`rhi-barrier`（Debug 构建的 validation 层拒绝该 barrier，进程按既有策略中断）
+- 是否阻断：`blocking`（A101 事务证据与 A105–A106 上传路径都走这里）
+- 证据：`F:/Temp/mgif-agent/p1-transaction-001/runtime.log`；capture 结果 `status=FAIL, exit_code=2147483651`
+- 定位：`rhi/vulkan/VulkanBarrierConversions.h` 的 `inferProducerAccess()`：`readBeforeWrite` 分支无条件返回
+  `MEMORY_READ | SHADER_SAMPLED_READ | SHADER_STORAGE_READ`，没有按 producer stage 掩码收敛，于是 transfer 阶段也拿到了 shader 访问位
+- 建议测试：把 `runtime.bound.transaction` 纳入门禁；断言该运行 `status=PASS` 且 validation 层无输出。
+  单测层面：对 `inferProducerAccess(HazardFlags::readBeforeWrite, StageFlags::transfer)` 断言结果不含任何 `SHADER_*_READ` 位。
+
 ---
 
 ## 维护约定

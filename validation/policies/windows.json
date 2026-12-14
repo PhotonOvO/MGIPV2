@@ -203,6 +203,26 @@
         "capture/final.png",
         "compare/metrics.json"
       ]
+    },
+    "runtime.bound.transaction": {
+      "timeout": 900,
+      "steps": [
+        [
+          "{python}",
+          "-B",
+          "-m",
+          "tools.validation.bound_windows",
+          "--output",
+          "{out}",
+          "--mode",
+          "transaction"
+        ]
+      ],
+      "outputs": [
+        "bound.json",
+        "capture/result.json",
+        "capture/final.png"
+      ]
     }
   }
 }
