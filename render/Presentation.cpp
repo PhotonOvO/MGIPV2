@@ -14,9 +14,14 @@ void Presentation::init(rhi::Device& device, rhi::Surface& surface,
 
 void Presentation::rebuild()
 {
-  swapchain->rebuild();
   currentImageIndex = 0;
   resetAcquisition();
+  if(swapchain == nullptr)
+  {
+    imageStates.clear();
+    return;
+  }
+  swapchain->rebuild();
   resetImageStates();
 }
 
