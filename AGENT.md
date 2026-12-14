@@ -77,7 +77,20 @@ python3 -B -m tools.validation.capture --backend metal --exe build-macos-xcode26
 
 ## Phase 0/1 隐藏窗口验收
 
-本地策略为每个 CMake 任务和阶段加入 `architecture.runtime_boundary`。使用新状态目录，旧候选如缺少检查脚本，须生成包含验证工具的新候选。历史证据仍按原策略保留。见 [重复采样与场景限制](roadmap/phase0/A002-A003-sponza.md) 和 [Runtime 验收范围](roadmap/phase1/README.md)。
+Phase 1 的参考后端是 Windows x64 / Vulkan 1.4 / MSVC Debug，验收目标是运行时提取完整性；macOS Metal 4 与 D3D12 的运行证据归 Phase 3 parity。Gate 内容与逐项状态见 [Runtime 验收范围](roadmap/phase1/README.md)。
+
+工作入口：
+
+```sh
+tools\agent\run_windows.cmd plan  --plan <合同> --policy validation\policies\windows.json --state F:\Temp\mgif-agent\<run>
+python -B -m tools.agent.gates --policy validation/policies/windows.json --state <新目录>
+tools\agent\run_windows.cmd run   --plan <合同> --policy validation\policies\windows.json --state F:\Temp\mgif-agent\<run>
+tools\agent\run_windows.cmd verify --plan <合同> --policy validation\policies\windows.json --state F:\Temp\mgif-agent\<run>
+```
+
+`tools.agent.planner` 产出草案（`authorized` 恒为 false），所有者只做"钉 base + 翻授权"。授权前必须先跑 `tools.agent.gates`：它用候选提交建独立 worktree 把策略里所有非 blocked 检查跑一遍，门禁本身写错会在这里暴露（见 [ErrorLog](ErrorLog.md) 的 E-002、E-003、E-008）。
+
+注意：`validation/policies/local.json` 保留 macOS/Windows 的阻塞条目作历史；Windows worker 只使用 `validation/policies/windows.json`，其中不引用任何 blocked 检查。历史证据按原策略保留，不再作为 Gate 条件。见 [重复采样与场景限制](roadmap/phase0/A002-A003-sponza.md)。
 
 ## H01 完整工程与运行产物绑定
 

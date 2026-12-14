@@ -1,17 +1,53 @@
 # Phase 1 运行时提取
 
-本次只覆盖 macOS Metal Release 的 Demo 隐藏窗口路径。完整工程使用 Ninja Multi-Config 的 `all` 目标，未调用独立 Harness。现有工作树以 `533d55d` 为基底，包含未提交改动。源码及 CMake 缓存摘要见 `out/p01/source.json`，不能把本次结果记到基底提交或 Pilot 上。
+## 验收口径（2026-12-14 起）
 
-| 编号 | 实现与证据 | 待验收 |
+本地验收的参考后端为 **Windows x64 / Vulkan 1.4 / MSVC Debug**，验收目标是**运行时提取完整性**，不再要求 macOS Metal 或 D3D12 的运行证据。跨后端运行与画面 parity 属于 Phase 3，证据在该阶段的文档里单独记录，不参与本阶段判定。
+
+本阶段 Gate = 一次状态目录内的串行链满足全部下列条件，`verify` 返回 0：
+
+| 检查 | 作用 | 现状 |
 | --- | --- | --- |
-| A101 | RenderDevice 通过 GPURuntime 初始化并持有 Device 及其队列。注入的事务设备使用 adoptDevice。先取得设备，再由显示路径协商帧槽数。 | 事务注入与多后端运行 |
-| A102–104 | FrameScheduler 保留按 token 等待、重置、提交、放弃与回收的顺序。显示失败不清除已提交 token。 | 本版尚未注入 Present 失败或设备丢失，不能用正常退出替代 |
-| A105–106 | UploadManager 和每槽 TransientAllocator 沿用共享运行时。先排空上传和帧槽，再释放外部 Surface，最后销毁 Device。 | 扩容、跨队列与压力复验 |
-| A107 | Presentation 负责初始化 Surface、创建和重建 Swapchain，重置 acquire/signal 和图像状态。Surface 仍由宿主管理。 | 交互 resize、最小化及重建失败 |
-| A108 | FrameContext 仅承载 GPU 对象、槽与提交身份。 | Legacy 消费方逐步接入 |
-| A109–110 | Runtime 直接依赖检查已启用。 | RenderDevice 仍有管线资源及 ImGui，按 Phase 3/6 收尾，尚无独立链接验收 |
-| A111–112 | 无窗口执行转为可选专项。当前验收使用 Demo 隐藏窗口。 | 专项生命周期和其他后端仍需独立证据 |
+| `build.project` | Ninja `all` 全工程构建，产物、CMakeCache 与生成 shader 一并指纹 | 通过（约 100–130 s） |
+| `architecture.rhi` | `tools/check_rhi_boundary.py`，公共层不得泄漏后端类型 | 通过，baseline 缺失警告保留 |
+| `architecture.runtime_boundary` | GPURuntime / FrameContext / FrameScheduler / UploadManager / TransientAllocator 直接依赖与 `waitIdle` | 通过 |
+| `architecture.pass_boundary` | `render/passes` 不得回读渲染器绑定环境 | 通过；`renderer_deref 318/319`、`renderer_include 29/30`、`binding_getter 0/0` 为棘轮上限 |
+| `architecture.imgui` | ImGui pass 不得依赖 `GPUDrivenRenderer` | 通过 |
+| `contract.gpu` / `contract.rt` | GPU 源码合同、RT 信号合同 | 通过（31 项 / 5 项） |
+| `build.runtime.regression` | 以 `DEMO_RUNTIME_REGRESSION_TESTS=ON` 编译 8 个 `tests/render/sm01_*` | 通过（约 100 s） |
+| `test.runtime.regression` | 运行上述 8 个用例，工作目录在检查输出内 | 通过（约 110 s） |
+| `image.bound.vulkan` | 绑定本次 `build.project` 的隐藏窗口 Sponza 第 39 帧，与批准参考零容差比对 | 通过（约 13 s） |
 
-`architecture.runtime_boundary` 检查 GPURuntime、FrameContext、FrameScheduler、UploadManager 和 TransientAllocator 的直接 include，以及显示层引用和 waitIdle。它不检查传递链接。RHI 检查保留原有 baseline 缺失警告。Pass 检查结果为 binding_getter 0、renderer_deref 338、renderer_include 30。
+`image.bound.vulkan` 在本阶段只作**变化检测**：它证明候选没有改变画面，不证明画面正确。当前批准参考 `ed7c1f65…` 记录的帧右区发黑且左墙呈切片状，成因见 `investigations/2026-12-14-windows-vulkan-sponza-dark/`（已排除回读、隐藏窗口、缺失几何，剩光照项未验证）。换参考图必须同时更新 `validation/policies/windows.json` 里的哈希。
 
-见 [Phase 0 样本](../phase0/A002-A003-sponza.md)。当前图像通过，性能观察与跨平台证据仍开放。
+运行前先执行 `python -B -m tools.agent.gates --policy validation/policies/windows.json --state <新目录>`，它会用候选提交建独立 worktree 把上表跑一遍；任一非 PASS 即非零退出。授权合同前不做这一步，会等到整条链跑完才发现门禁本身写错。
+
+状态目录与批准参考放在仓库外：`F:\Temp\mgif-agent`（参考图、脚本）与 `G:\Temp\mgif-agent`（状态目录）、依赖缓存 `G:\Temp\mgif-deps\cache`。候选 worktree 不含 `resources` 子模块，需要场景的检查从 `MGIP_RESOURCES` 暂存。
+
+## 逐项状态
+
+| 编号 | 现有证据（Windows Vulkan） | 尚未闭环 |
+| --- | --- | --- |
+| A101 | 隐藏窗口全链路可跑；事务路径脚本可用 | 事务注入（`--editor-transaction` + `--registry-check`）本阶段没有采集；多后端已移出本阶段 |
+| A102–A104 | `sm01_present_failure`：`A103 REBUILD_REQUESTED` + `A103 READBACK_OK submission=1`，提交在 Present 失败后保留 | **设备丢失注入**未覆盖 |
+| A105–A106 | `sm01_upload_retirement` `A105 words=32`；`sm01_transient_slots` `A106 capacity=4096` | 跨队列上传、扩容压力复验 |
+| A107 | `sm01_presentation_optional` `A107 headless=1 rebuild=1`；`Presentation::rebuild()` 已加 headless 守卫 | 交互 resize 与最小化 |
+| A108 | `sm01_frame_context` `A108 ROTATION_OK`（槽轮转与提交身份） | Legacy 消费方迁移到 FrameContext |
+| A109–A110 | ImGui pass 已与 `GPUDrivenRenderer` 解耦（`architecture.imgui` 通过） | `RenderDevice` 仍持有管线资源与 ImGui；缺独立链接验收 |
+| A111–A112 | `A111 pairs=128 rounds=2`、`A112 pixels=256`、`A110 HEADLESS_OK` | 专项析构顺序断言；其他后端已移出本阶段 |
+
+## 剩余工作（按可验证性排序）
+
+1. **A102–A104 设备丢失注入**：在 RHI 层提供仅测试使用的丢失注入点，用例断言提交令牌不提前完成、资源不提前退休。
+2. **A105–A106 跨队列上传**：用 transfer 队列提交一次上传，断言 graphics 侧读到数据且退休按同队列令牌判定。
+3. **A107 交互 resize / 最小化**：复用 Demo 现有 `--editor-visual-case=V07-dpi-resize` 或真实 `WM_SIZE`，断言 swapchain 重建与图像状态复位。
+4. **A101 事务证据**：在 Vulkan 上采集一次事务运行，核对发布帧、GLB 语义与 PNG 变化检测。
+5. **A108 Legacy 消费方**：把逐个仍传原始帧索引/槽位的调用点改为 `FrameContext`，以 `architecture.runtime_boundary` 与编译为准。
+6. **A109–A110 收尾**：把管线资源与 ImGui 从 `RenderDevice` 拆出，并新增独立链接验收（候选不得通过 `RenderDevice` 传递持有后端内部类型）。
+7. **A111–A112 生命周期**：补一组析构顺序断言（先排空上传与帧槽，再释放外部 Surface，最后销毁 Device）。
+
+已移出本阶段（Phase 3 记录）：macOS Metal 4 运行、D3D12 运行。后者在本机仍卡在 `D3D12 sampler descriptor heap exhausted`，属实机缺陷而非配置问题。
+
+## 历史记录
+
+`533d55d` 基底上的 macOS Metal Release 结果是本阶段早期证据，按原口径保留但不再作为 Gate 条件。`out/p01/…` 等目录属于那次运行，不能记到当前提交上。
