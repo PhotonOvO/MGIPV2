@@ -13,6 +13,9 @@ from tools.validation.bound import CHECK, run_bound
 from tools.agent.core import SCHEMAS, ordered, policy_checks
 from tools.validation.cli import digest, git, preflight, run_case, save
 
+# A failing milestone keeps its evidence and stays retryable, but only this many times.
+MILESTONE_RETRIES = 3
+
 
 def clean(root, sha):
     if git(root, "rev-parse", "HEAD") != sha or git(root, "status", "--porcelain"):
@@ -200,8 +203,20 @@ class Run:
             if self.db.execute("SELECT paused FROM config").fetchone()[0]:
                 return False
             row = self.row(name)
-            if row["status"] in ("EXHAUSTED", "FAILED"):
+            if row["status"] == "EXHAUSTED":
                 return False
+            # A failing milestone is not the candidate's fault to repair: the failing
+            # check may be a gate defect, a fixture drift or an environment change the
+            # implementer cannot touch. Keep it retryable so an owner who fixes the gate
+            # can resume, but bound the retries so an unchanged contract cannot loop.
+            if row["status"] == "FAILED":
+                if task:
+                    return False
+                retries = self.db.execute(
+                    "SELECT count(*) FROM events WHERE task='@milestone' AND status='FAILED'"
+                ).fetchone()[0]
+                if retries >= MILESTONE_RETRIES:
+                    return False
             attempt = row["attempts"]
             sha = row["sha"] or base
             folder = "attempt-" + uuid.uuid4().hex
