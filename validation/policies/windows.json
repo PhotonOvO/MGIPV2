@@ -225,6 +225,27 @@
         "capture/result.json",
         "capture/final.png"
       ]
+    },
+    "runtime.bound.resize": {
+      "timeout": 900,
+      "steps": [
+        [
+          "{python}",
+          "-B",
+          "-m",
+          "tools.validation.bound_windows",
+          "--output",
+          "{out}",
+          "--assets",
+          "F:\\Temp\\mgif-agent\\ref",
+          "--mode",
+          "resize"
+        ]
+      ],
+      "outputs": [
+        "bound.json",
+        "capture/runtime.log"
+      ]
     }
   }
 }

@@ -22,6 +22,7 @@ requires a newly approved reference and hash, which is exactly what the pin in
 validation/policies/windows.json records.
 """
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -153,11 +154,113 @@ def run(root, output, build_folder, reference, reference_sha256, mode="capture",
     return 0 if result["status"] == "PASS" else (2 if result["status"] == "BLOCKED" else 1)
 
 
+RESIZE_CHECK = "runtime.bound.resize"
+RESIZE_SIZES = ((1280, 720), (1600, 900))
+
+
+def _window_for_pid(pid):
+    """Find the demo's window without ever showing it: the hidden window still has an HWND."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid:
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return found[0] if found else None
+
+
+def resize_run(root, output, build_folder, assets):
+    """Resize a hidden window while frames are produced and require a rebuild per size."""
+    import ctypes
+    from ctypes import wintypes
+
+    output.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    sha = git(root, "rev-parse", "HEAD")
+    result = dict(check=RESIZE_CHECK, sha=sha, platform=sys.platform, status="FAIL",
+                  commands=[], artifacts={}, reason=None)
+    sandbox = output / "runtime"
+    try:
+        exe_hash = verify_build(root, build_folder, sha)
+        result["exe_sha256"] = exe_hash
+        manifest = json.loads((assets / "assets.json").read_text(encoding="utf8"))
+        result["status"] = "BLOCKED"
+        result["assets"] = stage_assets(resources_root(), manifest, sandbox / "resources")
+        result["status"] = "FAIL"
+        scene = sandbox / "resources" / "GLTF_Sponza/sponza.gltf"
+        argv = [str(build_folder / "build" / "Demo.exe"), "--backend=vulkan",
+                "--automation=csm-translate-stop", "--fixed-dt=0.0166666667",
+                "--warmup-frames=8", "--motion-frames=180", "--hold-frames=8",
+                "--taa", "--no-ddgi", "--no-ui", "--hidden-window", "--auto-exit",
+                "--scene=" + str(scene),
+                "--metrics-output=" + str(output / "capture" / "metrics.json")]
+        (output / "capture").mkdir()
+        log = output / "capture" / "runtime.log"
+        with log.open("wb") as stream:
+            proc = subprocess.Popen(argv, cwd=sandbox, stdout=stream,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            hwnd = None
+            deadline = time.monotonic() + 60
+            while hwnd is None and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.25)
+                hwnd = _window_for_pid(proc.pid)
+            result["hwnd"] = bool(hwnd)
+            driven = []
+            if hwnd is None:
+                raise ValueError("demo produced no window to resize")
+            for width, height in RESIZE_SIZES:
+                if proc.poll() is not None:
+                    raise ValueError("demo exited before the resize sequence completed")
+                user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, width, height, 0x0004)
+                driven.append((width, height))
+                time.sleep(1.5)
+            code = proc.wait(timeout=180)
+        result["commands"].append(dict(argv=argv, exit_code=code, log="capture/runtime.log",
+                                       cwd=str(sandbox)))
+        text = log.read_text(encoding="utf8", errors="replace")
+        if code != 0:
+            raise ValueError("resize run exited " + str(code))
+        if "Validation Error" in text or "VUID-" in text:
+            raise ValueError("validation layer reported an error during the resize run")
+        rebuilt = re.findall(r"Swapchain rebuilt after rebuild request: (\d+)x(\d+)", text)
+        seen = [(int(w), int(h)) for w, h in rebuilt]
+        missing = [size for size in driven if size not in seen]
+        result["driven"] = driven
+        result["rebuilt"] = seen
+        if missing:
+            raise ValueError("no rebuild recorded for " + repr(missing))
+        if "hidden (batch render)" not in text:
+            raise ValueError("resize run did not use the hidden window path")
+        verify_build(root, build_folder, sha)
+        result["status"] = "PASS"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result["reason"] = str(exc)
+    result["seconds"] = time.monotonic() - start
+    for name in ("capture/runtime.log", "capture/metrics.json"):
+        if (output / name).is_file():
+            result["artifacts"][name] = digest(output / name)
+    save(output / "bound.json", result)
+    print(json.dumps({k: result[k] for k in ("check", "status", "reason", "rebuilt")}))
+    return 0 if result["status"] == "PASS" else (2 if result["status"] == "BLOCKED" else 1)
+
+
 def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("capture", "transaction"), default="capture")
+    parser.add_argument("--mode", choices=("capture", "transaction", "resize"), default="capture")
     parser.add_argument("--build-result", type=Path,
                         help="sealed build.project directory; defaults to the sibling check directory")
     parser.add_argument("--reference", type=Path)
@@ -170,12 +273,14 @@ def main(argv=None):
     # The orchestrator gives each check its own directory under the attempt root, so the
     # project build of the same attempt is always the sibling build.project.
     build = (args.build_result or output.parent / "build.project").resolve()
-    if args.mode == "capture" and not (args.reference and args.reference_sha256):
+    if args.mode in ("capture", "resize") and args.mode == "capture" and not (args.reference and args.reference_sha256):
         parser.error("--reference and --reference-sha256 are required for --mode capture")
     reference = args.reference.resolve() if args.reference else None
     assets = args.assets.resolve() if args.assets else (reference.parent if reference else None)
     if assets is None:
         parser.error("--assets is required when no --reference is given")
+    if args.mode == "resize":
+        return resize_run(Path.cwd().resolve(), output, build, assets)
     return run(Path.cwd().resolve(), output, build, reference, args.reference_sha256,
                args.mode, assets)
 
