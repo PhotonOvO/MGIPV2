@@ -97,7 +97,8 @@ def run(root, output, build_folder, reference, reference_sha256, mode="capture",
     output.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     sha = git(root, "rev-parse", "HEAD")
-    result = dict(check=CHECK, sha=sha, platform=sys.platform, status="FAIL",
+    result = dict(check=TRANSACTION_CHECK if mode == "transaction" else CHECK,
+                  sha=sha, platform=sys.platform, status="FAIL",
                   commands=[], artifacts={}, reason=None)
     sandbox = output / "runtime"
     try:
