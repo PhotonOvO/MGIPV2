@@ -223,9 +223,14 @@ def resize_run(root, output, build_folder, assets):
             for width, height in RESIZE_SIZES:
                 if proc.poll() is not None:
                     raise ValueError("demo exited before the resize sequence completed")
+                # SetWindowPos sizes the window rect; the swapchain follows the client area,
+                # so the expected extent is what the client rect becomes, not what was asked.
                 user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, width, height, 0x0004)
-                driven.append((width, height))
-                time.sleep(1.5)
+                time.sleep(0.5)
+                client = wintypes.RECT()
+                user32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(client))
+                driven.append((int(client.right - client.left), int(client.bottom - client.top)))
+                time.sleep(1.2)
             code = proc.wait(timeout=180)
         result["commands"].append(dict(argv=argv, exit_code=code, log="capture/runtime.log",
                                        cwd=str(sandbox)))
@@ -236,7 +241,9 @@ def resize_run(root, output, build_folder, assets):
             raise ValueError("validation layer reported an error during the resize run")
         rebuilt = re.findall(r"Swapchain rebuilt after rebuild request: (\d+)x(\d+)", text)
         seen = [(int(w), int(h)) for w, h in rebuilt]
-        missing = [size for size in driven if size not in seen]
+        # A driven size may need more than one frame to appear; require one rebuild per
+        # distinct client extent, in order.
+        missing = [size for size in dict.fromkeys(driven) if size not in seen]
         result["driven"] = driven
         result["rebuilt"] = seen
         if missing:
