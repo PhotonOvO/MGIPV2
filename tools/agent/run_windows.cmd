@@ -7,8 +7,8 @@ rem sets that environment, pins the dependency cache used to seed each attempt's
 rem directory, and forwards every argument to tools.agent.orchestrator.
 rem
 rem Usage:
-rem   tools\agent\run_windows.cmd plan --plan roadmap\agent\phase1.json --policy validation\policies\windows.json --state G:\Temp\mgif-agent\p1-001
-rem   tools\agent\run_windows.cmd run  --plan roadmap\agent\phase1.json --policy validation\policies\windows.json --state G:\Temp\mgif-agent\p1-001
+rem   tools\agent\run_windows.cmd plan --plan roadmap\agent\phase1.json --policy validation\policies\windows.json --state F:\Temp\mgif-agent\p1-001
+rem   tools\agent\run_windows.cmd run  --plan roadmap\agent\phase1.json --policy validation\policies\windows.json --state F:\Temp\mgif-agent\p1-001
 rem
 rem Overridable environment:
 rem   MGIF_TOOLCHAIN_SETUP   - batch file that initialises the toolchain (default: VS 2022 VsDevCmd)

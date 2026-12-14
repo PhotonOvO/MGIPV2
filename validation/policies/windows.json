@@ -191,7 +191,7 @@
           "-m",
           "tools.validation.bound_windows",
           "--reference",
-          "G:\\Temp\\mgif-agent\\ref\\sponza-frame39-vulkan.png",
+          "F:\\Temp\\mgif-agent\\ref\\sponza-frame39-vulkan.png",
           "--reference-sha256",
           "ed7c1f653290c25c7e041a31baad8989aec298dd6dd9074df69367be92c17526",
           "--output",
