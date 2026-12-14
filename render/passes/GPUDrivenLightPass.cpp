@@ -67,11 +67,6 @@ namespace demo
 
 		rhi::TextureViewHandle outputViewHandle = frameTargets->surface.sceneColorHdrView;
 		const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;
-		if (outputViewHandle.isNull())
-		{
-			context.commandBuffer->endEvent();
-			return;
-		}
 
 		rhi::RenderTargetDesc colorTarget{
 			.texture = {},
