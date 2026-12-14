@@ -35,8 +35,11 @@ from tools.validation.image import compare
 from tools.validation.project import build_inventory
 
 CHECK = "image.bound.vulkan"
-ASSETS = ("GLTF_Sponza/sponza.gltf", "GLTF_Sponza/sponza.bin",
-          "environment/lilienstein_4k.ktx2")
+# The profile is the whole GLTF_Sponza tree (minus decoder caches) plus the IBL the
+# fixed scene uses. The approved manifest lists every file, so staging cannot pick up
+# a new texture without a new approved manifest.
+REQUIRED_ASSETS = ("GLTF_Sponza/sponza.gltf", "GLTF_Sponza/sponza.bin",
+                   "environment/lilienstein_4k.ktx2")
 
 
 def resources_root():
@@ -72,10 +75,12 @@ def stage_assets(source, manifest, destination):
     """Copy only the approved profile and prove each file still has its pinned hash."""
     if destination.exists():
         raise ValueError("asset staging directory already exists")
-    for name in ASSETS:
-        expected = manifest.get(name)
+    if not isinstance(manifest, dict) or not set(REQUIRED_ASSETS) <= manifest.keys():
+        raise ValueError("approved manifest is incomplete")
+    for name in sorted(manifest):
+        expected = manifest[name]
         src = source / name
-        if not expected or src.resolve() != src or not src.is_file():
+        if src.resolve() != src or not src.is_file() or "Cache" in src.parts:
             raise ValueError("missing approved asset: " + name)
         if digest(src) != expected:
             raise ValueError("asset does not match its approved hash: " + name)
@@ -84,7 +89,7 @@ def stage_assets(source, manifest, destination):
         shutil.copyfile(src, target)
         if digest(target) != expected:
             raise ValueError("staged asset hash mismatch: " + name)
-    return {name: manifest[name] for name in ASSETS}
+    return dict(manifest)
 
 
 def run(root, output, build_folder, reference, reference_sha256):
