@@ -130,6 +130,35 @@
 - 建议测试：把 `runtime.bound.transaction` 纳入门禁；断言该运行 `status=PASS` 且 validation 层无输出。
   单测层面：对 `inferProducerAccess(HazardFlags::readBeforeWrite, StageFlags::transfer)` 断言结果不含任何 `SHADER_*_READ` 位。
 
+## E-010 · `near-miss` · 门禁实现违反无人值守定义
+
+- 时间：2026-12-14 16:5x
+- 阶段：gate-config（尝试为 A107 交互 resize 取证）
+- 触发点：`F:/Temp/mgif-agent/resize_test.ps1`
+- 症状：脚本启动 Demo 时**漏了 `--hidden-window`**，弹出可见窗口，再用 `SetWindowPos` / `ShowWindow`
+  从外部戳进程窗口；随后 `Command aborted`，没有任何证据产出
+- 分类：`gate-defect`（门禁实现与"无人值守 = 隐藏窗口"的定义冲突，且依赖外部窗口操作这种不可靠手段）
+- 是否阻断：`near-miss`（未进入任何链，也没有污染仓库）
+- 证据：`F:/Temp/mgif-agent/resize_test.ps1`（无 `--hidden-window`）；`tools/validation/capture.py` 的 argv 恒带 `--hidden-window`
+- 正确做法：隐藏窗口同样有真实 HWND，`WM_SIZE` 照常触发；resize 应作为 Demo 自动化参数的一部分脚本化驱动，
+  不得在外部显示窗口再戳它
+- 建议测试：断言任何门禁启动的 Demo 进程 argv 含 `--hidden-window`；断言门禁脚本不调用显示类 Win32 API
+  （`ShowWindow` / `SetForegroundWindow`）
+
+## E-011 · `near-miss` · planner 提案只加 API 不迁移消费者
+
+- 时间：2026-12-14 16:4x
+- 阶段：plan
+- 触发点：`tools/agent/planner.py`（A108 方向，第二轮已读文件内容）
+- 症状：提案给 `UploadManager` 新增 `graphicsRecordingSlot(const FrameContext&)` 重载，但没有任何调用点改用；
+  A108 要的是"把 Legacy 消费方接进 FrameContext"，新增一个无消费者的重载反而扩大了 API 表面
+- 分类：`model-grounding`（提案技术上属实，但方向与目标相反）
+- 是否阻断：`near-miss`（在授权前被我驳回，未进入链）
+- 证据：`/tmp/plan-a108.json`；`render/GPUDrivenRenderer.cpp:12051` 的 5 个调用点都只有 `rhi::CommandBuffer&`，
+  重载无法被消费
+- 建议测试：给 planner 一条"迁移消费者"类目标，断言提案中至少有一个既有签名被删除或替换、且
+  `allowed_paths` 覆盖调用点文件；只新增重载的提案应被拒绝
+
 ---
 
 ## 维护约定
