@@ -651,3 +651,13 @@ a shape exceeding the remaining batch budget is skipped in full.
 Set `MGIP_DEBUG_DRAW_SMOKE=shapes` for the geometry and label gallery.
 `MGIP_DEBUG_DRAW_SMOKE=shapes-xray` changes the depth mode of the distant
 test box so it can be compared against the scene-occluded result.
+
+## Windows 无人值守 worker
+
+- 启动入口是 `tools/agent/run_windows.cmd`；它进入 VS 2022 x64 开发者环境，固定 `MGIP_DEPENDENCY_CACHE` 和 `MGIP_RESOURCES`，并把全部参数转发给 `tools.agent.orchestrator`。
+- worker 策略为 `validation/policies/windows.json`，其中只包含可在此 worker 上运行的检查；因此 `validation/policies/local.json` 中的 macOS Metal smoke/image 与 Windows Vulkan smoke 条目保持阻塞，而不是静默通过。
+- 每个任务都先运行 `build.project`，因为 orchestrator 会将其前置。
+- `test.runtime.regression` 构建由 `DEMO_RUNTIME_REGRESSION_TESTS` 控制的八个 `tests/render/sm01_*` 可执行文件，并以检查输出内的工作目录运行它们，以保持 checkout 干净。
+- `image.bound.vulkan` 将隐藏窗口的 Sponza 第 39 帧捕获绑定到同一 attempt 已封存的 `build.project`，按固定哈希从 `MGIP_RESOURCES` 暂存 profile 资产，并要求与策略中由 SHA-256 固定的已批准参考 PNG 零容忍匹配。
+- 此 worker 上当前批准的参考记录的画面右区为黑色且内容发生剪切，因此该检查能发现渲染变化，但在 dump 缺陷修复并替换参考之前并不证明图像正确。
+- 三种失败不能互相抵扣：绿色里程碑需要每个列出的检查通过，而 FAILED 里程碑是终态，需要新的状态目录。
