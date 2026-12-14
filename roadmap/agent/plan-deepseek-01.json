@@ -1,0 +1,50 @@
+{
+  "milestone": "PHASE1_PRESENT_LIGHT_GATES",
+  "tasks": [
+    {
+      "id": "P1-101",
+      "objective": "In render/Presentation.cpp replace exactly this text: `void Presentation::rebuild()\\n{\\n  swapchain->rebuild();\\n  currentImageIndex = 0;\\n  resetAcquisition();\\n  resetImageStates();\\n}` with exactly: `void Presentation::rebuild()\\n{\\n  currentImageIndex = 0;\\n  resetAcquisition();\\n  if(swapchain == nullptr)\\n  {\\n    imageStates.clear();\\n    return;\\n  }\\n  swapchain->rebuild();\\n  resetImageStates();\\n}`. Keep the two-space indentation and the existing member names `swapchain`, `imageStates`, `currentImageIndex` and the existing calls `resetAcquisition()` / `resetImageStates()`; this matches the headless handling already used by `Presentation::adopt(std::unique_ptr<rhi::Swapchain> chain, bool vsync)` in the same file and the header comment 'A Presentation with no swapchain is headless'. Change no other line in render/Presentation.cpp.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/Presentation.cpp"
+      ],
+      "context": [
+        "render/Presentation.h",
+        "render/FrameContext.h"
+      ],
+      "required_checks": [
+        "build.runtime.regression",
+        "test.runtime.regression"
+      ],
+      "max_repairs": 1
+    },
+    {
+      "id": "P1-102",
+      "objective": "In render/passes/GPUDrivenLightPass.cpp, inside `void GPUDrivenLightPass::execute(const PassContext& context) const`, delete the redundant second null check that follows the line `const rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;`. Precisely, replace this text (two-tab indentation, immediately preceded by the `extent` line and followed by one blank line): `\\n\\t\\tif (outputViewHandle.isNull())\\n\\t\\t{\\n\\t\\t\\tcontext.commandBuffer->endEvent();\\n\\t\\t\\treturn;\\n\\t\\t}\\n` with a single blank line, so the file reads `\\t\\tconst rhi::Extent2D extent = frameTargets->surface.sceneDepthExtent;` then one blank line then `\\t\\trhi::RenderTargetDesc colorTarget{`. The removed condition is dead: the function already returned earlier when `frameTargets == nullptr || frameTargets->surface.sceneColorHdrView.isNull()`, and `outputViewHandle` is still used by `.view = outputViewHandle` in the `rhi::RenderTargetDesc colorTarget` initializer, so no rendering behaviour changes. Change no other line in the file.",
+      "dependencies": [],
+      "allowed_paths": [
+        "render/passes/GPUDrivenLightPass.cpp"
+      ],
+      "context": [
+        "render/passes/GPUDrivenLightPass.h",
+        "render/FrameContext.h"
+      ],
+      "required_checks": [
+        "build.runtime.regression",
+        "architecture.pass_boundary"
+      ],
+      "max_repairs": 1
+    }
+  ],
+  "milestone_checks": [
+    "build.runtime.regression",
+    "test.runtime.regression",
+    "image.bound.vulkan",
+    "architecture.runtime_boundary",
+    "architecture.pass_boundary"
+  ],
+  "base": "bfe43e5feaa4c9b7f6809545a1eb0922b8276f1a",
+  "authorized": true,
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-flash-responses"
+}
