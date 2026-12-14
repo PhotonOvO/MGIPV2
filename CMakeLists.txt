@@ -199,6 +199,7 @@ endif()
 
 option(DEMO_RHI_CONTRACT_ONLY "Build only dependency-free public/backend RHI contract targets" OFF)
 option(DEMO_EDITOR_CORE_ONLY "Build only the dependency-free scene editor core and its CPU tests" OFF)
+option(DEMO_RUNTIME_REGRESSION_TESTS "Build opt-in SM01 runtime regression executables" OFF)
 # The configured acceptance audit requires an external Ninja build tree.
 # Normal IDE builds omit it; acceptance presets explicitly enable it.
 option(DEMO_SKIP_EDITOR_DEPENDENCY_PREFLIGHT
@@ -2943,6 +2944,35 @@ else()
   endif()
 endif()
 # Keep the registry model runnable on desktop checkouts without the full editor test suite.
+if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
+  add_executable(sm01_frame_context_tests tests/render/sm01_frame_context.cpp)
+  target_link_libraries(sm01_frame_context_tests PRIVATE demo_core)
+  add_executable(sm01_headless_compute_tests tests/render/sm01_headless_compute.cpp)
+  target_link_libraries(sm01_headless_compute_tests PRIVATE demo_core)
+  add_executable(sm01_offscreen_graphics_tests tests/render/sm01_offscreen_graphics.cpp)
+  target_link_libraries(sm01_offscreen_graphics_tests PRIVATE demo_core)
+  add_executable(sm01_present_failure_tests tests/render/sm01_present_failure.cpp)
+  target_link_libraries(sm01_present_failure_tests PRIVATE demo_core)
+  add_executable(sm01_presentation_optional_tests tests/render/sm01_presentation_optional.cpp)
+  target_link_libraries(sm01_presentation_optional_tests PRIVATE demo_core)
+  add_executable(sm01_runtime_ownership_tests tests/render/sm01_runtime_ownership.cpp)
+  target_link_libraries(sm01_runtime_ownership_tests PRIVATE demo_core)
+  add_executable(sm01_transient_slots_tests tests/render/sm01_transient_slots.cpp)
+  target_link_libraries(sm01_transient_slots_tests PRIVATE demo_core)
+  add_executable(sm01_upload_retirement_tests tests/render/sm01_upload_retirement.cpp)
+  target_link_libraries(sm01_upload_retirement_tests PRIVATE demo_core)
+  add_custom_target(runtime_regression_tests DEPENDS
+    sm01_frame_context_tests
+    sm01_headless_compute_tests
+    sm01_offscreen_graphics_tests
+    sm01_present_failure_tests
+    sm01_presentation_optional_tests
+    sm01_runtime_ownership_tests
+    sm01_transient_slots_tests
+    sm01_upload_retirement_tests
+  )
+endif()
+
 if(NOT ANDROID AND NOT DEMO_PLATFORM_IOS)
   add_executable(gpu_scene_registry_model_tests tests/gpu_scene_registry_model_tests.cpp)
   target_link_libraries(gpu_scene_registry_model_tests PRIVATE demo_core)
