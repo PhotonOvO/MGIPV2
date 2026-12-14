@@ -214,6 +214,8 @@
           "tools.validation.bound_windows",
           "--output",
           "{out}",
+          "--assets",
+          "F:\\Temp\\mgif-agent\\ref",
           "--mode",
           "transaction"
         ]

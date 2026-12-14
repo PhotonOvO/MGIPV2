@@ -93,7 +93,7 @@ def stage_assets(source, manifest, destination):
     return dict(manifest)
 
 
-def run(root, output, build_folder, reference, reference_sha256, mode="capture"):
+def run(root, output, build_folder, reference, reference_sha256, mode="capture", assets=None):
     output.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     sha = git(root, "rev-parse", "HEAD")
@@ -103,7 +103,8 @@ def run(root, output, build_folder, reference, reference_sha256, mode="capture")
     try:
         exe_hash = verify_build(root, build_folder, sha)
         result["exe_sha256"] = exe_hash
-        manifest = json.loads((reference.parent / "assets.json").read_text(encoding="utf8"))
+        manifest_source = reference.parent if reference else assets
+        manifest = json.loads((manifest_source / "assets.json").read_text(encoding="utf8"))
         result["status"] = "BLOCKED"
         result["assets"] = stage_assets(resources_root(), manifest, sandbox / "resources")
         result["status"] = "FAIL"
@@ -159,6 +160,8 @@ def main(argv=None):
     parser.add_argument("--build-result", type=Path,
                         help="sealed build.project directory; defaults to the sibling check directory")
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--assets", type=Path,
+                        help="directory holding the approved assets.json (default: reference directory)")
     parser.add_argument("--reference-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -169,7 +172,11 @@ def main(argv=None):
     if args.mode == "capture" and not (args.reference and args.reference_sha256):
         parser.error("--reference and --reference-sha256 are required for --mode capture")
     reference = args.reference.resolve() if args.reference else None
-    return run(Path.cwd().resolve(), output, build, reference, args.reference_sha256, args.mode)
+    assets = args.assets.resolve() if args.assets else (reference.parent if reference else None)
+    if assets is None:
+        parser.error("--assets is required when no --reference is given")
+    return run(Path.cwd().resolve(), output, build, reference, args.reference_sha256,
+               args.mode, assets)
 
 
 if __name__ == "__main__":
