@@ -1,0 +1,36 @@
+{
+  "milestone": "P1-BARRIER-TX",
+  "authorized": true,
+  "base": "55c787109096f8a47c3b50ae7db33f78943fbb8a",
+  "model": "deepseek/deepseek-v4-flash-responses",
+  "review_model": "deepseek/deepseek-v4-flash-responses",
+  "tasks": [
+    {
+      "id": "P1-B01",
+      "objective": "In rhi/vulkan/VulkanBarrierConversions.h, inside `inferProducerAccess`, replace exactly this text:\n`  if(hasHazard(hazards, HazardFlags::readBeforeWrite))\n    return VK_ACCESS_2_MEMORY_READ_BIT |\n           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |\n           VK_ACCESS_2_SHADER_STORAGE_READ_BIT;`\nwith exactly:\n`  if(hasHazard(hazards, HazardFlags::readBeforeWrite))\n  {\n    // srcAccessMask must be supported by srcStageMask, so the shader read bits only\n    // appear when a shader stage can actually produce them.\n    VkAccessFlags2 out = VK_ACCESS_2_MEMORY_READ_BIT;\n    if(hasStage(producerStages, StageFlags::compute) ||\n       hasStage(producerStages, StageFlags::vertexShader) ||\n       hasStage(producerStages, StageFlags::fragmentShader))\n      out |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;\n    return out;\n  }`\nKeep the existing two-space indentation and the surrounding code unchanged. Do not touch any other function, the inferConsumerAccess helper, or any other file.",
+      "dependencies": [],
+      "allowed_paths": [
+        "rhi/vulkan/VulkanBarrierConversions.h"
+      ],
+      "context": [
+        "rhi/RHIStageBarrier.h",
+        "ErrorLog.md"
+      ],
+      "required_checks": [
+        "build.runtime.regression",
+        "runtime.bound.transaction"
+      ],
+      "max_repairs": 2
+    }
+  ],
+  "milestone_checks": [
+    "architecture.rhi",
+    "architecture.runtime_boundary",
+    "architecture.pass_boundary",
+    "contract.gpu",
+    "contract.rt",
+    "test.runtime.regression",
+    "image.bound.vulkan",
+    "runtime.bound.transaction"
+  ]
+}
