@@ -48,9 +48,16 @@ namespace demo::rhi::vulkan {
   HazardFlags hazards, StageFlags producerStages) noexcept
 {
   if(hasHazard(hazards, HazardFlags::readBeforeWrite))
-    return VK_ACCESS_2_MEMORY_READ_BIT |
-           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-           VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+  {
+    // srcAccessMask must be supported by srcStageMask, so the shader read bits only
+    // appear when a shader stage can actually produce them.
+    VkAccessFlags2 out = VK_ACCESS_2_MEMORY_READ_BIT;
+    if(hasStage(producerStages, StageFlags::compute) ||
+       hasStage(producerStages, StageFlags::vertexShader) ||
+       hasStage(producerStages, StageFlags::fragmentShader))
+      out |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    return out;
+  }
   VkAccessFlags2 out = 0;
   if(hasStage(producerStages, StageFlags::transfer)) out |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
   if(hasStage(producerStages, StageFlags::compute) ||
