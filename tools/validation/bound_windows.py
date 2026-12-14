@@ -134,13 +134,18 @@ def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--build-result", type=Path, required=True)
+    parser.add_argument("--build-result", type=Path,
+                        help="sealed build.project directory; defaults to the sibling check directory")
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--reference-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    return run(Path.cwd().resolve(), args.output.resolve(), args.build_result.resolve(),
-               args.reference.resolve(), args.reference_sha256)
+    output = args.output.resolve()
+    # The orchestrator gives each check its own directory under the attempt root, so the
+    # project build of the same attempt is always the sibling build.project.
+    build = (args.build_result or output.parent / "build.project").resolve()
+    return run(Path.cwd().resolve(), output, build, args.reference.resolve(),
+               args.reference_sha256)
 
 
 if __name__ == "__main__":
