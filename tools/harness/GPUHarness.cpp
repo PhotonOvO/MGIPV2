@@ -262,7 +262,7 @@ void runUploadManager(demo::GPURuntime& runtime)
                                              .memoryUsage = MemoryUsage::gpuToCpu});
   require(target && readback, "upload-manager buffer allocation failed");
 
-  runtime.uploadManager.stageAndExecuteTransfer(
+  const rhi::SubmissionToken upload = runtime.uploadManager.stageAndExecuteTransfer(
       std::as_bytes(std::span{pattern}),
       [&](CommandBuffer& command, const demo::UploadManager::StagingSlice& slice)
       {
@@ -270,13 +270,15 @@ void runUploadManager(demo::GPURuntime& runtime)
         copy->copyBuffer(slice.buffer, slice.offset, target, 0, slice.size);
         command.endEncoding();
       });
-  runtime.uploadManager.flush(true);
+  require(upload.isValid(), "upload-manager upload did not return a token");
 
   auto& command = frames.beginFrame();
   auto* copy = command.beginComputePass();
   copy->copyBuffer(target, 0, readback, 0, sizeof(pattern));
   command.endEncoding();
-  const auto token = frames.submitFrame(command);
+  const auto token = frames.submitFrame(
+      command, rhi::SubmitWaitPoint{.submission = upload,
+                                    .stage = rhi::SubmitStage::transfer});
   require(token.isValid(), "upload-manager submit failed");
   frames.waitForFrame(0);
   require(queue.isComplete(token), "upload-manager submission incomplete");

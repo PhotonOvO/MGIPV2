@@ -62,7 +62,11 @@ void runUploadRetirement(demo::GPURuntime& runtime)
        .memoryUsage = rhi::MemoryUsage::gpuToCpu});
   require(target && readback, "upload-retirement buffer allocation failed");
 
-  runtime.uploadManager.stageAndExecuteTransfer(
+  // A105: the upload is submitted on the transfer queue and observed only through
+  // the returned submission token. No CPU flush is allowed here: the graphics
+  // submit must wait on that token, so the readback is ordered by the queues and
+  // not by a host-side block.
+  const rhi::SubmissionToken upload = runtime.uploadManager.stageAndExecuteTransfer(
       std::as_bytes(std::span{pattern}),
       [&](rhi::CommandBuffer& command, const demo::UploadManager::StagingSlice& slice)
       {
@@ -71,7 +75,14 @@ void runUploadRetirement(demo::GPURuntime& runtime)
         copy->copyBuffer(slice.buffer, slice.offset, target, 0, slice.size);
         command.endEncoding();
       });
-  runtime.uploadManager.flush(true);
+  require(upload.isValid(), "upload submission did not return a token");
+  rhi::Queue* const transferQueue = device.getQueue(rhi::QueueClass::transfer);
+  const bool transferUsed = runtime.uploadManager.transferExecutionQueueClass()
+                            == rhi::QueueClass::transfer;
+  rhi::Queue* const uploadQueue = transferUsed ? transferQueue : &queue;
+  require(uploadQueue != nullptr, "upload-retirement queue lookup failed");
+  require(upload.queue == uploadQueue->identity(),
+          "upload-retirement upload used the wrong queue");
 
   rhi::CommandBuffer& command = frames.beginFrame();
   auto* copy = command.beginComputePass();
@@ -79,7 +90,9 @@ void runUploadRetirement(demo::GPURuntime& runtime)
   copy->copyBuffer(target, 0, readback, 0, sizeof(pattern));
   command.endEncoding();
 
-  const rhi::SubmissionToken receipt = frames.submitFrame(command);
+  const rhi::SubmissionToken receipt = frames.submitFrame(
+      command, rhi::SubmitWaitPoint{.submission = upload,
+                                    .stage = rhi::SubmitStage::transfer});
   require(receipt.isValid(), "upload-retirement submit failed");
   require(receipt.queue == queue.identity(), "upload-retirement submit used wrong queue");
 
@@ -89,6 +102,7 @@ void runUploadRetirement(demo::GPURuntime& runtime)
 
   frames.waitForFrame(0);
   require(queue.isComplete(receipt), "upload-retirement submission incomplete");
+  require(uploadQueue->isComplete(upload), "upload-retirement upload token incomplete");
   device.collectGarbage();
 
   auto stale = device.mapBufferRange(
