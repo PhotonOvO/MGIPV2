@@ -121,15 +121,15 @@ std::optional<uint32_t> UploadManager::graphicsRecordingSlot(const rhi::CommandB
   return m_graphics.nextSlot;
 }
 
-void UploadManager::executeTransfer(
+rhi::SubmissionToken UploadManager::executeTransfer(
   const std::function<void(rhi::CommandBuffer&)>& record)
 {
   Channel& channel = m_transfer.queue != nullptr ? m_transfer : m_graphics;
-  executeOn(channel, record,
-            channel.queueClass == rhi::QueueClass::transfer
-              ? "UploadManager.Transfer"
-              : "UploadManager.TransferFallback",
-            channel.queueClass == rhi::QueueClass::transfer);
+  return executeOn(channel, record,
+                   channel.queueClass == rhi::QueueClass::transfer
+                     ? "UploadManager.Transfer"
+                     : "UploadManager.TransferFallback",
+                   false);
 }
 
 UploadManager::Slot& UploadManager::prepareSlot(Channel& channel)
@@ -178,7 +178,7 @@ void UploadManager::ensureStagingCapacity(
   slot.stagingCapacity = capacity;
 }
 
-void UploadManager::submitSlot(
+rhi::SubmissionToken UploadManager::submitSlot(
   Channel& channel, Slot& slot, const char* debugLabel, bool waitAfterSubmit)
 {
   slot.commandBuffer->end();
@@ -193,6 +193,7 @@ void UploadManager::submitSlot(
     channel.queue->wait(slot.submission);
   channel.nextSlot = (channel.nextSlot + 1u)
     % static_cast<uint32_t>(channel.slots.size());
+  return slot.submission;
 }
 
 rhi::SubmissionToken UploadManager::executeOn(
@@ -210,7 +211,7 @@ rhi::SubmissionToken UploadManager::executeOn(
   return slot.submission;
 }
 
-void UploadManager::stageAndExecuteTransfer(
+rhi::SubmissionToken UploadManager::stageAndExecuteTransfer(
   std::span<const std::byte> data,
   const std::function<void(rhi::CommandBuffer&, const StagingSlice&)>& record)
 {
@@ -230,12 +231,12 @@ void UploadManager::stageAndExecuteTransfer(
   slot.commandBuffer->begin(*slot.allocator);
   record(*slot.commandBuffer,
          StagingSlice{slot.stagingBuffer, 0, data.size()});
-  submitSlot(
+  return submitSlot(
     channel, slot,
     channel.queueClass == rhi::QueueClass::transfer
       ? "UploadManager.StagedTransfer"
       : "UploadManager.StagedTransferFallback",
-    channel.queueClass == rhi::QueueClass::transfer);
+    false);
 }
 
 void UploadManager::flush(bool waitForCompletion)

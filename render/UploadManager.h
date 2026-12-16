@@ -37,8 +37,8 @@ public:
   rhi::SubmissionToken execute(const std::function<void(rhi::CommandBuffer&)>& record);
   // Available only inside the graphics recording callback, after prepareSlot waited.
   [[nodiscard]] std::optional<uint32_t> graphicsRecordingSlot(const rhi::CommandBuffer& cmd) const;
-  void executeTransfer(const std::function<void(rhi::CommandBuffer&)>& record);
-  void stageAndExecuteTransfer(
+  rhi::SubmissionToken executeTransfer(const std::function<void(rhi::CommandBuffer&)>& record);
+  rhi::SubmissionToken stageAndExecuteTransfer(
     std::span<const std::byte> data,
     const std::function<void(rhi::CommandBuffer&, const StagingSlice&)>& record);
   void flush(bool waitForCompletion);
@@ -70,8 +70,8 @@ private:
   void destroyChannel(Channel& channel);
   Slot& prepareSlot(Channel& channel);
   void ensureStagingCapacity(Slot& slot, uint64_t requiredCapacity);
-  void submitSlot(Channel& channel, Slot& slot, const char* debugLabel,
-                  bool waitAfterSubmit);
+  rhi::SubmissionToken submitSlot(Channel& channel, Slot& slot, const char* debugLabel,
+                                  bool waitAfterSubmit);
   rhi::SubmissionToken executeOn(Channel& channel,
                  const std::function<void(rhi::CommandBuffer&)>& record,
                  const char* debugLabel, bool waitAfterSubmit);
