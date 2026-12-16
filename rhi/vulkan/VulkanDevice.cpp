@@ -209,6 +209,11 @@ namespace demo::rhi::vulkan
 		m_computeQueueApi->setQueueRegistry(queueRegistry);
 		m_transferQueueApi->setQueueRegistry(queueRegistry);
 
+		m_deviceLost = false;
+		m_graphicsQueueApi->setDeviceLostState(&m_deviceLost);
+		m_computeQueueApi->setDeviceLostState(&m_deviceLost);
+		m_transferQueueApi->setDeviceLostState(&m_deviceLost);
+
 		// VMA allocator — created and owned backend-internally (RDEV-06).
 		{
 			VmaAllocatorCreateInfo allocatorInfo{
@@ -236,6 +241,7 @@ namespace demo::rhi::vulkan
 	void VulkanDevice::deinit()
 	{
 		VKDEMO_CPU_SCOPE("RHI.Vulkan.Device.Deinit");
+		m_deviceLost = false;
 		if (m_device != VK_NULL_HANDLE)
 		{
 			const VkResult idleResult = vkDeviceWaitIdle(m_device);
@@ -400,6 +406,26 @@ namespace demo::rhi::vulkan
 	{
 		processRetirements();
 	}
+
+	void VulkanDevice::injectDeviceLost()
+	{
+		m_deviceLost = true;
+	}
+
+	void VulkanDevice::clearDeviceLost()
+	{
+		m_deviceLost = false;
+	}
+
+	bool VulkanDevice::isDeviceLost() const noexcept
+	{
+		return m_deviceLost;
+	}
+
+	uint64_t VulkanDevice::pendingRetirementCount() const noexcept
+	{
+		return static_cast<uint64_t>(m_pendingRetirements.size());
+	}
 	void VulkanDevice::initSurface(Surface& surface, const WindowHandle& window)
 	{
 		ensure(m_instance != VK_NULL_HANDLE && m_physicalDevice != VK_NULL_HANDLE,
@@ -469,6 +495,10 @@ namespace demo::rhi::vulkan
 
 	void VulkanDevice::waitIdle()
 	{
+		if (m_deviceLost)
+		{
+			throw std::runtime_error("device lost");
+		}
 		if (m_device != VK_NULL_HANDLE)
 		{
 			VK_CHECK(vkDeviceWaitIdle(m_device));
@@ -494,6 +524,10 @@ namespace demo::rhi::vulkan
 
 	bool VulkanDevice::isRetirementComplete(const SubmissionTokenSet& dependencies) const
 	{
+		if (m_deviceLost)
+		{
+			return false;
+		}
 		const std::array<VulkanQueue*, 3> queues{
 			m_graphicsQueueApi.get(), m_computeQueueApi.get(), m_transferQueueApi.get()};
 		for (uint32_t dependencyIndex = 0; dependencyIndex < dependencies.count; ++dependencyIndex)

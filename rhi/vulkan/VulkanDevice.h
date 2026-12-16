@@ -18,7 +18,9 @@ namespace demo::rhi::vulkan {
 
 class VulkanResourceTable;
 
-class VulkanDevice final : public demo::rhi::Device, public VulkanDeviceInterop
+class VulkanDevice final : public demo::rhi::Device,
+                           public VulkanDeviceInterop,
+                           public demo::rhi::DeviceTestHooks
 {
 public:
   VulkanDevice();
@@ -42,6 +44,8 @@ public:
   Queue* getQueue(QueueClass queueClass) override;
   std::unique_ptr<CommandAllocator> createCommandAllocator(QueueClass queueClass) override;
   void collectGarbage() override;
+  [[nodiscard]] DeviceTestHooks* testHooks() noexcept override { return this; }
+  [[nodiscard]] const DeviceTestHooks* testHooks() const noexcept override { return this; }
 
   void initSurface(Surface& surface, const WindowHandle& window) override;
   std::unique_ptr<Swapchain> createSwapchain(Surface& surface, bool vSync) override;
@@ -111,6 +115,14 @@ public:
   VkImage     resolveTexture(rhi::TextureHandle handle) const override;
   VkImageView resolveTextureView(rhi::TextureViewHandle handle) const override;
   VkSampler   resolveSampler(rhi::SamplerHandle handle) const override;
+
+  // -------------------------------------------------------------------------
+  // DeviceTestHooks overrides (A102 test-only device-lost latch)
+  // -------------------------------------------------------------------------
+  void injectDeviceLost() override;
+  void clearDeviceLost() override;
+  [[nodiscard]] bool isDeviceLost() const noexcept override;
+  [[nodiscard]] uint64_t pendingRetirementCount() const noexcept override;
 
   uint32_t processRetirements();
 
@@ -214,6 +226,7 @@ private:
   std::vector<VkExtensionProperties> m_availableDeviceExtensions;
   std::vector<const char*>           m_enabledDeviceExtensions;
   bool                               m_initialized{false};
+  bool                               m_deviceLost{false};
 
   std::unique_ptr<VulkanResourceTable> m_resourceTable;
   VmaAllocator         m_allocator{nullptr};

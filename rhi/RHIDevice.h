@@ -71,6 +71,20 @@ namespace demo::rhi
 		std::vector<MemoryHeapInfo> memoryHeaps;
 	};
 
+	// Test-only backend-neutral fault injection and retirement inspection hooks.
+	// Production paths must not invoke these methods; backends that do not
+	// expose test hooks return nullptr from Device::testHooks().
+	class DeviceTestHooks
+	{
+	public:
+		virtual ~DeviceTestHooks() = default;
+
+		virtual void injectDeviceLost() = 0;
+		virtual void clearDeviceLost() = 0;
+		[[nodiscard]] virtual bool isDeviceLost() const noexcept = 0;
+		[[nodiscard]] virtual uint64_t pendingRetirementCount() const noexcept = 0;
+	};
+
 	class Device
 	{
 	public:
@@ -99,6 +113,11 @@ namespace demo::rhi
 		{
 			demo::rhi::resetHotPathCounters(getBackendInfo().type);
 		}
+
+		// Test-only seam for fault injection and retirement diagnostics.
+		// Production code must not invoke this; unsupported backends return nullptr.
+		[[nodiscard]] virtual DeviceTestHooks* testHooks() noexcept { return nullptr; }
+		[[nodiscard]] virtual const DeviceTestHooks* testHooks() const noexcept { return nullptr; }
 
 		// --- Backend object factories (init sink, RDEV-06) ---
 		// initSurface initializes the WSI surface from the backend-internal

@@ -87,12 +87,23 @@ void VulkanQueue::deinit()
   m_info = {};
   m_syncRegistry = nullptr;
   m_queues = {};
+  m_deviceLost = nullptr;
   m_lastSubmittedValue = 0;
 }
 
 void VulkanQueue::setQueueRegistry(std::array<VulkanQueue*, 3> queues) noexcept
 {
   m_queues = queues;
+}
+
+void VulkanQueue::setDeviceLostState(const bool* deviceLost) noexcept
+{
+  m_deviceLost = deviceLost;
+}
+
+bool VulkanQueue::deviceLost() const noexcept
+{
+  return m_deviceLost != nullptr && *m_deviceLost;
 }
 
 QueueIdentity VulkanQueue::identity() const noexcept
@@ -108,6 +119,7 @@ QueueInfo VulkanQueue::info() const noexcept
 SubmissionToken VulkanQueue::submit(const SubmitBatch& batch)
 {
   require(m_queue != VK_NULL_HANDLE, "VulkanQueue::submit requires an initialized queue");
+  require(!deviceLost(), "device lost");
   require(!batch.commandBuffers.empty(), "VulkanQueue::submit requires command buffers");
 
   if(m_lastSubmittedValue >= std::numeric_limits<uint64_t>::max() - 64u)
@@ -230,6 +242,8 @@ bool VulkanQueue::isComplete(SubmissionToken token) const
           "VulkanQueue::isComplete rejected a stale or wrong-queue token");
   require(token.value <= m_lastSubmittedValue,
           "VulkanQueue::isComplete token has not been submitted");
+  if(deviceLost())
+    return false;
 
   uint64_t completed = 0;
   checkVkResult(vkGetSemaphoreCounterValue(m_device, m_timeline, &completed),
@@ -244,6 +258,7 @@ void VulkanQueue::wait(SubmissionToken token)
           "VulkanQueue::wait rejected a stale or wrong-queue token");
   require(token.value <= m_lastSubmittedValue,
           "VulkanQueue::wait token has not been submitted");
+  require(!deviceLost(), "device lost");
 
   const VkSemaphoreWaitInfo waitInfo{
     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -258,6 +273,7 @@ void VulkanQueue::wait(SubmissionToken token)
 void VulkanQueue::waitIdle()
 {
   require(m_queue != VK_NULL_HANDLE, "VulkanQueue::waitIdle requires an initialized queue");
+  require(!deviceLost(), "device lost");
   checkVkResult(vkQueueWaitIdle(m_queue), "vkQueueWaitIdle");
 }
 

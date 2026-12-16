@@ -37,6 +37,7 @@ public:
             QueueIdentity identity, QueueInfo info, VulkanQueueSyncRegistry* syncRegistry);
   void deinit();
   void setQueueRegistry(std::array<VulkanQueue*, 3> queues) noexcept;
+  void setDeviceLostState(const bool* deviceLost) noexcept;
 
   [[nodiscard]] QueueIdentity identity() const noexcept override;
   [[nodiscard]] QueueInfo info() const noexcept override;
@@ -52,6 +53,7 @@ public:
   [[nodiscard]] uint64_t completedValue() const;
 
 private:
+  [[nodiscard]] bool deviceLost() const noexcept;
   [[nodiscard]] VulkanQueue& resolveQueue(QueueIdentity identity) const;
   void createTimeline(uint64_t initialValue);
   void recreateExhaustedTimeline();
@@ -65,6 +67,7 @@ private:
   QueueInfo m_info{};
   VulkanQueueSyncRegistry* m_syncRegistry{nullptr};
   std::array<VulkanQueue*, 3> m_queues{};
+  const bool* m_deviceLost{nullptr};
   uint64_t m_lastSubmittedValue{0};
 };
 

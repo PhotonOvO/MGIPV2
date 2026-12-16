@@ -212,6 +212,122 @@ int main(int, char**)
     std::fflush(stdout);
 
     device.destroyBuffer(destination);
+
+    // A102: test-only device-lost injection. While injected, submitted tokens
+    // must not report complete and associated resources must not retire early.
+    rhi::DeviceTestHooks* hooks = device.testHooks();
+    if(hooks == nullptr)
+      return fail("A102: Vulkan device did not expose testHooks()");
+    if(hooks->isDeviceLost())
+      return fail("A102: device reported lost before injection");
+
+    struct ScopedDeviceLostReset
+    {
+      rhi::DeviceTestHooks* hooks{nullptr};
+      ~ScopedDeviceLostReset()
+      {
+        if(hooks != nullptr)
+          hooks->clearDeviceLost();
+      }
+    } deviceLostReset{hooks};
+
+    device.collectGarbage();
+    const uint64_t baselinePending = hooks->pendingRetirementCount();
+
+    const auto lostSrc = device.createBuffer(
+        {.size = sizeof(uint32_t), .usage = rhi::BufferUsageFlags::transferSrc,
+         .memoryUsage = rhi::MemoryUsage::cpuToGpu});
+    const auto lostDst = device.createBuffer(
+        {.size = sizeof(uint32_t), .usage = rhi::BufferUsageFlags::transferDst,
+         .memoryUsage = rhi::MemoryUsage::gpuOnly});
+    if(!lostSrc || !lostDst)
+      return fail("A102: buffer allocation failed");
+
+    const uint32_t lostSentinel = 0xA102BEEFu;
+    auto lostMapped = device.mapBufferRange(
+        lostSrc, {.size = sizeof(lostSentinel), .mode = rhi::BufferMapMode::write});
+    if(!lostMapped.succeeded() || lostMapped.value.data == nullptr)
+      return fail("A102: source map failed");
+    std::memcpy(lostMapped.value.data, &lostSentinel, sizeof(lostSentinel));
+    if(!device.flushMappedBufferRange(lostSrc, 0, sizeof(lostSentinel)).succeeded())
+      return fail("A102: source flush failed");
+    device.unmapBuffer(lostSrc);
+
+    rhi::CommandBuffer& lostCommand = frames.beginFrame();
+    demo::FrameContext lostFrame = runtime.frameContext(lostCommand);
+    auto* lostCopy = lostCommand.beginComputePass();
+    if(lostCopy == nullptr)
+      return fail("A102: beginComputePass returned no encoder");
+    lostCopy->copyBuffer(lostSrc, 0, lostDst, 0, sizeof(lostSentinel));
+    lostCommand.endEncoding();
+
+    lostFrame.submission = frames.submitFrame(lostCommand);
+    if(!lostFrame.submission.isValid())
+      return fail("A102: submit failed");
+    if(lostFrame.submission.queue != queue.identity())
+      return fail("A102: submit used the wrong queue");
+
+    hooks->injectDeviceLost();
+    if(!hooks->isDeviceLost())
+      return fail("A102: isDeviceLost() did not reflect injection");
+    if(queue.isComplete(lostFrame.submission))
+      return fail("A102: submission token completed prematurely during device loss");
+
+    bool waitThrew = false;
+    try
+    {
+      queue.wait(lostFrame.submission);
+    }
+    catch(const std::exception&)
+    {
+      waitThrew = true;
+    }
+    if(!waitThrew)
+      return fail("A102: queue.wait() succeeded during device loss");
+
+    device.destroyBuffer(lostSrc);
+    device.destroyBuffer(lostDst);
+    const uint64_t pendingAfterDestroy = hooks->pendingRetirementCount();
+    if(pendingAfterDestroy <= baselinePending)
+      return fail("A102: destroyed buffers were not queued for retirement");
+
+    device.collectGarbage();
+    if(hooks->pendingRetirementCount() < pendingAfterDestroy)
+      return fail("A102: associated resources retired prematurely during device loss");
+    if(queue.isComplete(lostFrame.submission))
+      return fail("A102: submission token completed after collectGarbage during device loss");
+
+    bool waitIdleThrew = false;
+    try
+    {
+      device.waitIdle();
+    }
+    catch(const std::exception&)
+    {
+      waitIdleThrew = true;
+    }
+    if(!waitIdleThrew)
+      return fail("A102: device.waitIdle() succeeded during device loss");
+    if(hooks->pendingRetirementCount() < pendingAfterDestroy)
+      return fail("A102: device.waitIdle() drained retirements during device loss");
+
+    hooks->clearDeviceLost();
+    if(hooks->isDeviceLost())
+      return fail("A102: clearDeviceLost() did not restore normal state");
+
+    frames.waitForFrame(lostFrame.frameIndex);
+    if(!queue.isComplete(lostFrame.submission))
+      return fail("A102: submission token did not complete after clearing device loss");
+
+    device.collectGarbage();
+    if(hooks->pendingRetirementCount() != baselinePending)
+      return fail("A102: retired resources did not drain after clearing device loss");
+
+    std::printf("A102 DEVICE_LOST_OK pending=%llu submission=%llu\n",
+                static_cast<unsigned long long>(pendingAfterDestroy - baselinePending),
+                static_cast<unsigned long long>(lostFrame.submission.value));
+    std::fflush(stdout);
+
     presentation.shutdown();
   }
   catch(const std::exception& error)
