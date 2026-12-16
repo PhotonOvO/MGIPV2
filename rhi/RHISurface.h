@@ -31,6 +31,7 @@ public:
 
   virtual void                deinit()                                                                           = 0;
   virtual SurfaceCapabilities queryCapabilities() const                                                          = 0;
+  [[nodiscard]] virtual bool  isInitialized() const noexcept { return false; }
   // Native surface handle is backend-internal. VulkanSurface exposes backendHandle() for
   // backend-internal swapchain init; upper layers must not call getBackendHandle() directly.
 };

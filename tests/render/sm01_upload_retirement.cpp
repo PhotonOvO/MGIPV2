@@ -1,3 +1,4 @@
+// A105/A104 runtime regression test: upload retirement and cross-queue transfer sync.
 #define SDL_MAIN_HANDLED
 
 #include "render/GPURuntime.h"

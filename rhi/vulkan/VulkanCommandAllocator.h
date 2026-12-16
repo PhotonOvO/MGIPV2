@@ -8,6 +8,7 @@
 namespace demo::rhi::vulkan {
 
 class VulkanCommandBuffer;
+class VulkanDevice;
 class VulkanQueue;
 class VulkanResourceTable;
 
@@ -15,7 +16,8 @@ class VulkanCommandAllocator final : public CommandAllocator
 {
 public:
   VulkanCommandAllocator(VulkanQueue& queue, VkDevice device,
-                         VulkanResourceTable* resourceTable);
+                         VulkanResourceTable* resourceTable,
+                         VulkanDevice* ownerDevice = nullptr);
   ~VulkanCommandAllocator() override;
 
   [[nodiscard]] QueueClass queueClass() const noexcept override;
@@ -26,6 +28,7 @@ public:
   void noteSubmitted(SubmissionToken token) noexcept;
   void releaseCommandBuffer(VulkanCommandBuffer& commandBuffer,
                             VkCommandBuffer nativeCommandBuffer) noexcept;
+  void detachFromDevice() noexcept;
 
   [[nodiscard]] VulkanQueue& queue() const noexcept { return m_queue; }
   [[nodiscard]] VkCommandPool nativePool() const noexcept { return m_pool; }
@@ -41,6 +44,7 @@ private:
   VulkanResourceTable* m_resourceTable{nullptr};
   std::vector<VulkanCommandBuffer*> m_commandBuffers;
   SubmissionToken m_lastSubmission{};
+  VulkanDevice* m_ownerDevice{nullptr};
 };
 
 }  // namespace demo::rhi::vulkan

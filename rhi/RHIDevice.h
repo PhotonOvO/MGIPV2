@@ -83,6 +83,8 @@ namespace demo::rhi
 		virtual void clearDeviceLost() = 0;
 		[[nodiscard]] virtual bool isDeviceLost() const noexcept = 0;
 		[[nodiscard]] virtual uint64_t pendingRetirementCount() const noexcept = 0;
+		[[nodiscard]] virtual uint64_t activeCommandAllocatorCount() const noexcept { return 0; }
+		[[nodiscard]] virtual uint64_t activeSurfaceCount() const noexcept { return 0; }
 	};
 
 	class Device
@@ -113,11 +115,6 @@ namespace demo::rhi
 		{
 			demo::rhi::resetHotPathCounters(getBackendInfo().type);
 		}
-
-		// Test-only seam for fault injection and retirement diagnostics.
-		// Production code must not invoke this; unsupported backends return nullptr.
-		[[nodiscard]] virtual DeviceTestHooks* testHooks() noexcept { return nullptr; }
-		[[nodiscard]] virtual const DeviceTestHooks* testHooks() const noexcept { return nullptr; }
 
 		// --- Backend object factories (init sink, RDEV-06) ---
 		// initSurface initializes the WSI surface from the backend-internal
@@ -269,6 +266,12 @@ namespace demo::rhi
 		{
 			return RHIResult::fail(RHIErrorCode::unsupported, "Explicit residency is unsupported" );
 		}
+
+		// Test-only seam for fault injection and retirement diagnostics (kept at
+		// end of vtable so existing rhi::Device slot indices remain stable).
+		// Production code must not invoke this; unsupported backends return nullptr.
+		[[nodiscard]] virtual DeviceTestHooks* testHooks() noexcept { return nullptr; }
+		[[nodiscard]] virtual const DeviceTestHooks* testHooks() const noexcept { return nullptr; }
 
 	};
 } // namespace demo::rhi

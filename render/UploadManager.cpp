@@ -21,6 +21,7 @@ UploadManager::~UploadManager()
   shutdown();
 }
 
+// Initializes graphics and transfer upload ring slots on the provided device.
 void UploadManager::init(
   rhi::Device& device, uint32_t slotCount, uint64_t stagingCapacityBytes)
 {
@@ -266,5 +267,15 @@ rhi::QueueClass UploadManager::transferExecutionQueueClass() const noexcept
   return m_transfer.queue != nullptr
     ? rhi::QueueClass::transfer
     : rhi::QueueClass::graphics;
+}
+
+bool UploadManager::isInitialized() const noexcept
+{
+  return m_device != nullptr;
+}
+
+uint32_t UploadManager::slotCount() const noexcept
+{
+  return static_cast<uint32_t>(m_graphics.slots.size());
 }
 }  // namespace demo

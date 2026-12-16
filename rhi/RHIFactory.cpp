@@ -63,7 +63,7 @@ namespace demo::rhi
 		{
 		case BackendType::vulkan:
 #if defined(DEMO_HAS_VULKAN)
-			return std::make_unique<vulkan::VulkanDevice>();
+			return vulkan::VulkanDevice::create();
 #else
 			break;
 #endif
@@ -89,7 +89,7 @@ namespace demo::rhi
 		{
 		case BackendType::vulkan:
 #if defined(DEMO_HAS_VULKAN)
-			return std::make_unique<vulkan::VulkanSurface>();
+			return vulkan::VulkanSurface::create();
 #else
 			break;
 #endif

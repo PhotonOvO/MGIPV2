@@ -16,7 +16,9 @@ using VmaAllocator = struct VmaAllocator_T*;
 
 namespace demo::rhi::vulkan {
 
+class VulkanCommandAllocator;
 class VulkanResourceTable;
+class VulkanSurface;
 
 class VulkanDevice final : public demo::rhi::Device,
                            public VulkanDeviceInterop,
@@ -25,6 +27,8 @@ class VulkanDevice final : public demo::rhi::Device,
 public:
   VulkanDevice();
   ~VulkanDevice() override;
+
+  static std::unique_ptr<Device> create();
 
   void init(const DeviceCreateInfo& createInfo) override;
   // initVulkan accepts the full Vulkan-specific create info (D-08 transition).
@@ -44,8 +48,6 @@ public:
   Queue* getQueue(QueueClass queueClass) override;
   std::unique_ptr<CommandAllocator> createCommandAllocator(QueueClass queueClass) override;
   void collectGarbage() override;
-  [[nodiscard]] DeviceTestHooks* testHooks() noexcept override { return this; }
-  [[nodiscard]] const DeviceTestHooks* testHooks() const noexcept override { return this; }
 
   void initSurface(Surface& surface, const WindowHandle& window) override;
   std::unique_ptr<Swapchain> createSwapchain(Surface& surface, bool vSync) override;
@@ -98,6 +100,8 @@ public:
   Result<ResidencySetHandle> createResidencySet(const ResidencySetDesc& desc) override;
   RHIResult destroyResidencySet(ResidencySetHandle handle) override;
   RHIResult updateResidencySet(ResidencySetHandle handle, const ResidencyUpdateBatch& batch) override;
+  [[nodiscard]] DeviceTestHooks* testHooks() noexcept override { return this; }
+  [[nodiscard]] const DeviceTestHooks* testHooks() const noexcept override { return this; }
   // The VMA allocator is created and owned backend-internally (RDEV-06).
 
   VkInstance       instance() const { return m_instance; }
@@ -117,12 +121,20 @@ public:
   VkSampler   resolveSampler(rhi::SamplerHandle handle) const override;
 
   // -------------------------------------------------------------------------
-  // DeviceTestHooks overrides (A102 test-only device-lost latch)
+  // DeviceTestHooks overrides (A102 test-only device-lost latch, A111 counts)
   // -------------------------------------------------------------------------
   void injectDeviceLost() override;
   void clearDeviceLost() override;
   [[nodiscard]] bool isDeviceLost() const noexcept override;
   [[nodiscard]] uint64_t pendingRetirementCount() const noexcept override;
+  [[nodiscard]] uint64_t activeCommandAllocatorCount() const noexcept override;
+  [[nodiscard]] uint64_t activeSurfaceCount() const noexcept override;
+
+  // Backend-internal child lifecycle tracking for teardown order enforcement (A111).
+  void registerCommandAllocator(VulkanCommandAllocator& allocator);
+  void unregisterCommandAllocator(VulkanCommandAllocator& allocator) noexcept;
+  void registerSurface(VulkanSurface& surface);
+  void unregisterSurface(VulkanSurface& surface) noexcept;
 
   uint32_t processRetirements();
 
@@ -153,6 +165,7 @@ private:
   void initLogicalDevice();
   void initDebugMessenger();
   void destroyDebugMessenger();
+  void deinitInternal(bool enforceTeardownOrder);
 
   void               queryInstanceExtensions();
   void               queryInstanceLayers();
@@ -238,6 +251,8 @@ private:
   std::vector<VkDescriptorPool> m_argumentPools;
   std::unordered_map<uint64_t, VkDescriptorPool> m_argumentSetPools;
   std::vector<NativeRetirement> m_pendingRetirements;
+  std::vector<VulkanCommandAllocator*> m_activeCommandAllocators;
+  std::vector<VulkanSurface*> m_activeSurfaces;
 
 
 };

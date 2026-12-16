@@ -1,6 +1,7 @@
 #include "VulkanCommandAllocator.h"
 
 #include "VulkanCommandBuffer.h"
+#include "VulkanDevice.h"
 #include "VulkanQueue.h"
 #include "volk.h"
 
@@ -26,10 +27,12 @@ void checkVkResult(VkResult result, const char* message)
 }  // namespace
 
 VulkanCommandAllocator::VulkanCommandAllocator(
-  VulkanQueue& queue, VkDevice device, VulkanResourceTable* resourceTable)
+  VulkanQueue& queue, VkDevice device, VulkanResourceTable* resourceTable,
+  VulkanDevice* ownerDevice)
   : m_queue(queue)
   , m_device(device)
   , m_resourceTable(resourceTable)
+  , m_ownerDevice(ownerDevice)
 {
   require(m_device != VK_NULL_HANDLE,
           "VulkanCommandAllocator requires an initialized device");
@@ -40,6 +43,20 @@ VulkanCommandAllocator::VulkanCommandAllocator(
   };
   checkVkResult(vkCreateCommandPool(m_device, &createInfo, nullptr, &m_pool),
                 "VulkanCommandAllocator failed to create VkCommandPool");
+  if(m_ownerDevice != nullptr)
+  {
+    try
+    {
+      m_ownerDevice->registerCommandAllocator(*this);
+    }
+    catch(...)
+    {
+      vkDestroyCommandPool(m_device, m_pool, nullptr);
+      m_pool = VK_NULL_HANDLE;
+      m_ownerDevice = nullptr;
+      throw;
+    }
+  }
 }
 
 VulkanCommandAllocator::~VulkanCommandAllocator()
@@ -49,8 +66,26 @@ VulkanCommandAllocator::~VulkanCommandAllocator()
     // Command buffers retain the allocator's pool. The owner must destroy them first.
     std::terminate();
   }
-  if(m_pool != VK_NULL_HANDLE)
+  if(m_pool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
     vkDestroyCommandPool(m_device, m_pool, nullptr);
+  m_pool = VK_NULL_HANDLE;
+  if(m_ownerDevice != nullptr)
+  {
+    VulkanDevice* owner = m_ownerDevice;
+    m_ownerDevice = nullptr;
+    owner->unregisterCommandAllocator(*this);
+  }
+}
+
+void VulkanCommandAllocator::detachFromDevice() noexcept
+{
+  m_ownerDevice = nullptr;
+  if(m_pool != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE)
+  {
+    vkDestroyCommandPool(m_device, m_pool, nullptr);
+    m_pool = VK_NULL_HANDLE;
+  }
+  m_device = VK_NULL_HANDLE;
 }
 
 QueueClass VulkanCommandAllocator::queueClass() const noexcept

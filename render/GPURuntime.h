@@ -106,6 +106,25 @@ struct GPURuntime
     frameScheduler.shutdown();
   }
 
+  // A111: structured three-stage teardown:
+  //   1) drain upload and frame slots while the device is still alive,
+  //   2) invoke releaseExternal() so the host can release external surfaces or
+  //      other device-dependent objects before device destruction,
+  //   3) explicitly deinit the owned device (if ownsDevice()) and clear state.
+  // Remains agnostic to window/surface/presentation types.
+  template <typename Callback>
+  void shutdownWith(Callback&& releaseExternal)
+  {
+    shutdownFrames();
+    releaseExternal();
+    if(m_ownedDevice)
+    {
+      m_ownedDevice->deinit();
+    }
+    m_device = nullptr;
+    m_ownedDevice.reset();
+  }
+
   void shutdown() noexcept
   {
     shutdownFrames();
@@ -115,6 +134,10 @@ struct GPURuntime
 
   [[nodiscard]] rhi::Device* devicePtr() const noexcept { return m_device; }
   [[nodiscard]] bool isInitialized() const noexcept { return m_device != nullptr; }
+  [[nodiscard]] bool areFramesInitialized() const noexcept
+  {
+    return frameScheduler.frameCount() != 0 || uploadManager.isInitialized();
+  }
   [[nodiscard]] bool ownsDevice() const noexcept { return m_ownedDevice != nullptr; }
   [[nodiscard]] rhi::Device& device() const
   {

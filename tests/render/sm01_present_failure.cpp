@@ -213,8 +213,8 @@ int main(int, char**)
 
     device.destroyBuffer(destination);
 
-    // A102: test-only device-lost injection. While injected, submitted tokens
-    // must not report complete and associated resources must not retire early.
+    // A102: test-only device-lost injection (via Device::testHooks()). While injected,
+    // submitted tokens must not report complete and associated resources must not retire early.
     rhi::DeviceTestHooks* hooks = device.testHooks();
     if(hooks == nullptr)
       return fail("A102: Vulkan device did not expose testHooks()");

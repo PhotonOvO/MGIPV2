@@ -100,11 +100,28 @@ namespace demo::rhi::vulkan
 		}
 	} // namespace
 
+	// Backend-internal factory keeping concrete VulkanDevice layout out of RHIFactory.
+	std::unique_ptr<Device> VulkanDevice::create()
+	{
+		return std::make_unique<VulkanDevice>();
+	}
+
 	VulkanDevice::VulkanDevice() = default;
 
 	VulkanDevice::~VulkanDevice()
 	{
-		deinit();
+		try
+		{
+			deinitInternal(false);
+		}
+		catch (const std::exception& error)
+		{
+			LOGE("VulkanDevice::~VulkanDevice suppressed exception during teardown: %s", error.what());
+		}
+		catch (...)
+		{
+			LOGE("VulkanDevice::~VulkanDevice suppressed unknown exception during teardown");
+		}
 	}
 
 	void VulkanDevice::init(const DeviceCreateInfo& createInfo)
@@ -240,16 +257,49 @@ namespace demo::rhi::vulkan
 
 	void VulkanDevice::deinit()
 	{
+		deinitInternal(true);
+	}
+
+	void VulkanDevice::deinitInternal(bool enforceTeardownOrder)
+	{
 		VKDEMO_CPU_SCOPE("RHI.Vulkan.Device.Deinit");
+		if (enforceTeardownOrder)
+		{
+			if (!m_activeCommandAllocators.empty())
+			{
+				throw std::logic_error(
+					"VulkanDevice::deinit requires draining upload and frame command allocators before device destruction");
+			}
+			if (!m_activeSurfaces.empty())
+			{
+				throw std::logic_error(
+					"VulkanDevice::deinit requires releasing external surfaces before device destruction");
+			}
+		}
+
 		m_deviceLost = false;
 		if (m_device != VK_NULL_HANDLE)
 		{
 			const VkResult idleResult = vkDeviceWaitIdle(m_device);
-			if (!permitsEmergencyRetirementDrain(idleResult))
+			if (enforceTeardownOrder && !permitsEmergencyRetirementDrain(idleResult))
 				checkVk(idleResult, "VulkanDevice::deinit failed waiting for device idle");
+			else if (idleResult != VK_SUCCESS)
+				LOGE("VulkanDevice::~VulkanDevice vkDeviceWaitIdle returned VkResult=%d", static_cast<int>(idleResult));
 			drainRetirements();
 			releaseResourceTableObjects();
 			drainRetirements();
+			if (!m_activeCommandAllocators.empty())
+			{
+				LOGE("VulkanDevice::~VulkanDevice tearing down with %zu live command allocator(s); detaching before device destruction",
+				     m_activeCommandAllocators.size());
+				auto liveAllocators = std::move(m_activeCommandAllocators);
+				m_activeCommandAllocators.clear();
+				for (VulkanCommandAllocator* allocator : liveAllocators)
+				{
+					if (allocator != nullptr)
+						allocator->detachFromDevice();
+				}
+			}
 			m_transferQueueApi.reset();
 			m_computeQueueApi.reset();
 			m_graphicsQueueApi.reset();
@@ -277,6 +327,29 @@ namespace demo::rhi::vulkan
 			m_resourceTable.reset();
 			vkDestroyDevice(m_device, nullptr);
 			m_device = VK_NULL_HANDLE;
+		}
+		else if (!m_activeCommandAllocators.empty())
+		{
+			auto liveAllocators = std::move(m_activeCommandAllocators);
+			m_activeCommandAllocators.clear();
+			for (VulkanCommandAllocator* allocator : liveAllocators)
+			{
+				if (allocator != nullptr)
+					allocator->detachFromDevice();
+			}
+		}
+
+		if (!m_activeSurfaces.empty())
+		{
+			LOGE("VulkanDevice::~VulkanDevice tearing down with %zu live surface(s); releasing before instance destruction",
+			     m_activeSurfaces.size());
+			auto liveSurfaces = std::move(m_activeSurfaces);
+			m_activeSurfaces.clear();
+			for (VulkanSurface* surface : liveSurfaces)
+			{
+				if (surface != nullptr)
+					surface->detachAndDeinit();
+			}
 		}
 
 		destroyDebugMessenger();
@@ -399,7 +472,7 @@ namespace demo::rhi::vulkan
 		ensure(queue != nullptr, "VulkanDevice::createCommandAllocator requires an available queue");
 		ensure(m_resourceTable != nullptr,
 		       "VulkanDevice::createCommandAllocator requires the resource table");
-		return std::make_unique<VulkanCommandAllocator>(*queue, m_device, m_resourceTable.get());
+		return std::make_unique<VulkanCommandAllocator>(*queue, m_device, m_resourceTable.get(), this);
 	}
 
 	void VulkanDevice::collectGarbage()
@@ -426,6 +499,54 @@ namespace demo::rhi::vulkan
 	{
 		return static_cast<uint64_t>(m_pendingRetirements.size());
 	}
+
+	uint64_t VulkanDevice::activeCommandAllocatorCount() const noexcept
+	{
+		return static_cast<uint64_t>(m_activeCommandAllocators.size());
+	}
+
+	uint64_t VulkanDevice::activeSurfaceCount() const noexcept
+	{
+		return static_cast<uint64_t>(m_activeSurfaces.size());
+	}
+
+	void VulkanDevice::registerCommandAllocator(VulkanCommandAllocator& allocator)
+	{
+		if (std::find(m_activeCommandAllocators.begin(), m_activeCommandAllocators.end(), &allocator)
+		    == m_activeCommandAllocators.end())
+		{
+			m_activeCommandAllocators.push_back(&allocator);
+		}
+	}
+
+	void VulkanDevice::unregisterCommandAllocator(VulkanCommandAllocator& allocator) noexcept
+	{
+		const auto it = std::find(m_activeCommandAllocators.begin(), m_activeCommandAllocators.end(), &allocator);
+		if (it != m_activeCommandAllocators.end())
+		{
+			m_activeCommandAllocators.erase(it);
+		}
+	}
+
+	void VulkanDevice::registerSurface(VulkanSurface& surface)
+	{
+		if (std::find(m_activeSurfaces.begin(), m_activeSurfaces.end(), &surface)
+		    == m_activeSurfaces.end())
+		{
+			m_activeSurfaces.push_back(&surface);
+		}
+		surface.attachDevice(this);
+	}
+
+	void VulkanDevice::unregisterSurface(VulkanSurface& surface) noexcept
+	{
+		const auto it = std::find(m_activeSurfaces.begin(), m_activeSurfaces.end(), &surface);
+		if (it != m_activeSurfaces.end())
+		{
+			m_activeSurfaces.erase(it);
+		}
+	}
+
 	void VulkanDevice::initSurface(Surface& surface, const WindowHandle& window)
 	{
 		ensure(m_instance != VK_NULL_HANDLE && m_physicalDevice != VK_NULL_HANDLE,
@@ -434,6 +555,15 @@ namespace demo::rhi::vulkan
 		ensure(vulkanSurface != nullptr,
 		       "VulkanDevice::initSurface received a surface from another backend");
 		vulkanSurface->initVulkan(m_instance, m_physicalDevice, window);
+		try
+		{
+			registerSurface(*vulkanSurface);
+		}
+		catch (...)
+		{
+			vulkanSurface->deinit();
+			throw;
+		}
 	}
 
 	std::unique_ptr<Swapchain> VulkanDevice::createSwapchain(Surface& surface, bool vSync)

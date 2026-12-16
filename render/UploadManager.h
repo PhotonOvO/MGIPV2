@@ -44,6 +44,8 @@ public:
   void flush(bool waitForCompletion);
 
   [[nodiscard]] rhi::QueueClass transferExecutionQueueClass() const noexcept;
+  [[nodiscard]] bool isInitialized() const noexcept;
+  [[nodiscard]] uint32_t slotCount() const noexcept;
 
 private:
   struct Slot
