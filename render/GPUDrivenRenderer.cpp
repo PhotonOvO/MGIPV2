@@ -9915,8 +9915,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		GPUSceneRegistry* recordedRegistry = nullptr;
 		const bool frameSubmitted = submitPassGraph(
 			gpuParams, recordedRegistry,
-			[&](uint32_t frameIndex)
+			[&](const FrameContext& frame)
 			{
+				const uint32_t frameIndex = frame.frameIndex;
+				ASSERT(frame.isValid(), "GPU-driven frame-slot callback requires a valid FrameContext");
 				ASSERT(preparedFrameIndex == std::numeric_limits<uint32_t>::max(),
 				       "GPU-driven frame-slot callback must run exactly once");
 				ASSERT(frameIndex == getCurrentFrameIndexHint(),

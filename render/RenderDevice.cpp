@@ -1492,6 +1492,7 @@ namespace demo
 		const FrameSlotReadyCallback& onFrameSlotReady)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.RenderWithPassExecutor");
+		FrameContext frame{};
 		{
 			demo::profiling::ScopedCpuRange rendererPreRecordRange("RendererPreRecord");
 
@@ -1531,37 +1532,37 @@ namespace demo
 				}
 			}
 
-			if (!prepareFrameResources())
+			if (!prepareFrameResources(frame))
 				return false;
 
-			const uint32_t preparedFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
-			ASSERT(preparedFrameIndex < m_perFrame.frameUserData.size(),
+			ASSERT(frame.isValid(), "prepareFrameResources must produce a valid FrameContext");
+			ASSERT(frame.frameIndex < m_perFrame.frameUserData.size(),
 			       "Prepared frame index must map to frame user data");
 			if (onFrameSlotReady)
 			{
 				demo::profiling::ScopedCpuRange frameSlotReadyRange(
 					"RendererPreRecord.FrameSlotReadyCallback");
-				onFrameSlotReady(preparedFrameIndex);
-				ASSERT(m_runtime.frameScheduler.currentFrameIndex() == preparedFrameIndex,
+				onFrameSlotReady(frame);
+				ASSERT(m_runtime.frameScheduler.currentFrameIndex() == frame.frameIndex,
 				       "Frame-slot callback must not advance the frame ring");
 			}
 
 			{
 				demo::profiling::ScopedCpuRange cacheStatsRange("RendererPreRecord.CacheGPUCullingStats");
-				cacheGPUCullingStats(preparedFrameIndex,
+				cacheGPUCullingStats(frame,
 				                     params.debugOptions.showGPUCullingOverlay);
 			}
 		}
 
-		rhi::CommandBuffer* cmdBuffer = nullptr;
 		{
 			demo::profiling::ScopedCpuRange recordCommandBufferRange("RecordCommandBuffer");
-			cmdBuffer = &beginCommandRecording();
-			ASSERT(cmdBuffer != nullptr, "RenderDevice::renderWithPassExecutor requires a command buffer");
-			drawFrame(*cmdBuffer, params, passExecutor);
+			rhi::CommandBuffer& cmdBuffer = beginCommandRecording();
+			ASSERT(&cmdBuffer == frame.commandBuffer,
+			       "RenderDevice::renderWithPassExecutor command buffer must match FrameContext");
+			(void)cmdBuffer;
+			drawFrame(frame, params, passExecutor);
 		}
-		ASSERT(cmdBuffer != nullptr, "RenderDevice::renderWithPassExecutor requires a command buffer");
-		endFrame(*cmdBuffer);
+		endFrame(frame);
 		return true;
 	}
 
@@ -1666,10 +1667,12 @@ namespace demo
 		m_perFrame.frameCounter = 1;
 	}
 
-	bool RenderDevice::prepareFrameResources()
+	bool RenderDevice::prepareFrameResources(FrameContext& outFrame)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.PrepareFrameResources");
 		demo::profiling::ScopedCpuRange prepareFrameRange("RendererPreRecord.PrepareFrameResources");
+
+		outFrame = {};
 
 		{
 			demo::profiling::ScopedCpuRange rebuildSwapchainRange(
@@ -1687,21 +1690,21 @@ namespace demo
 				&m_runtime.frameScheduler.beginFrame();
 		}
 
-		const uint32_t currentFrameIndex = m_runtime.frameScheduler.currentFrameIndex();
-		ASSERT(currentFrameIndex < m_perFrame.frameUserData.size(), "Current frame index must map to frame user data");
+		outFrame = m_runtime.frameContext(*m_perFrame.activeCommandBuffer);
+		ASSERT(outFrame.frameIndex < m_perFrame.frameUserData.size(), "Current frame index must map to frame user data");
 		{
 			demo::profiling::ScopedCpuRange syncMaterialRange("PrepareFrameResources.SyncMaterialArgumentTable");
-			syncMaterialArgumentTable(currentFrameIndex);
+			syncMaterialArgumentTable(outFrame);
 		}
 
 		{
 			demo::profiling::ScopedCpuRange flushUploadsRange("PrepareFrameResources.FlushPendingUploads");
 			flushPendingUploadCommands(false);
 		}
-		auto& frameUserData = m_perFrame.frameUserData[currentFrameIndex];
+		auto& frameUserData = m_perFrame.frameUserData[outFrame.frameIndex];
 		{
 			demo::profiling::ScopedCpuRange resolveProfileRange("PrepareFrameResources.ResolvePassGpuProfileResults");
-			resolvePassGpuProfileResults(currentFrameIndex);
+			resolvePassGpuProfileResults(outFrame);
 		}
 		{
 			demo::profiling::ScopedCpuRange resetTransientRange("PrepareFrameResources.ResetTransientAllocator");
@@ -1802,28 +1805,28 @@ namespace demo
 		m_device.iblUsingFallback = true;
 	}
 
-	void RenderDevice::updateLightingUniformBuffer(uint32_t frameIndex,
+	void RenderDevice::updateLightingUniformBuffer(const FrameContext& frame,
 	                                               const shaderio::LightingUniforms& lightingUniforms)
 	{
-		if (frameIndex >= m_perFrame.frameUserData.size())
+		if (frame.frameIndex >= m_perFrame.frameUserData.size())
 		{
 			return;
 		}
 
-		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
+		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frame.frameIndex];
 		writeHostVisibleBuffer(m_runtime.device(), frameUserData.lightingBuffer, &lightingUniforms,
 		                       sizeof(lightingUniforms));
 	}
 
-	void RenderDevice::updateLightCullingUniformBuffer(uint32_t frameIndex,
+	void RenderDevice::updateLightCullingUniformBuffer(const FrameContext& frame,
 	                                                   const shaderio::LightCullingUniforms& cullingUniforms)
 	{
-		if (frameIndex >= m_perFrame.frameUserData.size())
+		if (frame.frameIndex >= m_perFrame.frameUserData.size())
 		{
 			return;
 		}
 
-		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
+		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frame.frameIndex];
 		writeHostVisibleBuffer(m_runtime.device(), frameUserData.lightCullingBuffer, &cullingUniforms,
 		                       sizeof(cullingUniforms));
 	}
@@ -2264,15 +2267,15 @@ namespace demo
 		frameUserData.visibility.resultBufferRHI = frameUserData.visibility.resultBuffer;
 	}
 
-	void RenderDevice::updateGPUCullingBuffers(uint32_t frameIndex, const RenderParams& params)
+	void RenderDevice::updateGPUCullingBuffers(const FrameContext& frame, const RenderParams& params)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.UpdateGPUCullingBuffers");
-		if (frameIndex >= m_perFrame.frameUserData.size())
+		if (frame.frameIndex >= m_perFrame.frameUserData.size())
 		{
 			return;
 		}
 
-		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
+		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frame.frameIndex];
 		const bool useExternalPersistentObjects =
 			params.visibilityInputs != nullptr
 			&& params.visibilityInputs->usePersistentCullingObjects
@@ -2321,7 +2324,7 @@ namespace demo
 			useExternalPersistentObjects ? params.visibilityInputs->overlayObjects : nullptr;
 		m_externalGPUCullingOverlayObjectCount =
 			useExternalPersistentObjects ? params.visibilityInputs->overlayObjectCount : 0;
-		updateGPUCullingArgumentTable(frameIndex);
+		updateGPUCullingArgumentTable(frame.frameIndex);
 
 		frameUserData.gpuCullingScratchObjects.resize(objectCount);
 		auto& objects = frameUserData.gpuCullingScratchObjects;
@@ -2691,7 +2694,7 @@ namespace demo
 		updateArgumentTable(drawArgumentTableHandle, &drawDataWrite, 1);
 	}
 
-	void RenderDevice::updateShadowCullingBuffers(uint32_t frameIndex, const RenderParams& params)
+	void RenderDevice::updateShadowCullingBuffers(const FrameContext& frame, const RenderParams& params)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.UpdateShadowCullingBuffers");
 		struct ShadowCullingSource
@@ -2702,12 +2705,12 @@ namespace demo
 			uint32_t shadowPackedMeshCount{0};
 		};
 
-		if (frameIndex >= m_perFrame.frameUserData.size())
+		if (frame.frameIndex >= m_perFrame.frameUserData.size())
 		{
 			return;
 		}
 
-		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frameIndex];
+		PerFrameResources::FrameUserData& frameUserData = m_perFrame.frameUserData[frame.frameIndex];
 		ShadowCullingSource source{};
 		if (params.gpuDrivenSceneView != nullptr)
 		{
@@ -2796,9 +2799,10 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::cacheGPUCullingStats(uint32_t frameIndex, bool readOverlayObjects)
+	void RenderDevice::cacheGPUCullingStats(const FrameContext& frame, bool readOverlayObjects)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.CacheGPUCullingStats");
+		const uint32_t frameIndex = frame.frameIndex;
 		if (frameIndex >= m_perFrame.frameUserData.size())
 		{
 			return;
@@ -3045,8 +3049,9 @@ namespace demo
 		m_passGpuProfile.currentCpuPassStartNs.clear();
 	}
 
-	void RenderDevice::resolvePassGpuProfileResults(uint32_t frameIndex)
+	void RenderDevice::resolvePassGpuProfileResults(const FrameContext& frameContext)
 	{
+		const uint32_t frameIndex = frameContext.frameIndex;
 		if (frameIndex >= m_passGpuProfile.frames.size() || m_passGpuProfile.queryCount == 0)
 		{
 			return;
@@ -3096,22 +3101,23 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::resetPassGpuProfileQueries(rhi::CommandBuffer& cmdBuffer, uint32_t frameIndex)
+	void RenderDevice::resetPassGpuProfileQueries(const FrameContext& frame)
 	{
-		if (frameIndex >= m_passGpuProfile.frames.size() || m_passGpuProfile.queryCount == 0)
+		if (frame.commandBuffer == nullptr || frame.frameIndex >= m_passGpuProfile.frames.size()
+			|| m_passGpuProfile.queryCount == 0)
 		{
 			return;
 		}
 
-		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[frameIndex].queryPool;
+		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[frame.frameIndex].queryPool;
 		if (queryPool.isNull())
 		{
 			return;
 		}
 
-		cmdBuffer.resetQueryPool(queryPool, 0, m_passGpuProfile.queryCount);
-		m_passGpuProfile.frames[frameIndex].valid = false;
-		m_passGpuProfile.frames[frameIndex].hasRecordedQueries = false;
+		frame.commandBuffer->resetQueryPool(queryPool, 0, m_passGpuProfile.queryCount);
+		m_passGpuProfile.frames[frame.frameIndex].valid = false;
+		m_passGpuProfile.frames[frame.frameIndex].hasRecordedQueries = false;
 	}
 
 	void RenderDevice::writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const
@@ -3707,10 +3713,10 @@ namespace demo
 		       "FrameScheduler must begin a command buffer before recording");
 		return *m_perFrame.activeCommandBuffer;
 	}
-	void RenderDevice::drawFrame(rhi::CommandBuffer& cmdBuffer, const RenderParams& params, PassExecutor& passExecutor)
+	void RenderDevice::drawFrame(const FrameContext& frame, const RenderParams& params, PassExecutor& passExecutor)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.DrawFrame");
-		const FrameContext frame = m_runtime.frameContext(cmdBuffer);
+		ASSERT(frame.isValid(), "RenderDevice::drawFrame requires a valid FrameContext");
 		const uint32_t currentFrameIndex = frame.frameIndex;
 		auto& frameUserData = m_perFrame.frameUserData[currentFrameIndex];
 		// The frame slot owns its transient allocator; FrameScheduler::beginFrame
@@ -3751,15 +3757,15 @@ namespace demo
 				m_testSpotLights.clear();
 			}
 			buildDebugDrawList(params);
-			updateLightingUniformBuffer(currentFrameIndex,
+			updateLightingUniformBuffer(frame,
 			                            shaderio::LightingUniforms{m_frameLightingState.lightParams});
-			updateLightCullingUniformBuffer(currentFrameIndex, buildLightCullingUniforms(params));
-			updateGPUCullingBuffers(currentFrameIndex, params);
+			updateLightCullingUniformBuffer(frame, buildLightCullingUniforms(params));
+			updateGPUCullingBuffers(frame, params);
 			recordGPUCullingCounterReset(
-				cmdBuffer,
+				*frame.commandBuffer,
 				frameUserData.visibility.statsBufferRHI,
 				frameUserData.visibility.drawCountBufferRHI);
-			updateShadowCullingBuffers(currentFrameIndex, params);
+			updateShadowCullingBuffers(frame, params);
 
 			// Route through pass executor to orchestrate multi-pass rendering
 			// Static resources (GBuffer, SceneDepth, Shadow, CSM, Output, VertexBuffer) are already bound
@@ -3883,7 +3889,7 @@ namespace demo
 		m_recordingStats = {.slot = currentFrameIndex, .frameNumber = context.frameNumber};
 		m_recordingStatsToken = {};
 		context.recordingStats = &m_recordingStats;
-		resetPassGpuProfileQueries(*context.commandBuffer, currentFrameIndex);
+		resetPassGpuProfileQueries(frame);
 
 		{
 			passExecutor.execute(context, &m_passProfilingHooks);
@@ -3906,13 +3912,14 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::endFrame(rhi::CommandBuffer& cmdBuffer)
+	void RenderDevice::endFrame(FrameContext& frame)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.EndFrame");
 		ASSERT(m_runtime.frameScheduler.frameCount() != 0,
 		       "Per-frame FrameScheduler must be initialized");
-
-		FrameContext frame = m_runtime.frameContext(cmdBuffer);
+		ASSERT(frame.isValid(), "RenderDevice::endFrame requires a valid FrameContext");
+		ASSERT(m_runtime.frameScheduler.ownsRecording(*frame.commandBuffer),
+		       "RenderDevice::endFrame requires the active recording FrameContext");
 
 		{
 			demo::profiling::ScopedCpuRange encodePresentRange("EncodePresent");
@@ -6056,8 +6063,9 @@ namespace demo
 	}
 #endif
 
-	void RenderDevice::syncMaterialArgumentTable(uint32_t frameIndex)
+	void RenderDevice::syncMaterialArgumentTable(const FrameContext& frame)
 	{
+		const uint32_t frameIndex = frame.frameIndex;
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		if (loadPublishedSceneTransactionResources() != nullptr)
 		{

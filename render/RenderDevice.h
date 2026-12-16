@@ -62,7 +62,7 @@ namespace demo
 			rhi::ResourceState csmShadow{rhi::ResourceState::General};
 		};
 
-		using FrameSlotReadyCallback = std::function<void(uint32_t)>;
+		using FrameSlotReadyCallback = std::function<void(const FrameContext&)>;
 
 		// Bindless slots 0/1 are renderer-owned defaults; glTF textures start at slot 2.
 		static constexpr uint32_t kDemoMaterialSlotCount = MaterialResources::defaultSlotCount;
@@ -977,17 +977,17 @@ namespace demo
 
 		void createFrameSubmission(uint32_t numFrames);
 		void rebuildSwapchainDependentResources(std::optional<rhi::Extent2D> requestedViewportSize = std::nullopt);
-		bool prepareFrameResources();
+		bool prepareFrameResources(FrameContext& outFrame);
 		bool acquireSwapchainImageForPresent();
 		// Shared init/shutdown halves used by both the WSI and headless paths.
 		void initDeviceBackend();
 		void initCommonResources(uint32_t imageCount, bool initUi, void* window);
 		void shutdownInternal(rhi::Surface* surface);
 		rhi::CommandBuffer& beginCommandRecording();
-		void drawFrame(rhi::CommandBuffer& cmdBuffer, const RenderParams& params, PassExecutor& passExecutor);
-		void endFrame(rhi::CommandBuffer& cmdBuffer);
-		void updateLightingUniformBuffer(uint32_t frameIndex, const shaderio::LightingUniforms& lightingUniforms);
-		void updateLightCullingUniformBuffer(uint32_t frameIndex,
+		void drawFrame(const FrameContext& frame, const RenderParams& params, PassExecutor& passExecutor);
+		void endFrame(FrameContext& frame);
+		void updateLightingUniformBuffer(const FrameContext& frame, const shaderio::LightingUniforms& lightingUniforms);
+		void updateLightCullingUniformBuffer(const FrameContext& frame,
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
 		void prebuildRequiredPipelineVariants();
 		void createPrebuiltGraphicsPipelineVariants();
@@ -998,7 +998,7 @@ namespace demo
 		void createGPUCullingPipeline();
 		void waitForAllFrameSlots();
 		void ensureGPUCullingBuffers(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredMeshCount);
-		void updateGPUCullingBuffers(uint32_t frameIndex, const RenderParams& params);
+		void updateGPUCullingBuffers(const FrameContext& frame, const RenderParams& params);
 		void createShadowCullingResources();
 		void updateShadowCullingArgumentTable(uint32_t frameIndex);
 		void updateShadowCullingDrawDataArgumentTable(uint32_t frameIndex);
@@ -1013,21 +1013,21 @@ namespace demo
 		void ensureDepthMdiDrawDataBuffer(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredDrawCount);
 		void ensureGPUDrivenPersistentIndirectStreamBuffer(PerFrameResources::FrameUserData& frameUserData,
 		                                                   uint32_t requiredDrawCount);
-		void updateShadowCullingBuffers(uint32_t frameIndex, const RenderParams& params);
-		void cacheGPUCullingStats(uint32_t frameIndex, bool readOverlayObjects);
+		void updateShadowCullingBuffers(const FrameContext& frame, const RenderParams& params);
+		void cacheGPUCullingStats(const FrameContext& frame, bool readOverlayObjects);
 		void drawGPUInfoOverlay(const RenderParams& params) const;
 		void drawGPUCullingOverlay(const RenderParams& params) const;
 		void createPassGpuProfileResources(const PassExecutor& passExecutor);
 		void destroyPassGpuProfileResources();
-		void resolvePassGpuProfileResults(uint32_t frameIndex);
-		void resetPassGpuProfileQueries(rhi::CommandBuffer& cmdBuffer, uint32_t frameIndex);
+		void resolvePassGpuProfileResults(const FrameContext& frame);
+		void resetPassGpuProfileQueries(const FrameContext& frame);
 		void writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const;
 		void drawPassGpuProfileOverlay(const RenderParams& params) const;
 		void initImGui(void* window);
 		void createMaterialArgumentTable(); // Create material argument table early for pipeline layout
 		void createGraphicsArgumentTables();
 		void updateGraphicsArgumentTables();
-		void syncMaterialArgumentTable(uint32_t frameIndex);
+		void syncMaterialArgumentTable(const FrameContext& frame);
 		rhi::ArgumentTableHandle getCurrentMaterialArgumentTable() const;
 		void flushPendingUploadCommands(bool waitForCompletion);
 		void createIBLResources(rhi::CommandBuffer& cmd);
