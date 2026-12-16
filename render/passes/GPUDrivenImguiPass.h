@@ -1,21 +1,37 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../RenderTypes.h"
+
+#include <functional>
 
 namespace demo
 {
-	class RenderDevice;
+	class ImGuiOverlayHost;
+	struct Presentation;
 
 	class GPUDrivenImguiPass : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenImguiPass(RenderDevice* device);
+		struct OverlayCallbacks
+		{
+			std::function<shaderio::GPUCullStats()> getGPUCullingStats{};
+			std::function<RuntimeProfileSnapshot()> getRuntimeProfileSnapshot{};
+		};
+
+		GPUDrivenImguiPass(ImGuiOverlayHost* imguiHost,
+		                   const Presentation* presentation,
+		                   std::function<rhi::Extent2D()> displayExtentProvider,
+		                   OverlayCallbacks overlayCallbacks = {});
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenImgui"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		RenderDevice* m_device{nullptr};
+		ImGuiOverlayHost* m_imguiHost{nullptr};
+		const Presentation* m_presentation{nullptr};
+		std::function<rhi::Extent2D()> m_displayExtentProvider{};
+		OverlayCallbacks m_overlayCallbacks{};
 	};
 } // namespace demo

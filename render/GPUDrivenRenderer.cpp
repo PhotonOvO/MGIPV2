@@ -5336,7 +5336,7 @@ namespace demo
 			.debugName = "editor-picking-draw-layout",
 		});
 
-		const auto& mdiLayouts = m_renderer.m_device.mdiArgumentLayouts;
+		const auto& mdiLayouts = m_pipelineResources.mdiArgumentLayouts;
 		const bool mdiLayoutsValid = std::all_of(
 			mdiLayouts.begin(), mdiLayouts.end(),
 			[](rhi::ArgumentLayoutHandle layout) { return !layout.isNull(); });
@@ -7259,6 +7259,12 @@ namespace demo
 		m_editorDeviceIdentityInitialized = true;
 #endif
 		m_renderer.init(window, surface, vSync);
+		m_imguiHost.init(
+			m_renderer.getRHIDevice(),
+			m_renderer.getSwapchainImageFormat(),
+			m_renderer.getFrameResourceCount(),
+			window);
+		m_renderer.getSceneResources().attachImGuiRenderer(m_imguiHost.renderer());
 		initRendererResources();
 	}
 
@@ -7277,6 +7283,7 @@ namespace demo
 		resetTemporalAndPersistentTextureStates();
 		const uint32_t frameSlotCount = getFrameSlotCount();
 		ASSERT(frameSlotCount > 0u, "GPU-driven renderer requires at least one frame resource slot");
+		m_renderer.buildPipelineResources(m_pipelineResources);
 		m_sceneRegistry.init(&m_renderer.getRHIDevice(), frameSlotCount);
 		initLightingResources();
 		initIBLResources();
@@ -7328,7 +7335,14 @@ namespace demo
 			initEditorOverlayResources(frameSlotCount);
 #endif
 		m_presentPass = std::make_unique<GPUDrivenPresentPass>(this);
-		m_imguiPass = std::make_unique<GPUDrivenImguiPass>(&m_renderer);
+		m_imguiPass = std::make_unique<GPUDrivenImguiPass>(
+			&m_imguiHost,
+			&m_renderer.getPresentation(),
+			[this]() { return m_renderer.getSwapchainExtent(); },
+			GPUDrivenImguiPass::OverlayCallbacks{
+				.getGPUCullingStats = [this]() { return m_renderer.getLastGPUCullingStats(); },
+				.getRuntimeProfileSnapshot = [this]() { return m_renderer.getRuntimeProfileSnapshot(); },
+			});
 
 		m_passExecutor.clear();
 		m_passExecutor.addPass(*m_depthPrepass);
@@ -7470,6 +7484,10 @@ namespace demo
 #if !defined(__ANDROID__)
 				shutdownEditorPickingResources();
 #endif
+		if (m_renderer.hasRHIDevice())
+		{
+			m_renderer.waitForIdle();
+		}
 		shutdownLightingPipelines();
 		shutdownPhase7Pipelines();
 		if (kEnableShippingVisibilitySort)
@@ -7546,6 +7564,12 @@ namespace demo
 		shutdownIBLResources();
 		shutdownLightingResources();
 		m_sceneRegistry.deinit();
+		m_renderer.getSceneResources().detachImGuiRenderer();
+		m_imguiHost.shutdown();
+		if (m_renderer.hasRHIDevice())
+		{
+			m_pipelineResources.destroy(getRHIDevice());
+		}
 		if (surface != nullptr)
 			m_renderer.shutdown(*surface);
 		else

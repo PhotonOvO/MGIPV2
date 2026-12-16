@@ -58,9 +58,13 @@
 #include "passes/EditorOverlayPass.h"
 #endif
 #include "PassBindings.h"
+#include "PipelineResources.h"
+#include "ImGuiOverlayHost.h"
 #include "VisibilityFrame.h"
 #include "VisibilityResources.h"
 #include "RenderDevice.h"
+
+#include <imgui.h>
 
 #include "../common/AtomicSharedPtr.h"
 #include <array>
@@ -410,21 +414,34 @@ namespace demo
 		[[nodiscard]] uint32_t getSwapchainImageCount() const { return m_renderer.getSwapchainImageCount(); }
 		[[nodiscard]] uint32_t getFrameSlotCount() const { return m_renderer.getFrameResourceCount(); }
 		void resize(rhi::Extent2D size);
-		void beginUiFrame() { m_renderer.beginUiFrame(); }
+		void beginUiFrame() { m_imguiHost.beginFrame(); }
 		void render(const RenderParams& params);
 		void setSceneRenderingSuspended(bool suspended) { m_suspendSceneRendering = suspended; }
 		[[nodiscard]] bool isSceneRenderingSuspended() const { return m_suspendSceneRendering; }
 		ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view)
 		{
-			return m_renderer.registerDebugTexture(view);
+			return m_imguiHost.registerDebugTexture(view);
 		}
 		void unregisterDebugTexture(ImGuiRhiRenderer::TextureID textureId)
 		{
-			m_renderer.unregisterDebugTexture(textureId);
+			m_imguiHost.unregisterDebugTexture(textureId);
 		}
 
 		TextureHandle getViewportTextureHandle() const { return m_renderer.getViewportTextureHandle(); }
-		ImTextureID getViewportTextureID(TextureHandle handle) const { return m_renderer.getViewportTextureID(handle); }
+		ImTextureID getViewportTextureID(TextureHandle handle) const
+		{
+			const RenderDevice::ViewportTextureRef ref = m_renderer.resolveViewportTexture(handle);
+			switch (ref.kind)
+			{
+			case RenderDevice::ViewportTextureRef::Kind::viewportAttachment:
+				return static_cast<ImTextureID>(m_renderer.getSceneResources().getImTextureID(ref.attachmentIndex));
+			case RenderDevice::ViewportTextureRef::Kind::outputTexture:
+				return static_cast<ImTextureID>(m_renderer.getSceneResources().getOutputTextureImID());
+			case RenderDevice::ViewportTextureRef::Kind::none:
+			default:
+				return ImTextureID{};
+			}
+		}
 		MaterialHandle getMaterialHandle(uint32_t slot) const { return m_renderer.getMaterialHandle(slot); }
 		GltfUploadResult uploadGltfModel(const GltfModel& model, rhi::CommandBuffer& cmd);
 		SceneUploadResult commitSceneUploadPlan(const SceneAsset& asset, const SceneUploadPlan& plan,
@@ -709,42 +726,42 @@ namespace demo
 
 		[[nodiscard]] PipelineHandle getDepthPrepassOpaquePipelineHandle() const
 		{
-			return m_renderer.getDepthPrepassOpaquePipelineHandle();
+			return m_pipelineResources.getDepthPrepassOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassAlphaTestPipelineHandle() const
 		{
-			return m_renderer.getDepthPrepassAlphaTestPipelineHandle();
+			return m_pipelineResources.getDepthPrepassAlphaTestPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassOpaqueMDIPipelineHandle() const
 		{
-			return m_renderer.getDepthPrepassOpaqueMDIPipelineHandle();
+			return m_pipelineResources.getDepthPrepassOpaqueMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassAlphaTestMDIPipelineHandle() const
 		{
-			return m_renderer.getDepthPrepassAlphaTestMDIPipelineHandle();
+			return m_pipelineResources.getDepthPrepassAlphaTestMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferOpaquePipelineHandle() const
 		{
-			return m_renderer.getGBufferOpaquePipelineHandle();
+			return m_pipelineResources.getGBufferOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferAlphaTestPipelineHandle() const
 		{
-			return m_renderer.getGBufferAlphaTestPipelineHandle();
+			return m_pipelineResources.getGBufferAlphaTestPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferOpaqueMDIPipelineHandle() const
 		{
-			return m_renderer.getGBufferOpaqueMDIPipelineHandle();
+			return m_pipelineResources.getGBufferOpaqueMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferAlphaTestMDIPipelineHandle() const
 		{
-			return m_renderer.getGBufferAlphaTestMDIPipelineHandle();
+			return m_pipelineResources.getGBufferAlphaTestMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getLightPipelineHandle() const { return m_gpuDrivenLightHdrPipeline; }
@@ -800,29 +817,32 @@ namespace demo
 
 		[[nodiscard]] PipelineHandle getForwardMDIPipelineHandle() const
 		{
-			return m_renderer.getForwardMDIPipelineHandle();
+			return m_pipelineResources.getForwardMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getCSMShadowPipelineHandle() const
 		{
-			return m_renderer.getCSMShadowPipelineHandle();
+			return m_pipelineResources.getCSMShadowPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getCSMShadowOpaquePipelineHandle() const
 		{
-			return m_renderer.getCSMShadowOpaquePipelineHandle();
+			return m_pipelineResources.getCSMShadowOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getShadowCullingPipelineHandle() const
 		{
-			return m_renderer.getShadowCullingPipelineHandle();
+			return m_pipelineResources.getShadowCullingPipelineHandle();
 		}
 
-		[[nodiscard]] PipelineHandle getDebugPipelineHandle() const { return m_renderer.getDebugPipelineHandle(); }
+		[[nodiscard]] PipelineHandle getDebugPipelineHandle() const
+		{
+			return m_pipelineResources.getDebugPipelineHandle();
+		}
 
 		[[nodiscard]] PipelineHandle getGPUCullingDebugPipelineHandle() const
 		{
-			return m_renderer.getGPUCullingDebugPipelineHandle();
+			return m_pipelineResources.getGPUCullingDebugPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGPUCullingPipelineHandle() const
@@ -1728,11 +1748,6 @@ namespace demo
 			m_renderer.ensureGPUDrivenPersistentIndirectStream(frameIndex, requiredDrawCount);
 		}
 
-		void executeImGuiPass(rhi::CommandBuffer& cmdBuffer, const RenderParams& params)
-		{
-			m_renderer.executeImGuiPass(cmdBuffer, params);
-		}
-
 		void bindStaticPassResources();
 
 #if !defined(__ANDROID__)
@@ -2097,6 +2112,10 @@ namespace demo
 #endif
 
 		RenderDevice m_renderer;
+		// A109: declared after m_renderer so reverse member destruction keeps the
+		// underlying rhi::Device alive longer than externalized pipeline/ImGui hosts.
+		PipelineResources m_pipelineResources;
+		ImGuiOverlayHost m_imguiHost;
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		std::unique_ptr<GPUDrivenSceneTransactionBridge> m_sceneTransactionBridge;
 		AtomicSharedPtr<const SceneTransactionRendererState>

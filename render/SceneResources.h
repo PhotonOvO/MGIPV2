@@ -4,7 +4,6 @@
 #include "../rhi/RHIStageBarrier.h"
 #include "../rhi/RHIDevice.h"
 #include "../rhi/RHITypes.h"
-#include "ImGuiRhiRenderer.h"
 #include "Pass.h"
 
 #include <exception>
@@ -13,10 +12,10 @@
 #include <cstdint>
 #include <vector>
 
-#include <imgui.h>
-
 namespace demo
 {
+	class ImGuiRhiRenderer;
+
 	class SceneResources
 	{
 	public:
@@ -39,9 +38,11 @@ namespace demo
 		void init(rhi::Device& device, rhi::CommandBuffer& cmd, const CreateInfo& createInfo);
 		void deinit();
 		void update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize, float renderScale = 1.0f);
+		void attachImGuiRenderer(ImGuiRhiRenderer* imguiRenderer);
+		void detachImGuiRenderer();
 		[[nodiscard]] float getRenderScale() const { return m_createInfo.renderScale; }
 
-		[[nodiscard]] ImTextureID getImTextureID(uint32_t i = 0) const;
+		[[nodiscard]] uint64_t getImTextureID(uint32_t i = 0) const;
 		[[nodiscard]] rhi::Extent2D getSize() const;
 		// Display-resolution extent (post/output/history). getSize() is the display size.
 		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return getSize(); }
@@ -66,7 +67,7 @@ namespace demo
 		static constexpr uint32_t kOutputTextureIndex = kPackedGBufferTargetCount; // After packed GBuffer targets
 
 		[[nodiscard]] rhi::TextureViewHandle getOutputTextureView() const;
-		[[nodiscard]] ImTextureID getOutputTextureImID() const;
+		[[nodiscard]] uint64_t getOutputTextureImID() const;
 		[[nodiscard]] rhi::TextureHandle getOutputTextureImage() const;
 		[[nodiscard]] rhi::TextureFormat getOutputTextureFormat() const { return kOutputTextureFormat; }
 		[[nodiscard]] uint64_t getOutputTextureEstimatedBytes() const;
@@ -150,7 +151,7 @@ namespace demo
 			std::vector<rhi::TextureViewHandle> uiImageViews;
 			ImageResource outputTextureImage{}; // Fixed-res output for PBR result
 			rhi::TextureViewHandle outputTextureView{};
-			ImTextureID outputTextureImID{};
+			uint64_t outputTextureImID{0u};
 			ImageResource sceneColorHdrImage{};
 			rhi::TextureViewHandle sceneColorHdrView{};
 			ImageResource bloomHalfImage{};
@@ -198,12 +199,14 @@ namespace demo
 
 		void create(rhi::CommandBuffer& cmd);
 		void destroy();
+		void registerImGuiTextures();
+		void unregisterImGuiTextures();
 		[[nodiscard]] rhi::TextureHandle createImage(const rhi::TextureDesc& imageInfo) const;
 
 		rhi::Device* m_rhiDevice{nullptr};
 		CreateInfo m_createInfo{};
 		Resources m_resources{};
-		std::vector<ImTextureID> m_imguiTextureIds;
+		std::vector<uint64_t> m_imguiTextureIds;
 		/// Non-owning pointer; may be null when ImGui is not initialised.
 		ImGuiRhiRenderer* m_imguiRenderer{nullptr};
 	};

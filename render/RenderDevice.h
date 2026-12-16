@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ImGuiRhiRenderer.h"
 #include "../common/Handles.h"
+#include "PipelineResources.h"
 #include "scene/MaterialResources.h"
 #include "../common/AtomicSharedPtr.h"
 #include "ArgumentTables.h"
@@ -94,7 +94,6 @@ namespace demo
 		void setFullscreen(bool enabled, void* platformHandle = nullptr);
 		[[nodiscard]] const char* getSwapchainPresentModeName() const;
 		void resize(rhi::Extent2D size);
-		void beginUiFrame();
 		// Invokes onFrameSlotReady synchronously after prepareFrameResources has waited/
 		// begun the authoritative slot and before beginCommandRecording()/drawFrame().
 		[[nodiscard]] bool renderWithPassExecutor(
@@ -102,14 +101,28 @@ namespace demo
 			PassExecutor& passExecutor,
 			const FrameSlotReadyCallback& onFrameSlotReady = {});
 
-		// Pass execution helpers (wrappers for per-pass commands)
-		void executeImGuiPass(rhi::CommandBuffer& cmdBuffer, const RenderParams& params);
 		[[nodiscard]] rhi::ResourceIndex getSceneBindlessResourceIndex() const { return kSceneBindlessInfoIndex; }
 
+		struct ViewportTextureRef
+		{
+			enum class Kind : uint8_t
+			{
+				none = 0,
+				viewportAttachment,
+				outputTexture,
+			};
+
+			Kind kind{Kind::none};
+			uint32_t attachmentIndex{0};
+		};
+
 		TextureHandle getViewportTextureHandle() const;
-		ImTextureID getViewportTextureID(TextureHandle handle) const;
-		ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view);
-		void unregisterDebugTexture(ImGuiRhiRenderer::TextureID textureId);
+		[[nodiscard]] ViewportTextureRef resolveViewportTexture(TextureHandle handle) const;
+		[[nodiscard]] const Presentation& getPresentation() const noexcept { return m_presentation; }
+		[[nodiscard]] rhi::TextureFormat getSwapchainImageFormat() const noexcept
+		{
+			return m_swapchainDependent.swapchainImageFormat;
+		}
 		MaterialHandle getMaterialHandle(uint32_t slot) const;
 
 		// glTF model support
@@ -156,6 +169,7 @@ namespace demo
 		MeshPool& getMeshPool() { return m_meshPool; }
 		const MeshPool& getMeshPool() const { return m_meshPool; }
 		SceneResources& getSceneResources() { return m_swapchainDependent.sceneResources; }
+		const SceneResources& getSceneResources() const { return m_swapchainDependent.sceneResources; }
 		void bindStaticPassResources(PassExecutor& passExecutor,
 		                             const StaticPassTextureStates& textureStates) const;
 		void waitForIdle();
@@ -166,32 +180,12 @@ namespace demo
 		void setSceneRenderScale(float scale);
 		void configureFrameGeneration(bool enabled, const rhi::Swapchain::FrameGenerationDesc& desc);
 
-		// LightPass support
-		PipelineHandle getLightPipelineHandle() const;
-		PipelineHandle getGPUDrivenLightHdrPipelineHandle() const;
-		PipelineHandle getGPUDrivenSkyboxPipelineHandle() const;
-		PipelineHandle getBloomPrefilterPipelineHandle() const;
-		PipelineHandle getBloomDownsamplePipelineHandle() const;
-		PipelineHandle getFinalColorPipelineHandle() const;
-		PipelineHandle getVelocityPipelineHandle() const;
-		PipelineHandle getTAAResolvePipelineHandle() const;
-		PipelineHandle getDepthPrepassOpaquePipelineHandle() const;
-		PipelineHandle getDepthPrepassAlphaTestPipelineHandle() const;
-		PipelineHandle getDepthPrepassOpaqueMDIPipelineHandle() const;
-		PipelineHandle getDepthPrepassAlphaTestMDIPipelineHandle() const;
-		PipelineHandle getGBufferOpaquePipelineHandle() const;
-		PipelineHandle getGBufferAlphaTestPipelineHandle() const;
-		PipelineHandle getGBufferOpaqueMDIPipelineHandle() const;
-		PipelineHandle getGBufferAlphaTestMDIPipelineHandle() const;
-		PipelineHandle getForwardPipelineHandle() const;
-		PipelineHandle getForwardMDIPipelineHandle() const;
-		PipelineHandle getShadowPipelineHandle() const;
-		PipelineHandle getDebugPipelineHandle() const;
-		PipelineHandle getGPUCullingDebugPipelineHandle() const;
+		// A109: construct externalized pipeline handles and borrowed argument layouts into
+		// caller-owned PipelineResources (caller destroys them before RenderDevice::shutdown).
+		void buildPipelineResources(PipelineResources& outPipelines);
+
+		// A301: session-lifetime visibility culling pipeline remains on VisibilityResources.
 		PipelineHandle getGPUCullingPipelineHandle() const;
-		PipelineHandle getCSMShadowOpaquePipelineHandle() const;
-		PipelineHandle getCSMShadowPipelineHandle() const; // CSM shadow depth pipeline
-		PipelineHandle getShadowCullingPipelineHandle() const;
 		void updateGPUCullingDepthPyramidArgumentTable(uint32_t frameIndex,
 		                                               const rhi::TextureViewHandle* mipViews,
 		                                               uint32_t mipCount);
@@ -708,7 +702,6 @@ namespace demo
 			rhi::BufferHandle pointsBuffer;
 			// descriptorPool removed (D-05): ArgumentTable backend lazy-pool now handles all
 			// descriptor set allocation; renderer main path no longer holds backend descriptor pool.
-			// ImGui descriptors are owned by the backend-neutral ImGui RHI renderer.
 			rhi::TextureFormat iblEnvironmentFormat{rhi::TextureFormat::undefined};
 			rhi::Extent2D iblEnvironmentExtent{};
 			uint32_t iblEnvironmentMipCount{0};
@@ -719,19 +712,6 @@ namespace demo
 			std::string iblEnvironmentStatus{"Not initialized"};
 			std::vector<rhi::ArgumentTableHandle> gpuCullingArgumentTables;
 			std::vector<rhi::ArgumentTableHandle> shadowCullingArgumentTables;
-			std::array<rhi::ArgumentLayoutHandle, 2> rasterArgumentLayouts{};
-			std::array<rhi::ArgumentLayoutHandle, 3> gbufferArgumentLayouts{};
-			std::array<rhi::ArgumentLayoutHandle, 3> mdiArgumentLayouts{};
-			std::array<rhi::ArgumentLayoutHandle, 3> csmShadowMdiArgumentLayouts{};
-			std::array<rhi::ArgumentLayoutHandle, 2> debugArgumentLayouts{};
-			std::array<rhi::ArgumentLayoutHandle, 2> fullscreenArgumentLayouts{};
-
-			struct PrebuiltPipelineVariants
-			{
-				PipelineHandle graphicsTextured{};
-				PipelineHandle graphicsNonTextured{};
-				PipelineHandle compute{};
-			} prebuiltPipelines;
 		};
 
 		// Created during init(), reinitialized whenever swapchain indicates rebuild, and destroyed before device teardown.
@@ -835,37 +815,12 @@ namespace demo
 		// glTF support
 		MeshPool m_meshPool;
 
-		// Light pipeline
-		PipelineHandle m_lightPipeline{};
-		PipelineHandle m_gpuDrivenLightHdrPipeline{};
-		PipelineHandle m_gpuDrivenSkyboxPipeline{};
-		PipelineHandle m_bloomPrefilterPipeline{};
-		PipelineHandle m_bloomDownsamplePipeline{};
-		PipelineHandle m_finalColorPipeline{};
-		PipelineHandle m_velocityPipeline{};
-		PipelineHandle m_taaResolvePipeline{};
-		PipelineHandle m_depthPrepassOpaquePipeline{};
-		PipelineHandle m_depthPrepassAlphaTestPipeline{};
-		PipelineHandle m_depthPrepassOpaqueMDIPipeline{};
-		PipelineHandle m_depthPrepassAlphaTestMDIPipeline{};
 		// A301/A317: session-lifetime visibility state (culling pipeline).
 		VisibilityResources m_visibilityResources{};
-		PipelineHandle m_shadowCullingPipeline{};
-		PipelineHandle m_gbufferOpaquePipeline{}; // GBuffer Opaque variant
-		PipelineHandle m_gbufferAlphaTestPipeline{}; // GBuffer AlphaTest variant
-		PipelineHandle m_gbufferOpaqueMDIPipeline{};
-		PipelineHandle m_gbufferAlphaTestMDIPipeline{};
-		PipelineHandle m_shadowPipeline{}; // Directional shadow depth pass
-		PipelineHandle m_csmShadowOpaquePipeline{}; // CSM opaque MDI depth pass
-		PipelineHandle m_csmShadowPipeline{}; // CSM cascade MDI depth pass
 		CSMShadowResources m_csmShadowResources{}; // CSM cascade texture and uniform buffer
 		std::array<rhi::TextureViewHandle, shaderio::LCascadeCount> m_csmCascadeViewHandles{};
 		// per-cascade render-target views
 		rhi::TextureViewHandle m_csmCascadeArrayViewHandle{}; // full-array sampling view
-		PipelineHandle m_forwardPipeline{}; // Forward pass for transparent
-		PipelineHandle m_forwardMDIPipeline{}; // Forward MDI pass for transparent
-		PipelineHandle m_debugPipeline{}; // Debug line overlay pass
-		PipelineHandle m_gpuCullingDebugPipeline{}; // Current-frame GPU culling visualization
 
 		// DDGI (Wave D0-1): config skeleton; enabled=false keeps default rendering unchanged
 		// until later waves wire the DDGI passes in.
@@ -981,7 +936,7 @@ namespace demo
 		bool acquireSwapchainImageForPresent();
 		// Shared init/shutdown halves used by both the WSI and headless paths.
 		void initDeviceBackend();
-		void initCommonResources(uint32_t imageCount, bool initUi, void* window);
+		void initCommonResources(uint32_t imageCount);
 		void shutdownInternal(rhi::Surface* surface);
 		rhi::CommandBuffer& beginCommandRecording();
 		void drawFrame(const FrameContext& frame, const RenderParams& params, PassExecutor& passExecutor);
@@ -989,9 +944,8 @@ namespace demo
 		void updateLightingUniformBuffer(const FrameContext& frame, const shaderio::LightingUniforms& lightingUniforms);
 		void updateLightCullingUniformBuffer(const FrameContext& frame,
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
-		void prebuildRequiredPipelineVariants();
-		void createPrebuiltGraphicsPipelineVariants();
-		void createPrebuiltComputePipelineVariant();
+		void createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines);
+		void createPrebuiltComputePipelineVariant(PipelineResources& outPipelines);
 		void createLightResources();
 		void createGPUCullingResources();
 		void updateGPUCullingArgumentTable(uint32_t frameIndex);
@@ -1005,7 +959,7 @@ namespace demo
 		void updateMdiDrawDataArgumentTable(uint32_t frameIndex);
 		void updateGBufferMdiDrawDataArgumentTable(uint32_t frameIndex);
 		void updateDepthMdiDrawDataArgumentTable(uint32_t frameIndex);
-		void createShadowCullingPipeline();
+		void createShadowCullingPipeline(PipelineResources& outPipelines);
 		void ensureShadowCullingBuffers(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredMeshCount);
 		void ensureMdiDrawDataBuffer(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredDrawCount);
 		void ensureGBufferMdiDrawDataBuffer(PerFrameResources::FrameUserData& frameUserData,
@@ -1015,15 +969,11 @@ namespace demo
 		                                                   uint32_t requiredDrawCount);
 		void updateShadowCullingBuffers(const FrameContext& frame, const RenderParams& params);
 		void cacheGPUCullingStats(const FrameContext& frame, bool readOverlayObjects);
-		void drawGPUInfoOverlay(const RenderParams& params) const;
-		void drawGPUCullingOverlay(const RenderParams& params) const;
 		void createPassGpuProfileResources(const PassExecutor& passExecutor);
 		void destroyPassGpuProfileResources();
 		void resolvePassGpuProfileResults(const FrameContext& frame);
 		void resetPassGpuProfileQueries(const FrameContext& frame);
 		void writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const;
-		void drawPassGpuProfileOverlay(const RenderParams& params) const;
-		void initImGui(void* window);
 		void createMaterialArgumentTable(); // Create material argument table early for pipeline layout
 		void createGraphicsArgumentTables();
 		void updateGraphicsArgumentTables();
@@ -1055,7 +1005,6 @@ namespace demo
 		rhi::ArgumentLayoutHandle createArgumentLayoutFromBindings(std::span<const rhi::ArgumentBinding> bindings,
 		                                                           const char* debugName);
 		// destroyArgumentTable is provided by public RHI interface
-		void destroyPipelines();
 		static std::optional<uint32_t> mapSetSlotToLegacyShaderSet(ArgumentSlot slot);
 		[[nodiscard]] Aabb computeSceneBounds(const SceneUploadResult* gltfModel,
 		                                      const GPUDrivenSceneView* gpuDrivenSceneView) const;
@@ -1148,6 +1097,5 @@ namespace demo
 		uint32_t m_externalGPUCullingOverlayObjectCount{0};
 		PassGpuProfileState m_passGpuProfile;
 		PassProfilingHooks m_passProfilingHooks{this};
-		ImGuiRhiRenderer m_imguiRenderer;
 	};
 } // namespace demo

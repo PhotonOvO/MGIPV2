@@ -1,4 +1,5 @@
 #include "SceneResources.h"
+#include "ImGuiRhiRenderer.h"
 #include "../common/ProfilerMarkers.h"
 #include "BatchUploadContext.h"
 #include "RHIFormatBridge.h"
@@ -117,9 +118,27 @@ namespace demo
 		create(cmd);
 	}
 
-	ImTextureID SceneResources::getImTextureID(uint32_t i) const
+	void SceneResources::attachImGuiRenderer(ImGuiRhiRenderer* imguiRenderer)
 	{
-		return m_imguiTextureIds[i];
+		detachImGuiRenderer();
+		m_imguiRenderer = imguiRenderer;
+		m_createInfo.imguiRenderer = imguiRenderer;
+		if (m_rhiDevice != nullptr)
+		{
+			registerImGuiTextures();
+		}
+	}
+
+	void SceneResources::detachImGuiRenderer()
+	{
+		unregisterImGuiTextures();
+		m_imguiRenderer = nullptr;
+		m_createInfo.imguiRenderer = nullptr;
+	}
+
+	uint64_t SceneResources::getImTextureID(uint32_t i) const
+	{
+		return i < m_imguiTextureIds.size() ? m_imguiTextureIds[i] : 0u;
 	}
 
 	rhi::Extent2D SceneResources::getSize() const
@@ -549,9 +568,21 @@ namespace demo
 			cmdBuffer.resourceBarrier(std::span{&pyramidBarrier, 1}, {});
 		}
 
-		if (m_imguiRenderer != nullptr && m_imguiRenderer->isInitialized())
+		registerImGuiTextures();
+	}
+
+	void SceneResources::registerImGuiTextures()
+	{
+		m_imguiTextureIds.assign(m_resources.uiImageViews.size(), 0u);
+		m_resources.outputTextureImID = 0u;
+		if (m_imguiRenderer == nullptr || !m_imguiRenderer->isInitialized())
 		{
-			for (size_t d = 0; d < m_resources.uiImageViews.size(); ++d)
+			return;
+		}
+
+		for (size_t d = 0; d < m_resources.uiImageViews.size(); ++d)
+		{
+			if (!m_resources.uiImageViews[d].isNull())
 			{
 				m_imguiTextureIds[d] = m_imguiRenderer->registerTexture(
 					m_resources.uiImageViews[d], rhi::ArgumentAccessIntent::sampledRead);
@@ -559,11 +590,31 @@ namespace demo
 		}
 
 		// Create ImGui descriptor for output texture
-		if (m_imguiRenderer != nullptr && m_imguiRenderer->isInitialized())
+		if (!m_resources.outputTextureView.isNull())
 		{
 			m_resources.outputTextureImID = m_imguiRenderer->registerTexture(
 				m_resources.outputTextureView, rhi::ArgumentAccessIntent::sampledRead);
 		}
+	}
+
+	void SceneResources::unregisterImGuiTextures()
+	{
+		if (m_imguiRenderer != nullptr)
+		{
+			if (m_resources.outputTextureImID != 0u)
+			{
+				m_imguiRenderer->unregisterTexture(m_resources.outputTextureImID);
+			}
+			for (uint64_t textureId : m_imguiTextureIds)
+			{
+				if (textureId != 0u)
+				{
+					m_imguiRenderer->unregisterTexture(textureId);
+				}
+			}
+		}
+		m_resources.outputTextureImID = 0u;
+		std::fill(m_imguiTextureIds.begin(), m_imguiTextureIds.end(), 0u);
 	}
 
 	void SceneResources::destroy()
@@ -574,11 +625,8 @@ namespace demo
 			return;
 		}
 
-		if (m_resources.outputTextureImID && m_imguiRenderer != nullptr)
-		{
-			m_imguiRenderer->unregisterTexture(m_resources.outputTextureImID);
-		}
-		m_resources.outputTextureImID = {};
+		unregisterImGuiTextures();
+		m_imguiTextureIds.clear();
 
 		const auto destroyView = [&](rhi::TextureViewHandle& view)
 		{
@@ -614,15 +662,6 @@ namespace demo
 		{
 			destroyView(historyView);
 		}
-
-		if (m_imguiRenderer != nullptr)
-		{
-			for (ImTextureID textureId : m_imguiTextureIds)
-			{
-				m_imguiRenderer->unregisterTexture(textureId);
-			}
-		}
-		m_imguiTextureIds.clear();
 
 		for (rhi::TextureViewHandle& view : m_resources.depthPyramidMipViews)
 		{
@@ -688,7 +727,7 @@ namespace demo
 		return m_resources.outputTextureView;
 	}
 
-	ImTextureID SceneResources::getOutputTextureImID() const
+	uint64_t SceneResources::getOutputTextureImID() const
 	{
 		return m_resources.outputTextureImID;
 	}

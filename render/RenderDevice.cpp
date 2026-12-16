@@ -3,13 +3,11 @@
 #include <cstdlib>
 #include "../rhi/RHIFactory.h"
 #include "ClipSpaceConvention.h"
-#include "ImguiAxis.h"
 #include "BatchUploadContext.h"
 #include "EmbeddedShaderLibrary.h"
 #include "CSMShadowResources.h"
 #include "MipmapGenerator.h"
 #include "../common/ProfilerMarkers.h"
-#include "../third_party/LegitProfiler/ImGuiProfilerRenderer.h"
 #include "../loader/Ktx2Loader.h"
 #include "../scene/SceneAssetView.h"
 #include "../scene/SceneUploadPlanner.h"
@@ -614,55 +612,6 @@ namespace demo
 			const glm::vec3 center = 0.5f * (boundsMin + boundsMax);
 			return glm::vec4(center, glm::length(boundsMax - center));
 		}
-
-		struct OverlayCircle
-		{
-			ImVec2 center{};
-			float radius{0.0f};
-		};
-
-		[[nodiscard]] bool projectWorldToViewportCircle(const shaderio::CameraUniforms& camera,
-		                                                const glm::vec4& viewportRect,
-		                                                const glm::vec3& worldCenter,
-		                                                float worldRadius,
-		                                                OverlayCircle& outCircle)
-		{
-			if (viewportRect.z <= 1.0f || viewportRect.w <= 1.0f)
-			{
-				return false;
-			}
-
-			const glm::mat4 inverseView = glm::inverse(camera.view);
-			const glm::vec3 right = glm::normalize(glm::vec3(inverseView[0]));
-
-			const auto projectPoint = [&](const glm::vec3& point, ImVec2& screenPoint) -> bool
-			{
-				const glm::vec4 clip = camera.viewProjection * glm::vec4(point, 1.0f);
-				if (std::abs(clip.w) <= 1e-5f)
-				{
-					return false;
-				}
-
-				const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-				screenPoint.x = viewportRect.x + (ndc.x * 0.5f + 0.5f) * viewportRect.z;
-				screenPoint.y = viewportRect.y + (ndc.y * 0.5f + 0.5f) * viewportRect.w;
-				return true;
-			};
-
-			ImVec2 centerPoint{};
-			ImVec2 radiusPoint{};
-			if (!projectPoint(worldCenter, centerPoint) || !
-				projectPoint(worldCenter + right * worldRadius, radiusPoint))
-			{
-				return false;
-			}
-
-			outCircle.center = centerPoint;
-			outCircle.radius = std::max(1.0f, std::sqrt(
-				                            (radiusPoint.x - centerPoint.x) * (radiusPoint.x - centerPoint.x)
-				                            + (radiusPoint.y - centerPoint.y) * (radiusPoint.y - centerPoint.y)));
-			return true;
-		}
 	} // namespace
 
 	rhi::ArgumentBinding makeArgumentBinding(uint32_t logicalIndex,
@@ -893,7 +842,7 @@ namespace demo
 		const rhi::Extent2D swapchainExtent = m_presentation.swapchain->getExtent();
 		m_swapchainDependent.windowSize = swapchainExtent;
 
-		initCommonResources(m_presentation.swapchain->getRequestedImageCount(), true, window);
+		initCommonResources(m_presentation.swapchain->getRequestedImageCount());
 	}
 
 	void RenderDevice::initHeadless(rhi::Extent2D extent, rhi::TextureFormat format)
@@ -904,16 +853,14 @@ namespace demo
 		m_swapchainDependent.windowSize = extent;
 		m_swapchainDependent.viewportSize = extent;
 		m_swapchainDependent.swapchainImageFormat = format;
-		initCommonResources(2, false, nullptr);
+		initCommonResources(2);
 	}
 
-	void RenderDevice::initCommonResources(uint32_t imageCount, bool initUi, void* window)
+	void RenderDevice::initCommonResources(uint32_t imageCount)
 	{
 		// Create material bind group BEFORE createFrameSubmission() because it's needed for pipeline layout
 		createMaterialArgumentTable();
 		createFrameSubmission(imageCount);
-		if (initUi)
-			initImGui(window);
 
 		// Scene sampler: linear mag/min, nearest mip, repeat, maxLod 0 (matches the prior
 		// zero-initialized create info). Created through the RHI; held as a handle, and
@@ -948,7 +895,7 @@ namespace demo
 				},
 				.depth = depthFormat,
 				.linearSampler = m_device.sceneLinearSamplerHandle,
-				.imguiRenderer = &m_imguiRenderer,
+				.imguiRenderer = nullptr,
 				.renderScale = m_sceneRenderScale,
 			};
 			LOGI("RenderDevice::init: scene resources begin");
@@ -1008,7 +955,7 @@ namespace demo
 		});
 
 		createGraphicsArgumentTables();
-		prebuildRequiredPipelineVariants();
+		createGPUCullingPipeline();
 
 		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
@@ -1120,7 +1067,11 @@ namespace demo
 		destroyPassGpuProfileResources();
 		m_lightResources.deinit();
 		destroyIBLResources();
-		destroyPipelines();
+		if (!m_visibilityResources.cullingPipeline.isNull())
+		{
+			m_runtime.device().destroyPipeline(m_visibilityResources.cullingPipeline);
+			m_visibilityResources.cullingPipeline = kNullPipelineHandle;
+		}
 		// Per-frame argument tables already destroyed by destroyArgumentTablesAndLayouts() above
 		// Just cleanup the transient allocators
 		for (auto& frameUserData : m_perFrame.frameUserData)
@@ -1187,9 +1138,6 @@ namespace demo
 		m_csmShadowResources.deinit();
 		m_swapchainDependent.sceneResources.deinit();
 
-		// SceneResources releases registered texture IDs before renderer shutdown.
-		m_imguiRenderer.shutdown();
-
 		m_meshPool.deinit();
 		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
 		if (m_runtime.devicePtr())
@@ -1235,38 +1183,28 @@ namespace demo
 		return m_device.viewportTextureHandle;
 	}
 
-	ImTextureID RenderDevice::getViewportTextureID(TextureHandle handle) const
+	RenderDevice::ViewportTextureRef RenderDevice::resolveViewportTexture(TextureHandle handle) const
 	{
 		const MaterialResources::TextureHotData* textureHot = tryGetTextureHot(handle);
 		if (textureHot == nullptr)
 		{
-			LOGW("RenderDevice::getViewportTextureID rejected stale/invalid texture handle (index=%u generation=%u)",
+			LOGW("RenderDevice::resolveViewportTexture rejected stale/invalid texture handle (index=%u generation=%u)",
 			     handle.index,
 			     handle.generation);
-			return ImTextureID{};
+			return {};
 		}
 
 		if (textureHot->runtimeKind == MaterialResources::TextureRuntimeKind::viewportAttachment)
 		{
-			return m_swapchainDependent.sceneResources.getImTextureID(textureHot->viewportAttachmentIndex);
+			return {ViewportTextureRef::Kind::viewportAttachment, textureHot->viewportAttachmentIndex};
 		}
 
 		if (textureHot->runtimeKind == MaterialResources::TextureRuntimeKind::outputTexture)
 		{
-			return m_swapchainDependent.sceneResources.getOutputTextureImID();
+			return {ViewportTextureRef::Kind::outputTexture, 0u};
 		}
 
-		return ImTextureID{};
-	}
-
-	ImGuiRhiRenderer::TextureID RenderDevice::registerDebugTexture(rhi::TextureViewHandle view)
-	{
-		return m_imguiRenderer.registerTexture(view, rhi::ArgumentAccessIntent::readWrite);
-	}
-
-	void RenderDevice::unregisterDebugTexture(ImGuiRhiRenderer::TextureID textureId)
-	{
-		m_imguiRenderer.unregisterTexture(textureId);
+		return {};
 	}
 
 	MaterialHandle RenderDevice::getMaterialHandle(uint32_t slot) const
@@ -1276,126 +1214,6 @@ namespace demo
 			return m_materials.sampleMaterials[slot];
 		}
 		return kNullMaterialHandle;
-	}
-
-	PipelineHandle RenderDevice::getLightPipelineHandle() const
-	{
-		return m_lightPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGPUDrivenLightHdrPipelineHandle() const
-	{
-		return m_gpuDrivenLightHdrPipeline.isNull() ? m_lightPipeline : m_gpuDrivenLightHdrPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGPUDrivenSkyboxPipelineHandle() const
-	{
-		return m_gpuDrivenSkyboxPipeline;
-	}
-
-	PipelineHandle RenderDevice::getBloomPrefilterPipelineHandle() const
-	{
-		return m_bloomPrefilterPipeline;
-	}
-
-	PipelineHandle RenderDevice::getBloomDownsamplePipelineHandle() const
-	{
-		return m_bloomDownsamplePipeline;
-	}
-
-	PipelineHandle RenderDevice::getFinalColorPipelineHandle() const
-	{
-		return m_finalColorPipeline;
-	}
-
-	PipelineHandle RenderDevice::getVelocityPipelineHandle() const
-	{
-		return m_velocityPipeline;
-	}
-
-	PipelineHandle RenderDevice::getTAAResolvePipelineHandle() const
-	{
-		return m_taaResolvePipeline;
-	}
-
-	PipelineHandle RenderDevice::getDepthPrepassOpaquePipelineHandle() const
-	{
-		return m_depthPrepassOpaquePipeline;
-	}
-
-	PipelineHandle RenderDevice::getDepthPrepassAlphaTestPipelineHandle() const
-	{
-		return m_depthPrepassAlphaTestPipeline;
-	}
-
-	PipelineHandle RenderDevice::getDepthPrepassOpaqueMDIPipelineHandle() const
-	{
-		return m_depthPrepassOpaqueMDIPipeline;
-	}
-
-	PipelineHandle RenderDevice::getDepthPrepassAlphaTestMDIPipelineHandle() const
-	{
-		return m_depthPrepassAlphaTestMDIPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGBufferOpaquePipelineHandle() const
-	{
-		return m_gbufferOpaquePipeline;
-	}
-
-	PipelineHandle RenderDevice::getGBufferAlphaTestPipelineHandle() const
-	{
-		return m_gbufferAlphaTestPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGBufferOpaqueMDIPipelineHandle() const
-	{
-		return m_gbufferOpaqueMDIPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGBufferAlphaTestMDIPipelineHandle() const
-	{
-		return m_gbufferAlphaTestMDIPipeline;
-	}
-
-	PipelineHandle RenderDevice::getForwardPipelineHandle() const
-	{
-		return m_forwardPipeline;
-	}
-
-	PipelineHandle RenderDevice::getForwardMDIPipelineHandle() const
-	{
-		return m_forwardMDIPipeline;
-	}
-
-	PipelineHandle RenderDevice::getShadowPipelineHandle() const
-	{
-		return m_shadowPipeline;
-	}
-
-	PipelineHandle RenderDevice::getDebugPipelineHandle() const
-	{
-		return m_debugPipeline;
-	}
-
-	PipelineHandle RenderDevice::getGPUCullingDebugPipelineHandle() const
-	{
-		return m_gpuCullingDebugPipeline;
-	}
-
-	PipelineHandle RenderDevice::getCSMShadowPipelineHandle() const
-	{
-		return m_csmShadowPipeline.isNull() ? m_shadowPipeline : m_csmShadowPipeline;
-	}
-
-	PipelineHandle RenderDevice::getCSMShadowOpaquePipelineHandle() const
-	{
-		return m_csmShadowOpaquePipeline.isNull() ? getCSMShadowPipelineHandle() : m_csmShadowOpaquePipeline;
-	}
-
-	PipelineHandle RenderDevice::getShadowCullingPipelineHandle() const
-	{
-		return m_shadowCullingPipeline;
 	}
 
 	PipelineHandle RenderDevice::getGPUCullingPipelineHandle() const
@@ -1480,12 +1298,6 @@ namespace demo
 		return snapshot;
 	}
 
-	void RenderDevice::beginUiFrame()
-	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.BeginUIFrame");
-		m_imguiRenderer.newFrame();
-	}
-
 	bool RenderDevice::renderWithPassExecutor(
 		const RenderParams& params,
 		PassExecutor& passExecutor,
@@ -1566,66 +1378,6 @@ namespace demo
 		return true;
 	}
 
-	// Pass execution wrappers (used by PassNode implementations)
-	void RenderDevice::executeImGuiPass(rhi::CommandBuffer& cmdBuffer, const RenderParams& params)
-	{
-		if (!params.renderUi)
-		{
-			if (params.recordUi)
-			{
-				params.recordUi();
-			}
-			return;
-		}
-
-		if (params.debugOptions.showViewportAxis && params.cameraUniforms != nullptr)
-		{
-			ui::DrawAxisInRect(params.viewportImageRect, params.cameraUniforms->view);
-		}
-
-		if (params.debugOptions.showGPUCullingOverlay || params.debugOptions.showPassGpuProfile)
-		{
-			drawGPUInfoOverlay(params);
-		}
-
-		if (params.recordUi)
-		{
-			params.recordUi();
-		}
-
-		rhi::TextureHandle targetHandle;
-		rhi::TextureViewHandle targetView;
-		if (m_presentation.swapchain && m_presentation.swapchain->frameGenerationActive())
-		{
-			// FG: draw ImGui into the screen-space overlay (never interpolated); the
-			// present thread alpha-blends it onto each drawable after the copy.
-			targetHandle = m_presentation.swapchain->frameGenerationUiOverlayTexture();
-			targetView = m_presentation.swapchain->frameGenerationUiOverlayView();
-			if (!targetHandle.isNull())
-			{
-				const rhi::TextureSubresourceRange range{rhi::TextureAspect::color, 0, 1, 0, 1};
-				const rhi::TextureBarrier toClear{.texture = targetHandle, .before = rhi::ResourceState::General, .after = rhi::ResourceState::General, .range = range};
-				cmdBuffer.resourceBarrier(std::span{&toClear, 1}, {});
-				cmdBuffer.clearColorTexture(targetHandle, range, rhi::ClearColorValue{0.0f, 0.0f, 0.0f, 0.0f});
-			}
-		}
-		else
-		{
-			targetHandle = getCurrentSwapchainTextureHandle();
-			const uint32_t imageIndex = m_presentation.currentImageIndex;
-			targetView = getOrRegisterSwapchainViewHandle(imageIndex);
-		}
-		if (targetHandle.isNull() || targetView.isNull())
-		{
-			return;
-		}
-		m_imguiRenderer.render(
-			cmdBuffer,
-			targetHandle,
-			targetView,
-			m_swapchainDependent.windowSize,
-			m_runtime.frameScheduler.currentFrameIndex());
-	}
 	void RenderDevice::createFrameSubmission(uint32_t numFrames)
 	{
 		m_runtime.initFrames(numFrames, kPerFrameTransientAllocatorSize);
@@ -2939,44 +2691,6 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::drawGPUCullingOverlay(const RenderParams& params) const
-	{
-		ImGui::Text("Visible %u / %u", m_visibilityResources.stats.visibleCount, m_visibilityResources.stats.totalCount);
-		ImGui::Text("Opaque %u / %u", m_visibilityResources.stats.opaqueVisibleCount, m_visibilityResources.stats.opaqueCount);
-		ImGui::Text("Transparent %u / %u",
-		            m_visibilityResources.stats.transparentVisibleCount,
-		            m_visibilityResources.stats.transparentCount);
-		ImGui::Text("Frustum Culled %u", m_visibilityResources.stats.frustumCulledCount);
-		ImGui::Text("Occlusion Culled %u", m_visibilityResources.stats.occlusionCulledCount);
-		ImGui::Text("Hi-Z Tested %u / %u",
-		            m_visibilityResources.stats.hizTestedCount,
-		            m_visibilityResources.stats.hizCandidateCount);
-		ImGui::Text("Meshlet Cone Culled %u", m_visibilityResources.stats.meshletConeCulledCount);
-
-		ImGui::SeparatorText("Legend");
-		const struct LegendEntry
-		{
-			const char* label;
-			ImU32 color;
-		} legends[] = {
-			{"Visible Opaque", IM_COL32(92, 220, 120, 210)},
-			{"Visible Transparent", IM_COL32(92, 210, 255, 210)},
-			{"Frustum Culled", IM_COL32(255, 92, 92, 210)},
-			{"Occlusion Culled", IM_COL32(255, 176, 92, 210)},
-			{"Cone Culled", IM_COL32(184, 122, 255, 210)},
-		};
-
-		for (const LegendEntry& entry : legends)
-		{
-			ImGui::ColorButton(entry.label,
-			                   ImGui::ColorConvertU32ToFloat4(entry.color),
-			                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-			                   ImVec2(12.0f, 12.0f));
-			ImGui::SameLine();
-			ImGui::TextUnformatted(entry.label);
-		}
-	}
-
 	void RenderDevice::createPassGpuProfileResources(const PassExecutor& passExecutor)
 	{
 		destroyPassGpuProfileResources();
@@ -3141,109 +2855,6 @@ namespace demo
 		}
 
 		context.commandBuffer->writeTimestamp(queryPool, queryIndex, /*afterAllCommands=*/!isBegin);
-	}
-
-	void RenderDevice::drawPassGpuProfileOverlay(const RenderParams& params) const
-	{
-		if (m_passGpuProfile.passNames.empty())
-		{
-			ImGui::TextUnformatted("Waiting for runtime profiler data...");
-			return;
-		}
-
-		static ImGuiUtils::ProfilerGraph cpuGraph(240);
-		static ImGuiUtils::ProfilerGraph gpuGraph(240);
-		static std::vector<legit::ProfilerTask> cpuTasks;
-		static std::vector<legit::ProfilerTask> gpuTasks;
-		static constexpr std::array<uint32_t, 8> kTaskColors = {
-			legit::Colors::peterRiver,
-			legit::Colors::emerald,
-			legit::Colors::sunFlower,
-			legit::Colors::carrot,
-			legit::Colors::amethyst,
-			legit::Colors::alizarin,
-			legit::Colors::clouds,
-			legit::Colors::turqoise,
-		};
-
-		auto buildTasks = [&](const std::vector<double>& durationsMs, std::vector<legit::ProfilerTask>& outTasks)
-		{
-			outTasks.clear();
-			outTasks.reserve(std::min(m_passGpuProfile.passNames.size(), durationsMs.size()));
-			double cursorSeconds = 0.0;
-			for (size_t i = 0; i < m_passGpuProfile.passNames.size() && i < durationsMs.size(); ++i)
-			{
-				const double durationSeconds = std::max(0.0, durationsMs[i]) * 1e-3;
-				if (durationSeconds <= 0.0)
-				{
-					continue;
-				}
-
-				legit::ProfilerTask task{};
-				task.startTime = cursorSeconds;
-				task.endTime = cursorSeconds + durationSeconds;
-				task.name = m_passGpuProfile.passNames[i];
-				task.color = kTaskColors[i % kTaskColors.size()];
-				outTasks.push_back(task);
-				cursorSeconds = task.endTime;
-			}
-		};
-
-		buildTasks(m_passGpuProfile.latestCpuPassDurationsMs, cpuTasks);
-		buildTasks(m_passGpuProfile.latestPassDurationsMs, gpuTasks);
-		cpuGraph.LoadFrameData(cpuTasks.data(), cpuTasks.size());
-		if (m_passGpuProfile.latestValid)
-		{
-			gpuGraph.LoadFrameData(gpuTasks.data(), gpuTasks.size());
-		}
-		else
-		{
-			gpuGraph.LoadFrameData(nullptr, 0);
-		}
-
-		float maxFrameTime = std::max(1.0f / 30.0f, params.deltaTime * 1.5f);
-		float availableWidth = ImGui::GetContentRegionAvail().x;
-		int legendWidth = 220;
-		int graphWidth = std::max(120, static_cast<int>(availableWidth) - legendWidth);
-
-		ImGui::TextUnformatted("CPU Pass Timeline");
-		cpuGraph.useColoredLegendText = true;
-		cpuGraph.RenderTimings(graphWidth, legendWidth, 120, 0, maxFrameTime);
-		ImGui::Spacing();
-		ImGui::TextUnformatted("GPU Pass Timeline");
-		gpuGraph.useColoredLegendText = true;
-		gpuGraph.RenderTimings(graphWidth, legendWidth, 120, 0, maxFrameTime);
-	}
-
-	void RenderDevice::drawGPUInfoOverlay(const RenderParams& params) const
-	{
-		ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize;
-		if (params.viewportImageRect.z > 1.0f && params.viewportImageRect.w > 1.0f)
-		{
-			ImGui::SetNextWindowPos(ImVec2(params.viewportImageRect.x + params.viewportImageRect.z - 360.0f,
-			                               params.viewportImageRect.y + 12.0f),
-			                        ImGuiCond_Always);
-		}
-		ImGui::SetNextWindowBgAlpha(0.78f);
-		if (!ImGui::Begin("GPU Info", nullptr, flags))
-		{
-			ImGui::End();
-			return;
-		}
-
-		if (params.debugOptions.showGPUCullingOverlay
-			&& ImGui::CollapsingHeader("GPU Culling", ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			drawGPUCullingOverlay(params);
-		}
-
-		if (params.debugOptions.showPassGpuProfile
-			&& ImGui::CollapsingHeader("GPU Pass Profile", ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			drawPassGpuProfileOverlay(params);
-		}
-
-		ImGui::End();
 	}
 
 		void RenderDevice::PassProfilingHooks::beforePass(const PassContext& context, const PassNode& pass,
@@ -4741,19 +4352,19 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::prebuildRequiredPipelineVariants()
+	void RenderDevice::buildPipelineResources(PipelineResources& outPipelines)
 	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.PrebuildPipelines");
-		createPrebuiltGraphicsPipelineVariants();
+		VKDEMO_CPU_SCOPE("Renderer.Device.BuildPipelineResources");
+		outPipelines.destroy(m_runtime.device());
+		createPrebuiltGraphicsPipelineVariants(outPipelines);
 		if (m_backend != rhi::BackendType::d3d12)
 		{
-			createPrebuiltComputePipelineVariant();
+			createPrebuiltComputePipelineVariant(outPipelines);
 		}
-		createGPUCullingPipeline();
-		createShadowCullingPipeline();
+		createShadowCullingPipeline(outPipelines);
 	}
 
-	void RenderDevice::createPrebuiltGraphicsPipelineVariants()
+	void RenderDevice::createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.CreateGraphicsPipelines");
 		if (m_backend != rhi::BackendType::d3d12)
@@ -4799,6 +4410,7 @@ namespace demo
 				sceneLayout,
 			}
 		};
+		outPipelines.rasterArgumentLayouts = graphicsArgumentLayouts;
 		const rhi::PipelineBindingSchemaStorage graphicsBindingSchema{
 			graphicsArgumentLayouts, rootBindings};
 
@@ -4913,7 +4525,7 @@ namespace demo
 
 		graphicsDesc.specializationVariant = 1;
 		const PipelineHandle graphicsPipelineWithTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
-		m_device.prebuiltPipelines.graphicsTextured = graphicsPipelineWithTexture;
+		outPipelines.prebuiltPipelines.graphicsTextured = graphicsPipelineWithTexture;
 
 		graphicsDesc.specializationVariant = 0;
 		shaderStages[1].specializationVariant = 0;
@@ -4925,7 +4537,7 @@ namespace demo
 		shaderStages[1].specializationData = specDataFalse;
 		shaderStages[1].specializationConstants = std::span{&specConstantFalse, 1};
 		const PipelineHandle graphicsPipelineWithoutTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
-		m_device.prebuiltPipelines.graphicsNonTextured = graphicsPipelineWithoutTexture;
+		outPipelines.prebuiltPipelines.graphicsNonTextured = graphicsPipelineWithoutTexture;
 		}
 
 		// Create GBuffer pipeline layout with uniform buffer bindings
@@ -5102,11 +4714,11 @@ namespace demo
 			const rhi::ArgumentLayoutHandle materialLayout =
                 m_runtime.device().getArgumentTableLayout(m_materials.materialArgumentTable);
             ASSERT(materialLayout.isValid(), "Material argument table must exist before graphics pipelines");
-			m_device.gbufferArgumentLayouts = {materialLayout, geometryCameraLayout, drawLayout};
-			m_device.mdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
-			m_device.csmShadowMdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
-			m_device.debugArgumentLayouts = {materialLayout, geometryCameraLayout};
-			m_device.fullscreenArgumentLayouts = {materialLayout, cameraLayout};
+			outPipelines.gbufferArgumentLayouts = {materialLayout, geometryCameraLayout, drawLayout};
+			outPipelines.mdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
+			outPipelines.csmShadowMdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
+			outPipelines.debugArgumentLayouts = {materialLayout, geometryCameraLayout};
+			outPipelines.fullscreenArgumentLayouts = {materialLayout, cameraLayout};
 		}
 
 		const std::array<rhi::RootBindingDesc, 1> d3d12MdiDrawIndexRootBinding{
@@ -5194,7 +4806,7 @@ namespace demo
 				}
 			};
 
-			const rhi::PipelineBindingSchemaStorage depthBindingSchema{m_device.gbufferArgumentLayouts};
+			const rhi::PipelineBindingSchemaStorage depthBindingSchema{outPipelines.gbufferArgumentLayouts};
 			rhi::GraphicsPipelineDesc depthDesc{
 				.shaderStages = depthStages,
 				.vertexInput = depthVertexInput,
@@ -5225,18 +4837,18 @@ namespace demo
 			depthShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 
 			depthDesc.specializationVariant = 10;
-			m_depthPrepassOpaquePipeline = m_runtime.device().createGraphicsPipeline(depthDesc);
+			outPipelines.depthPrepassOpaque = m_runtime.device().createGraphicsPipeline(depthDesc);
 
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			depthShaderStages[1].specializationData = specDataTrue;
 			depthDesc.specializationVariant = 11;
-			m_depthPrepassAlphaTestPipeline = m_runtime.device().createGraphicsPipeline(depthDesc);
+			outPipelines.depthPrepassAlphaTest = m_runtime.device().createGraphicsPipeline(depthDesc);
 
-			if (!m_device.mdiArgumentLayouts[0].isNull())
+			if (!outPipelines.mdiArgumentLayouts[0].isNull())
 			{
 				const rhi::PipelineBindingSchemaStorage depthMdiBindingSchema{
-					m_device.mdiArgumentLayouts, mdiDrawIndexRootBindings};
+					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
 				rhi::GraphicsPipelineDesc depthMdiDesc = depthDesc;
 				std::array<rhi::ShaderEntry, 2> depthMdiShaderStages = depthMdiStages;
 				depthMdiDesc.shaderStages = depthMdiShaderStages;
@@ -5246,11 +4858,11 @@ namespace demo
 				depthMdiShaderStages[1].specializationData = specDataFalse;
 				depthMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 				depthMdiDesc.specializationVariant = 13;
-				m_depthPrepassOpaqueMDIPipeline = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
+				outPipelines.depthPrepassOpaqueMDI = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
 
 				depthMdiShaderStages[1].specializationData = specDataTrue;
 				depthMdiDesc.specializationVariant = 14;
-				m_depthPrepassAlphaTestMDIPipeline = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
+				outPipelines.depthPrepassAlphaTestMDI = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
 			}
 		}
 
@@ -5354,7 +4966,7 @@ namespace demo
 				}
 			};
 
-			const rhi::PipelineBindingSchemaStorage gbufferBindingSchema{m_device.gbufferArgumentLayouts};
+			const rhi::PipelineBindingSchemaStorage gbufferBindingSchema{outPipelines.gbufferArgumentLayouts};
 			rhi::GraphicsPipelineDesc gbufferGraphicsDesc{
 				.shaderStages = gbufferShaderStages,
 				.vertexInput = gbufferVertexInput,
@@ -5385,19 +4997,19 @@ namespace demo
 			gbufferShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 
 			gbufferGraphicsDesc.specializationVariant = 3; // GBuffer Opaque variant
-			m_gbufferOpaquePipeline = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
+			outPipelines.gbufferOpaque = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
 
 			// Variant 1: AlphaTest (alphaTestEnabled = true)
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			gbufferShaderStages[1].specializationData = specDataTrue;
 			gbufferGraphicsDesc.specializationVariant = 4; // GBuffer AlphaTest variant
-			m_gbufferAlphaTestPipeline = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
+			outPipelines.gbufferAlphaTest = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
 
-			if (!m_device.mdiArgumentLayouts[0].isNull())
+			if (!outPipelines.mdiArgumentLayouts[0].isNull())
 			{
 				const rhi::PipelineBindingSchemaStorage gbufferMdiBindingSchema{
-					m_device.mdiArgumentLayouts, mdiDrawIndexRootBindings};
+					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
 				rhi::GraphicsPipelineDesc gbufferMdiGraphicsDesc = gbufferGraphicsDesc;
 				gbufferMdiGraphicsDesc.shaderStages = gbufferMdiShaderStages;
 				gbufferMdiGraphicsDesc.bindingSchema = gbufferMdiBindingSchema.view();
@@ -5406,11 +5018,11 @@ namespace demo
 				gbufferMdiShaderStages[1].specializationData = specDataFalse;
 				gbufferMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 				gbufferMdiGraphicsDesc.specializationVariant = 15;
-				m_gbufferOpaqueMDIPipeline = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
+				outPipelines.gbufferOpaqueMDI = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
 
 				gbufferMdiShaderStages[1].specializationData = specDataTrue;
 				gbufferMdiGraphicsDesc.specializationVariant = 16;
-				m_gbufferAlphaTestMDIPipeline = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
+				outPipelines.gbufferAlphaTestMDI = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
 			}
 		}
 
@@ -5468,7 +5080,7 @@ namespace demo
 					},
 				}
 			};
-			const rhi::PipelineBindingSchemaStorage shadowBindingSchema{m_device.gbufferArgumentLayouts};
+			const rhi::PipelineBindingSchemaStorage shadowBindingSchema{outPipelines.gbufferArgumentLayouts};
 			rhi::GraphicsPipelineDesc shadowDesc{
 				.shaderStages = shadowStages,
 				.vertexInput = shadowVertexInput,
@@ -5489,7 +5101,7 @@ namespace demo
 			shadowDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			shadowDesc.specializationVariant = 6;
-			m_shadowPipeline = m_runtime.device().createGraphicsPipeline(shadowDesc);
+			outPipelines.shadow = m_runtime.device().createGraphicsPipeline(shadowDesc);
 
 			std::array<rhi::ShaderEntry, 2> shadowMdiStages{
 				{
@@ -5504,7 +5116,7 @@ namespace demo
 				}
 			};
 			const rhi::PipelineBindingSchemaStorage shadowMdiBindingSchema{
-				m_device.csmShadowMdiArgumentLayouts, mdiDrawIndexRootBindings};
+				outPipelines.csmShadowMdiArgumentLayouts, mdiDrawIndexRootBindings};
 			rhi::GraphicsPipelineDesc shadowMdiDesc = shadowDesc;
 			shadowMdiDesc.shaderStages = shadowMdiStages;
 			shadowMdiDesc.bindingSchema = shadowMdiBindingSchema.view();
@@ -5517,13 +5129,13 @@ namespace demo
 			shadowMdiStages[1].specializationData = specDataFalse;
 			shadowMdiStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
 			shadowMdiDesc.specializationVariant = 18;
-			m_csmShadowOpaquePipeline = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
+			outPipelines.csmShadowOpaque = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
 
 			uint32_t alphaTestTrue = uint32_t{1};
 			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
 			shadowMdiStages[1].specializationData = specDataTrue;
 			shadowMdiDesc.specializationVariant = 7;
-			m_csmShadowPipeline = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
+			outPipelines.csmShadow = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
 		}
 
 		// Create Forward pipeline for transparent objects
@@ -5628,7 +5240,7 @@ namespace demo
 			const rhi::TextureFormat depthFormat = (
 				m_swapchainDependent.sceneResources.getDepthFormat());
 
-			const rhi::PipelineBindingSchemaStorage forwardBindingSchema{m_device.gbufferArgumentLayouts};
+			const rhi::PipelineBindingSchemaStorage forwardBindingSchema{outPipelines.gbufferArgumentLayouts};
 			rhi::GraphicsPipelineDesc forwardGraphicsDesc{
 				.shaderStages = forwardShaderStages,
 				.vertexInput = forwardVertexInput,
@@ -5650,12 +5262,12 @@ namespace demo
 			forwardGraphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			forwardGraphicsDesc.specializationVariant = 5; // Forward variant
-			m_forwardPipeline = m_runtime.device().createGraphicsPipeline(forwardGraphicsDesc);
+			outPipelines.forward = m_runtime.device().createGraphicsPipeline(forwardGraphicsDesc);
 
-			if (!m_device.mdiArgumentLayouts[0].isNull())
+			if (!outPipelines.mdiArgumentLayouts[0].isNull())
 			{
 				const rhi::PipelineBindingSchemaStorage forwardMdiBindingSchema{
-					m_device.mdiArgumentLayouts, mdiDrawIndexRootBindings};
+					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
 				rhi::GraphicsPipelineDesc forwardMdiGraphicsDesc = forwardGraphicsDesc;
 				forwardMdiGraphicsDesc.shaderStages = forwardMdiShaderStages;
 				forwardMdiGraphicsDesc.renderingInfo.colorFormats = std::span{&hdrSceneColorFormat, 1};
@@ -5663,7 +5275,7 @@ namespace demo
 				forwardMdiGraphicsDesc.supportsGpuGeneratedCommands = true;
 
 				forwardMdiGraphicsDesc.specializationVariant = 17;
-				m_forwardMDIPipeline = m_runtime.device().createGraphicsPipeline(forwardMdiGraphicsDesc);
+				outPipelines.forwardMDI = m_runtime.device().createGraphicsPipeline(forwardMdiGraphicsDesc);
 			}
 		}
 
@@ -5738,9 +5350,9 @@ namespace demo
 				},
 			}};
 			const rhi::PipelineBindingSchemaStorage debugBindingSchema{
-				m_device.debugArgumentLayouts, debugRootBindings};
+				outPipelines.debugArgumentLayouts, debugRootBindings};
 			const rhi::PipelineBindingSchemaStorage debugCullBindingSchema{
-				m_device.debugArgumentLayouts, debugRootBindings};
+				outPipelines.debugArgumentLayouts, debugRootBindings};
 			const rhi::TextureFormat outputFormat = rhi::TextureFormat::bgra8Unorm;
 			rhi::GraphicsPipelineDesc debugDesc{
 				.shaderStages = debugStages,
@@ -5762,7 +5374,7 @@ namespace demo
 			debugDesc.rasterState.sampleCount = rhi::SampleCount::count1;
 
 			debugDesc.specializationVariant = 7;
-			m_debugPipeline = m_runtime.device().createGraphicsPipeline(debugDesc);
+			outPipelines.debug = m_runtime.device().createGraphicsPipeline(debugDesc);
 
 			const std::array<rhi::ShaderEntry, 2> debugCullStages{
 				{
@@ -5798,21 +5410,11 @@ namespace demo
 			debugCullDesc.specializationVariant = 8;
 			if (m_backend != rhi::BackendType::d3d12)
 			{
-				m_gpuCullingDebugPipeline = m_runtime.device().createGraphicsPipeline(debugCullDesc);
+				outPipelines.gpuCullingDebug = m_runtime.device().createGraphicsPipeline(debugCullDesc);
 			}
 		}
 	}
 
-	void RenderDevice::initImGui(void* window)
-	{
-		ImGuiRhiRenderer::InitInfo rendererInfo{
-			.device = m_runtime.devicePtr(),
-			.swapchainFormat = m_swapchainDependent.swapchainImageFormat,
-			.frameCount = getFrameResourceCount(),
-			.window = window,
-		};
-		m_imguiRenderer.init(rendererInfo);
-	}
 	// createDescriptorPool() removed (D-05, plan 04-04): backend descriptor pool was only used for
 	// create/destroy — no direct vkAllocateDescriptorSets consumer. Descriptor set allocation
 	// now goes through VulkanDevice::m_argumentPool (ArgumentTable backend lazy-created pool).
@@ -6384,7 +5986,7 @@ namespace demo
 		};
 	}
 
-	void RenderDevice::createPrebuiltComputePipelineVariant()
+	void RenderDevice::createPrebuiltComputePipelineVariant(PipelineResources& outPipelines)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.CreateComputePipelines");
 #ifdef USE_SLANG
@@ -6421,7 +6023,7 @@ namespace demo
 				.bindingSchema = computeBindingSchema.view(),
 				.threadgroupSize = {256, 1, 1},
 			};
-		m_device.prebuiltPipelines.compute = m_runtime.device().createComputePipeline(computeDesc);
+		outPipelines.prebuiltPipelines.compute = m_runtime.device().createComputePipeline(computeDesc);
 	}
 
 
@@ -6455,7 +6057,7 @@ namespace demo
 #endif
 	}
 
-	void RenderDevice::createShadowCullingPipeline()
+	void RenderDevice::createShadowCullingPipeline(PipelineResources& outPipelines)
 	{
 		if (m_device.shadowCullingArgumentTables.empty() || m_device.shadowCullingArgumentTables.front().isNull())
 		{
@@ -6490,7 +6092,7 @@ namespace demo
 				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
 				.specializationVariant = 14,
 			};
-		m_shadowCullingPipeline = m_runtime.device().createComputePipeline(computeDesc);
+		outPipelines.shadowCulling = m_runtime.device().createComputePipeline(computeDesc);
 #endif
 	}
 
@@ -6504,72 +6106,6 @@ namespace demo
 	void RenderDevice::destroyTextureView(rhi::TextureViewHandle handle)
 	{
 		m_runtime.device().destroyTextureView(handle);
-	}
-	void RenderDevice::destroyPipelines()
-	{
-		const std::array<PipelineHandle, 28> handles{
-			m_device.prebuiltPipelines.compute,
-			m_device.prebuiltPipelines.graphicsTextured,
-			m_device.prebuiltPipelines.graphicsNonTextured,
-			m_lightPipeline,
-			m_depthPrepassOpaquePipeline,
-			m_depthPrepassAlphaTestPipeline,
-			m_depthPrepassOpaqueMDIPipeline,
-			m_depthPrepassAlphaTestMDIPipeline,
-			m_visibilityResources.cullingPipeline,
-			m_shadowCullingPipeline,
-			m_gbufferOpaquePipeline,
-			m_gbufferAlphaTestPipeline,
-			m_gbufferOpaqueMDIPipeline,
-			m_gbufferAlphaTestMDIPipeline,
-			m_shadowPipeline,
-			m_csmShadowOpaquePipeline,
-			m_csmShadowPipeline,
-			m_forwardPipeline,
-			m_forwardMDIPipeline,
-			m_gpuDrivenLightHdrPipeline,
-			m_gpuDrivenSkyboxPipeline,
-			m_bloomPrefilterPipeline,
-			m_bloomDownsamplePipeline,
-			m_finalColorPipeline,
-			m_velocityPipeline,
-			m_taaResolvePipeline,
-			m_debugPipeline,
-			m_gpuCullingDebugPipeline,
-		};
-		for (const PipelineHandle handle : handles)
-		{
-			if (!handle.isNull())
-				m_runtime.device().destroyPipeline(handle);
-		}
-		m_device.prebuiltPipelines.compute = kNullPipelineHandle;
-		m_device.prebuiltPipelines.graphicsTextured = kNullPipelineHandle;
-		m_device.prebuiltPipelines.graphicsNonTextured = kNullPipelineHandle;
-		m_lightPipeline = kNullPipelineHandle;
-		m_depthPrepassOpaquePipeline = kNullPipelineHandle;
-		m_depthPrepassAlphaTestPipeline = kNullPipelineHandle;
-		m_depthPrepassOpaqueMDIPipeline = kNullPipelineHandle;
-		m_depthPrepassAlphaTestMDIPipeline = kNullPipelineHandle;
-		m_visibilityResources.cullingPipeline = kNullPipelineHandle;
-		m_shadowCullingPipeline = kNullPipelineHandle;
-		m_gbufferOpaquePipeline = kNullPipelineHandle;
-		m_gbufferAlphaTestPipeline = kNullPipelineHandle;
-		m_gbufferOpaqueMDIPipeline = kNullPipelineHandle;
-		m_gbufferAlphaTestMDIPipeline = kNullPipelineHandle;
-		m_shadowPipeline = kNullPipelineHandle;
-		m_csmShadowOpaquePipeline = kNullPipelineHandle;
-		m_csmShadowPipeline = kNullPipelineHandle;
-		m_forwardPipeline = kNullPipelineHandle;
-		m_forwardMDIPipeline = kNullPipelineHandle;
-		m_gpuDrivenLightHdrPipeline = kNullPipelineHandle;
-		m_gpuDrivenSkyboxPipeline = kNullPipelineHandle;
-		m_bloomPrefilterPipeline = kNullPipelineHandle;
-		m_bloomDownsamplePipeline = kNullPipelineHandle;
-		m_finalColorPipeline = kNullPipelineHandle;
-		m_velocityPipeline = kNullPipelineHandle;
-		m_taaResolvePipeline = kNullPipelineHandle;
-		m_debugPipeline = kNullPipelineHandle;
-		m_gpuCullingDebugPipeline = kNullPipelineHandle;
 	}
 
 	const MaterialResources::TextureHotData* RenderDevice::tryGetTextureHot(TextureHandle handle) const
