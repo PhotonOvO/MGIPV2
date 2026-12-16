@@ -60,6 +60,7 @@
 #include "PassBindings.h"
 #include "PipelineResources.h"
 #include "ImGuiOverlayHost.h"
+#include "CSMShadowResources.h"
 #include "VisibilityFrame.h"
 #include "VisibilityResources.h"
 #include "RenderDevice.h"
@@ -663,12 +664,27 @@ namespace demo
 			return m_renderer.getTransientBufferHandle(frameIndex);
 		}
 
-		[[nodiscard]] shaderio::ShadowUniforms* getShadowUniformsData() { return m_renderer.getShadowUniformsData(); }
-		[[nodiscard]] CSMShadowResources& getCSMShadowResources() { return m_renderer.getCSMShadowResources(); }
+		[[nodiscard]] shaderio::ShadowUniforms* getShadowUniformsData()
+		{
+			return m_csmShadowResources.getShadowUniformsData();
+		}
+		[[nodiscard]] const shaderio::ShadowUniforms* getShadowUniformsData() const
+		{
+			return m_csmShadowResources.getShadowUniformsData();
+		}
+		[[nodiscard]] CSMShadowResources& getCSMShadowResources() { return m_csmShadowResources; }
+		[[nodiscard]] const CSMShadowResources& getCSMShadowResources() const { return m_csmShadowResources; }
 
 		[[nodiscard]] rhi::TextureViewHandle getCSMCascadeViewHandle(uint32_t cascadeIndex) const
 		{
-			return m_renderer.getCSMCascadeViewHandle(cascadeIndex);
+			return cascadeIndex < m_csmCascadeViewHandles.size()
+				       ? m_csmCascadeViewHandles[cascadeIndex]
+				       : rhi::TextureViewHandle{};
+		}
+
+		[[nodiscard]] rhi::TextureViewHandle getShadowMapView() const
+		{
+			return m_csmCascadeArrayViewHandle;
 		}
 
 		[[nodiscard]] uint32_t getPersistentObjectCount() const { return m_visibilityInputs.objectCount; }
@@ -847,7 +863,7 @@ namespace demo
 
 		[[nodiscard]] PipelineHandle getGPUCullingPipelineHandle() const
 		{
-			return m_renderer.getGPUCullingPipelineHandle();
+			return m_pipelineResources.getGPUCullingPipelineHandle();
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getGPUCullingArgumentTable(uint32_t frameIndex) const
@@ -1395,10 +1411,7 @@ namespace demo
 		}
 
 		[[nodiscard]] shaderio::ShadowCullPushConstants buildShadowCullPushConstants(uint32_t cascadeIndex,
-			uint32_t objectCount) const
-		{
-			return m_renderer.buildShadowCullPushConstants(cascadeIndex, objectCount);
-		}
+			uint32_t objectCount) const;
 
 		[[nodiscard]] uint32_t getGPUCullingIndirectCommandStride() const
 		{
@@ -2006,6 +2019,10 @@ namespace demo
 			rhi::ResourceState state{rhi::ResourceState::General};
 		};
 
+		void initCSMShadowResources();
+		void shutdownCSMShadowResources();
+		void publishShadowLightingSnapshot() noexcept;
+		void updateCSMShadowMatrices(const RenderParams& params);
 		void initVisibilitySortResources();
 		void shutdownVisibilitySortResources();
 		void ensureVisibilitySortCapacity(uint32_t frameIndex, uint32_t requiredCount);
@@ -2113,9 +2130,12 @@ namespace demo
 
 		RenderDevice m_renderer;
 		// A109: declared after m_renderer so reverse member destruction keeps the
-		// underlying rhi::Device alive longer than externalized pipeline/ImGui hosts.
+		// underlying rhi::Device alive longer than externalized pipeline/ImGui/CSM hosts.
 		PipelineResources m_pipelineResources;
 		ImGuiOverlayHost m_imguiHost;
+		CSMShadowResources m_csmShadowResources{};
+		std::array<rhi::TextureViewHandle, shaderio::LCascadeCount> m_csmCascadeViewHandles{};
+		rhi::TextureViewHandle m_csmCascadeArrayViewHandle{};
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		std::unique_ptr<GPUDrivenSceneTransactionBridge> m_sceneTransactionBridge;
 		AtomicSharedPtr<const SceneTransactionRendererState>
@@ -2168,11 +2188,8 @@ namespace demo
 		PassBindings m_passBindings{};
 		// A301: visibility module inputs for the frame being recorded.
 		VisibilityFrameData m_visibilityFrame{};
-		// A301/A317: bootstrap state for the culling temporal draw stream. The renderer only
-		// decides when to record or invalidate it; the ring itself is a visibility value type.
-		VisibilityBootstrapRing m_visibilityBootstrap;
-		// Slot has published at least once (diagnostics: distinguishes first use from reuse).
-		std::vector<bool> m_visibilityPublicationSeen;
+		// A301/A317: renderer-owned visibility module state (bootstrap ring + publication tracking).
+		VisibilityResources m_visibilityResources{};
 		uint32_t m_rtScheduleLoggedState{0xFFFFFFFFu};
 
 	public:

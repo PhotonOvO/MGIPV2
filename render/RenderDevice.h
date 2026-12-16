@@ -14,13 +14,12 @@
 #include "../scene/SceneAsset.h"
 #include "../scene/SceneUploadPlan.h"
 #include "SceneResources.h"
-#include "CSMShadowResources.h"
 #include "DDGIConfig.h"
 #include "rt/intro/IntroHybridPipeline.h"
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
 #include "RenderTypes.h"
-#include "VisibilityResources.h"
+#include "VisibilityTypes.h"
 #include "GPURuntime.h"
 #include "Presentation.h"
 #include "../rhi/RHIDevice.h"
@@ -180,12 +179,32 @@ namespace demo
 		void setSceneRenderScale(float scale);
 		void configureFrameGeneration(bool enabled, const rhi::Swapchain::FrameGenerationDesc& desc);
 
+		// Read-only borrowed CSM shadow snapshot supplied by the renderer (GPUDrivenRenderer)
+		// for LightParams packing, shadow pipeline depth format, and static pass texture binding.
+		// Validity: populated during renderer init before buildPipelineResources() and refreshed
+		// on every frame-slot preparation; cleared before CSM teardown and device shutdown.
+		struct ShadowLightingSnapshot
+		{
+			const shaderio::ShadowUniforms* shadowUniforms{nullptr};
+			rhi::TextureHandle cascadeImage{};
+			uint32_t cascadeCount{shaderio::LCascadeCount};
+			uint32_t cascadeResolution{1024u};
+			rhi::TextureFormat shadowFormat{rhi::TextureFormat::d32Sfloat};
+		};
+
+		void setShadowLightingSnapshot(const ShadowLightingSnapshot& snapshot) noexcept
+		{
+			m_shadowLightingSnapshot = snapshot;
+		}
+		void clearShadowLightingSnapshot() noexcept
+		{
+			m_shadowLightingSnapshot = {};
+		}
+
 		// A109: construct externalized pipeline handles and borrowed argument layouts into
 		// caller-owned PipelineResources (caller destroys them before RenderDevice::shutdown).
 		void buildPipelineResources(PipelineResources& outPipelines);
 
-		// A301: session-lifetime visibility culling pipeline remains on VisibilityResources.
-		PipelineHandle getGPUCullingPipelineHandle() const;
 		void updateGPUCullingDepthPyramidArgumentTable(uint32_t frameIndex,
 		                                               const rhi::TextureViewHandle* mipViews,
 		                                               uint32_t mipCount);
@@ -296,20 +315,8 @@ namespace demo
 		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_ddgiConfig; }
 		[[nodiscard]] DDGIConfig& getDDGIConfig() { return m_ddgiConfig; }
 
-		CSMShadowResources& getCSMShadowResources() { return m_csmShadowResources; }
-		// Per-cascade depth render-target view as an RHI handle (created via the texture-view
-		// registry in init). Replaces the previous per-layer image-view resources.
-		[[nodiscard]] rhi::TextureViewHandle getCSMCascadeViewHandle(uint32_t cascadeIndex) const
-		{
-			return cascadeIndex < m_csmCascadeViewHandles.size()
-				       ? m_csmCascadeViewHandles[cascadeIndex]
-				       : rhi::TextureViewHandle{};
-		}
-
 		const shaderio::CameraUniforms& getShadowCameraUniforms() const { return m_frameLightingState.shadowCamera; }
 		const shaderio::LightParams& getLightPassParams() const { return m_frameLightingState.lightParams; }
-		[[nodiscard]] shaderio::ShadowCullPushConstants buildShadowCullPushConstants(
-			uint32_t cascadeIndex, uint32_t objectCount) const;
 		const std::vector<shaderio::DebugLineVertex>& getDebugLineVertices() const { return m_debugDrawList.vertices; }
 		uint32_t getFrameResourceCount() const; // Number of per-frame resource slots
 		[[nodiscard]] rhi::ArgumentTableHandle getGraphicsMaterialArgumentTable() const;
@@ -649,8 +656,6 @@ namespace demo
 			return m_swapchainDependent.sceneResources.getSceneColorHistoryEstimatedBytes();
 		}
 
-		rhi::TextureViewHandle getShadowMapView() const;
-		shaderio::ShadowUniforms* getShadowUniformsData();
 		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_runtime.device(); }
 		[[nodiscard]] bool hasRHIDevice() const { return m_runtime.devicePtr() != nullptr; }
 		// Monotonic per-render() frame serial. Same value the PassContext exposes as frameNumber.
@@ -815,12 +820,10 @@ namespace demo
 		// glTF support
 		MeshPool m_meshPool;
 
-		// A301/A317: session-lifetime visibility state (culling pipeline).
-		VisibilityResources m_visibilityResources{};
-		CSMShadowResources m_csmShadowResources{}; // CSM cascade texture and uniform buffer
-		std::array<rhi::TextureViewHandle, shaderio::LCascadeCount> m_csmCascadeViewHandles{};
-		// per-cascade render-target views
-		rhi::TextureViewHandle m_csmCascadeArrayViewHandle{}; // full-array sampling view
+		// Authoritative device-side GPU culling staging readback snapshot and lifecycle counters.
+		GPUCullingReadbackState m_visibilityResources{};
+		// Read-only borrowed CSM shadow snapshot owned by the renderer (see ShadowLightingSnapshot).
+		ShadowLightingSnapshot m_shadowLightingSnapshot{};
 
 		// DDGI (Wave D0-1): config skeleton; enabled=false keeps default rendering unchanged
 		// until later waves wire the DDGI passes in.
@@ -949,7 +952,7 @@ namespace demo
 		void createLightResources();
 		void createGPUCullingResources();
 		void updateGPUCullingArgumentTable(uint32_t frameIndex);
-		void createGPUCullingPipeline();
+		void createGPUCullingPipeline(PipelineResources& outPipelines);
 		void waitForAllFrameSlots();
 		void ensureGPUCullingBuffers(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredMeshCount);
 		void updateGPUCullingBuffers(const FrameContext& frame, const RenderParams& params);

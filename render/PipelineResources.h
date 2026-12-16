@@ -42,6 +42,7 @@ namespace demo
 
 		PipelineHandle debug{};
 		PipelineHandle gpuCullingDebug{};
+		PipelineHandle gpuCulling{};
 
 		// Borrowed argument layout handles owned by RenderDevice's layout registry.
 		std::array<rhi::ArgumentLayoutHandle, 2> rasterArgumentLayouts{};
@@ -53,7 +54,7 @@ namespace demo
 
 		void destroy(rhi::Device& device)
 		{
-			const std::array<PipelineHandle, 19> handles{
+			const std::array<PipelineHandle, 20> handles{
 				prebuiltPipelines.compute,
 				prebuiltPipelines.graphicsTextured,
 				prebuiltPipelines.graphicsNonTextured,
@@ -73,6 +74,7 @@ namespace demo
 				forwardMDI,
 				debug,
 				gpuCullingDebug,
+				gpuCulling,
 			};
 			for (const PipelineHandle handle : handles)
 			{
@@ -99,6 +101,7 @@ namespace demo
 			forwardMDI = kNullPipelineHandle;
 			debug = kNullPipelineHandle;
 			gpuCullingDebug = kNullPipelineHandle;
+			gpuCulling = kNullPipelineHandle;
 
 			rasterArgumentLayouts.fill({});
 			gbufferArgumentLayouts.fill({});
@@ -186,6 +189,11 @@ namespace demo
 		[[nodiscard]] PipelineHandle getGPUCullingDebugPipelineHandle() const noexcept
 		{
 			return gpuCullingDebug;
+		}
+
+		[[nodiscard]] PipelineHandle getGPUCullingPipelineHandle() const noexcept
+		{
+			return gpuCulling;
 		}
 	};
 } // namespace demo

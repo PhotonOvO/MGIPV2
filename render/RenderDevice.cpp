@@ -5,7 +5,6 @@
 #include "ClipSpaceConvention.h"
 #include "BatchUploadContext.h"
 #include "EmbeddedShaderLibrary.h"
-#include "CSMShadowResources.h"
 #include "MipmapGenerator.h"
 #include "../common/ProfilerMarkers.h"
 #include "../loader/Ktx2Loader.h"
@@ -913,49 +912,9 @@ namespace demo
 			LOGI("RenderDevice::init: light resources begin");
 			createLightResources();
 			LOGI("RenderDevice::init: light resources completed");
-
-			// Initialize CSM shadow cascade resources
-			CSMShadowResources::CreateInfo csmInfo{
-				.cascadeCount = 4,
-				.cascadeResolution = 1024,
-				.shadowFormat = rhi::TextureFormat::d32Sfloat,
-				.projectionConvention =
-					clipspace::getProjectionConvention(toClipSpaceBackend(m_backend)),
-			};
-			LOGI("RenderDevice::init: CSM resources begin");
-			m_csmShadowResources.init(m_runtime.device(), rhiCmd, csmInfo);
-			LOGI("RenderDevice::init: CSM resources completed");
-
-			// Create the per-cascade depth render-target views through the RHI texture-view
-			// registry (a single 2D layer of the cascade array image each). CSMShadowResources
-			// no longer owns these; the CSM pass binds them by handle.
-			for (uint32_t cascadeIndex = 0; cascadeIndex < m_csmShadowResources.getCascadeCount(); ++cascadeIndex)
-			{
-				m_csmCascadeViewHandles[cascadeIndex] = createTextureView(rhi::TextureViewCreateDesc{
-					.image = m_csmShadowResources.getCascadeImage(),
-					.format = m_csmShadowResources.getShadowFormat(),
-					.viewType = rhi::ImageViewType::e2D,
-					.aspect = rhi::TextureAspect::depth,
-					.baseArrayLayer = cascadeIndex,
-					.layerCount = 1,
-					.debugName = "CSM_CascadeLayerView",
-				});
-			}
-			// Full-array sampling view (all cascades), used by the lighting GBuffer descriptor set.
-			m_csmCascadeArrayViewHandle = createTextureView(rhi::TextureViewCreateDesc{
-				.image = m_csmShadowResources.getCascadeImage(),
-				.format = m_csmShadowResources.getShadowFormat(),
-				.viewType = rhi::ImageViewType::e2DArray,
-				.aspect = rhi::TextureAspect::depth,
-				.baseArrayLayer = 0,
-				.layerCount = m_csmShadowResources.getCascadeCount(),
-				.debugName = "CSM_CascadeArrayView",
-			});
-
 		});
 
 		createGraphicsArgumentTables();
-		createGPUCullingPipeline();
 
 		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
@@ -1067,11 +1026,6 @@ namespace demo
 		destroyPassGpuProfileResources();
 		m_lightResources.deinit();
 		destroyIBLResources();
-		if (!m_visibilityResources.cullingPipeline.isNull())
-		{
-			m_runtime.device().destroyPipeline(m_visibilityResources.cullingPipeline);
-			m_visibilityResources.cullingPipeline = kNullPipelineHandle;
-		}
 		// Per-frame argument tables already destroyed by destroyArgumentTablesAndLayouts() above
 		// Just cleanup the transient allocators
 		for (auto& frameUserData : m_perFrame.frameUserData)
@@ -1135,7 +1089,7 @@ namespace demo
 			m_materials.materialPool.destroy(handle);
 		}
 
-		m_csmShadowResources.deinit();
+		m_shadowLightingSnapshot = {};
 		m_swapchainDependent.sceneResources.deinit();
 
 		m_meshPool.deinit();
@@ -1216,11 +1170,6 @@ namespace demo
 		return kNullMaterialHandle;
 	}
 
-	PipelineHandle RenderDevice::getGPUCullingPipelineHandle() const
-	{
-		return m_visibilityResources.cullingPipeline;
-	}
-
 	void RenderDevice::updateGPUCullingDepthPyramidArgumentTable(uint32_t frameIndex,
 	                                                             const rhi::TextureViewHandle* mipViews,
 	                                                             uint32_t mipCount)
@@ -1263,16 +1212,6 @@ namespace demo
 	rhi::TextureViewHandle RenderDevice::getOutputTextureView() const
 	{
 		return m_swapchainDependent.sceneResources.getOutputTextureView();
-	}
-
-	rhi::TextureViewHandle RenderDevice::getShadowMapView() const
-	{
-		return m_csmCascadeArrayViewHandle;
-	}
-
-	shaderio::ShadowUniforms* RenderDevice::getShadowUniformsData()
-	{
-		return m_csmShadowResources.getShadowUniformsData();
 	}
 
 	RuntimeProfileSnapshot RenderDevice::getRuntimeProfileSnapshot() const
@@ -3203,7 +3142,7 @@ namespace demo
 		});
 		passExecutor.bindTexture({
 			.handle = kPassCSMShadowHandle,
-			.rhiTexture = m_csmShadowResources.getCascadeImage(),
+			.rhiTexture = m_shadowLightingSnapshot.cascadeImage,
 			.aspect = rhi::TextureAspect::depth,
 			// Stable CSM layers retain their contents across frames.
 			.initialState = textureStates.csmShadow,
@@ -3337,23 +3276,6 @@ namespace demo
 
 		{
 			demo::profiling::ScopedCpuRange buildRenderItemsRange("BuildRenderItems");
-
-			// Update CSM cascade matrices based on current (or frozen observer-main) camera and light direction
-			if (shouldUpdateCSMCascadeMatrices(params))
-			{
-				const Aabb sceneBounds = computeSceneBounds(params.gltfModel, params.gpuDrivenSceneView);
-				const shaderio::CameraUniforms* csmCamera =
-					params.cullingCameraUniforms != nullptr ? params.cullingCameraUniforms : params.cameraUniforms;
-				const shaderio::CameraUniforms shadowFitCamera =
-					makeUnjitteredShadowFitCamera(*csmCamera);
-				m_csmShadowResources.updateCascadeMatrices(shadowFitCamera,
-				                                           params.lightSettings.direction,
-				                                           params.lightSettings.shadowDistance,
-				                                           sceneBounds.min,
-				                                           sceneBounds.max,
-				                                           sceneBounds.valid,
-				                                           params.lightSettings.normalBias);
-			}
 
 			m_frameLightingState = buildFrameLightingState(params);
 			if (params.debugOptions.enablePointLights && params.debugOptions.enableTestPointLights)
@@ -4098,26 +4020,6 @@ namespace demo
 		return uniforms;
 	}
 
-	shaderio::ShadowCullPushConstants RenderDevice::buildShadowCullPushConstants(
-		uint32_t cascadeIndex, uint32_t objectCount) const
-	{
-		shaderio::ShadowCullPushConstants pushConstants{};
-		const shaderio::ShadowUniforms* shadowUniforms = m_csmShadowResources.getShadowUniformsData();
-		if (shadowUniforms == nullptr || cascadeIndex >= shaderio::LCascadeCount)
-		{
-			return pushConstants;
-		}
-
-		const CSMShadowResources::CascadeData& cascadeData = m_csmShadowResources.getCascadeData(cascadeIndex);
-		const auto& frustumPlanes = cascadeData.cullingPlanes;
-		for (uint32_t planeIndex = 0; planeIndex < shaderio::LGPUCullingFrustumPlaneCount; ++planeIndex)
-		{
-			pushConstants.frustumPlanes[planeIndex] = frustumPlanes[planeIndex];
-		}
-		pushConstants.objectCount = objectCount;
-		return pushConstants;
-	}
-
 	RenderDevice::FrameLightingState RenderDevice::buildFrameLightingState(const RenderParams& params) const
 	{
 		FrameLightingState state{};
@@ -4261,32 +4163,37 @@ namespace demo
 			state.shadowFrustumCorners = computeOrthoFrustumCorners(glm::inverse(state.shadowCamera.viewProjection));
 		}
 
-		// Populate CSM cascade matrices and split distances for LightParams
-		const shaderio::ShadowUniforms* shadowData = m_csmShadowResources.getShadowUniformsData();
-		for (int i = 0; i < shaderio::LCascadeCount; ++i)
+		// Populate CSM cascade matrices and split distances for LightParams from the
+		// renderer-supplied read-only shadow snapshot.
+		const shaderio::ShadowUniforms* shadowData = m_shadowLightingSnapshot.shadowUniforms;
+		if (shadowData != nullptr)
 		{
-			state.lightParams.worldToShadow[i] = shadowData->cascadeViewProjection[i];
+			for (int i = 0; i < shaderio::LCascadeCount; ++i)
+			{
+				state.lightParams.worldToShadow[i] = shadowData->cascadeViewProjection[i];
+			}
+			const shaderio::CascadeShadowParams& sourceCascadeParams = shadowData->cascadeSplitDistances;
+			shaderio::CascadeShadowParams& lightingCascadeParams = state.lightParams.cascadeSplitDistances;
+			lightingCascadeParams.x = sourceCascadeParams.x;
+			lightingCascadeParams.y = sourceCascadeParams.y;
+			lightingCascadeParams.z = sourceCascadeParams.z;
+			lightingCascadeParams.w = sourceCascadeParams.w;
+			lightingCascadeParams.invDepthRange = sourceCascadeParams.invDepthRange;
+			lightingCascadeParams.worldTexelSize = sourceCascadeParams.worldTexelSize;
 		}
-		const shaderio::CascadeShadowParams& sourceCascadeParams = shadowData->cascadeSplitDistances;
-		shaderio::CascadeShadowParams& lightingCascadeParams = state.lightParams.cascadeSplitDistances;
-		lightingCascadeParams.x = sourceCascadeParams.x;
-		lightingCascadeParams.y = sourceCascadeParams.y;
-		lightingCascadeParams.z = sourceCascadeParams.z;
-		lightingCascadeParams.w = sourceCascadeParams.w;
-		lightingCascadeParams.invDepthRange = sourceCascadeParams.invDepthRange;
-		lightingCascadeParams.worldTexelSize = sourceCascadeParams.worldTexelSize;
+		const uint32_t cascadeResolution = std::max(1u, m_shadowLightingSnapshot.cascadeResolution);
 		state.lightParams.lightDirectionAndShadowStrength =
 			glm::vec4(dirToLight, params.lightSettings.shadowStrength);
 		state.lightParams.lightColorAndNormalBias = glm::vec4(params.lightSettings.color,
 		                                                      params.lightSettings.normalBias);
 		state.lightParams.ambientColorAndTexelSize =
 			glm::vec4(params.lightSettings.ambient,
-			          1.0f / static_cast<float>(m_csmShadowResources.getCascadeResolution()));
+			          1.0f / static_cast<float>(cascadeResolution));
 		state.lightParams.shadowMetrics = glm::vec4(
-			1.0f / static_cast<float>(m_csmShadowResources.getCascadeResolution()),
+			1.0f / static_cast<float>(cascadeResolution),
 			params.lightSettings.depthBias,
 			params.lightSettings.normalBias,
-			static_cast<float>(m_csmShadowResources.getCascadeCount()));
+			static_cast<float>(m_shadowLightingSnapshot.cascadeCount));
 		state.lightParams.iblParams = glm::vec4(
 			params.debugOptions.enableIBL ? 1.0f : 0.0f,
 			params.debugOptions.iblIntensity,
@@ -4361,6 +4268,7 @@ namespace demo
 		{
 			createPrebuiltComputePipelineVariant(outPipelines);
 		}
+		createGPUCullingPipeline(outPipelines);
 		createShadowCullingPipeline(outPipelines);
 	}
 
@@ -5091,7 +4999,7 @@ namespace demo
 				.renderingInfo =
 				{
 					.colorFormats = {},
-					.depthFormat = (m_csmShadowResources.getShadowFormat()),
+					.depthFormat = m_shadowLightingSnapshot.shadowFormat,
 				},
 				.bindingSchema = shadowBindingSchema.view(),
 			};
@@ -6027,7 +5935,7 @@ namespace demo
 	}
 
 
-	void RenderDevice::createGPUCullingPipeline()
+	void RenderDevice::createGPUCullingPipeline(PipelineResources& outPipelines)
 	{
 		if (m_device.gpuCullingArgumentTables.empty() || m_device.gpuCullingArgumentTables.front().isNull())
 		{
@@ -6053,7 +5961,7 @@ namespace demo
 				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
 				.specializationVariant = 13,
 			};
-		m_visibilityResources.cullingPipeline = m_runtime.device().createComputePipeline(computeDesc);
+		outPipelines.gpuCulling = m_runtime.device().createComputePipeline(computeDesc);
 #endif
 	}
 

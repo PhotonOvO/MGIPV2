@@ -2,6 +2,7 @@
 #include "../common/ProfilerMarkers.h"
 #include "ArgumentTables.h"
 #include "BatchUploadContext.h"
+#include "ClipSpaceConvention.h"
 #include "EmbeddedShaderLibrary.h"
 #include "MeshSDFQuality.h"
 #include "UploadUtils.h"
@@ -5073,6 +5074,7 @@ namespace demo
 
 	GPUDrivenRenderer::~GPUDrivenRenderer()
 	{
+		shutdownCSMShadowResources();
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		m_sceneTransactionRendererStateLease.reset();
 		m_sceneTransactionBridge.reset();
@@ -7278,11 +7280,165 @@ namespace demo
 		(void)m_passExecutor.setPassEnabled(*m_imguiPass, false);
 	}
 
+	void GPUDrivenRenderer::initCSMShadowResources()
+	{
+		shutdownCSMShadowResources();
+		const auto toClipSpaceBackend = [](rhi::BackendType backend) noexcept -> clipspace::BackendConvention
+		{
+			switch (backend)
+			{
+			case rhi::BackendType::d3d12:
+				return clipspace::BackendConvention::d3d12;
+			case rhi::BackendType::metal:
+				return clipspace::BackendConvention::metal;
+			case rhi::BackendType::vulkan:
+			default:
+				return clipspace::BackendConvention::vulkan;
+			}
+		};
+
+		try
+		{
+			const CSMShadowResources::CreateInfo csmInfo{
+				.cascadeCount = 4,
+				.cascadeResolution = 1024,
+				.shadowFormat = rhi::TextureFormat::d32Sfloat,
+				.projectionConvention = clipspace::getProjectionConvention(
+					toClipSpaceBackend(getRHIDevice().getBackendInfo().type)),
+			};
+			LOGI("GPUDrivenRenderer::init: CSM resources begin");
+			m_renderer.executeUploadCommand([&](rhi::CommandBuffer& rhiCmd)
+			{
+				m_csmShadowResources.init(getRHIDevice(), rhiCmd, csmInfo);
+			});
+			LOGI("GPUDrivenRenderer::init: CSM resources completed");
+
+			for (uint32_t cascadeIndex = 0; cascadeIndex < m_csmShadowResources.getCascadeCount(); ++cascadeIndex)
+			{
+				m_csmCascadeViewHandles[cascadeIndex] = m_renderer.createTextureView(rhi::TextureViewCreateDesc{
+					.image = m_csmShadowResources.getCascadeImage(),
+					.format = m_csmShadowResources.getShadowFormat(),
+					.viewType = rhi::ImageViewType::e2D,
+					.aspect = rhi::TextureAspect::depth,
+					.baseArrayLayer = cascadeIndex,
+					.layerCount = 1,
+					.debugName = "CSM_CascadeLayerView",
+				});
+			}
+			m_csmCascadeArrayViewHandle = m_renderer.createTextureView(rhi::TextureViewCreateDesc{
+				.image = m_csmShadowResources.getCascadeImage(),
+				.format = m_csmShadowResources.getShadowFormat(),
+				.viewType = rhi::ImageViewType::e2DArray,
+				.aspect = rhi::TextureAspect::depth,
+				.baseArrayLayer = 0,
+				.layerCount = m_csmShadowResources.getCascadeCount(),
+				.debugName = "CSM_CascadeArrayView",
+			});
+			publishShadowLightingSnapshot();
+		}
+		catch (...)
+		{
+			shutdownCSMShadowResources();
+			throw;
+		}
+	}
+
+	void GPUDrivenRenderer::shutdownCSMShadowResources()
+	{
+		m_renderer.clearShadowLightingSnapshot();
+		if (m_renderer.hasRHIDevice())
+		{
+			rhi::Device& device = getRHIDevice();
+			for (rhi::TextureViewHandle& view : m_csmCascadeViewHandles)
+			{
+				if (!view.isNull())
+				{
+					device.destroyTextureView(view);
+					view = {};
+				}
+			}
+			if (!m_csmCascadeArrayViewHandle.isNull())
+			{
+				device.destroyTextureView(m_csmCascadeArrayViewHandle);
+				m_csmCascadeArrayViewHandle = {};
+			}
+		}
+		else
+		{
+			m_csmCascadeViewHandles.fill({});
+			m_csmCascadeArrayViewHandle = {};
+		}
+		m_csmShadowResources.deinit();
+	}
+
+	void GPUDrivenRenderer::publishShadowLightingSnapshot() noexcept
+	{
+		m_renderer.setShadowLightingSnapshot(RenderDevice::ShadowLightingSnapshot{
+			.shadowUniforms = m_csmShadowResources.getShadowUniformsData(),
+			.cascadeImage = m_csmShadowResources.getCascadeImage(),
+			.cascadeCount = m_csmShadowResources.getCascadeCount(),
+			.cascadeResolution = m_csmShadowResources.getCascadeResolution(),
+			.shadowFormat = m_csmShadowResources.getShadowFormat(),
+		});
+	}
+
+	void GPUDrivenRenderer::updateCSMShadowMatrices(const RenderParams& params)
+	{
+		const shaderio::CameraUniforms* csmCamera =
+			params.cullingCameraUniforms != nullptr
+				? params.cullingCameraUniforms
+				: params.cameraUniforms;
+		if (csmCamera == nullptr)
+		{
+			return;
+		}
+
+		const RenderDevice::Aabb sceneBounds = m_sceneView.sceneBoundsValid
+			? RenderDevice::Aabb{
+				.min = m_sceneView.sceneBoundsMin,
+				.max = m_sceneView.sceneBoundsMax,
+				.valid = true,
+			}
+			: m_renderer.computeSceneBounds(params.gltfModel, params.gpuDrivenSceneView);
+		const shaderio::CameraUniforms shadowFitCamera =
+			makeUnjitteredShadowFitCamera(*csmCamera);
+		m_csmShadowResources.updateCascadeMatrices(shadowFitCamera,
+		                                           params.lightSettings.direction,
+		                                           params.lightSettings.shadowDistance,
+		                                           sceneBounds.min,
+		                                           sceneBounds.max,
+		                                           sceneBounds.valid,
+		                                           params.lightSettings.normalBias);
+		publishShadowLightingSnapshot();
+	}
+
+	shaderio::ShadowCullPushConstants GPUDrivenRenderer::buildShadowCullPushConstants(
+		uint32_t cascadeIndex, uint32_t objectCount) const
+	{
+		shaderio::ShadowCullPushConstants pushConstants{};
+		const shaderio::ShadowUniforms* shadowUniforms = m_csmShadowResources.getShadowUniformsData();
+		if (shadowUniforms == nullptr || cascadeIndex >= m_csmShadowResources.getCascadeCount()
+			|| cascadeIndex >= shaderio::LCascadeCount)
+		{
+			return pushConstants;
+		}
+
+		const CSMShadowResources::CascadeData& cascadeData = m_csmShadowResources.getCascadeData(cascadeIndex);
+		const auto& frustumPlanes = cascadeData.cullingPlanes;
+		for (uint32_t planeIndex = 0; planeIndex < shaderio::LGPUCullingFrustumPlaneCount; ++planeIndex)
+		{
+			pushConstants.frustumPlanes[planeIndex] = frustumPlanes[planeIndex];
+		}
+		pushConstants.objectCount = objectCount;
+		return pushConstants;
+	}
+
 	void GPUDrivenRenderer::initRendererResources()
 	{
 		resetTemporalAndPersistentTextureStates();
 		const uint32_t frameSlotCount = getFrameSlotCount();
 		ASSERT(frameSlotCount > 0u, "GPU-driven renderer requires at least one frame resource slot");
+		initCSMShadowResources();
 		m_renderer.buildPipelineResources(m_pipelineResources);
 		m_sceneRegistry.init(&m_renderer.getRHIDevice(), frameSlotCount);
 		initLightingResources();
@@ -7419,7 +7575,7 @@ namespace demo
 		bindPhase7PassResources();
 		m_globalSDFPass->initResources(getRHIDevice(), frameSlotCount);
 		initDDGIResources();
-		m_visibilityBootstrap.reset(frameSlotCount);
+		m_visibilityResources.reset(frameSlotCount);
 		if (kEnableShippingVisibilitySort)
 		{
 			initVisibilitySortResources();
@@ -7510,7 +7666,7 @@ namespace demo
 		{
 			m_globalSDFPass->shutdownResources();
 		}
-			m_visibilityBootstrap.clear();
+			m_visibilityResources.clear();
 				m_passExecutor.clearResourceBindings();
 #if !defined(__ANDROID__)
 				if (m_editorOverlayPass != nullptr)
@@ -7570,6 +7726,7 @@ namespace demo
 		{
 			m_pipelineResources.destroy(getRHIDevice());
 		}
+		shutdownCSMShadowResources();
 		if (surface != nullptr)
 			m_renderer.shutdown(*surface);
 		else
@@ -9620,21 +9777,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// TAA 奇偶性由 m_taaHistoryWriteIndex 独立维护，并且只在真正写 history 后推进；
 		// 全局 m_temporalFrameCounter 继续服务 jitter/DDGI。飞行帧 ring index 不能代替
 		// 任何时间奇偶性，否则交换链 ≥3 镜像时会周期性读到旧历史。
-		bool csmCascadeMatricesPrepared = false;
-		if (params.cameraUniforms != nullptr)
+		bool csmCascadeMatricesPrepared = params.csmCascadeMatricesPrepared;
+		if (shouldUpdateCSMCascadeMatrices(params))
 		{
 			// This pre-wait call prepares the CPU cascade snapshot. GPU-driven per-frame
 			// lighting data is copied only by the slot-ready callback below; the legacy
 			// single CSM UBO mirror is not used as a frame-slot synchronization mechanism.
-			const shaderio::CameraUniforms shadowFitCamera =
-				makeUnjitteredShadowFitCamera(*params.cameraUniforms);
-			getCSMShadowResources().updateCascadeMatrices(shadowFitCamera,
-			                                              params.lightSettings.direction,
-			                                              params.lightSettings.shadowDistance,
-			                                              m_sceneView.sceneBoundsMin,
-			                                              m_sceneView.sceneBoundsMax,
-			                                              m_sceneView.sceneBoundsValid,
-			                                              params.lightSettings.normalBias);
+			updateCSMShadowMatrices(params);
 			csmCascadeMatricesPrepared = true;
 		}
 		m_runtimeStats.visibilityOwnership = GPUDrivenVisibilityOwnership::gpuOwned;
@@ -9972,6 +10121,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				// callback. Refresh every scene handle and then rewrite all pass bindings so no
 				// descriptor or PassExecutor entry can retain a destroyed pre-resize view.
 				refreshSceneView();
+				if (shouldUpdateCSMCascadeMatrices(gpuParams))
+				{
+					updateCSMShadowMatrices(gpuParams);
+				}
+				else
+				{
+					publishShadowLightingSnapshot();
+				}
 				// A301: scene-derived visibility inputs are only final after refreshSceneView().
 				// This callback is not resize-only: RenderDevice::renderWithPassExecutor calls
 				// onFrameSlotReady() once per recorded frame, after prepareFrameResources(), so
@@ -12129,12 +12286,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::invalidateSortedBootstrapStates()
 	{
-		m_visibilityBootstrap.invalidateAllSorted();
+		m_visibilityResources.bootstrap.invalidateAllSorted();
 	}
 
 	void GPUDrivenRenderer::invalidateSortedBootstrapState(uint32_t frameIndex)
 	{
-		m_visibilityBootstrap.invalidateSorted(frameIndex);
+		m_visibilityResources.bootstrap.invalidateSorted(frameIndex);
 	}
 
 	void GPUDrivenRenderer::recordSortedBootstrapState(uint32_t frameIndex, uint32_t opaqueCapacity,
@@ -12147,9 +12304,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			return;
 		}
-		m_visibilityBootstrap.ensureSlots(frameSlotCount);
-		m_visibilityBootstrap.recordSorted(frameIndex, opaqueCapacity, alphaCapacity,
-		                                   m_sceneTopologyVersion);
+		m_visibilityResources.bootstrap.ensureSlots(frameSlotCount);
+		m_visibilityResources.bootstrap.recordSorted(frameIndex, opaqueCapacity, alphaCapacity,
+		                                             m_sceneTopologyVersion);
 	}
 
 	bool GPUDrivenRenderer::getPreviousSortedBootstrapState(uint32_t frameIndex,
@@ -12159,18 +12316,18 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		outOpaqueCapacity = 0u;
 		outAlphaCapacity = 0u;
 		const uint32_t previousFrameIndex = getPreviousFrameIndex(frameIndex);
-		return m_visibilityBootstrap.previousSorted(previousFrameIndex, m_sceneTopologyVersion,
-		                                            outOpaqueCapacity, outAlphaCapacity);
+		return m_visibilityResources.bootstrap.previousSorted(previousFrameIndex, m_sceneTopologyVersion,
+		                                                      outOpaqueCapacity, outAlphaCapacity);
 	}
 
 	void GPUDrivenRenderer::invalidateRawCullingBootstrapStates()
 	{
-		m_visibilityBootstrap.invalidateAllRaw();
+		m_visibilityResources.bootstrap.invalidateAllRaw();
 	}
 
 	void GPUDrivenRenderer::invalidateRawCullingBootstrapState(uint32_t frameIndex)
 	{
-		m_visibilityBootstrap.invalidateRaw(frameIndex);
+		m_visibilityResources.bootstrap.invalidateRaw(frameIndex);
 	}
 
 	void GPUDrivenRenderer::recordRawCullingBootstrapState(uint32_t frameIndex, uint32_t objectCount)
@@ -12187,8 +12344,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			invalidateRawCullingBootstrapState(frameIndex);
 			return;
 		}
-		m_visibilityBootstrap.ensureSlots(frameSlotCount);
-		m_visibilityBootstrap.recordRaw(frameIndex, objectCount, m_sceneTopologyVersion);
+		m_visibilityResources.bootstrap.ensureSlots(frameSlotCount);
+		m_visibilityResources.bootstrap.recordRaw(frameIndex, objectCount, m_sceneTopologyVersion);
 	}
 
 	GPUDrivenRenderer::PreviousRawCullingBootstrap GPUDrivenRenderer::getPreviousRawCullingBootstrap(
@@ -12199,15 +12356,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Resize-safety gate: the raw ring must describe exactly the current frame ring.
 		// A stale ring from a different depth would map previousSlot onto the wrong entry.
 		if (frameSlotCount == 0u || frameIndex >= frameSlotCount
-			|| m_visibilityBootstrap.rawSlots() != frameSlotCount)
+			|| m_visibilityResources.bootstrap.rawSlots() != frameSlotCount)
 		{
 			return bootstrap;
 		}
 
 		const uint32_t previousFrameIndex = getPreviousFrameIndex(frameIndex);
 		uint32_t previousObjectCount = 0u;
-		if (!m_visibilityBootstrap.previousRaw(previousFrameIndex, m_sceneTopologyVersion,
-		                                       previousObjectCount))
+		if (!m_visibilityResources.bootstrap.previousRaw(previousFrameIndex, m_sceneTopologyVersion,
+		                                                 previousObjectCount))
 		{
 			return bootstrap;
 		}
@@ -12985,17 +13142,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// A ring depth change resets the bookkeeping, otherwise the first publication of a
 		// resized ring would be counted as a reuse.
 		const uint32_t ringDepth = getFrameSlotCount();
-		if (m_visibilityPublicationSeen.size() != ringDepth)
+		if (m_visibilityResources.publicationSeen.size() != ringDepth)
 		{
-			m_visibilityPublicationSeen.assign(ringDepth, false);
+			m_visibilityResources.publicationSeen.assign(ringDepth, false);
 		}
-		if (frameIndex < m_visibilityPublicationSeen.size())
+		if (frameIndex < m_visibilityResources.publicationSeen.size())
 		{
-			if (m_visibilityPublicationSeen[frameIndex])
+			if (m_visibilityResources.publicationSeen[frameIndex])
 			{
 				++getRenderDevice().getVisibilityDiagnostics().slotReuse;
 			}
-			m_visibilityPublicationSeen[frameIndex] = true;
+			m_visibilityResources.publicationSeen[frameIndex] = true;
 		}
 		++getRenderDevice().getVisibilityDiagnostics().readbackAgeFrames;
 		// Readback metadata for this slot is complete: prepareFrameResources() already
@@ -15578,7 +15735,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassFlaxProbesDistanceIndex] = viewOr(flaxDistanceView, fallbackColor);
 		texViews[kGPUDrivenLightPassFlaxProbesIrradianceIndex] = viewOr(flaxIrradianceView, fallbackColor);
 
-		const rhi::TextureViewHandle shadowView = viewOr(m_renderer.getShadowMapView(), fallbackDepth);
+		const rhi::TextureViewHandle shadowView = viewOr(getShadowMapView(), fallbackDepth);
 
 		// IBLResources now owns RHI sampler handles directly; cache them lazily so the
 		// lighting table can fall back before the IBL resources finish initializing.
