@@ -7916,7 +7916,48 @@ namespace demo
 		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
 		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>();
 		syncSHaRCResolvePassBindings();
-		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
+		m_rtgiTracePass = std::make_unique<RTGITracePass>(RTGITracePass::Bindings{
+			.acquireArgumentTables = [this](const RTGITraceArgumentInputs& inputs)
+			{
+				return acquireRTGITraceArgumentTables(
+					inputs.frameIndex,
+					inputs.variantIndex,
+					inputs.environmentView,
+					inputs.gbufferPackedView,
+					inputs.sceneDepthView,
+					inputs.instanceShadingBuffer,
+					inputs.gbuffer0View,
+					inputs.vertexArenaBuffer,
+					inputs.indexArenaBuffer,
+					inputs.pointLightBuffer,
+					inputs.spotLightBuffer,
+					inputs.prevHDRView,
+					inputs.tlas,
+					inputs.prevDepthView,
+					inputs.materialBuffer,
+					inputs.activeReflectionTilesBuffer,
+					inputs.radianceCacheReadBuffer,
+					inputs.radianceCacheWriteBuffer,
+					inputs.sharcHashEntriesBuffer,
+					inputs.bindlessMaterialTextures,
+					inputs.outputView,
+					inputs.specularOutputView,
+					inputs.linearSampler,
+					inputs.cbvBuffer,
+					inputs.cbvOffset,
+					inputs.cbvSize);
+			},
+			.maybeRecordFurnaceReadback = [this](rhi::CommandBuffer& cmd, uint64_t frameNumber)
+			{
+				maybeRecordRTGIFurnaceReadback(cmd, frameNumber);
+			},
+			.furnaceAlbedoOverride = [this]() { return getRTGIFurnaceAlbedoOverride(); },
+			.furnaceNormalMode = [this]() { return isRTGIFurnaceNormalMode(); },
+			.furnaceHitMode = [this]() { return isRTGIFurnaceHitMode(); },
+			.furnaceEnvironmentView = [this]() { return getRTGIFurnaceEnvironmentView(); },
+			.furnaceWhiteInstanceBuffer = [this]() { return getRTGIFurnaceWhiteInstanceBuffer(); },
+		});
+		syncRTGITracePassBindings(getCurrentFrameIndexHint());
 		m_unifiedPathTracePass = std::make_unique<UnifiedPathTracePass>(UnifiedPathTracePass::Bindings{
 			.recordReference = [this](const PassContext& context) { (void)recordIntroReference(context); },
 			.recordDebugQuad = [this](const PassContext& context) { recordPTDebugQuad(context); },
@@ -17556,6 +17597,44 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncRTGITracePassBindings(uint32_t frameIndex)
+	{
+		if (m_rtgiTracePass == nullptr)
+		{
+			return;
+		}
+		m_rtgiTracePass->setView(RTGITraceView{
+			.asManager = &m_asManager,
+			.geometryMaterialDB = &m_geometryMaterialDB,
+			.config = &m_ddgiConfig,
+			.telemetry = &m_hybridTelemetry,
+			.radianceCache = &m_radianceCache,
+			.rayScheduler = &m_rayScheduler,
+			.sharcRenderer = &m_sharcRenderer,
+			.renderDevice = &m_renderer,
+			.traceExtent = getRTGITraceExtent(),
+			.environmentView = getIBLEnvironmentView(),
+			.outputView = getRTGIView(),
+			.reflectionRawView = getRTReflectionRawView(),
+			.prevDepthView = getRTGIPrevDepthView(),
+			.instanceBuffer = getRTGIInstanceBuffer(),
+			.geometryVertexArena = getRTGeometryVertexArena(),
+			.geometryIndexArena = getRTGeometryIndexArena(),
+			.pointLightBuffer = getRTGIPointLightBuffer(frameIndex),
+			.spotLightBuffer = getRTGISpotLightBuffer(frameIndex),
+			.linearRepeatSampler = getLinearRepeatSampler(),
+			.rtgiPipeline = getRTGIPipelineHandle(),
+			.rtReflectionPipeline = getRTReflectionPipelineHandle(),
+			.introIndirectPipeline = getIntroIndirectPipelineHandle(),
+			.rtgiInstanceCount = getRTGIInstanceCount(),
+			.activePointLightCount = getActivePointLightCount(),
+			.activeSpotLightCount = getActiveSpotLightCount(),
+			.taaHistoryWrittenThisFrame = didTAAResolveWriteHistoryThisFrame(),
+			.sharcActive = isSHaRCActive(),
+			.sharcPairViewRequested = sharcPairViewRequested(),
+		});
+	}
+
 	void GPUDrivenRenderer::refreshPassBindings(uint32_t frameIndex)
 	{
 		m_passBindings.cameraArgumentTable = getCameraArgumentTable(frameIndex);
@@ -17579,6 +17658,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		syncGlobalSDFPassBindings();
 		syncDDGIDebugPassBindings();
 		syncSHaRCResolvePassBindings();
+		syncRTGITracePassBindings(frameIndex);
 	}
 
 	void GPUDrivenRenderer::syncLightingPassBindings()

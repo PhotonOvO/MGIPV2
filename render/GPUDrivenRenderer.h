@@ -1120,13 +1120,7 @@ namespace demo
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] rhi::SamplerHandle getLinearRepeatSampler() const { return m_linearRepeatSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
-		struct RTGITraceTables
-		{
-			rhi::ArgumentTableHandle srv{};
-			rhi::ArgumentTableHandle uav{};
-			rhi::ArgumentTableHandle sampler{};
-			rhi::ArgumentTableHandle cbv{};
-		};
+		using RTGITraceTables = demo::RTGITraceTables;
 		[[nodiscard]] RTGITraceTables acquireRTGITraceArgumentTables(
 			uint32_t frameIndex,
 			uint32_t passVariantIndex,
@@ -2122,6 +2116,7 @@ namespace demo
 		void syncGlobalSDFPassBindings();
 		void syncDDGIDebugPassBindings();
 		void syncSHaRCResolvePassBindings();
+		void syncRTGITracePassBindings(uint32_t frameIndex);
 		void syncLightingPassBindings();
 		void refreshPassBindings(uint32_t frameIndex);
 		void initDDGIResources();

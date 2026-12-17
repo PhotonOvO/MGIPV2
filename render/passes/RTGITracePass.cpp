@@ -5,7 +5,15 @@
 #include "../rt/intro/IntroHybridPipeline.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
+#include "../DDGIConfig.h"
+#include "../RenderDevice.h"
+#include "../scene/GPUGeometryMaterialDB.h"
+#include "../rt/AccelerationStructureManager.h"
+#include "../rt/RadianceCache.h"
+#include "../rt/RTHybridTelemetry.h"
+#include "../rt/RayScheduler.h"
+#include "../rt/intro/SHaRCRenderer.h"
+#include "../../common/logger.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
@@ -40,8 +48,8 @@ namespace demo
 		static_assert(sizeof(RTGIParamsCBV) == 352u);
 	} // namespace
 
-	RTGITracePass::RTGITracePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	RTGITracePass::RTGITracePass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -58,7 +66,12 @@ namespace demo
 
 	void RTGITracePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+		const RTGITraceView& view = m_bindings.view;
+		if (view.asManager == nullptr || view.config == nullptr
+			|| view.geometryMaterialDB == nullptr || view.telemetry == nullptr
+			|| view.radianceCache == nullptr || view.rayScheduler == nullptr
+			|| view.renderDevice == nullptr
+			|| context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
 			|| context.rtSchedule == nullptr
 			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
@@ -70,7 +83,7 @@ namespace demo
 		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
 
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
-		const AccelerationStructureManager& asManager = m_renderer->getASManager();
+		const AccelerationStructureManager& asManager = *view.asManager;
 		if (frameTargets == nullptr || context.params->cameraUniforms == nullptr || !asManager.isValid())
 		{
 			return;
@@ -81,7 +94,7 @@ namespace demo
 			return;
 		}
 
-		const rhi::Extent2D traceExtent = m_renderer->getRTGITraceExtent();
+		const rhi::Extent2D traceExtent = view.traceExtent;
 		const uint32_t outputWidth = traceExtent.width != 0u ? traceExtent.width : extent.width;
 		const uint32_t outputHeight = traceExtent.height != 0u ? traceExtent.height : extent.height;
 
@@ -110,10 +123,10 @@ namespace demo
 					context.params->lightSettings.shadowDistance);
 			}
 		}
-		const demo::DDGIConfig& rtgiConfig = m_renderer->getDDGIConfig();
+		const DDGIConfig& rtgiConfig = *view.config;
 
-		rhi::TextureViewHandle envView = m_renderer->getIBLEnvironmentView();
-		rhi::BufferHandle instanceBuffer = m_renderer->getRTGIInstanceBuffer();
+		rhi::TextureViewHandle envView = view.environmentView;
+		rhi::BufferHandle instanceBuffer = view.instanceBuffer;
 
 		RTGIParamsCBV params{};
 		std::memcpy(params.viewProjection, glm::value_ptr(camera.viewProjection), sizeof(params.viewProjection));
@@ -155,16 +168,16 @@ namespace demo
 		// use 4 (render/DDGIConfig.h). The previous 1..4 clamp silently ignored deeper test values.
 		params.params1[3] = static_cast<float>(std::clamp(rtgiConfig.rtgiBounceCount, 1u, 8u));
 		std::memcpy(params.prevViewProjection, glm::value_ptr(camera.prevViewProjection), sizeof(params.prevViewProjection));
-		params.params2[0] = static_cast<float>(m_renderer->getRTGIInstanceCount());
+		params.params2[0] = static_cast<float>(view.rtgiInstanceCount);
 		// Diagnostic mask (E4): bit1 = direct candidates, bit2 = secondary hits, bit4 = SHaRC training.
 		// Unset = all on (shipping behaviour).
 		const char* localMaskEnv = std::getenv("MGIP_LOCAL_LIGHTS_MASK");
 		const uint32_t localMask = localMaskEnv != nullptr
 			? static_cast<uint32_t>(std::strtoul(localMaskEnv, nullptr, 10)) : 0xFFFFFFFFu;
 		params.params2[1] = (localMask & 2u) != 0u
-			? static_cast<float>(m_renderer->getActivePointLightCount()) : 0.0f;
+			? static_cast<float>(view.activePointLightCount) : 0.0f;
 		params.params2[2] = (localMask & 2u) != 0u
-			? static_cast<float>(m_renderer->getActiveSpotLightCount()) : 0.0f;
+			? static_cast<float>(view.activeSpotLightCount) : 0.0f;
 		params.params2[3] = static_cast<float>(rtgiConfig.rtgiMaxLocalLights);
 		uint32_t flags = (rtgiConfig.rtgiLocalLights ? 2u : 0u)
 			| (rtgiConfig.rtgiEmissive ? 4u : 0u)
@@ -187,9 +200,9 @@ namespace demo
 		// "the history has been written at least once" instead, and rely on the per-tap
 		// depth comparison to reject stale reprojections.
 		if (rtgiConfig.rtgiMultiBounce
-			&& m_renderer->didTAAResolveWriteHistoryThisFrame()
+			&& view.taaHistoryWrittenThisFrame
 			&& !frameTargets->temporal.sceneColorHistoryReadView.isNull()
-			&& !m_renderer->getRTGIPrevDepthView().isNull())
+			&& !view.prevDepthView.isNull())
 		{
 			flags |= 1u;
 		}
@@ -220,7 +233,7 @@ namespace demo
 			: 0.0f;
 		const float projA = camera.projection[2][2];
 		const float projB = camera.projection[2][3];
-		const auto& geomMatDB = m_renderer->getGeometryMaterialDB();
+		const GPUGeometryMaterialDB& geomMatDB = *view.geometryMaterialDB;
 		const auto bindlessTexViews = geomMatDB.getBindlessTextureViews();
 		params.params4[0] = std::abs(projA + 1.0f) > 1e-5f ? std::abs(projB / (projA + 1.0f)) : 0.1f;
 		// params4.y: 0 = no texture sampling, 1 = textured hit shading, 2/3 = forced furnace
@@ -233,7 +246,8 @@ namespace demo
 			return v != nullptr ? static_cast<uint32_t>(std::atoi(v)) : 0u;
 		}();
 		const uint32_t albedoOverride =
-			furnaceEnabled ? m_renderer->getRTGIFurnaceAlbedoOverride() : albedoOverrideEnv;
+			furnaceEnabled ? (m_bindings.furnaceAlbedoOverride ? m_bindings.furnaceAlbedoOverride() : 0u)
+			               : albedoOverrideEnv;
 		params.params4[1] = albedoOverride >= 1u
 			? static_cast<float>(albedoOverride + 1u)
 			: ((!geomMatDB.getMaterialBuffer().isNull() && !bindlessTexViews.empty()) ? 1.0f : 0.0f);
@@ -263,7 +277,7 @@ namespace demo
 			params.params5[1] = static_cast<float>(std::max(1, std::atoi(reflRays)));
 		}
 		// P0-2: area-light NEE over the emissive-instance list (0 disables it, keeping hit emission).
-		params.params5[2] = static_cast<float>(m_renderer->getEmissiveLightCount());
+		params.params5[2] = static_cast<float>(geomMatDB.getEmissiveLightCount());
 		if (std::getenv("MGIP_EMITTER_TRACE") != nullptr)
 		{
 			static float loggedCount = -1.0f;
@@ -271,7 +285,7 @@ namespace demo
 			{
 				loggedCount = params.params5[2];
 				LOGI("[EmitterTrace] rtgi params5.z(emitterCount)=%.0f bufferBound=%d",
-				     params.params5[2], m_renderer->getEmissiveLightBuffer().isNull() ? 0 : 1);
+				     params.params5[2], geomMatDB.getEmissiveLightBuffer().isNull() ? 0 : 1);
 			}
 		}
 		// Diagnostic: MGIP_SHARC_GAIN scales the cached radiance, to measure whether the cache
@@ -285,9 +299,10 @@ namespace demo
 			params.params5[3] = 0.0f;
 		}
 
-		if (furnaceEnabled && !m_renderer->isRTGIFurnaceNormalMode())
+		if (furnaceEnabled && !(m_bindings.furnaceNormalMode && m_bindings.furnaceNormalMode()))
 		{
-			envView = m_renderer->getRTGIFurnaceEnvironmentView();
+			envView = m_bindings.furnaceEnvironmentView
+				? m_bindings.furnaceEnvironmentView() : envView;
 			params.sunDirection[3] = 0.0f;
 			params.params1[2] = 1.0f;
 			params.params0[2] = 1.0f;
@@ -298,9 +313,10 @@ namespace demo
 			params.params4[3] = -1.0f;
 			params.params1[3] = 1.0f;
 			// Texture sampling is already disabled by the albedo override encoding below.
-			if (m_renderer->isRTGIFurnaceHitMode())
+			if (m_bindings.furnaceHitMode && m_bindings.furnaceHitMode())
 			{
-				instanceBuffer = m_renderer->getRTGIFurnaceWhiteInstanceBuffer();
+				instanceBuffer = m_bindings.furnaceWhiteInstanceBuffer
+					? m_bindings.furnaceWhiteInstanceBuffer() : instanceBuffer;
 				params.params0[0] = 30.0f;
 			}
 			else
@@ -318,7 +334,7 @@ namespace demo
 		// T035: snapshot the cumulative GPU counters before this frame's dispatches. The copy runs
 		// first, so a mapped slot holds totals through the previous frame; the telemetry ring only
 		// maps it once the frame ring has completed that submission.
-		m_renderer->getHybridTelemetry().recordCopy(*context.commandBuffer, context.frameNumber);
+		view.telemetry->recordCopy(*context.commandBuffer, context.frameNumber);
 
 		context.commandBuffer->beginEvent("RTGITracePass");
 		asManager.bindResidency(*context.commandBuffer);
@@ -327,11 +343,11 @@ namespace demo
 		// (registered immediately before this pass). Here we only bind its buffers and tell the
 		// kernels to prefer it over the legacy voxel cache.
 		rhi::BufferHandle cacheReadBuffer =
-			m_renderer->getRadianceCache().getReadBuffer(static_cast<uint32_t>(context.frameNumber));
+			view.radianceCache->getReadBuffer(static_cast<uint32_t>(context.frameNumber));
 		rhi::BufferHandle sharcHashBuffer{};
-		if (m_renderer->isSHaRCActive())
+		if (view.sharcActive && view.sharcRenderer != nullptr)
 		{
-			SHaRCRenderer& sharc = m_renderer->getSHaRCRenderer();
+			SHaRCRenderer& sharc = *view.sharcRenderer;
 			if (sharc.isReady() && !sharc.getResolvedBuffer().isNull()
 			    && !sharc.getHashEntriesBuffer().isNull())
 			{
@@ -342,7 +358,7 @@ namespace demo
 			}
 		}
 
-		const auto& rayScheduler = m_renderer->getRayScheduler();
+		const RayScheduler& rayScheduler = *view.rayScheduler;
 		const auto dispatchKernel = [&](uint32_t variantIndex,
 		                                PipelineHandle pipeline,
 		                                rhi::TextureViewHandle outputView,
@@ -358,34 +374,37 @@ namespace demo
 			std::memcpy(cbvAlloc.cpuPtr, &cbv, sizeof(RTGIParamsCBV));
 			context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTGIParamsCBV));
 
-			const auto tables = m_renderer->acquireRTGITraceArgumentTables(
-				context.frameIndex,
-				variantIndex,
-				envView,
-				frameTargets->surface.gbufferViews[1],
-				frameTargets->surface.sceneDepthView,
-				instanceBuffer,
-				frameTargets->surface.gbufferViews[0],
-				m_renderer->getRTGeometryVertexArena(),
-				m_renderer->getRTGeometryIndexArena(),
-				m_renderer->getRTGIPointLightBuffer(context.frameIndex),
-				m_renderer->getRTGISpotLightBuffer(context.frameIndex),
-				frameTargets->temporal.sceneColorHistoryReadView,
-				asManager.getTLAS(),
-				m_renderer->getRTGIPrevDepthView(),
-				geomMatDB.getMaterialBuffer(),
-				rayScheduler.getActiveTileBuffer(),
-				cacheReadBuffer,
-				m_renderer->getRadianceCache().getWriteBuffer(static_cast<uint32_t>(context.frameNumber)),
-				sharcHashBuffer,
-				bindlessTexViews,
-				outputView,
-				!m_renderer->getRTReflectionRawView().isNull()
-					? m_renderer->getRTReflectionRawView() : outputView,
-				m_renderer->getLinearRepeatSampler(),
-				context.transientAllocator->getBufferHandle(),
-				cbvAlloc.offset,
-				sizeof(RTGIParamsCBV));
+			RTGITraceArgumentInputs inputs{};
+			inputs.frameIndex = context.frameIndex;
+			inputs.variantIndex = variantIndex;
+			inputs.environmentView = envView;
+			inputs.gbufferPackedView = frameTargets->surface.gbufferViews[1];
+			inputs.sceneDepthView = frameTargets->surface.sceneDepthView;
+			inputs.instanceShadingBuffer = instanceBuffer;
+			inputs.gbuffer0View = frameTargets->surface.gbufferViews[0];
+			inputs.vertexArenaBuffer = view.geometryVertexArena;
+			inputs.indexArenaBuffer = view.geometryIndexArena;
+			inputs.pointLightBuffer = view.pointLightBuffer;
+			inputs.spotLightBuffer = view.spotLightBuffer;
+			inputs.prevHDRView = frameTargets->temporal.sceneColorHistoryReadView;
+			inputs.tlas = asManager.getTLAS();
+			inputs.prevDepthView = view.prevDepthView;
+			inputs.materialBuffer = geomMatDB.getMaterialBuffer();
+			inputs.activeReflectionTilesBuffer = rayScheduler.getActiveTileBuffer();
+			inputs.radianceCacheReadBuffer = cacheReadBuffer;
+			inputs.radianceCacheWriteBuffer =
+				view.radianceCache->getWriteBuffer(static_cast<uint32_t>(context.frameNumber));
+			inputs.sharcHashEntriesBuffer = sharcHashBuffer;
+			inputs.bindlessMaterialTextures = bindlessTexViews;
+			inputs.outputView = outputView;
+			inputs.specularOutputView = !view.reflectionRawView.isNull()
+				? view.reflectionRawView : outputView;
+			inputs.linearSampler = view.linearRepeatSampler;
+			inputs.cbvBuffer = context.transientAllocator->getBufferHandle();
+			inputs.cbvOffset = cbvAlloc.offset;
+			inputs.cbvSize = sizeof(RTGIParamsCBV);
+			const RTGITraceTables tables =
+				m_bindings.acquireArgumentTables ? m_bindings.acquireArgumentTables(inputs) : RTGITraceTables{};
 			if (tables.srv.isNull() || tables.uav.isNull() || tables.sampler.isNull() || tables.cbv.isNull())
 			{
 				return false;
@@ -421,34 +440,34 @@ namespace demo
 			context.introSchedule != nullptr
 			&& context.introSchedule->mode == IntroMode::Realtime
 			&& context.introSchedule->runs(IntroPass::UnifiedIndirect)
-			&& !m_renderer->getIntroIndirectPipelineHandle().isNull()
-			&& !m_renderer->getRTReflectionRawView().isNull();
+			&& !view.introIndirectPipeline.isNull()
+			&& !view.reflectionRawView.isNull();
 		if (unifiedIndirect)
 		{
-			const bool compare = !sharcHashBuffer.isNull() && m_renderer->sharcPairViewRequested();
+			const bool compare = !sharcHashBuffer.isNull() && view.sharcPairViewRequested;
 			if (compare)
 				params.params3[2] = static_cast<float>(flags | SHARC_PAIR_TRACE_FLAG);
 			context.commandBuffer->beginEvent("IntroIndirectPT");
-			const bool dispatched = dispatchKernel(0u, m_renderer->getIntroIndirectPipelineHandle(), m_renderer->getRTGIView(),
+			const bool dispatched = dispatchKernel(0u, view.introIndirectPipeline, view.outputView,
 			               params, {});
 			if (compare && dispatched)
 			{
-				m_renderer->getHybridTelemetry().markSharcPairs(context.frameNumber, outputWidth, outputHeight);
+				view.telemetry->markSharcPairs(context.frameNumber, outputWidth, outputHeight);
 				context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites);
 			}
 			context.commandBuffer->endEvent();
 		}
 		else
 		{
-			dispatchKernel(0u, m_renderer->getRTGIPipelineHandle(), m_renderer->getRTGIView(), params, {});
+			dispatchKernel(0u, view.rtgiPipeline, view.outputView, params, {});
 		}
 
 		// The reflection kernel also runs in furnace mode: with a uniform furnace every surface emits
 		// exactly 1.0, so the traced specular radiance has an analytic expected value of 1.0 and the
 		// lane can be validated instead of compared image-to-image.
 		if (!unifiedIndirect && rtgiConfig.rtgiReflectionsEnabled
-			&& !m_renderer->getRTReflectionPipelineHandle().isNull()
-			&& !m_renderer->getRTReflectionRawView().isNull())
+			&& !view.rtReflectionPipeline.isNull()
+			&& !view.reflectionRawView.isNull())
 		{
 			RTGIParamsCBV reflParams = params;
 			reflParams.params0[1] = static_cast<float>(rtgiConfig.rtgiReflectionRaysPerPixel);
@@ -458,20 +477,20 @@ namespace demo
 			// 1.B Pure HWRT Reflection: 8x8 Tile Classify + Stream Compaction -> dispatchIndirect
 			// (skips sky and rough tiles above roughnessCutoff completely).
 			const bool classified = rayScheduler.classifyReflectionTiles(
-				m_renderer->getRenderDevice(),
+				*view.renderDevice,
 				context,
 				rhi::Extent2D{outputWidth, outputHeight},
 				rtgiConfig.rtgiReflectionRoughnessCutoff,
 				frameTargets->surface.gbufferViews[0],
 				frameTargets->surface.sceneDepthView,
-				m_renderer->getRTReflectionRawView());
+				view.reflectionRawView);
 			// Encode indirect tile-dispatch in params3.z (bit 128) so params4.w keeps the
 			// radiance-cache frame tag intact for rtQueryRadianceCache inside the reflection kernel.
 			const uint32_t reflFlags = flags | (classified ? 128u : 0u);
 			reflParams.params3[2] = static_cast<float>(reflFlags);
 			dispatchKernel(1u,
-			               m_renderer->getRTReflectionPipelineHandle(),
-			               m_renderer->getRTReflectionRawView(),
+			               view.rtReflectionPipeline,
+			               view.reflectionRawView,
 			               reflParams,
 			               classified ? rayScheduler.getIndirectArgsBuffer() : rhi::BufferHandle{});
 		}
@@ -479,9 +498,9 @@ namespace demo
 		context.commandBuffer->barrier(rhi::StageFlags::compute,
 		                               rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
 		                               rhi::HazardFlags::textureWrites);
-		if (furnaceEnabled)
+		if (furnaceEnabled && m_bindings.maybeRecordFurnaceReadback)
 		{
-			m_renderer->maybeRecordRTGIFurnaceReadback(*context.commandBuffer, context.frameNumber);
+			m_bindings.maybeRecordFurnaceReadback(*context.commandBuffer, context.frameNumber);
 		}
 
 		context.commandBuffer->endEvent();

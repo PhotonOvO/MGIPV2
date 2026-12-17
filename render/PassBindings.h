@@ -33,9 +33,17 @@ namespace demo
 		class Device;
 	}
 
+	class AccelerationStructureManager;
 	class CSMShadowResources;
 	class FlaxDDGIResources;
+	class GPUGeometryMaterialDB;
+	class RadianceCache;
+	class RayScheduler;
+	class RenderDevice;
+	class RTHybridTelemetry;
+	class SHaRCRenderer;
 	struct DDGICascadeDesc;
+	struct DDGIConfig;
 	struct RTSubstituteCounters;
 	struct VisibilityResources;
 
@@ -244,6 +252,42 @@ namespace demo
 		rhi::ArgumentTableHandle traceArgumentTable{};
 		rhi::ArgumentTableHandle denoiseArgumentTable{};
 		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// Explicit per-frame view consumed by RTGITracePass. Carries the frame's
+	// RT/GI module views, configuration snapshot and handles; lazy furnace
+	// resources and owner-side argument tables travel through callbacks on the
+	// pass's Bindings struct.
+	struct RTGITraceView
+	{
+		const AccelerationStructureManager* asManager{nullptr};
+		const GPUGeometryMaterialDB* geometryMaterialDB{nullptr};
+		const DDGIConfig* config{nullptr};
+		RTHybridTelemetry* telemetry{nullptr};
+		const RadianceCache* radianceCache{nullptr};
+		const RayScheduler* rayScheduler{nullptr};
+		SHaRCRenderer* sharcRenderer{nullptr};
+		RenderDevice* renderDevice{nullptr};
+		rhi::Extent2D traceExtent{};
+		rhi::TextureViewHandle environmentView{};
+		rhi::TextureViewHandle outputView{};
+		rhi::TextureViewHandle reflectionRawView{};
+		rhi::TextureViewHandle prevDepthView{};
+		rhi::BufferHandle instanceBuffer{};
+		rhi::BufferHandle geometryVertexArena{};
+		rhi::BufferHandle geometryIndexArena{};
+		rhi::BufferHandle pointLightBuffer{};
+		rhi::BufferHandle spotLightBuffer{};
+		rhi::SamplerHandle linearRepeatSampler{};
+		rhi::PipelineHandle rtgiPipeline{};
+		rhi::PipelineHandle rtReflectionPipeline{};
+		rhi::PipelineHandle introIndirectPipeline{};
+		uint32_t rtgiInstanceCount{0};
+		uint32_t activePointLightCount{0};
+		uint32_t activeSpotLightCount{0};
+		bool taaHistoryWrittenThisFrame{false};
+		bool sharcActive{false};
+		bool sharcPairViewRequested{false};
 	};
 
 	// Explicit DDGI probe visualization data view consumed by DDGIDebugPass.
