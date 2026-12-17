@@ -7705,6 +7705,7 @@ namespace demo
 			});
 			publishShadowLightingSnapshot();
 			syncCSMShadowPassBindings(getCurrentFrameIndexHint());
+			syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 		}
 		catch (...)
 		{
@@ -7718,6 +7719,10 @@ namespace demo
 		if (m_csmShadowPass != nullptr)
 		{
 			m_csmShadowPass->setBindings({});
+		}
+		if (m_shadowAtlasPass != nullptr)
+		{
+			m_shadowAtlasPass->setView({});
 		}
 		m_renderer.clearShadowLightingSnapshot();
 		if (m_renderer.hasRHIDevice())
@@ -7835,7 +7840,10 @@ namespace demo
 		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
 		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>();
 		syncCSMShadowPassBindings(getCurrentFrameIndexHint());
-		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(this);
+		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(GPUDrivenShadowAtlasPass::Bindings{
+			.setAllocatedTiles = [this](uint32_t tiles) { setShadowAtlasAllocatedTiles(tiles); },
+		});
+		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(this);
 		m_lightPass = std::make_unique<GPUDrivenLightPass>(GPUDrivenLightPass::Bindings{
 			.lightPipeline = m_gpuDrivenLightHdrPipeline,
@@ -9452,6 +9460,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		});
 		bindPhase7PassResources();
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
+		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 		// Size-dependent temporal images were recreated; their contents and the
 		// previous Hi-Z camera relation are no longer valid across the resize.
@@ -14956,6 +14965,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		resizePhase7Resources();
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
+		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownPhase7Resources()
@@ -14997,6 +15007,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_phase7HalfExtent = {};
 		m_shadowAtlasAllocatedTiles = 0u;
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
+		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 	}
 
 		void GPUDrivenRenderer::resizePhase7Resources()
@@ -15191,6 +15202,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
+		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 	}
 
 	rhi::BufferHandle GPUDrivenRenderer::getRTGIInstanceBuffer() const
@@ -17084,6 +17096,26 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_csmShadowPass->setBindings(view);
 	}
 
+	void GPUDrivenRenderer::syncShadowAtlasPassBindings(uint32_t frameIndex)
+	{
+		if (m_shadowAtlasPass == nullptr)
+		{
+			return;
+		}
+		m_shadowAtlasPass->setView(ShadowAtlasPassView{
+			.csmResources = &getCSMShadowResources(),
+			.atlasImage = getShadowAtlasImageHandle(),
+			.atlasView = getShadowAtlasViewHandle(),
+			.atlasExtent = getShadowAtlasExtent(),
+			.tileSize = getShadowAtlasTileSize(),
+			.shadowPipeline = getCSMShadowPipelineHandle(),
+			.drawArgumentTable = getCSMShadowMDIDrawArgumentTable(frameIndex, 0),
+			.shadowPackedVertexBuffer = getShadowPackedVertexBufferRHIHandle(),
+			.shadowPackedIndexBuffer = getShadowPackedIndexBufferRHIHandle(),
+			.substituteCounters = &m_substituteCounters,
+		});
+	}
+
 	void GPUDrivenRenderer::syncForwardPassBindings(uint32_t frameIndex)
 	{
 		if (m_forwardPass == nullptr)
@@ -17327,6 +17359,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncClusteredLightCullingPassBindings(frameIndex);
 		syncCSMShadowPassBindings(frameIndex);
+		syncShadowAtlasPassBindings(frameIndex);
 		syncForwardPassBindings(frameIndex);
 		syncScreenSpacePassBindings(frameIndex);
 		syncPostProcessPassBindings(frameIndex);

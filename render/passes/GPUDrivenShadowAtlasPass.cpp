@@ -1,21 +1,22 @@
 #include "GPUDrivenShadowAtlasPass.h"
 #include "../rt/RTPipeline.h"
+#include "../rt/RTSubstituteCounters.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
+#include "../CSMShadowResources.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenShadowAtlasPass::GPUDrivenShadowAtlasPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenShadowAtlasPass::GPUDrivenShadowAtlasPass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -32,20 +33,30 @@ namespace demo
 
 	void GPUDrivenShadowAtlasPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr)
+		const ShadowAtlasPassView& view = m_bindings.view;
+		const auto setAllocatedTiles = [&](uint32_t tiles)
 		{
-			return;
-		}
+			if (m_bindings.setAllocatedTiles)
+			{
+				m_bindings.setAllocatedTiles(tiles);
+			}
+		};
 
 		// Schedule-driven substitute suppression (T022).
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
-			m_renderer->setShadowAtlasAllocatedTiles(0u);
-			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::shadowAtlas);
+			setAllocatedTiles(0u);
+			if (view.substituteCounters != nullptr)
+			{
+				++view.substituteCounters->suppressed[static_cast<uint32_t>(RTSubstituteWork::shadowAtlas)];
+			}
 			return;
 		}
-		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::shadowAtlas);
-		m_renderer->setShadowAtlasAllocatedTiles(0u);
+		if (view.substituteCounters != nullptr)
+		{
+			++view.substituteCounters->executed[static_cast<uint32_t>(RTSubstituteWork::shadowAtlas)];
+		}
+		setAllocatedTiles(0u);
 		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		if (context.params == nullptr || context.transientAllocator == nullptr || context.commandBuffer == nullptr
 			|| context.executor == nullptr
@@ -53,7 +64,8 @@ namespace demo
 			|| context.params->visibilityInputs == nullptr || !context.params->visibilityInputs->usePersistentCullingObjects
 			|| sceneView->shadowPackedMeshes == nullptr || sceneView->shadowPackedMeshCount == 0
 			|| sceneView->shadowPackedVertexBuffer.isNull() || sceneView->shadowPackedIndexBuffer.isNull()
-			|| m_renderer->getShadowAtlasImageHandle().isNull() || m_renderer->getShadowAtlasViewHandle().isNull()
+			|| view.csmResources == nullptr
+			|| view.atlasImage.isNull() || view.atlasView.isNull()
 			|| context.passBindings == nullptr)
 		{
 			return;
@@ -61,34 +73,33 @@ namespace demo
 		// A314: camera/material tables are frame bindings, not renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 
-		shaderio::ShadowUniforms* shadowData = m_renderer->getShadowUniformsData();
+		const CSMShadowResources& csm = *view.csmResources;
+		const shaderio::ShadowUniforms* shadowData = csm.getShadowUniformsData();
 		if (shadowData == nullptr)
 		{
 			return;
 		}
 
-		const PipelineHandle shadowPipeline = m_renderer->getCSMShadowPipelineHandle();
+		const PipelineHandle shadowPipeline = view.shadowPipeline;
 		if (shadowPipeline.isNull())
 		{
 			return;
 		}
 
-		CSMShadowResources& csm = m_renderer->getCSMShadowResources();
 		const CSMShadowResources::FrameData& csmFrameData = csm.getFrameData();
-		const rhi::Extent2D atlasFullExtent = m_renderer->getShadowAtlasExtent();
-		const uint32_t tileSize = std::max(1u, m_renderer->getShadowAtlasTileSize());
+		const rhi::Extent2D atlasFullExtent = view.atlasExtent;
+		const uint32_t tileSize = std::max(1u, view.tileSize);
 		const uint32_t tilesX = atlasFullExtent.width / tileSize;
 		const uint32_t tilesY = atlasFullExtent.height / tileSize;
 		const uint32_t tileCapacity = tilesX * tilesY;
-		const uint32_t cascadeCount = std::min(csm.getCascadeCount(), tileCapacity);
+		const uint32_t cascadeCount = std::min({csm.getCascadeCount(), tileCapacity, kMaxCSMCascadeCount});
 		if (cascadeCount == 0u)
 		{
 			return;
 		}
 
-		const uint32_t frameIndex = context.frameIndex;
 		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
-		const rhi::ArgumentTableHandle drawTable = m_renderer->getCSMShadowMDIDrawArgumentTable(frameIndex, 0);
+		const rhi::ArgumentTableHandle drawTable = view.drawArgumentTable;
 		if (cameraTable.isNull() || drawTable.isNull())
 		{
 			return;
@@ -100,10 +111,17 @@ namespace demo
 			return;
 		}
 
+		const rhi::BufferHandle vertexBufferRHI = view.shadowPackedVertexBuffer;
+		const rhi::BufferHandle indexBufferRHI = view.shadowPackedIndexBuffer;
+		if (vertexBufferRHI.isNull() || indexBufferRHI.isNull())
+		{
+			return;
+		}
+
 		context.commandBuffer->beginEvent("GPUDrivenShadowAtlas");
 		const rhi::DepthTargetDesc depthTarget{
-			.texture = m_renderer->getShadowAtlasImageHandle(),
-			.view = m_renderer->getShadowAtlasViewHandle(),
+			.texture = view.atlasImage,
+			.view = view.atlasView,
 			.state = rhi::ResourceState::DepthStencilAttachment,
 			.loadOp = rhi::LoadOp::clear,
 			.storeOp = rhi::StoreOp::store,
@@ -120,8 +138,6 @@ namespace demo
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, materialTable);
 		enc->setArgumentTable(rhi::ShaderStage::allGraphics, shaderio::LSetDraw, drawTable);
 
-		const rhi::BufferHandle vertexBufferRHI = m_renderer->getShadowPackedVertexBufferRHIHandle();
-		const rhi::BufferHandle indexBufferRHI = m_renderer->getShadowPackedIndexBufferRHIHandle();
 		constexpr uint64_t vertexOffset = 0;
 		enc->bindVertexBuffer(0, vertexBufferRHI, vertexOffset);
 		enc->bindIndexBuffer(indexBufferRHI, 0, rhi::IndexFormat::uint32);
@@ -184,7 +200,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
-		m_renderer->setShadowAtlasAllocatedTiles(cascadeCount);
+		setAllocatedTiles(cascadeCount);
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

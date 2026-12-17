@@ -184,6 +184,24 @@ namespace demo
 		RTSubstituteCounters* substituteCounters{nullptr};
 	};
 
+	// Explicit per-frame binding view consumed by GPUDrivenShadowAtlasPass.
+	// Reuses CSMShadowResources for cascade transforms/uniforms while carrying
+	// explicit shadow atlas target/tile layout, PSO, draw argument table,
+	// packed shadow geometry buffers, and substitute accounting sink.
+	struct ShadowAtlasPassView
+	{
+		const CSMShadowResources* csmResources{nullptr};
+		rhi::TextureHandle atlasImage{};
+		rhi::TextureViewHandle atlasView{};
+		rhi::Extent2D atlasExtent{};
+		uint32_t tileSize{0};
+		rhi::PipelineHandle shadowPipeline{};
+		rhi::ArgumentTableHandle drawArgumentTable{};
+		rhi::BufferHandle shadowPackedVertexBuffer{};
+		rhi::BufferHandle shadowPackedIndexBuffer{};
+		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
 	struct PassBindings
 	{
 		// Bindless tables a pass binds before its draws/dispatches.
