@@ -1,17 +1,21 @@
 #include "GPUDrivenSSRPass.h"
-#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
+#include "../PassBindings.h"
+#include "../RenderTypes.h"
+#include "../rt/RTPipeline.h"
+#include "../rt/RTSubstituteCounters.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
+#include <span>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenSSRPass::GPUDrivenSSRPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenSSRPass::GPUDrivenSSRPass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -49,9 +53,8 @@ namespace demo
 
 	void GPUDrivenSSRPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr || context.
-			transientAllocator == nullptr
-			|| !context.cameraAllocValid)
+		if (context.commandBuffer == nullptr || context.params == nullptr
+			|| context.transientAllocator == nullptr || !context.cameraAllocValid)
 		{
 			return;
 		}
@@ -62,27 +65,40 @@ namespace demo
 		if (context.rtSchedule != nullptr
 			&& context.rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
 		{
-			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::screenSpaceReflection);
+			if (m_bindings.effect.substituteCounters != nullptr)
+			{
+				++m_bindings.effect.substituteCounters->suppressed[
+					static_cast<uint32_t>(RTSubstituteWork::screenSpaceReflection)];
+			}
 			return;
 		}
+		const PipelineHandle ssrPipeline = m_bindings.effect.tracePipeline;
 		if (!context.params->debugOptions.enableSSR
-			|| m_renderer->getSSRTracePipelineHandle().isNull()
-			|| m_renderer->getSSRRawImageHandle().isNull() || cameraBuffer.isNull())
+			|| ssrPipeline.isNull()
+			|| m_bindings.effect.rawImage.isNull() || cameraBuffer.isNull())
 		{
 			return;
 		}
-		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::screenSpaceReflection);
+		if (m_bindings.effect.substituteCounters != nullptr)
+		{
+			++m_bindings.effect.substituteCounters->executed[
+				static_cast<uint32_t>(RTSubstituteWork::screenSpaceReflection)];
+		}
 
-		const PipelineHandle ssrPipeline = m_renderer->getSSRTracePipelineHandle();
 		// Build this frame's SSR descriptor set (gbuffer/depth/history + ssrRaw + camera) as a
 		// temporary bind group; it is recycled automatically at frame end.
-		const rhi::ArgumentTableHandle ssrTable = m_renderer->acquireSSRTempArgumentTable(cameraBuffer, cameraOffset);
+		const rhi::ArgumentTableHandle ssrTable = !m_bindings.effect.traceArgumentTable.isNull()
+			                                          ? m_bindings.effect.traceArgumentTable
+			                                          : (m_bindings.acquireTraceArgumentTable
+				                                             ? m_bindings.acquireTraceArgumentTable(
+					                                               cameraBuffer, cameraOffset)
+				                                             : rhi::ArgumentTableHandle{});
 		if (ssrTable.isNull() || ssrPipeline.isNull())
 		{
 			return;
 		}
 
-		const rhi::Extent2D halfExtent = m_renderer->getPhase7HalfExtent();
+		const rhi::Extent2D halfExtent = m_bindings.effect.halfExtent;
 		const shaderio::GPUDrivenSSRPushConstants push{
 			.params0 = glm::vec4(halfExtent.width,
 			                     halfExtent.height,
@@ -108,10 +124,10 @@ namespace demo
 		                               rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
 		                               rhi::HazardFlags::textureWrites);
 
-		const PipelineHandle ssrDenoisePipeline = m_renderer->getSSRDenoisePipelineHandle();
-		const rhi::ArgumentTableHandle ssrDenoiseTable = m_renderer->getSSRDenoiseArgumentTable(context.frameIndex);
-		if (ssrDenoisePipeline.isNull() || ssrDenoiseTable.isNull()
-			|| m_renderer->getSSRDenoisedImageHandle().isNull())
+		const PipelineHandle ssrDenoisePipeline = m_bindings.effect.denoisePipeline;
+		const rhi::ArgumentTableHandle ssrDenoiseTable = m_bindings.effect.denoiseArgumentTable;
+		const rhi::TextureHandle denoised = getSSRDenoisedImageHandle();
+		if (ssrDenoisePipeline.isNull() || ssrDenoiseTable.isNull() || denoised.isNull())
 		{
 			return;
 		}
@@ -132,7 +148,6 @@ namespace demo
 		// lighting texture array binds it as a combinedImageSampler, and that descriptor requires
 		// SHADER_READ_ONLY_OPTIMAL. Stage barriers do not change layout, so the transition has to be
 		// declared here; without it validation rejects the lighting draw.
-		const rhi::TextureHandle denoised = m_renderer->getSSRDenoisedImageHandle();
 		if (!denoised.isNull())
 		{
 			const rhi::TextureBarrier toRead{

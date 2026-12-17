@@ -26,6 +26,8 @@
 
 namespace demo
 {
+	struct RTSubstituteCounters;
+
 	// Fullscreen color/depth render target pair (sceneColorHdr + sceneDepth)
 	// consumed by screen-space passes that composite over scene HDR with depth
 	// testing (skybox, DDGI probe visualization).
@@ -71,6 +73,20 @@ namespace demo
 		rhi::PipelineHandle pipeline{};
 		rhi::ArgumentTableHandle inputArgumentTable{};
 		PostProcessTemporalView temporal{};
+	};
+
+	// Explicit target / PSO / ArgumentTable / extent bundle shared by half-res
+	// two-stage (trace + denoise) screen-space compute passes (e.g. AO, SSR).
+	struct ScreenSpaceEffectView
+	{
+		rhi::Extent2D halfExtent{};
+		rhi::TextureHandle rawImage{};
+		rhi::TextureHandle denoisedImage{};
+		rhi::PipelineHandle tracePipeline{};
+		rhi::PipelineHandle denoisePipeline{};
+		rhi::ArgumentTableHandle traceArgumentTable{};
+		rhi::ArgumentTableHandle denoiseArgumentTable{};
+		RTSubstituteCounters* substituteCounters{nullptr};
 	};
 
 	struct PassBindings

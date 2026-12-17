@@ -1,18 +1,21 @@
 #include "GPUDrivenAOPass.h"
-#include "../rt/RTPipeline.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
+#include "../RenderTypes.h"
+#include "../rt/RTPipeline.h"
+#include "../rt/RTSubstituteCounters.h"
+#include "../../common/logger.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenAOPass::GPUDrivenAOPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenAOPass::GPUDrivenAOPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -29,7 +32,7 @@ namespace demo
 
 	void GPUDrivenAOPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.passBindings == nullptr)
 		{
 			return;
@@ -42,13 +45,19 @@ namespace demo
 		// RTAO replaces the raster AO; the schedule says so, not the renderer (T022).
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::GroundTruthAO))
 		{
-			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::groundTruthAO);
+			if (m_bindings.substituteCounters != nullptr)
+			{
+				++m_bindings.substituteCounters->suppressed[static_cast<uint32_t>(RTSubstituteWork::groundTruthAO)];
+			}
 			return;
 		}
-		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::groundTruthAO);
+		if (m_bindings.substituteCounters != nullptr)
+		{
+			++m_bindings.substituteCounters->executed[static_cast<uint32_t>(RTSubstituteWork::groundTruthAO)];
+		}
 
-		const PipelineHandle aoTracePipeline = m_renderer->getAOTracePipelineHandle();
-		const PipelineHandle aoDenoisePipeline = m_renderer->getAODenoisePipelineHandle();
+		const PipelineHandle aoTracePipeline = m_bindings.tracePipeline;
+		const PipelineHandle aoDenoisePipeline = m_bindings.denoisePipeline;
 		if (aoTracePipeline.isNull() || aoDenoisePipeline.isNull())
 		{
 			static bool s_loggedPipeline = false;
@@ -63,8 +72,8 @@ namespace demo
 
 		// [3] Argument table check (one-shot warning).
 		const uint32_t frameIndex = context.frameIndex;
-		const rhi::ArgumentTableHandle aoTable = m_renderer->getAOArgumentTable(frameIndex);
-		const rhi::ArgumentTableHandle aoDenoiseTable = m_renderer->getAODenoiseArgumentTable(frameIndex);
+		const rhi::ArgumentTableHandle aoTable = m_bindings.traceArgumentTable;
+		const rhi::ArgumentTableHandle aoDenoiseTable = m_bindings.denoiseArgumentTable;
 		if (aoTable.isNull() || aoDenoiseTable.isNull())
 		{
 			static bool s_loggedArgTable = false;
@@ -78,8 +87,8 @@ namespace demo
 		}
 
 		// [4] Image handle check (one-shot warning).
-		const rhi::TextureHandle aoRawImage = m_renderer->getAORawImageHandle();
-		const rhi::TextureHandle aoDenoisedImage = m_renderer->getAODenoisedImageHandle();
+		const rhi::TextureHandle aoRawImage = m_bindings.rawImage;
+		const rhi::TextureHandle aoDenoisedImage = getAODenoisedImageHandle();
 		if (aoRawImage.isNull() || aoDenoisedImage.isNull())
 		{
 			static bool s_loggedImage = false;
@@ -92,7 +101,7 @@ namespace demo
 			return;
 		}
 
-		const rhi::Extent2D halfExtent = m_renderer->getPhase7HalfExtent();
+		const rhi::Extent2D halfExtent = m_bindings.halfExtent;
 		const rhi::Extent2D sceneExtent = bindings.sceneExtent;
 		const shaderio::GPUDrivenAOPushConstants push{
 			.params0 = glm::vec4(halfExtent.width, halfExtent.height, context.params->debugOptions.aoRadius,
@@ -134,7 +143,7 @@ namespace demo
 		// The denoise wrote through a storage descriptor, which leaves the image in General. The
 		// lighting texture array binds it as a combinedImageSampler and requires
 		// SHADER_READ_ONLY_OPTIMAL; stage barriers do not change layout, so declare it here.
-		const rhi::TextureHandle denoised = m_renderer->getAODenoisedImageHandle();
+		const rhi::TextureHandle denoised = getAODenoisedImageHandle();
 		if (!denoised.isNull())
 		{
 			const rhi::TextureBarrier toRead{

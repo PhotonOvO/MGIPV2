@@ -7837,8 +7837,14 @@ namespace demo
 		m_skyboxPass = std::make_unique<GPUDrivenSkyboxPass>(GPUDrivenSkyboxPass::Bindings{
 			.skyboxPipeline = m_gpuDrivenSkyboxPipeline,
 		});
-		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
-		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
+		m_aoPass = std::make_unique<GPUDrivenAOPass>();
+		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(GPUDrivenSSRPass::Bindings{
+			.acquireTraceArgumentTable = [this](rhi::BufferHandle cameraBuffer, uint32_t cameraOffset)
+			{
+				return acquireSSRTempArgumentTable(cameraBuffer, cameraOffset);
+			},
+		});
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
 		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>();
 		syncSHaRCResolvePassBindings();
@@ -9399,6 +9405,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.isSwapchain = false,
 		});
 		bindPhase7PassResources();
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 		// Size-dependent temporal images were recreated; their contents and the
 		// previous Hi-Z camera relation are no longer valid across the resize.
@@ -14894,6 +14901,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_stochasticDirectLightFeature.initialize(m_renderer);
 
 		resizePhase7Resources();
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownPhase7Resources()
@@ -14934,6 +14942,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_aoArgumentLayout = {};
 		m_phase7HalfExtent = {};
 		m_shadowAtlasAllocatedTiles = 0u;
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 	}
 
 		void GPUDrivenRenderer::resizePhase7Resources()
@@ -15127,6 +15136,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		createImageResource(rhi::TextureFormat::d32Sfloat, m_shadowAtlasExtent,
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
 		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 	}
 
 	rhi::BufferHandle GPUDrivenRenderer::getRTGIInstanceBuffer() const
@@ -15859,6 +15869,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 #endif
 #endif
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownPhase7Pipelines()
@@ -15925,6 +15936,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_rtgiFurnacePendingFrame = 0u;
 		m_rtgiFurnaceAttempts = 0u;
 		m_rtgiFurnaceDone = false;
+		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::updatePhase7Descriptors(uint32_t frameIndex)
@@ -16992,6 +17004,37 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncScreenSpacePassBindings(uint32_t frameIndex)
+	{
+		const rhi::Extent2D halfExtent = getPhase7HalfExtent();
+		if (m_aoPass != nullptr)
+		{
+			m_aoPass->setBindings(ScreenSpaceEffectView{
+				.halfExtent = halfExtent,
+				.rawImage = getAORawImageHandle(),
+				.denoisedImage = getAODenoisedImageHandle(),
+				.tracePipeline = getAOTracePipelineHandle(),
+				.denoisePipeline = getAODenoisePipelineHandle(),
+				.traceArgumentTable = getAOArgumentTable(frameIndex),
+				.denoiseArgumentTable = getAODenoiseArgumentTable(frameIndex),
+				.substituteCounters = &m_substituteCounters,
+			});
+		}
+		if (m_ssrPass != nullptr)
+		{
+			m_ssrPass->setEffectView(ScreenSpaceEffectView{
+				.halfExtent = halfExtent,
+				.rawImage = getSSRRawImageHandle(),
+				.denoisedImage = getSSRDenoisedImageHandle(),
+				.tracePipeline = getSSRTracePipelineHandle(),
+				.denoisePipeline = getSSRDenoisePipelineHandle(),
+				.traceArgumentTable = {},
+				.denoiseArgumentTable = getSSRDenoiseArgumentTable(frameIndex),
+				.substituteCounters = &m_substituteCounters,
+			});
+		}
+	}
+
 	void GPUDrivenRenderer::markTAAResolveHistoryWrittenThisFrame()
 	{
 		m_taaHistoryWrittenThisFrame = true;
@@ -17089,6 +17132,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncClusteredLightCullingPassBindings(frameIndex);
+		syncScreenSpacePassBindings(frameIndex);
 		syncPostProcessPassBindings(frameIndex);
 		syncGlobalSDFPassBindings();
 		syncSHaRCResolvePassBindings();
