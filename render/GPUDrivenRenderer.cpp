@@ -7861,11 +7861,15 @@ namespace demo
 			},
 		});
 		syncDepthPrepassBindings(getCurrentFrameIndexHint());
-		m_depthPyramidPass = std::make_unique<GPUDrivenDepthPyramidPass>(this, &m_hiZDepthPyramid);
+		m_depthPyramidPass = std::make_unique<GPUDrivenDepthPyramidPass>(GPUDrivenDepthPyramidPass::Bindings{
+			.device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr,
+			.pyramid = &m_hiZDepthPyramid,
+		});
 		m_gpuCullingPass = std::make_unique<GPUDrivenCullingPass>();
 		if (kEnableShippingVisibilitySort)
 		{
-			m_visibilitySortPass = std::make_unique<GPUDrivenVisibilitySortPass>(this);
+			m_visibilitySortPass = std::make_unique<GPUDrivenVisibilitySortPass>();
+			syncVisibilitySortPassBindings(getCurrentFrameIndexHint());
 		}
 		m_clusteredLightCullingPass = std::make_unique<GPUDrivenClusteredLightCullingPass>();
 		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
@@ -8819,31 +8823,28 @@ namespace demo
 		m_drawStream.clear();
 
 		const uint64_t frameNumber = m_renderer.getFrameNumber();
-		demo::PassContext context{
-			prepared.transientAllocator,
-			currentFrameIndex,
-			frameNumber,
-			0,
-			&params,
-			&m_drawStream,
-			params.gltfModel,
-			prepared.materialArgumentTable,
-			prepared.cameraAlloc,
-			true,
-			frame.commandBuffer,
-		};
-		context.executor = &m_passExecutor;
-		context.rtSchedule = &m_rtSchedule;
-		context.introSchedule = &m_introSchedule;
 		// Refresh per-frame pass bindings after slot preparation / resize / scene refresh.
 		refreshPassBindings(currentFrameIndex);
-		// A314: the frame owner publishes its binding environment once per frame.
-		context.passBindings = &m_passBindings;
-		// A301: the visibility module's frame input travels the same way.
-		context.visibility = &m_visibilityFrame;
 		PassRecordingStats recordingStats{.slot = currentFrameIndex, .frameNumber = frameNumber};
 		m_renderer.resetRecordingStats(currentFrameIndex, frameNumber);
-		context.recordingStats = &recordingStats;
+		const demo::PassContext context{
+			.transientAllocator = prepared.transientAllocator,
+			.frameIndex = currentFrameIndex,
+			.frameNumber = frameNumber,
+			.passIndex = 0u,
+			.params = &params,
+			.drawStream = &m_drawStream,
+			.cameraAlloc = prepared.cameraAlloc,
+			.cameraAllocValid = true,
+			.commandBuffer = frame.commandBuffer,
+			.rtSchedule = &m_rtSchedule,
+			.introSchedule = &m_introSchedule,
+			// A314: the frame owner publishes its binding environment once per frame.
+			.passBindings = &m_passBindings,
+			// A301: the visibility module's frame input travels the same way.
+			.visibility = &m_visibilityFrame,
+			.recordingStats = &recordingStats,
+		};
 		resetPassGpuProfileQueries(frame);
 
 		{
@@ -17256,6 +17257,15 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncVisibilitySortPassBindings(uint32_t frameIndex)
+	{
+		if (m_visibilitySortPass == nullptr)
+		{
+			return;
+		}
+		m_visibilitySortPass->setBindings(getVisibilitySortDispatch(frameIndex));
+	}
+
 	void GPUDrivenRenderer::syncClusteredLightCullingPassBindings(uint32_t frameIndex)
 	{
 		if (m_clusteredLightCullingPass == nullptr)
@@ -17558,6 +17568,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncDepthPrepassBindings(frameIndex);
+		syncVisibilitySortPassBindings(frameIndex);
 		syncGBufferPassBindings(frameIndex);
 		syncClusteredLightCullingPassBindings(frameIndex);
 		syncCSMShadowPassBindings(frameIndex);
@@ -18084,6 +18095,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				m_renderer.createPersistentArgumentTable(m_visibilitySortKeygenArgumentLayout,
 				                                         "gpu-driven-visibility-sort-keygen");
 		}
+		syncVisibilitySortPassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownVisibilitySortResources()
@@ -18106,6 +18118,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		getRHIDevice().destroyPipeline(m_visibilitySortKeygenPipelineHandle);
 		m_visibilitySortKeygenPipelineHandle = {};
 		m_visibilitySortKeygenArgumentLayout = {};
+		syncVisibilitySortPassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::initTransparentVisibilityPatchResources()

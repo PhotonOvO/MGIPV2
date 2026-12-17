@@ -49,7 +49,7 @@ namespace demo
 
 	void GPUDrivenLightPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr
+		if (context.commandBuffer == nullptr
 			|| context.transientAllocator == nullptr || context.passBindings == nullptr)
 		{
 			return;

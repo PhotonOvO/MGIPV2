@@ -32,7 +32,7 @@ namespace demo
 
 	void GPUDrivenBloomPrefilterPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
 			|| !context.params->debugOptions.enablePostProcessing
 			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)

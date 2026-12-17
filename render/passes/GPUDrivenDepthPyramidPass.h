@@ -4,23 +4,35 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
+	namespace rhi
+	{
+		class Device;
+	}
+
 	class HiZDepthPyramid;
 
 	class GPUDrivenDepthPyramidPass : public ComputePassNode
 	{
 	public:
 		// A301: the pass generates the pyramid and publishes it into the culling bind group
-		// itself. The pyramid handle is the only state it borrows from the renderer; the
-		// culling table comes from the frame's visibility inputs.
-		GPUDrivenDepthPyramidPass(GPUDrivenRenderer* renderer, HiZDepthPyramid* pyramid);
+		// itself. Non-owning RHI device and pyramid handles are injected explicitly; the
+		// culling table comes from the frame's visibility inputs and sceneDepthImage from
+		// params->frameTargets.
+		struct Bindings
+		{
+			rhi::Device* device{nullptr};
+			HiZDepthPyramid* pyramid{nullptr};
+		};
+
+		GPUDrivenDepthPyramidPass() = default;
+		explicit GPUDrivenDepthPyramidPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenDepthPyramid"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
-		HiZDepthPyramid* m_pyramid{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

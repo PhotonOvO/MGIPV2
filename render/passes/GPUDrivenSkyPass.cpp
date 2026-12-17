@@ -34,7 +34,7 @@ namespace demo
 
 	void GPUDrivenSkyPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.passBindings == nullptr)
 		{
 			return;

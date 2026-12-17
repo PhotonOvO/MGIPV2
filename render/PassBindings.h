@@ -1,26 +1,21 @@
 #pragma once
 
-// A314 / A316 / A319: explicit per-frame pass inputs.
-//
-// Passes currently reach back into GPUDrivenRenderer for their binding
-// environment (`getCameraArgumentTable`, `getDrawArgumentTable`, extents,
-// temporal frame counter, ...). That reverse dependency is what keeps a pass
-// from being moved into its own module. This struct is the narrow, explicit
-// replacement: one POD snapshot per frame, filled once by the frame owner and
-// exposed to passes through PassContext.
+// A314 / A316 / A319: explicit per-frame pass inputs and narrow module binding views.
 //
 // Contract:
-//   * No ownership and no lifetime: every handle stays valid until the frame's
-//     SubmissionToken completes, because the frame owner (GPUDrivenRenderer /
-//     RenderDevice) retires the underlying tables.
-//   * No renderer include, no accessors, no per-feature getters. Only the
-//     binding environment that several passes legitimately share. Feature data
-//     (schedules, histories, algorithm resources) stays with its module.
+//   * The frame owner keeps borrowed pointers and spans valid through recording.
+//     GPU resources and argument table versions remain valid until the last
+//     submission that uses them completes.
+//   * No renderer include, no Service Locator pointers, no per-feature getters.
+//     Shared frame bindings travel via PassContext::passBindings; pass-specific
+//     narrow views are injected explicitly into each pass's Bindings struct.
 //   * Handles are the *frame-local* binding for `frameIndex`; a pass must not
 //     cache them across frames.
 
 #include "../rhi/RHIHandles.h"
 #include "../rhi/RHITypes.h"
+
+#include <glm/vec4.hpp>
 
 #include <array>
 #include <cstdint>
@@ -41,9 +36,12 @@ namespace demo
 	class CSMShadowResources;
 	class FlaxDDGIResources;
 	struct DDGICascadeDesc;
-	struct MeshRecord;
 	struct RTSubstituteCounters;
 	struct VisibilityResources;
+
+	// =========================================================================
+	// 1. Shared Frame Binding Environment
+	// =========================================================================
 
 	// Fullscreen color/depth render target pair (sceneColorHdr + sceneDepth)
 	// consumed by screen-space passes that composite over scene HDR with depth
@@ -57,157 +55,64 @@ namespace demo
 		bool valid{false};
 	};
 
-	// Explicit render target tuple (image + view + extent) for post-processing
-	// passes (bloom chain, final color composite).
-	struct PostProcessTarget
+	struct PassBindings
 	{
-		rhi::TextureHandle image{};
-		rhi::TextureViewHandle view{};
-		rhi::Extent2D extent{};
-	};
-
-	// Narrow value view of temporal history availability shared by post-processing
-	// passes that run after TAAResolvePass (bloom prefilter/downsample, final
-	// color). Frame owners publish the active TAA resolve pipeline handle (empty
-	// until TAA resolve records history for the current frame) and MetalFX state.
-	struct PostProcessTemporalView
-	{
-		rhi::PipelineHandle taaResolvePipeline{};
-		bool metalFxTemporalActive{false};
-
-		[[nodiscard]] bool hasResolvedHistory(bool enableTAA) const noexcept
-		{
-			return (enableTAA && !taaResolvePipeline.isNull()) || metalFxTemporalActive;
-		}
-	};
-
-	// Explicit target / PSO / ArgumentTable / temporal binding bundle consumed
-	// by single-target fullscreen post-processing passes (e.g. BloomPrefilter,
-	// FinalColor).
-	struct PostProcessPassBindings
-	{
-		PostProcessTarget target{};
-		rhi::PipelineHandle pipeline{};
-		rhi::ArgumentTableHandle inputArgumentTable{};
-		PostProcessTemporalView temporal{};
-	};
-
-	inline constexpr uint32_t kBloomDownsampleStepCount = 4u;
-
-	// Explicit Bloom mip-chain target / PSO / per-step ArgumentTable / temporal
-	// binding bundle consumed by GPUDrivenBloomDownsamplePass.
-	struct BloomDownsamplePassBindings
-	{
-		PostProcessTarget halfTarget{};
-		PostProcessTarget quarterTarget{};
-		PostProcessTarget eighthTarget{};
-		PostProcessTarget upsampleQuarterTarget{};
-		PostProcessTarget outputTarget{};
-		rhi::PipelineHandle downsamplePipeline{};
-		rhi::PipelineHandle upsamplePipeline{};
-		std::array<rhi::ArgumentTableHandle, kBloomDownsampleStepCount> stepInputArgumentTables{};
-		PostProcessTemporalView temporal{};
-	};
-
-	// Explicit target / PSO / ArgumentTable / extent bundle shared by half-res
-	// two-stage (trace + denoise) screen-space compute passes (e.g. AO, SSR).
-	struct ScreenSpaceEffectView
-	{
-		rhi::Extent2D halfExtent{};
-		rhi::TextureHandle rawImage{};
-		rhi::TextureHandle denoisedImage{};
-		rhi::PipelineHandle tracePipeline{};
-		rhi::PipelineHandle denoisePipeline{};
-		rhi::ArgumentTableHandle traceArgumentTable{};
-		rhi::ArgumentTableHandle denoiseArgumentTable{};
-		RTSubstituteCounters* substituteCounters{nullptr};
-	};
-
-	// Explicit TAA history / target / pipeline binding view consumed by
-	// GPUDrivenTAAResolvePass. Carries per-frame handles and temporal state
-	// published by the frame owner; history-write notifications stay on the
-	// pass's narrow callback bindings.
-	struct TAAResolveView
-	{
-		rhi::Device* device{nullptr};
-		rhi::TextureHandle sceneDepthImage{};
-		rhi::PipelineHandle pipeline{};
-		rhi::ArgumentTableHandle inputArgumentTable{};
-		float currentJitterUvX{0.0f};
-		float currentJitterUvY{0.0f};
-		bool taaHistoryValid{false};
-		bool metalFxTemporalActive{false};
-		bool metalFxHistoryValid{false};
-	};
-
-	// Explicit DDGI probe visualization data view consumed by DDGIDebugPass.
-	// Carries non-owning references to the active FlaxDDGI probe resources,
-	// cascade descriptors, attachment formats, and DDGI enablement / gamma state.
-	struct DDGIDebugDataView
-	{
-		const FlaxDDGIResources* flaxResources{nullptr};
-		const DDGICascadeDesc* cascades{nullptr};
-		uint32_t cascadeCount{0};
-		rhi::TextureFormat sceneColorHdrFormat{rhi::TextureFormat::undefined};
-		rhi::TextureFormat sceneDepthFormat{rhi::TextureFormat::undefined};
-		float ddgiGamma{5.0f};
-		bool flaxStyleDDGIRequested{false};
-		bool ddgiProbeDataPathEnabled{false};
-	};
-
-	inline constexpr uint32_t kMaxCSMCascadeCount = 4u;
-
-	// Explicit per-frame binding view consumed by GPUDrivenForwardPass for
-	// GPU-driven transparent MDI rendering.
-	struct ForwardDrawView
-	{
-		rhi::PipelineHandle pipeline{};
+		// Bindless tables a pass binds before its draws/dispatches.
+		rhi::ArgumentTableHandle cameraArgumentTable{};
 		rhi::ArgumentTableHandle drawArgumentTable{};
-		rhi::BufferHandle persistentIndirectBuffer{};
-		rhi::BufferHandle vertexBuffer{};
-		rhi::BufferHandle indexBuffer{};
-		uint32_t opaqueCapacity{0};
-		uint32_t alphaCapacity{0};
-		uint32_t transparentCapacity{0};
-		bool hasRepresentativeMesh{false};
+		// Global material table (not per-frame: materials are mutated in place
+		// behind a versioned upload, so the handle is stable for the session).
+		rhi::ArgumentTableHandle materialArgumentTable{};
+		rhi::ArgumentTableHandle lightingSceneArgumentTable{};
+		// Lighting input table whose attachment-era slots (scene colour, velocity,
+		// history) are read-only substitutes so fullscreen passes that write those
+		// targets can legally bind LSetTextures.
+		rhi::ArgumentTableHandle lightingOpaqueInputArgumentTable{};
+
+		// Render (offscreen scene) extent and display (swapchain / export)
+		// extent for this frame. They differ whenever upscaling is active.
+		rhi::Extent2D sceneExtent{};
+		rhi::Extent2D displayExtent{};
+
+		// Current frame's fullscreen sceneColorHdr + sceneDepth target handles.
+		ScreenPassTargets screenColorDepthTargets{};
+
+		// Resettable sequence for jitter and DDGI. PassContext::frameNumber
+		// tracks the continuous frame serial and frameIndex selects the ring slot.
+		uint64_t temporalFrameCounter{0};
 	};
 
-	// Explicit per-frame binding view consumed by GPUDrivenCSMShadowPass.
-	// Reuses CSMShadowResources for cascade transforms/extents/uniforms while
-	// carrying explicit per-frame pipelines, argument tables, cascade render-target
-	// views, and shadow geometry/indirect buffers.
-	struct CSMShadowPassView
-	{
-		const CSMShadowResources* csmResources{nullptr};
-		std::array<rhi::TextureViewHandle, kMaxCSMCascadeCount> cascadeViews{};
-		std::array<rhi::ArgumentTableHandle, kMaxCSMCascadeCount> cascadeDrawArgumentTables{};
-		rhi::PipelineHandle opaquePipeline{};
-		rhi::PipelineHandle alphaTestPipeline{};
-		rhi::PipelineHandle cullingPipeline{};
-		rhi::ArgumentTableHandle cullingArgumentTable{};
-		rhi::BufferHandle shadowIndirectBuffer{};
-		rhi::BufferHandle shadowPackedVertexBuffer{};
-		rhi::BufferHandle shadowPackedIndexBuffer{};
-		uint32_t shadowIndirectCapacity{0};
-		RTSubstituteCounters* substituteCounters{nullptr};
-	};
+	// =========================================================================
+	// 2. Geometry & Visibility Raster Views
+	// =========================================================================
 
-	// Explicit per-frame binding view consumed by GPUDrivenShadowAtlasPass.
-	// Reuses CSMShadowResources for cascade transforms/uniforms while carrying
-	// explicit shadow atlas target/tile layout, PSO, draw argument table,
-	// packed shadow geometry buffers, and substitute accounting sink.
-	struct ShadowAtlasPassView
+	// CPU mirror of VisibilitySortKeygenPushConstants in
+	// shaders/shader.visibility_sort_keygen.slang.
+	struct VisibilitySortKeygenPushConstants
 	{
-		const CSMShadowResources* csmResources{nullptr};
-		rhi::TextureHandle atlasImage{};
-		rhi::TextureViewHandle atlasView{};
-		rhi::Extent2D atlasExtent{};
-		uint32_t tileSize{0};
-		rhi::PipelineHandle shadowPipeline{};
-		rhi::ArgumentTableHandle drawArgumentTable{};
-		rhi::BufferHandle shadowPackedVertexBuffer{};
-		rhi::BufferHandle shadowPackedIndexBuffer{};
-		RTSubstituteCounters* substituteCounters{nullptr};
+		glm::vec4 cameraPosition{0.0f}; // xyz = camera world position
+		uint32_t activeCount{0};
+		uint32_t paddedCount{0};
+		uint32_t sceneObjectCount{0};
+		uint32_t _padding0{0};
+	};
+	static_assert(sizeof(VisibilitySortKeygenPushConstants) == 32u);
+
+	// Narrow snapshot of the per-frame bitonic visibility-sort compute inputs,
+	// injected into GPUDrivenVisibilitySortPass by the frame owner.
+	struct VisibilitySortDispatch
+	{
+		rhi::PipelineHandle pipelineHandle{};
+		rhi::ArgumentTableHandle argumentTable{};
+		rhi::PipelineHandle keygenPipelineHandle{};
+		rhi::ArgumentTableHandle keygenArgumentTable{};
+		VisibilitySortKeygenPushConstants keygenPushConstants{};
+		rhi::BufferHandle uploadKeyBufferHandle{};
+		rhi::BufferHandle uploadValueBufferHandle{};
+		rhi::BufferHandle keyBufferHandle{};
+		rhi::BufferHandle valueBufferHandle{};
+		uint32_t paddedElementCount{0};
+		bool valid{false};
 	};
 
 	// Narrow non-owning view of active scene-transaction direct draws shared by
@@ -264,30 +169,168 @@ namespace demo
 		SceneTransactionDirectDrawView directDraws{};
 	};
 
-	struct PassBindings
+	// Explicit per-frame binding view consumed by GPUDrivenForwardPass for
+	// GPU-driven transparent MDI rendering.
+	struct ForwardDrawView
 	{
-		// Bindless tables a pass binds before its draws/dispatches.
-		rhi::ArgumentTableHandle cameraArgumentTable{};
+		rhi::PipelineHandle pipeline{};
 		rhi::ArgumentTableHandle drawArgumentTable{};
-		// Global material table (not per-frame: materials are mutated in place
-		// behind a versioned upload, so the handle is stable for the session).
-		rhi::ArgumentTableHandle materialArgumentTable{};
-		rhi::ArgumentTableHandle lightingSceneArgumentTable{};
-		// Lighting input table whose attachment-era slots (scene colour, velocity,
-		// history) are read-only substitutes so fullscreen passes that write those
-		// targets can legally bind LSetTextures.
-		rhi::ArgumentTableHandle lightingOpaqueInputArgumentTable{};
+		rhi::BufferHandle persistentIndirectBuffer{};
+		rhi::BufferHandle vertexBuffer{};
+		rhi::BufferHandle indexBuffer{};
+		uint32_t opaqueCapacity{0};
+		uint32_t alphaCapacity{0};
+		uint32_t transparentCapacity{0};
+		bool hasRepresentativeMesh{false};
+	};
 
-		// Render (offscreen scene) extent and display (swapchain / export)
-		// extent for this frame. They differ whenever upscaling is active.
-		rhi::Extent2D sceneExtent{};
-		rhi::Extent2D displayExtent{};
+	// =========================================================================
+	// 3. Shadow Views
+	// =========================================================================
 
-		// Current frame's fullscreen sceneColorHdr + sceneDepth target handles.
-		ScreenPassTargets screenColorDepthTargets{};
+	inline constexpr uint32_t kMaxCSMCascadeCount = 4u;
 
-		// Monotonic frame serial, never the frames-in-flight ring index. Per-frame
-		// decorrelation keys (TAA jitter, ray seeds) must use this value.
-		uint64_t temporalFrameCounter{0};
+	// Explicit per-frame binding view consumed by GPUDrivenCSMShadowPass.
+	// Reuses CSMShadowResources for cascade transforms/extents/uniforms while
+	// carrying explicit per-frame pipelines, argument tables, cascade render-target
+	// views, and shadow geometry/indirect buffers.
+	struct CSMShadowPassView
+	{
+		const CSMShadowResources* csmResources{nullptr};
+		std::array<rhi::TextureViewHandle, kMaxCSMCascadeCount> cascadeViews{};
+		std::array<rhi::ArgumentTableHandle, kMaxCSMCascadeCount> cascadeDrawArgumentTables{};
+		rhi::PipelineHandle opaquePipeline{};
+		rhi::PipelineHandle alphaTestPipeline{};
+		rhi::PipelineHandle cullingPipeline{};
+		rhi::ArgumentTableHandle cullingArgumentTable{};
+		rhi::BufferHandle shadowIndirectBuffer{};
+		rhi::BufferHandle shadowPackedVertexBuffer{};
+		rhi::BufferHandle shadowPackedIndexBuffer{};
+		uint32_t shadowIndirectCapacity{0};
+		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// Explicit per-frame binding view consumed by GPUDrivenShadowAtlasPass.
+	// Reuses CSMShadowResources for cascade transforms/uniforms while carrying
+	// explicit shadow atlas target/tile layout, PSO, draw argument table,
+	// packed shadow geometry buffers, and substitute accounting sink.
+	struct ShadowAtlasPassView
+	{
+		const CSMShadowResources* csmResources{nullptr};
+		rhi::TextureHandle atlasImage{};
+		rhi::TextureViewHandle atlasView{};
+		rhi::Extent2D atlasExtent{};
+		uint32_t tileSize{0};
+		rhi::PipelineHandle shadowPipeline{};
+		rhi::ArgumentTableHandle drawArgumentTable{};
+		rhi::BufferHandle shadowPackedVertexBuffer{};
+		rhi::BufferHandle shadowPackedIndexBuffer{};
+		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// =========================================================================
+	// 4. Screen-Space & GI Debug Views
+	// =========================================================================
+
+	// Explicit target / PSO / ArgumentTable / extent bundle shared by half-res
+	// two-stage (trace + denoise) screen-space compute passes (e.g. AO, SSR).
+	struct ScreenSpaceEffectView
+	{
+		rhi::Extent2D halfExtent{};
+		rhi::TextureHandle rawImage{};
+		rhi::TextureHandle denoisedImage{};
+		rhi::PipelineHandle tracePipeline{};
+		rhi::PipelineHandle denoisePipeline{};
+		rhi::ArgumentTableHandle traceArgumentTable{};
+		rhi::ArgumentTableHandle denoiseArgumentTable{};
+		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// Explicit DDGI probe visualization data view consumed by DDGIDebugPass.
+	// Carries non-owning references to the active FlaxDDGI probe resources,
+	// cascade descriptors, attachment formats, and DDGI enablement / gamma state.
+	struct DDGIDebugDataView
+	{
+		const FlaxDDGIResources* flaxResources{nullptr};
+		const DDGICascadeDesc* cascades{nullptr};
+		uint32_t cascadeCount{0};
+		rhi::TextureFormat sceneColorHdrFormat{rhi::TextureFormat::undefined};
+		rhi::TextureFormat sceneDepthFormat{rhi::TextureFormat::undefined};
+		float ddgiGamma{5.0f};
+		bool flaxStyleDDGIRequested{false};
+		bool ddgiProbeDataPathEnabled{false};
+	};
+
+	// =========================================================================
+	// 5. Post-Processing & Temporal Views
+	// =========================================================================
+
+	// Explicit render target tuple (image + view + extent) for post-processing
+	// passes (bloom chain, final color composite).
+	struct PostProcessTarget
+	{
+		rhi::TextureHandle image{};
+		rhi::TextureViewHandle view{};
+		rhi::Extent2D extent{};
+	};
+
+	// Narrow value view of temporal history availability shared by post-processing
+	// passes that run after TAAResolvePass (bloom prefilter/downsample, final
+	// color). Frame owners publish the active TAA resolve pipeline handle (empty
+	// until TAA resolve records history for the current frame) and MetalFX state.
+	struct PostProcessTemporalView
+	{
+		rhi::PipelineHandle taaResolvePipeline{};
+		bool metalFxTemporalActive{false};
+
+		[[nodiscard]] bool hasResolvedHistory(bool enableTAA) const noexcept
+		{
+			return (enableTAA && !taaResolvePipeline.isNull()) || metalFxTemporalActive;
+		}
+	};
+
+	// Explicit target / PSO / ArgumentTable / temporal binding bundle consumed
+	// by single-target fullscreen post-processing passes (e.g. BloomPrefilter,
+	// FinalColor).
+	struct PostProcessPassBindings
+	{
+		PostProcessTarget target{};
+		rhi::PipelineHandle pipeline{};
+		rhi::ArgumentTableHandle inputArgumentTable{};
+		PostProcessTemporalView temporal{};
+	};
+
+	inline constexpr uint32_t kBloomDownsampleStepCount = 4u;
+
+	// Explicit Bloom mip-chain target / PSO / per-step ArgumentTable / temporal
+	// binding bundle consumed by GPUDrivenBloomDownsamplePass.
+	struct BloomDownsamplePassBindings
+	{
+		PostProcessTarget halfTarget{};
+		PostProcessTarget quarterTarget{};
+		PostProcessTarget eighthTarget{};
+		PostProcessTarget upsampleQuarterTarget{};
+		PostProcessTarget outputTarget{};
+		rhi::PipelineHandle downsamplePipeline{};
+		rhi::PipelineHandle upsamplePipeline{};
+		std::array<rhi::ArgumentTableHandle, kBloomDownsampleStepCount> stepInputArgumentTables{};
+		PostProcessTemporalView temporal{};
+	};
+
+	// Explicit TAA history / target / pipeline binding view consumed by
+	// GPUDrivenTAAResolvePass. Carries per-frame handles and temporal state
+	// published by the frame owner; history-write notifications stay on the
+	// pass's narrow callback bindings.
+	struct TAAResolveView
+	{
+		rhi::Device* device{nullptr};
+		rhi::TextureHandle sceneDepthImage{};
+		rhi::PipelineHandle pipeline{};
+		rhi::ArgumentTableHandle inputArgumentTable{};
+		float currentJitterUvX{0.0f};
+		float currentJitterUvY{0.0f};
+		bool taaHistoryValid{false};
+		bool metalFxTemporalActive{false};
+		bool metalFxHistoryValid{false};
 	};
 } // namespace demo

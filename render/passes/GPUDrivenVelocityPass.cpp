@@ -98,12 +98,12 @@ namespace demo
 		{
 			s_diag = true;
 			const GPUDrivenFrameTargets* sv = context.params->frameTargets;
-			LOGI("[VEL-DIAG] execute: pipeline=%d cmd=%d exec=%d params=%d cameraAllocValid=%d frameTargets=%d velImageNull=%d velViewNull=%d",
-				!m_bindings.velocityPipeline.isNull(), context.commandBuffer != nullptr, context.executor != nullptr,
+			LOGI("[VEL-DIAG] execute: pipeline=%d cmd=%d params=%d cameraAllocValid=%d frameTargets=%d velImageNull=%d velViewNull=%d",
+				!m_bindings.velocityPipeline.isNull(), context.commandBuffer != nullptr,
 				context.params != nullptr, context.cameraAllocValid, sv != nullptr,
 				sv ? sv->temporal.velocityImage.isNull() : true, sv ? sv->temporal.velocityView.isNull() : true);
 		}
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| !context.cameraAllocValid || context.passBindings == nullptr)
 		{
 			return;

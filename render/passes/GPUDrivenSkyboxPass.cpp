@@ -29,7 +29,7 @@ namespace demo
 
 	void GPUDrivenSkyboxPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| !context.params->debugOptions.enableIBL || context.params->frameTargets == nullptr
 			|| !context.cameraAllocValid || context.passBindings == nullptr)
 		{

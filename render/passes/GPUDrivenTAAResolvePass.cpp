@@ -2,7 +2,6 @@
 
 #include "../ArgumentTables.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
 #include "../RenderTypes.h"
 #include "../../common/logger.h"
 #include "../../rhi/RHIDevice.h"
@@ -114,7 +113,7 @@ namespace demo
 
 	void GPUDrivenTAAResolvePass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr || !context.cameraAllocValid
 			|| context.passBindings == nullptr)
 		{
@@ -192,11 +191,7 @@ namespace demo
 			&& !frameTargets->temporal.sceneColorHistoryWriteImage.isNull() && !frameTargets->temporal.sceneColorHistoryWriteView.isNull()
 			&& renderExtent.width > 0u && renderExtent.height > 0u
 			&& displayExtent.width > 0u && displayExtent.height > 0u
-			&& !pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull()
-			&& !context.executor->getTextureRHIHandle(kPassSceneColorHdrHandle).isNull()
-			&& !context.executor->getTextureRHIHandle(kPassVelocityHandle).isNull()
-			&& !context.executor->getTextureRHIHandle(kPassSceneColorHistoryReadHandle).isNull()
-			&& !context.executor->getTextureRHIHandle(kPassSceneColorHistoryWriteHandle).isNull();
+			&& !pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull();
 		if (!taaWritesHistoryThisFrame)
 		{
 			return;

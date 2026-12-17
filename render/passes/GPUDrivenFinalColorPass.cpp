@@ -41,7 +41,7 @@ namespace demo
 
 	void GPUDrivenFinalColorPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr || context.passBindings == nullptr)
 		{
 			return;

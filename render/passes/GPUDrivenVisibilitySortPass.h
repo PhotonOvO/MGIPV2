@@ -1,25 +1,29 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../PassBindings.h"
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	// Records the bitonic visibility-sort compute dispatches for the current frame.
-	// Shared by GPUDrivenVisibilitySortPass (and the legacy MeshletCullingPass) so the
-	// recording logic lives in the pass layer rather than on the renderer.
-	void recordVisibilitySort(const PassContext& context, GPUDrivenRenderer& renderer);
+	// Shared by GPUDrivenVisibilitySortPass so the recording logic lives in the
+	// pass layer without depending on GPUDrivenRenderer.
+	void recordVisibilitySort(const PassContext& context, const VisibilitySortDispatch& sort);
 
 	class GPUDrivenVisibilitySortPass : public ComputePassNode
 	{
 	public:
-		explicit GPUDrivenVisibilitySortPass(GPUDrivenRenderer* renderer);
+		using Bindings = VisibilitySortDispatch;
+
+		GPUDrivenVisibilitySortPass() = default;
+		explicit GPUDrivenVisibilitySortPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
+
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenVisibilitySortPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

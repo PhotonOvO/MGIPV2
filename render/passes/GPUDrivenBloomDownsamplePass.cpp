@@ -2,7 +2,6 @@
 
 #include "../ArgumentTables.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
 #include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
@@ -48,7 +47,7 @@ namespace demo
 
 	void GPUDrivenBloomDownsamplePass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr || !context.cameraAllocValid
 			|| !context.params->debugOptions.enablePostProcessing
 			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)
@@ -64,7 +63,6 @@ namespace demo
 			rhi::TextureViewHandle view{};
 			rhi::Extent2D extent{};
 			rhi::Extent2D sourceExtent{};
-			TextureHandle handle{};
 			PipelineHandle pipeline{};
 			uint32_t sourceIndex{0u};
 			uint32_t lowerIndex{0u};
@@ -79,22 +77,22 @@ namespace demo
 			BloomStep{
 				m_bindings.quarterTarget.image, m_bindings.quarterTarget.view,
 				m_bindings.quarterTarget.extent, m_bindings.halfTarget.extent,
-				kPassBloomQuarterHandle, downsamplePipeline, 5u, 0u, 1.0f
+				downsamplePipeline, 5u, 0u, 1.0f
 			},
 			BloomStep{
 				m_bindings.eighthTarget.image, m_bindings.eighthTarget.view,
 				m_bindings.eighthTarget.extent, m_bindings.quarterTarget.extent,
-				kPassBloomEighthHandle, downsamplePipeline, 6u, 0u, 1.0f
+				downsamplePipeline, 6u, 0u, 1.0f
 			},
 			BloomStep{
 				m_bindings.upsampleQuarterTarget.image, m_bindings.upsampleQuarterTarget.view,
 				m_bindings.upsampleQuarterTarget.extent, m_bindings.eighthTarget.extent,
-				kPassBloomUpsampleQuarterHandle, upsamplePipeline, 6u, 13u, 1.0f
+				upsamplePipeline, 6u, 13u, 1.0f
 			},
 			BloomStep{
 				m_bindings.outputTarget.image, m_bindings.outputTarget.view,
 				m_bindings.outputTarget.extent, m_bindings.upsampleQuarterTarget.extent,
-				kPassBloomOutputHandle, upsamplePipeline, 5u, 18u, 1.0f
+				upsamplePipeline, 5u, 18u, 1.0f
 			},
 		};
 
@@ -113,16 +111,14 @@ namespace demo
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()
 			&& bloomStepTablesValid && !sceneTable.isNull()
 			&& !bloomHalfTarget.image.isNull() && !bloomHalfTarget.view.isNull()
-			&& bloomHalfTarget.extent.width > 0u && bloomHalfTarget.extent.height > 0u
-			&& !context.executor->getTextureRHIHandle(kPassBloomHalfHandle).isNull();
+			&& bloomHalfTarget.extent.width > 0u && bloomHalfTarget.extent.height > 0u;
 		for (const BloomStep& step : steps)
 		{
 			bloomWritesAllLevelsThisFrame = bloomWritesAllLevelsThisFrame
 				&& !step.image.isNull() && !step.view.isNull()
 				&& step.extent.width > 0u && step.extent.height > 0u
 				&& step.sourceExtent.width > 0u && step.sourceExtent.height > 0u
-				&& !step.pipeline.isNull()
-				&& !context.executor->getTextureRHIHandle(step.handle).isNull();
+				&& !step.pipeline.isNull();
 		}
 		if (!bloomWritesAllLevelsThisFrame)
 		{
@@ -132,9 +128,8 @@ namespace demo
 		context.commandBuffer->beginEvent("GPUDrivenBloomDownsample");
 		const auto transitionStep = [&](const BloomStep& step, rhi::ResourceState before, rhi::ResourceState after)
 		{
-			const rhi::TextureHandle stepTexture = context.executor->getTextureRHIHandle(step.handle);
 			const rhi::TextureBarrier barrier{
-				.texture = stepTexture,
+				.texture = step.image,
 				.before = before,
 				.after = after,
 				.range = {

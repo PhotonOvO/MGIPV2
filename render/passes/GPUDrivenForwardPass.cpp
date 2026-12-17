@@ -34,7 +34,7 @@ namespace demo
 	void GPUDrivenForwardPass::execute(const PassContext& context) const
 	{
 		if (context.params == nullptr || context.transientAllocator == nullptr
-			|| context.commandBuffer == nullptr || context.executor == nullptr
+			|| context.commandBuffer == nullptr
 			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
 			return;

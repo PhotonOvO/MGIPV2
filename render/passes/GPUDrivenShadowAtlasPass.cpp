@@ -59,7 +59,6 @@ namespace demo
 		setAllocatedTiles(0u);
 		const GPUDrivenSceneView* sceneView = context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		if (context.params == nullptr || context.transientAllocator == nullptr || context.commandBuffer == nullptr
-			|| context.executor == nullptr
 			|| !context.params->debugOptions.enableShadowAtlas || sceneView == nullptr
 			|| context.params->visibilityInputs == nullptr || !context.params->visibilityInputs->usePersistentCullingObjects
 			|| sceneView->shadowPackedMeshes == nullptr || sceneView->shadowPackedMeshCount == 0

@@ -1219,31 +1219,8 @@ namespace demo
 
 		// Opaque snapshot of the per-frame bitonic visibility-sort resources, so the
 		// visibility-sort pass can record without reaching into renderer internals.
-		// CPU mirror of VisibilitySortKeygenPushConstants in shaders/shader.visibility_sort_keygen.slang.
-		struct VisibilitySortKeygenPushConstants
-		{
-			glm::vec4 cameraPosition{0.0f}; // xyz = camera world position
-			uint32_t activeCount{0};
-			uint32_t paddedCount{0};
-			uint32_t sceneObjectCount{0};
-			uint32_t _padding0{0};
-		};
-		static_assert(sizeof(VisibilitySortKeygenPushConstants) == 32u);
-
-		struct VisibilitySortDispatch
-		{
-			PipelineHandle pipelineHandle{};
-			rhi::ArgumentTableHandle argumentTable{};
-			PipelineHandle keygenPipelineHandle{};
-			rhi::ArgumentTableHandle keygenArgumentTable{};
-			VisibilitySortKeygenPushConstants keygenPushConstants{};
-			rhi::BufferHandle uploadKeyBufferHandle{};
-			rhi::BufferHandle uploadValueBufferHandle{};
-			rhi::BufferHandle keyBufferHandle{};
-			rhi::BufferHandle valueBufferHandle{};
-			uint32_t paddedElementCount{0};
-			bool valid{false};
-		};
+		using VisibilitySortKeygenPushConstants = demo::VisibilitySortKeygenPushConstants;
+		using VisibilitySortDispatch = demo::VisibilitySortDispatch;
 
 		[[nodiscard]] VisibilitySortDispatch getVisibilitySortDispatch(uint32_t frameIndex) const
 		{
@@ -2133,6 +2110,7 @@ namespace demo
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
 		void syncDepthPrepassBindings(uint32_t frameIndex);
+		void syncVisibilitySortPassBindings(uint32_t frameIndex);
 		void syncGBufferPassBindings(uint32_t frameIndex);
 		void syncClusteredLightCullingPassBindings(uint32_t frameIndex);
 		void syncCSMShadowPassBindings(uint32_t frameIndex);

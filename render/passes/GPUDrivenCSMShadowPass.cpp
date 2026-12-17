@@ -132,8 +132,7 @@ namespace demo
 		const GPUDrivenSceneView* sceneView =
 			context.params != nullptr ? context.params->gpuDrivenSceneView : nullptr;
 		const uint32_t shadowMeshCount = sceneView != nullptr ? sceneView->shadowPackedMeshCount : 0u;
-		const bool hasPassInputs = context.params != nullptr && context.transientAllocator != nullptr
-			&& context.executor != nullptr;
+		const bool hasPassInputs = context.params != nullptr && context.transientAllocator != nullptr;
 		const bool hasShadowCasters = sceneView != nullptr && context.params->visibilityInputs != nullptr
 			&& context.params->visibilityInputs->usePersistentCullingObjects
 			&& sceneView->shadowPackedMeshes != nullptr && shadowMeshCount > 0u

@@ -1,22 +1,16 @@
 #include "GPUDrivenVisibilitySortPass.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
-#include "../../shaders/shader_io.h"
+#include "../ShaderInterop.h"
 
 #include <array>
+#include <span>
 
 namespace demo
 {
-	void recordVisibilitySort(const PassContext& context, GPUDrivenRenderer& renderer)
+	void recordVisibilitySort(const PassContext& context, const VisibilitySortDispatch& sort)
 	{
-		if (context.commandBuffer == nullptr)
-		{
-			return;
-		}
-
-		const GPUDrivenRenderer::VisibilitySortDispatch sort = renderer.getVisibilitySortDispatch(context.frameIndex);
-		if (!sort.valid)
+		if (context.commandBuffer == nullptr || !sort.valid)
 		{
 			return;
 		}
@@ -86,8 +80,8 @@ namespace demo
 		}
 	}
 
-	GPUDrivenVisibilitySortPass::GPUDrivenVisibilitySortPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenVisibilitySortPass::GPUDrivenVisibilitySortPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -104,13 +98,13 @@ namespace demo
 
 	void GPUDrivenVisibilitySortPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr)
+		if (context.commandBuffer == nullptr)
 		{
 			return;
 		}
 
 		context.commandBuffer->beginEvent("GPUDrivenVisibilitySort");
-		recordVisibilitySort(context, *m_renderer);
+		recordVisibilitySort(context, m_bindings);
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

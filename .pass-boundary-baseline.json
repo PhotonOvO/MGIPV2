@@ -16,11 +16,9 @@
       }
     },
     "renderer_include": {
-      "total": 6,
+      "total": 4,
       "files": {
         "render/passes/FlaxDDGIPass.cpp": 1,
-        "render/passes/GPUDrivenDepthPyramidPass.cpp": 1,
-        "render/passes/GPUDrivenVisibilitySortPass.cpp": 1,
         "render/passes/RTGIDenoisePass.cpp": 1,
         "render/passes/RTGITracePass.cpp": 1,
         "render/passes/SHaRCUpdatePass.cpp": 1

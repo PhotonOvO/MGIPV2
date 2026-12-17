@@ -1,19 +1,16 @@
 #include "GPUDrivenDepthPyramidPass.h"
 
-#include "../GPUDrivenRenderer.h"
 #include "../HiZDepthPyramid.h"
-#include "../PassBindings.h"
 #include "../RenderTypes.h"
+#include "../VisibilityFrame.h"
 #include "../VisibilityResources.h"
 
 #include <array>
 
 namespace demo
 {
-	GPUDrivenDepthPyramidPass::GPUDrivenDepthPyramidPass(GPUDrivenRenderer* renderer,
-	                                                     HiZDepthPyramid* pyramid)
-		: m_renderer(renderer)
-		, m_pyramid(pyramid)
+	GPUDrivenDepthPyramidPass::GPUDrivenDepthPyramidPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -36,8 +33,8 @@ namespace demo
 
 	void GPUDrivenDepthPyramidPass::execute(const PassContext& context) const
 	{
-		if (m_pyramid == nullptr || context.commandBuffer == nullptr || context.params == nullptr
-			|| context.executor == nullptr || context.visibility == nullptr)
+		if (m_bindings.pyramid == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+			|| context.visibility == nullptr)
 		{
 			return;
 		}
@@ -48,24 +45,24 @@ namespace demo
 		}
 
 		context.commandBuffer->beginEvent("GPUDrivenDepthPyramid");
-		const rhi::TextureHandle sourceDepthRHI =
-			context.executor->getTextureRHIHandle(kPassSceneDepthHandle);
-		m_pyramid->generate(context.frameIndex,
-		                    *context.commandBuffer,
-		                    frameTargets->surface.sceneDepthExtent,
-		                    frameTargets->surface.sceneDepthView,
-		                    kPassSceneDepthHandle,
-		                    sourceDepthRHI);
+		const rhi::TextureHandle sourceDepthRHI = frameTargets->surface.sceneDepthImage;
+		m_bindings.pyramid->generate(context.frameIndex,
+		                             *context.commandBuffer,
+		                             frameTargets->surface.sceneDepthExtent,
+		                             frameTargets->surface.sceneDepthView,
+		                             kPassSceneDepthHandle,
+		                             sourceDepthRHI);
 
 		// Publish the chain into the culling bind group and mark it bound, exactly where the
 		// former renderer-side helper did it (same point in the pass graph).
-		rhi::Device* device = context.executor->getDevice();
+		rhi::Device* device = m_bindings.device;
 		const rhi::ArgumentTableHandle cullingTable = context.visibility->cullingArgumentTable;
 		if (device != nullptr && !cullingTable.isNull())
 		{
 			writeCullingDepthPyramidBinding(*device, cullingTable,
-			                                m_pyramid->getMipViewsData(), m_pyramid->getMipCount());
-			m_pyramid->markBoundForCulling(cullingTable, kCullingDepthPyramidBinding);
+			                                m_bindings.pyramid->getMipViewsData(),
+			                                m_bindings.pyramid->getMipCount());
+			m_bindings.pyramid->markBoundForCulling(cullingTable, kCullingDepthPyramidBinding);
 		}
 
 		context.commandBuffer->endEvent();

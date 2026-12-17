@@ -13,7 +13,6 @@ namespace demo
 	// Forward declaration to allow PassContext to carry render params without a
 	// hard dependency on the full RenderParams type from RenderDevice.
 	struct RenderParams;
-	struct SceneUploadResult;
 	struct FeatureSchedule;
 	// Forward declared for the same reason as FeatureSchedule: PassContext carries a pointer and must
 	// not pull the whole intro pipeline header into every pass translation unit.
@@ -24,7 +23,6 @@ namespace demo
 	struct PassBindings;
 	// A301: explicit Visibility module inputs (culling pipeline/tables/buffers).
 	struct VisibilityFrameData;
-	class PassExecutor;
 
 	// CPU recording evidence. GPU counts are read from the matching retired slot only.
 	struct PassRecordingStats
@@ -36,6 +34,8 @@ namespace demo
 		uint32_t gbufferIndirectLimit{};
 	};
 
+	// Passes borrow shared frame inputs for execute() only. Inject additional
+	// module views through the consuming pass's own bindings.
 	struct PassContext
 	{
 		TransientAllocator* transientAllocator{nullptr};
@@ -44,24 +44,17 @@ namespace demo
 		// frameIndex is the in-flight ring slot and cycles; use frameNumber for
 		// per-frame decorrelation (e.g. RTGI ray seeds).
 		uint64_t frameNumber{0};
+		// Populated per pass by PassExecutor::execute() when constructing the scoped context.
 		uint32_t passIndex{0};
-		// Optional per-pass rendering parameters. This enables passes to access
-		// high-level render state without needing direct access to RenderDevice.
+		// Optional rendering parameters shared across the frame.
 		const RenderParams* params{nullptr};
+		// CPU reference stream. A published stream can be empty. Null means unpublished.
 		std::vector<StreamEntry>* drawStream{nullptr};
-		// glTF model data for rendering meshes
-		const SceneUploadResult* gltfModel{nullptr};
-		// Global bindless resource (bind once at pass start)
-		rhi::ArgumentTableHandle globalBindlessGroup{};
 		// Shared camera uniform allocation (set once per frame by RenderDevice)
 		TransientAllocator::Allocation cameraAlloc{};
 		bool cameraAllocValid{false};
 		// One-shot recording facade for the frame.
 		rhi::CommandBuffer* commandBuffer{nullptr};
-		// Wave 9 (P0-3): lets a pass mirror a native image into the backend registry so its
-		// own layout transitions can be expressed with handle-based barriers.
-		// Set by the executor.
-		const PassExecutor* executor{nullptr};
 		// Hybrid RT schedule for this frame (feature 001-hybrid-rt-gi, T022). A pass consults this
 		// instead of asking the renderer whether its effect is active. Null when no hybrid RT
 		// pipeline is present, which reads as "no ray-traced feature runs".
