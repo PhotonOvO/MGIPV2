@@ -1,11 +1,13 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../PassBindings.h"
+
+#include <functional>
+#include <utility>
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	// SHaRC quarter-res deep-bounce training (feature 002 T026/T035).
 	//
 	// This runs as its own pass node rather than inside RTGITracePass so the pass profiler gives it
@@ -14,13 +16,23 @@ namespace demo
 	class SHaRCUpdatePass final : public ComputePassNode
 	{
 	public:
-		explicit SHaRCUpdatePass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			SHaRCUpdateView view{};
+			// Frame-owner callback for the lazily created furnace environment view.
+			std::function<rhi::TextureViewHandle()> furnaceEnvironmentView{};
+		};
+
+		SHaRCUpdatePass() = default;
+		explicit SHaRCUpdatePass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = std::move(bindings); }
+		void setView(SHaRCUpdateView view) { m_bindings.view = view; }
 
 		[[nodiscard]] const char* getName() const override { return "SHaRCUpdatePass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

@@ -7913,7 +7913,10 @@ namespace demo
 			},
 		});
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
-		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
+		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(SHaRCUpdatePass::Bindings{
+			.furnaceEnvironmentView = [this]() { return getRTGIFurnaceEnvironmentView(); },
+		});
+		syncSHaRCUpdatePassBindings(getCurrentFrameIndexHint());
 		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>();
 		syncSHaRCResolvePassBindings();
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(RTGITracePass::Bindings{
@@ -7962,7 +7965,8 @@ namespace demo
 			.recordReference = [this](const PassContext& context) { (void)recordIntroReference(context); },
 			.recordDebugQuad = [this](const PassContext& context) { recordPTDebugQuad(context); },
 		});
-		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
+		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>();
+		syncRTGIDenoisePassBindings();
 		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
 		m_rtaoPass = std::make_unique<RTAOPass>(this);
 		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_temporalSurfaceHistory);
@@ -17650,6 +17654,62 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncRTGIDenoisePassBindings()
+	{
+		if (m_rtgiDenoisePass == nullptr)
+		{
+			return;
+		}
+		m_rtgiDenoisePass->setView(RTGIDenoiseView{
+			.config = &m_ddgiConfig,
+			.signalReconstruction = &m_signalReconstruction,
+			.renderDevice = &m_renderer,
+			.traceExtent = getRTGITraceExtent(),
+			.prevDepthView = m_temporalSurfaceHistory.getPrevDepthView(),
+			.prevNormalView = m_temporalSurfaceHistory.getPrevNormalView(),
+			.diffuseRawView = getRTGIView(),
+			.diffuseRawImage = getRTGIDiffuseRawImage(),
+			.diffuseHistoryViews = {getRTGIHistoryView(0), getRTGIHistoryView(1)},
+			.diffuseHistoryImages = {getRTGIHistoryImage(0), getRTGIHistoryImage(1)},
+			.diffuseResolvedView = getRTGIDiffuseResolvedView(),
+			.diffuseResolvedImage = getRTGIDiffuseResolvedImage(),
+			.reflectionRawView = getRTReflectionRawView(),
+			.reflectionRawImage = getRTReflectionRawImage(),
+			.reflectionHistoryViews = {getRTReflectionHistoryView(0), getRTReflectionHistoryView(1)},
+			.reflectionHistoryImages = {getRTReflectionHistoryImage(0), getRTReflectionHistoryImage(1)},
+			.reflectionResolvedView = getRTReflectionResolvedView(),
+			.reflectionResolvedImage = getRTReflectionResolvedImage(),
+			.lightContentKey = getLightContentKey(),
+		});
+	}
+
+	void GPUDrivenRenderer::syncSHaRCUpdatePassBindings(uint32_t frameIndex)
+	{
+		if (m_sharcUpdatePass == nullptr)
+		{
+			return;
+		}
+		m_sharcUpdatePass->setView(SHaRCUpdateView{
+			.sharcRenderer = &m_sharcRenderer,
+			.asManager = &m_asManager,
+			.geometryMaterialDB = &m_geometryMaterialDB,
+			.telemetry = &m_hybridTelemetry,
+			.config = &m_ddgiConfig,
+			.renderDevice = &m_renderer,
+			.iblEnvironmentView = getIBLEnvironmentView(),
+			.linearRepeatSampler = getLinearRepeatSampler(),
+			.pointLightBuffer = getRTGIPointLightBuffer(frameIndex),
+			.spotLightBuffer = getRTGISpotLightBuffer(frameIndex),
+			.emissiveLightBuffer = getEmissiveLightBuffer(),
+			.emissiveLightCount = getEmissiveLightCount(),
+			.activePointLightCount = getActivePointLightCount(),
+			.activeSpotLightCount = getActiveSpotLightCount(),
+			.sharcActive = isSHaRCActive(),
+			.furnaceEnabled = isRTGIFurnaceEnabled(),
+			.furnaceNormalMode = isRTGIFurnaceNormalMode(),
+		});
+	}
+
 	void GPUDrivenRenderer::syncFlaxDDGIPassBindings()
 	{
 		if (m_flaxDDGIPass == nullptr)
@@ -17696,7 +17756,9 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		syncGlobalSDFPassBindings();
 		syncDDGIDebugPassBindings();
 		syncSHaRCResolvePassBindings();
+		syncSHaRCUpdatePassBindings(frameIndex);
 		syncRTGITracePassBindings(frameIndex);
+		syncRTGIDenoisePassBindings();
 		syncFlaxDDGIPassBindings();
 	}
 

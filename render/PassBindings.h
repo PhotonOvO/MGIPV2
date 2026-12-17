@@ -42,6 +42,7 @@ namespace demo
 	class RenderDevice;
 	class RTHybridTelemetry;
 	class SHaRCRenderer;
+	class SignalReconstruction;
 	struct DDGICascadeDesc;
 	struct DDGIConfig;
 	struct RTSubstituteCounters;
@@ -288,6 +289,56 @@ namespace demo
 		bool taaHistoryWrittenThisFrame{false};
 		bool sharcActive{false};
 		bool sharcPairViewRequested{false};
+	};
+
+	// Explicit per-frame view consumed by RTGIDenoisePass. Carries the RTGI
+	// raw/history/resolved handles, the previous-frame surface history views,
+	// the light-content key and the SignalReconstruction service the pass runs.
+	struct RTGIDenoiseView
+	{
+		const DDGIConfig* config{nullptr};
+		const SignalReconstruction* signalReconstruction{nullptr};
+		RenderDevice* renderDevice{nullptr};
+		rhi::Extent2D traceExtent{};
+		rhi::TextureViewHandle prevDepthView{};
+		rhi::TextureViewHandle prevNormalView{};
+		rhi::TextureViewHandle diffuseRawView{};
+		rhi::TextureHandle diffuseRawImage{};
+		std::array<rhi::TextureViewHandle, 2> diffuseHistoryViews{};
+		std::array<rhi::TextureHandle, 2> diffuseHistoryImages{};
+		rhi::TextureViewHandle diffuseResolvedView{};
+		rhi::TextureHandle diffuseResolvedImage{};
+		rhi::TextureViewHandle reflectionRawView{};
+		rhi::TextureHandle reflectionRawImage{};
+		std::array<rhi::TextureViewHandle, 2> reflectionHistoryViews{};
+		std::array<rhi::TextureHandle, 2> reflectionHistoryImages{};
+		rhi::TextureViewHandle reflectionResolvedView{};
+		rhi::TextureHandle reflectionResolvedImage{};
+		uint64_t lightContentKey{0};
+	};
+
+	// Explicit per-frame view consumed by SHaRCUpdatePass. Carries the SHaRC
+	// module/telemetry pointers, DDGI configuration, light lists and environment
+	// selection without reaching back into the frame owner.
+	struct SHaRCUpdateView
+	{
+		SHaRCRenderer* sharcRenderer{nullptr};
+		const AccelerationStructureManager* asManager{nullptr};
+		const GPUGeometryMaterialDB* geometryMaterialDB{nullptr};
+		RTHybridTelemetry* telemetry{nullptr};
+		const DDGIConfig* config{nullptr};
+		RenderDevice* renderDevice{nullptr};
+		rhi::TextureViewHandle iblEnvironmentView{};
+		rhi::SamplerHandle linearRepeatSampler{};
+		rhi::BufferHandle pointLightBuffer{};
+		rhi::BufferHandle spotLightBuffer{};
+		rhi::BufferHandle emissiveLightBuffer{};
+		uint32_t emissiveLightCount{0};
+		uint32_t activePointLightCount{0};
+		uint32_t activeSpotLightCount{0};
+		bool sharcActive{false};
+		bool furnaceEnabled{false};
+		bool furnaceNormalMode{false};
 	};
 
 	// Explicit DDGI probe visualization data view consumed by DDGIDebugPass.

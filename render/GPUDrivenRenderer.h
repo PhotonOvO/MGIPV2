@@ -2117,6 +2117,8 @@ namespace demo
 		void syncDDGIDebugPassBindings();
 		void syncSHaRCResolvePassBindings();
 		void syncRTGITracePassBindings(uint32_t frameIndex);
+		void syncRTGIDenoisePassBindings();
+		void syncSHaRCUpdatePassBindings(uint32_t frameIndex);
 		void syncFlaxDDGIPassBindings();
 		void syncLightingPassBindings();
 		void refreshPassBindings(uint32_t frameIndex);

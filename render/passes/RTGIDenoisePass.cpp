@@ -1,18 +1,17 @@
 #include "RTGIDenoisePass.h"
 
-#include <cstdlib>
-#include "../rt/RTPipeline.h"
-
-#include "../GPUDrivenRenderer.h"
-#include "../PassBindings.h"
-#include "../rt/SignalReconstruction.h"
-
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+
+#include "../DDGIConfig.h"
+#include "../rt/RTPipeline.h"
+#include "../rt/SignalReconstruction.h"
 
 namespace demo
 {
-	RTGIDenoisePass::RTGIDenoisePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	RTGIDenoisePass::RTGIDenoisePass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -33,7 +32,9 @@ namespace demo
 
 	void RTGIDenoisePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+		const RTGIDenoiseView& view = m_bindings.view;
+		if (view.config == nullptr || view.signalReconstruction == nullptr || view.renderDevice == nullptr
+			|| context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
 			|| context.rtSchedule == nullptr
 			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination)
@@ -51,12 +52,11 @@ namespace demo
 
 		context.commandBuffer->beginEvent("RTGIDenoisePass");
 
-		const demo::DDGIConfig& cfg = m_renderer->getDDGIConfig();
-		const rhi::Extent2D extent = m_renderer->getRTGITraceExtent();
+		const demo::DDGIConfig& cfg = *view.config;
+		const rhi::Extent2D extent = view.traceExtent;
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const uint32_t readIdx = static_cast<uint32_t>(context.passBindings->temporalFrameCounter & 1u);
 		const uint32_t writeIdx = readIdx ^ 1u;
-		const auto& surfaceHistory = m_renderer->getTemporalSurfaceHistory();
 		const rhi::BufferHandle cameraBuffer =
 			context.cameraAllocValid ? context.transientAllocator->getBufferHandle() : rhi::BufferHandle{};
 
@@ -68,8 +68,8 @@ namespace demo
 		base.gbuffer0View = frameTargets->surface.gbufferViews[0];
 		base.gbuffer1View = frameTargets->surface.gbufferViews[1];
 		base.velocityView = frameTargets->temporal.velocityView;
-		base.prevDepthView = surfaceHistory.getPrevDepthView();
-		base.prevNormalView = surfaceHistory.getPrevNormalView();
+		base.prevDepthView = view.prevDepthView;
+		base.prevNormalView = view.prevNormalView;
 		base.cameraBuffer = cameraBuffer;
 		base.cameraOffset = context.cameraAlloc.offset;
 		base.temporalEnabled = cfg.rtgiTemporalEnabled;
@@ -81,7 +81,7 @@ namespace demo
 		// glowing for tens of frames because the denoiser blended stale history across the event
 		// (measured: +50% over the converged off state 44 frames after switch-off; see
 		// verification.md, RTGI quality item 1 bullet 4).
-		const uint64_t lightKey = m_renderer->getLightContentKey();
+		const uint64_t lightKey = view.lightContentKey;
 		base.resetHistory = (lightKey != m_previousLightKey);
 		m_previousLightKey = lightKey;
 
@@ -91,35 +91,35 @@ namespace demo
 			const bool furnaceActive = furnaceEnabled;
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::DiffuseGI;
-			req.rawView = m_renderer->getRTGIView();
-			req.rawImage = m_renderer->getRTGIDiffuseRawImage();
-			req.historyReadView = m_renderer->getRTGIHistoryView(readIdx);
-			req.historyWriteView = m_renderer->getRTGIHistoryView(writeIdx);
-			req.historyWriteImage = m_renderer->getRTGIHistoryImage(writeIdx);
-			req.resolvedView = m_renderer->getRTGIDiffuseResolvedView();
-			req.resolvedImage = m_renderer->getRTGIDiffuseResolvedImage();
+			req.rawView = view.diffuseRawView;
+			req.rawImage = view.diffuseRawImage;
+			req.historyReadView = view.diffuseHistoryViews[readIdx];
+			req.historyWriteView = view.diffuseHistoryViews[writeIdx];
+			req.historyWriteImage = view.diffuseHistoryImages[writeIdx];
+			req.resolvedView = view.diffuseResolvedView;
+			req.resolvedImage = view.diffuseResolvedImage;
 			req.varianceClampSigma = furnaceActive ? 0.0f : 2.0f;
 			req.antiLagStrength = furnaceActive ? 0.0f : 1.0f;
 			req.rawHasHitDistance = !furnaceActive;
 			req.variancePhiL = furnaceActive ? 0.0f : 4.0f;
 			req.hitDistAdaptiveStrength = furnaceActive ? 0.0f : 1.0f;
 			req.roughnessEdgeWeight = 0.0f;
-			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
+			view.signalReconstruction->execute(*view.renderDevice, context, req);
 		}
 
 		// 2. Specular RT Reflection (parallax-aware reprojection + fast/slow anti-lag +
 		// roughness/hit-distance-adaptive A-Trous).
-		if (cfg.rtgiReflectionsEnabled && !m_renderer->getRTReflectionRawView().isNull())
+		if (cfg.rtgiReflectionsEnabled && !view.reflectionRawView.isNull())
 		{
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::SpecularReflection;
-			req.rawView = m_renderer->getRTReflectionRawView();
-			req.rawImage = m_renderer->getRTReflectionRawImage();
-			req.historyReadView = m_renderer->getRTReflectionHistoryView(readIdx);
-			req.historyWriteView = m_renderer->getRTReflectionHistoryView(writeIdx);
-			req.historyWriteImage = m_renderer->getRTReflectionHistoryImage(writeIdx);
-			req.resolvedView = m_renderer->getRTReflectionResolvedView();
-			req.resolvedImage = m_renderer->getRTReflectionResolvedImage();
+			req.rawView = view.reflectionRawView;
+			req.rawImage = view.reflectionRawImage;
+			req.historyReadView = view.reflectionHistoryViews[readIdx];
+			req.historyWriteView = view.reflectionHistoryViews[writeIdx];
+			req.historyWriteImage = view.reflectionHistoryImages[writeIdx];
+			req.resolvedView = view.reflectionResolvedView;
+			req.resolvedImage = view.reflectionResolvedImage;
 			req.varianceClampSigma = 2.0f;
 			req.antiLagStrength = 1.0f;
 			req.rawHasHitDistance = true;
@@ -141,7 +141,7 @@ namespace demo
 			if (const char* v = std::getenv("MGIP_REFL_ANTILAG")) req.antiLagStrength = static_cast<float>(std::atof(v));
 			if (const char* v = std::getenv("MGIP_REFL_HITDIST")) req.hitDistAdaptiveStrength = static_cast<float>(std::atof(v));
 			if (const char* v = std::getenv("MGIP_REFL_ROUGH")) req.roughnessEdgeWeight = static_cast<float>(std::atof(v));
-			m_renderer->getSignalReconstruction().execute(m_renderer->getRenderDevice(), context, req);
+			view.signalReconstruction->execute(*view.renderDevice, context, req);
 		}
 
 		context.commandBuffer->endEvent();
