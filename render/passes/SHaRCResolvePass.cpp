@@ -1,14 +1,11 @@
 #include "SHaRCResolvePass.h"
 
-#include "../GPUDrivenRenderer.h"
 #include "../rt/intro/SHaRCRenderer.h"
-
-#include <array>
 
 namespace demo
 {
-	SHaRCResolvePass::SHaRCResolvePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	SHaRCResolvePass::SHaRCResolvePass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -22,16 +19,17 @@ namespace demo
 
 	void SHaRCResolvePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr
-		    || !m_renderer->isSHaRCActive())
+		if (context.commandBuffer == nullptr
+		    || !m_bindings.active
+		    || m_bindings.sharcRenderer == nullptr
+		    || m_bindings.renderDevice == nullptr)
 		{
 			return;
 		}
-		SHaRCRenderer& sharc = m_renderer->getSHaRCRenderer();
-		if (!sharc.isReady())
+		if (!m_bindings.sharcRenderer->isReady())
 		{
 			return;
 		}
-		sharc.recordResolve(m_renderer->getRenderDevice(), context, m_renderer->sharcPairViewRequested());
+		m_bindings.sharcRenderer->recordResolve(*m_bindings.renderDevice, context, m_bindings.pairViewRequested);
 	}
 } // namespace demo

@@ -4,7 +4,8 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
+	class RenderDevice;
+	class SHaRCRenderer;
 
 	// SHaRC temporal blend + stale eviction + accumulation clear (feature 002 T026/T035).
 	// Separate pass node for the same reason as SHaRCUpdatePass: SC-006 clause 3 budgets
@@ -12,13 +13,23 @@ namespace demo
 	class SHaRCResolvePass final : public ComputePassNode
 	{
 	public:
-		explicit SHaRCResolvePass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			SHaRCRenderer* sharcRenderer{nullptr};
+			RenderDevice* renderDevice{nullptr};
+			bool active{false};
+			bool pairViewRequested{false};
+		};
+
+		SHaRCResolvePass() = default;
+		explicit SHaRCResolvePass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
 
 		[[nodiscard]] const char* getName() const override { return "SHaRCResolvePass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

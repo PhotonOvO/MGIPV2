@@ -2136,6 +2136,8 @@ namespace demo
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
 		void syncClusteredLightCullingPassBindings(uint32_t frameIndex);
+		void syncGlobalSDFPassBindings();
+		void syncSHaRCResolvePassBindings();
 		void syncLightingPassBindings();
 		void refreshPassBindings(uint32_t frameIndex);
 		void initDDGIResources();

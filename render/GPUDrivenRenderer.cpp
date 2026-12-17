@@ -7840,14 +7840,19 @@ namespace demo
 		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
 		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
-		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>(this);
+		m_sharcResolvePass = std::make_unique<SHaRCResolvePass>();
+		syncSHaRCResolvePassBindings();
 		m_rtgiTracePass = std::make_unique<RTGITracePass>(this);
-		m_unifiedPathTracePass = std::make_unique<UnifiedPathTracePass>(this);
+		m_unifiedPathTracePass = std::make_unique<UnifiedPathTracePass>(UnifiedPathTracePass::Bindings{
+			.recordReference = [this](const PassContext& context) { (void)recordIntroReference(context); },
+			.recordDebugQuad = [this](const PassContext& context) { recordPTDebugQuad(context); },
+		});
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
 		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
 		m_rtaoPass = std::make_unique<RTAOPass>(this);
 		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_temporalSurfaceHistory);
-		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
+		m_globalSDFPass = std::make_unique<GlobalSDFPass>();
+		syncGlobalSDFPassBindings();
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
 		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(this);
@@ -8078,6 +8083,7 @@ namespace demo
 		m_rtgiDenoisePass.reset();
 		m_rtgiTracePass.reset();
 		m_unifiedPathTracePass.reset();
+		m_sharcResolvePass.reset();
 		m_ssrPass.reset();
 		m_aoPass.reset();
 		m_skyboxPass.reset();
@@ -16971,6 +16977,35 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncGlobalSDFPassBindings()
+	{
+		if (m_globalSDFPass == nullptr)
+		{
+			return;
+		}
+		const DDGIConfig& ddgiConfig = getDDGIConfig();
+		m_globalSDFPass->setBindings(GlobalSDFPass::Bindings{
+			.ddgiProbeDataPathEnabled = isDDGIProbeDataPathEnabled(),
+			.flaxStyleDDGIRequested = isFlaxStyleDDGIRequested(),
+			.flaxGIFreeze = ddgiConfig.flaxGIFreeze,
+			.flaxGISingleStep = ddgiConfig.flaxGISingleStep,
+		});
+	}
+
+	void GPUDrivenRenderer::syncSHaRCResolvePassBindings()
+	{
+		if (m_sharcResolvePass == nullptr)
+		{
+			return;
+		}
+		m_sharcResolvePass->setBindings(SHaRCResolvePass::Bindings{
+			.sharcRenderer = &m_sharcRenderer,
+			.renderDevice = &m_renderer,
+			.active = isSHaRCActive(),
+			.pairViewRequested = sharcPairViewRequested(),
+		});
+	}
+
 	void GPUDrivenRenderer::refreshPassBindings(uint32_t frameIndex)
 	{
 		m_passBindings.cameraArgumentTable = getCameraArgumentTable(frameIndex);
@@ -16983,6 +17018,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncClusteredLightCullingPassBindings(frameIndex);
+		syncGlobalSDFPassBindings();
+		syncSHaRCResolvePassBindings();
 	}
 
 	void GPUDrivenRenderer::syncLightingPassBindings()

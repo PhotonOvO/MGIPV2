@@ -1,10 +1,14 @@
 #include "UnifiedPathTracePass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include <array>
+#include <utility>
 
 namespace demo
 {
-	UnifiedPathTracePass::UnifiedPathTracePass(GPUDrivenRenderer* renderer) : m_renderer(renderer) {}
+	UnifiedPathTracePass::UnifiedPathTracePass(Bindings bindings)
+		: m_bindings(std::move(bindings))
+	{
+	}
 
 	PassNode::HandleSlice<PassResourceDependency> UnifiedPathTracePass::getDependencies() const
 	{
@@ -26,11 +30,13 @@ namespace demo
 
 	void UnifiedPathTracePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr)
+		if (m_bindings.recordReference)
 		{
-			return;
+			m_bindings.recordReference(context);
 		}
-		m_renderer->recordIntroReference(context);
-		m_renderer->recordPTDebugQuad(context);
+		if (m_bindings.recordDebugQuad)
+		{
+			m_bindings.recordDebugQuad(context);
+		}
 	}
 } // namespace demo

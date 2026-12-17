@@ -21,8 +21,6 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	// One mesh SDF instance to compose into the global volume
 	// (GlobalSDFPassData entry): padded world-space AABB + the R16F Texture3D
 	// produced by tools/sdf_baker and loaded through SDFLoader.
@@ -53,6 +51,15 @@ namespace demo
 	class GlobalSDFPass final : public ComputePassNode
 	{
 	public:
+		// Narrow DDGI/FlaxGI gate snapshot published by the frame owner.
+		struct Bindings
+		{
+			bool ddgiProbeDataPathEnabled{false};
+			bool flaxStyleDDGIRequested{false};
+			bool flaxGIFreeze{false};
+			bool flaxGISingleStep{false};
+		};
+
 		// Sponza curtains require this density to preserve thin colored surfaces.
 		static constexpr uint32_t kResolution = 256u;
 		// Must match shaderio::LGlobalSDFMipCount (static_assert in the .cpp).
@@ -60,7 +67,9 @@ namespace demo
 		// Default world bounds until a later wave wires scene-driven bounds in.
 		static constexpr float kDefaultHalfExtent = 16.0f;
 
-		explicit GlobalSDFPass(GPUDrivenRenderer* renderer);
+		GlobalSDFPass() = default;
+		explicit GlobalSDFPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
 
 		// Creates the volume, pipelines, layouts and per-frame compose resources.
 		// frameCount = frames in flight (swapchain image count).
@@ -85,7 +94,7 @@ namespace demo
 		void writeComposeUniforms(uint32_t frameIndex, uint32_t meshCount) const;
 		void updateComposeArgumentTable(uint32_t frameIndex, uint32_t meshCount) const;
 
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 		rhi::Device* m_device{nullptr};
 		uint32_t m_frameCount{0};
 
