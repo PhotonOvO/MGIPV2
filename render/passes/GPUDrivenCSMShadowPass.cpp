@@ -1,29 +1,61 @@
 #include "GPUDrivenCSMShadowPass.h"
 #include "../rt/RTPipeline.h"
+#include "../rt/RTSubstituteCounters.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
-#include "../VisibilityFrame.h"
-#include "../PassBindings.h"
+#include "../CSMShadowResources.h"
 #include "../DrawStreamRecorder.h"
-#include "../PassExecutor.h"
+#include "../PassBindings.h"
+#include "../RenderTypes.h"
+#include "../VisibilityFrame.h"
+#include "../../common/logger.h"
 #include "../../shaders/shader_io.h"
 
+#include <algorithm>
 #include <array>
+#include <span>
 
 namespace demo
 {
 	namespace
 	{
-		rhi::RenderEncoder* beginCascadeDepthPass(rhi::CommandBuffer& commandBuffer,
-		                                          const GPUDrivenRenderer& renderer,
-		                                          const rhi::TextureHandle cascadeTexture,
-		                                          const rhi::Extent2D extent,
-		                                          const uint32_t cascadeIndex)
+		static_assert(kMaxCSMCascadeCount == static_cast<uint32_t>(shaderio::LCascadeCount),
+		              "CSMShadowPassView cascade array capacity must match shaderio::LCascadeCount");
+
+		shaderio::ShadowCullPushConstants buildShadowCullPushConstants(const CSMShadowResources& csm,
+		                                                               uint32_t cascadeIndex,
+		                                                               uint32_t objectCount)
 		{
+			shaderio::ShadowCullPushConstants pushConstants{};
+			const shaderio::ShadowUniforms* shadowUniforms = csm.getShadowUniformsData();
+			if (shadowUniforms == nullptr || cascadeIndex >= csm.getCascadeCount()
+				|| cascadeIndex >= shaderio::LCascadeCount)
+			{
+				return pushConstants;
+			}
+
+			const CSMShadowResources::CascadeData& cascadeData = csm.getCascadeData(cascadeIndex);
+			const auto& frustumPlanes = cascadeData.cullingPlanes;
+			for (uint32_t planeIndex = 0; planeIndex < shaderio::LGPUCullingFrustumPlaneCount; ++planeIndex)
+			{
+				pushConstants.frustumPlanes[planeIndex] = frustumPlanes[planeIndex];
+			}
+			pushConstants.objectCount = objectCount;
+			return pushConstants;
+		}
+
+		rhi::RenderEncoder* beginCascadeDepthPass(
+			rhi::CommandBuffer& commandBuffer,
+			const std::array<rhi::TextureViewHandle, kMaxCSMCascadeCount>& cascadeViews,
+			const rhi::TextureHandle cascadeTexture,
+			const rhi::Extent2D extent,
+			const uint32_t cascadeIndex)
+		{
+			const rhi::TextureViewHandle cascadeView =
+				cascadeIndex < cascadeViews.size() ? cascadeViews[cascadeIndex] : rhi::TextureViewHandle{};
 			const rhi::DepthTargetDesc depthTarget{
 				.texture = cascadeTexture,
-				.view = renderer.getCSMCascadeViewHandle(cascadeIndex),
+				.view = cascadeView,
 				.state = rhi::ResourceState::DepthStencilAttachment,
 				.loadOp = rhi::LoadOp::clear,
 				.storeOp = rhi::StoreOp::store,
@@ -38,22 +70,23 @@ namespace demo
 			return commandBuffer.beginRenderPass(passDesc);
 		}
 
-		void recordClearOnlyCascades(rhi::CommandBuffer& commandBuffer,
-		                             const GPUDrivenRenderer& renderer,
-		                             const rhi::TextureHandle cascadeTexture,
-		                             const rhi::Extent2D extent,
-		                             const uint32_t cascadeCount)
+		void recordClearOnlyCascades(
+			rhi::CommandBuffer& commandBuffer,
+			const std::array<rhi::TextureViewHandle, kMaxCSMCascadeCount>& cascadeViews,
+			const rhi::TextureHandle cascadeTexture,
+			const rhi::Extent2D extent,
+			const uint32_t cascadeCount)
 		{
 			for (uint32_t cascadeIndex = 0; cascadeIndex < cascadeCount; ++cascadeIndex)
 			{
-				beginCascadeDepthPass(commandBuffer, renderer, cascadeTexture, extent, cascadeIndex);
+				beginCascadeDepthPass(commandBuffer, cascadeViews, cascadeTexture, extent, cascadeIndex);
 				commandBuffer.endEncoding();
 			}
 		}
 	}
 
-	GPUDrivenCSMShadowPass::GPUDrivenCSMShadowPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenCSMShadowPass::GPUDrivenCSMShadowPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -69,9 +102,8 @@ namespace demo
 
 	void GPUDrivenCSMShadowPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr
-			|| context.passBindings == nullptr || context.visibility == nullptr
-)
+		if (m_bindings.csmResources == nullptr || context.commandBuffer == nullptr
+			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
 			return;
 		}
@@ -82,13 +114,19 @@ namespace demo
 		// active (T022): a pass either appears in FeatureSchedule or it does not run.
 		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
-			m_renderer->noteSubstituteSuppressed(demo::RTSubstituteWork::csmShadow);
+			if (m_bindings.substituteCounters != nullptr)
+			{
+				++m_bindings.substituteCounters->suppressed[static_cast<uint32_t>(RTSubstituteWork::csmShadow)];
+			}
 			return;
 		}
-		m_renderer->noteSubstituteExecuted(demo::RTSubstituteWork::csmShadow);
+		if (m_bindings.substituteCounters != nullptr)
+		{
+			++m_bindings.substituteCounters->executed[static_cast<uint32_t>(RTSubstituteWork::csmShadow)];
+		}
 
-		CSMShadowResources& csm = m_renderer->getCSMShadowResources();
-		const uint32_t cascadeCount = csm.getCascadeCount();
+		const CSMShadowResources& csm = *m_bindings.csmResources;
+		const uint32_t cascadeCount = std::min(csm.getCascadeCount(), kMaxCSMCascadeCount);
 		const rhi::Extent2D cascadeExtent = csm.getCascadeExtent();
 		const uint32_t frameIndex = context.frameIndex;
 		const GPUDrivenSceneView* sceneView =
@@ -100,18 +138,17 @@ namespace demo
 			&& context.params->visibilityInputs->usePersistentCullingObjects
 			&& sceneView->shadowPackedMeshes != nullptr && shadowMeshCount > 0u
 			&& !sceneView->shadowPackedVertexBuffer.isNull() && !sceneView->shadowPackedIndexBuffer.isNull();
-		shaderio::ShadowUniforms* shadowData = m_renderer->getShadowUniformsData();
-		const PipelineHandle csmOpaquePipeline = m_renderer->getCSMShadowOpaquePipelineHandle();
-		const PipelineHandle csmAlphaTestPipeline = m_renderer->getCSMShadowPipelineHandle();
-		const PipelineHandle computePipeline = m_renderer->getShadowCullingPipelineHandle();
-		const rhi::ArgumentTableHandle computeTable = m_renderer->getShadowCullingArgumentTable(frameIndex);
+		const shaderio::ShadowUniforms* shadowData = csm.getShadowUniformsData();
+		const PipelineHandle csmOpaquePipeline = m_bindings.opaquePipeline;
+		const PipelineHandle csmAlphaTestPipeline = m_bindings.alphaTestPipeline;
+		const PipelineHandle computePipeline = m_bindings.cullingPipeline;
+		const rhi::ArgumentTableHandle computeTable = m_bindings.cullingArgumentTable;
 		const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
 		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
-		const rhi::BufferHandle shadowIndirectBufferRHI =
-			m_renderer->getShadowCullingIndirectBufferRHIHandle(frameIndex);
-		const rhi::BufferHandle vertexBufferRHI = m_renderer->getShadowPackedVertexBufferRHIHandle();
-		const rhi::BufferHandle indexBufferRHI = m_renderer->getShadowPackedIndexBufferRHIHandle();
-		const uint32_t shadowIndirectCapacity = m_renderer->getShadowCullingMeshCapacity(frameIndex);
+		const rhi::BufferHandle shadowIndirectBufferRHI = m_bindings.shadowIndirectBuffer;
+		const rhi::BufferHandle vertexBufferRHI = m_bindings.shadowPackedVertexBuffer;
+		const rhi::BufferHandle indexBufferRHI = m_bindings.shadowPackedIndexBuffer;
+		const uint32_t shadowIndirectCapacity = m_bindings.shadowIndirectCapacity;
 		uint32_t opaqueShadowMeshCount = 0u;
 		bool alphaTestPrefixReached = false;
 		bool shadowMeshesPartitioned = true;
@@ -140,11 +177,11 @@ namespace demo
 			opaqueShadowMeshCount = 0u;
 		}
 		const uint32_t alphaTestShadowMeshCount = shadowMeshCount - opaqueShadowMeshCount;
-		std::array<rhi::ArgumentTableHandle, shaderio::LCascadeCount> drawTables{};
+		const std::array<rhi::ArgumentTableHandle, kMaxCSMCascadeCount>& drawTables =
+			m_bindings.cascadeDrawArgumentTables;
 		bool hasDrawArgumentTables = cascadeCount > 0u;
 		for (uint32_t cascadeIndex = 0; cascadeIndex < cascadeCount; ++cascadeIndex)
 		{
-			drawTables[cascadeIndex] = m_renderer->getCSMShadowMDIDrawArgumentTable(frameIndex, cascadeIndex);
 			hasDrawArgumentTables = hasDrawArgumentTables && !drawTables[cascadeIndex].isNull();
 		}
 
@@ -221,7 +258,7 @@ namespace demo
 			}
 			m_cache.invalidate();
 			recordClearOnlyCascades(
-				*context.commandBuffer, *m_renderer, csm.getCascadeImage(), cascadeExtent, cascadeCount);
+				*context.commandBuffer, m_bindings.cascadeViews, csm.getCascadeImage(), cascadeExtent, cascadeCount);
 			if (hasAutomationDebugMarker)
 			{
 				context.commandBuffer->endEvent();
@@ -251,7 +288,7 @@ namespace demo
 			}
 
 			const shaderio::ShadowCullPushConstants pushConstants =
-				m_renderer->buildShadowCullPushConstants(cascadeIndex, shadowMeshCount);
+				buildShadowCullPushConstants(csm, cascadeIndex, shadowMeshCount);
 			rhi::ComputeEncoder* cenc = context.commandBuffer->beginComputePass();
 			cenc->setPipeline(computePipeline);
 			cenc->setArgumentTable(0, computeTable);
@@ -302,7 +339,7 @@ namespace demo
 
 			rhi::RenderEncoder* enc =
 				beginCascadeDepthPass(
-					*context.commandBuffer, *m_renderer, csm.getCascadeImage(), cascadeExtent, cascadeIndex);
+					*context.commandBuffer, m_bindings.cascadeViews, csm.getCascadeImage(), cascadeExtent, cascadeIndex);
 			enc->setViewport(
 				rhi::Viewport{
 					0.0f, 0.0f, static_cast<float>(cascadeExtent.width), static_cast<float>(cascadeExtent.height),

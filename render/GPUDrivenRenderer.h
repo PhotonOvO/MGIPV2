@@ -2133,6 +2133,8 @@ namespace demo
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
 		void syncClusteredLightCullingPassBindings(uint32_t frameIndex);
+		void syncCSMShadowPassBindings(uint32_t frameIndex);
+		void syncForwardPassBindings(uint32_t frameIndex);
 		void syncScreenSpacePassBindings(uint32_t frameIndex);
 		void syncPostProcessTemporalBindings();
 		void syncPostProcessPassBindings(uint32_t frameIndex);

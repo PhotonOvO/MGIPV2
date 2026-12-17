@@ -1,26 +1,21 @@
 #include "GPUDrivenForwardPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
-#include "../VisibilityFrame.h"
-#include "../PassBindings.h"
 #include "../DrawStreamRecorder.h"
-#include "../RenderDevice.h"
-#include "../MeshPool.h"
-#include "../PassExecutor.h"
-#include "../ClipSpaceConvention.h"
+#include "../PassBindings.h"
+#include "../RenderTypes.h"
+#include "../VisibilityFrame.h"
 #include "../../shaders/shader_io.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstring>
+#include <span>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenForwardPass::GPUDrivenForwardPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenForwardPass::GPUDrivenForwardPass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -38,7 +33,7 @@ namespace demo
 
 	void GPUDrivenForwardPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.params == nullptr || context.transientAllocator == nullptr
+		if (context.params == nullptr || context.transientAllocator == nullptr
 			|| context.commandBuffer == nullptr || context.executor == nullptr
 			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
@@ -65,7 +60,6 @@ namespace demo
 			return;
 		}
 
-		MeshPool& meshPool = m_renderer->getMeshPool();
 		const uint32_t objectCount = visibility.cullingObjectCount;
 		const rhi::BufferHandle indirectBuffer = visibility.indirectBufferRHI;
 		const rhi::BufferHandle countBuffer = visibility.drawCountBufferRHI;
@@ -91,7 +85,7 @@ namespace demo
 			.clearValue = {0.0f, 0},
 		};
 
-		const PipelineHandle forwardPipeline = m_renderer->getForwardMDIPipelineHandle();
+		const PipelineHandle forwardPipeline = m_bindings.draw.pipeline;
 		if (forwardPipeline.isNull())
 		{
 			context.commandBuffer->endEvent();
@@ -107,60 +101,47 @@ namespace demo
 		const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
 		const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
 
-		const rhi::ArgumentTableHandle drawTable = m_renderer->getMDIDrawArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle drawTable = m_bindings.draw.drawArgumentTable;
 		if (drawTable.isNull())
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
 
-		const uint32_t transparentCapacity = static_cast<uint32_t>(m_renderer->getTransparentDrawIndices().size());
+		const uint32_t transparentCapacity = m_bindings.draw.transparentCapacity;
 		if (transparentCapacity == 0u)
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
 
-		const uint32_t opaqueCapacity = static_cast<uint32_t>(m_renderer->getOpaqueDrawIndices().size());
-		const uint32_t alphaCapacity = static_cast<uint32_t>(m_renderer->getAlphaTestDrawIndices().size());
+		const uint32_t opaqueCapacity = m_bindings.draw.opaqueCapacity;
+		const uint32_t alphaCapacity = m_bindings.draw.alphaCapacity;
 		const uint32_t totalPersistentCapacity = opaqueCapacity + alphaCapacity + transparentCapacity;
-		m_renderer->ensureGPUDrivenPersistentIndirectStream(context.frameIndex, totalPersistentCapacity);
-		const rhi::BufferHandle forwardIndirectBuffer = m_renderer->getGPUDrivenPersistentIndirectStreamBufferRHIHandle(
-			context.frameIndex);
+		const rhi::BufferHandle forwardIndirectBuffer = m_bindings.ensurePersistentIndirectStream
+			? m_bindings.ensurePersistentIndirectStream(context.frameIndex, totalPersistentCapacity)
+			: m_bindings.draw.persistentIndirectBuffer;
 		const bool transparentPatched =
 			!forwardIndirectBuffer.isNull()
-			&& m_renderer->prepareAndDispatchVisibilityPatch(*context.commandBuffer,
-			                                                 context.frameIndex,
-				                                                 forwardIndirectBuffer,
-				                                                 0x80000000u,
-				                                                 opaqueCapacity + alphaCapacity,
-				                                                 transparentCapacity);
-		m_renderer->recordForwardVisibilityPatch(transparentPatched, transparentCapacity, totalPersistentCapacity);
+			&& static_cast<bool>(m_bindings.dispatchVisibilityPatch)
+			&& m_bindings.dispatchVisibilityPatch(*context.commandBuffer,
+			                                      context.frameIndex,
+			                                      forwardIndirectBuffer,
+			                                      0x80000000u,
+			                                      opaqueCapacity + alphaCapacity,
+			                                      transparentCapacity);
+		if (m_bindings.recordVisibilityPatch)
+		{
+			m_bindings.recordVisibilityPatch(transparentPatched, transparentCapacity, totalPersistentCapacity);
+		}
 		if (!transparentPatched)
 		{
 			context.commandBuffer->endEvent();
 			return;
 		}
 
-		const auto transparentDrawIndices = m_renderer->getTransparentDrawIndices();
-		const MeshRecord* representativeMesh = nullptr;
-		for (uint32_t drawIndex : transparentDrawIndices)
-		{
-			MeshHandle meshHandle = kNullMeshHandle;
-			if (m_renderer->tryGetMeshHandleForDrawIndex(drawIndex, meshHandle))
-			{
-				representativeMesh = meshPool.tryGet(meshHandle);
-				if (representativeMesh != nullptr)
-				{
-					break;
-				}
-			}
-		}
-
-		const rhi::BufferHandle vertexBuffer = meshPool.getSharedVertexBufferRHIHandle();
-		const rhi::BufferHandle indexBuffer = m_renderer->isMeshletRenderingActive()
-			                                      ? m_renderer->getMeshletIndexBufferRHIHandle()
-			                                      : meshPool.getSharedIndexBufferRHIHandle();
+		const rhi::BufferHandle vertexBuffer = m_bindings.draw.vertexBuffer;
+		const rhi::BufferHandle indexBuffer = m_bindings.draw.indexBuffer;
 		const uint32_t indirectCommandStride = visibility.indirectCommandStride;
 		const uint64_t transparentCommandOffset =
 			static_cast<uint64_t>(opaqueCapacity + alphaCapacity) * indirectCommandStride;
@@ -172,7 +153,7 @@ namespace demo
 			.maxDrawCount = transparentCapacity,
 			.stride = indirectCommandStride,
 		};
-		const bool drawReady = representativeMesh != nullptr && !vertexBuffer.isNull() && !indexBuffer.isNull();
+		const bool drawReady = m_bindings.draw.hasRepresentativeMesh && !vertexBuffer.isNull() && !indexBuffer.isNull();
 		if (drawReady)
 		{
 			context.commandBuffer->prepareIndexedIndirectCount(rhi::PrepareIndexedIndirectCountDesc{

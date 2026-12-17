@@ -22,6 +22,7 @@
 #include "../rhi/RHIHandles.h"
 #include "../rhi/RHITypes.h"
 
+#include <array>
 #include <cstdint>
 
 namespace demo
@@ -31,6 +32,7 @@ namespace demo
 		class Device;
 	}
 
+	class CSMShadowResources;
 	class FlaxDDGIResources;
 	struct DDGICascadeDesc;
 	struct RTSubstituteCounters;
@@ -126,6 +128,43 @@ namespace demo
 		float ddgiGamma{5.0f};
 		bool flaxStyleDDGIRequested{false};
 		bool ddgiProbeDataPathEnabled{false};
+	};
+
+	inline constexpr uint32_t kMaxCSMCascadeCount = 4u;
+
+	// Explicit per-frame binding view consumed by GPUDrivenForwardPass for
+	// GPU-driven transparent MDI rendering.
+	struct ForwardDrawView
+	{
+		rhi::PipelineHandle pipeline{};
+		rhi::ArgumentTableHandle drawArgumentTable{};
+		rhi::BufferHandle persistentIndirectBuffer{};
+		rhi::BufferHandle vertexBuffer{};
+		rhi::BufferHandle indexBuffer{};
+		uint32_t opaqueCapacity{0};
+		uint32_t alphaCapacity{0};
+		uint32_t transparentCapacity{0};
+		bool hasRepresentativeMesh{false};
+	};
+
+	// Explicit per-frame binding view consumed by GPUDrivenCSMShadowPass.
+	// Reuses CSMShadowResources for cascade transforms/extents/uniforms while
+	// carrying explicit per-frame pipelines, argument tables, cascade render-target
+	// views, and shadow geometry/indirect buffers.
+	struct CSMShadowPassView
+	{
+		const CSMShadowResources* csmResources{nullptr};
+		std::array<rhi::TextureViewHandle, kMaxCSMCascadeCount> cascadeViews{};
+		std::array<rhi::ArgumentTableHandle, kMaxCSMCascadeCount> cascadeDrawArgumentTables{};
+		rhi::PipelineHandle opaquePipeline{};
+		rhi::PipelineHandle alphaTestPipeline{};
+		rhi::PipelineHandle cullingPipeline{};
+		rhi::ArgumentTableHandle cullingArgumentTable{};
+		rhi::BufferHandle shadowIndirectBuffer{};
+		rhi::BufferHandle shadowPackedVertexBuffer{};
+		rhi::BufferHandle shadowPackedIndexBuffer{};
+		uint32_t shadowIndirectCapacity{0};
+		RTSubstituteCounters* substituteCounters{nullptr};
 	};
 
 	struct PassBindings

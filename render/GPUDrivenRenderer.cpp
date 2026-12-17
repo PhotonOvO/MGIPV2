@@ -7704,6 +7704,7 @@ namespace demo
 				.debugName = "CSM_CascadeArrayView",
 			});
 			publishShadowLightingSnapshot();
+			syncCSMShadowPassBindings(getCurrentFrameIndexHint());
 		}
 		catch (...)
 		{
@@ -7714,6 +7715,10 @@ namespace demo
 
 	void GPUDrivenRenderer::shutdownCSMShadowResources()
 	{
+		if (m_csmShadowPass != nullptr)
+		{
+			m_csmShadowPass->setBindings({});
+		}
 		m_renderer.clearShadowLightingSnapshot();
 		if (m_renderer.hasRHIDevice())
 		{
@@ -7828,7 +7833,8 @@ namespace demo
 		}
 		m_clusteredLightCullingPass = std::make_unique<GPUDrivenClusteredLightCullingPass>();
 		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
-		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>(this);
+		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>();
+		syncCSMShadowPassBindings(getCurrentFrameIndexHint());
 		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(this);
 		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(this);
 		m_lightPass = std::make_unique<GPUDrivenLightPass>(GPUDrivenLightPass::Bindings{
@@ -7864,7 +7870,34 @@ namespace demo
 		});
 		syncDDGIDebugPassBindings();
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
-		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(this);
+		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(GPUDrivenForwardPass::Bindings{
+			.ensurePersistentIndirectStream = [this](uint32_t frameIndex, uint32_t requiredDrawCount)
+			{
+				ensureGPUDrivenPersistentIndirectStream(frameIndex, requiredDrawCount);
+				return getGPUDrivenPersistentIndirectStreamBufferRHIHandle(frameIndex);
+			},
+			.dispatchVisibilityPatch = [this](rhi::CommandBuffer& commandBuffer,
+			                                  uint32_t frameIndex,
+			                                  rhi::BufferHandle targetIndirectBuffer,
+			                                  uint32_t categoryValue,
+			                                  uint32_t outputOffset,
+			                                  uint32_t outputCapacity)
+			{
+				return prepareAndDispatchVisibilityPatch(commandBuffer,
+				                                         frameIndex,
+				                                         targetIndirectBuffer,
+				                                         categoryValue,
+				                                         outputOffset,
+				                                         outputCapacity);
+			},
+			.recordVisibilityPatch = [this](bool patched,
+			                                uint32_t transparentCapacity,
+			                                uint32_t totalPersistentCapacity)
+			{
+				recordForwardVisibilityPatch(patched, transparentCapacity, totalPersistentCapacity);
+			},
+		});
+		syncForwardPassBindings(getCurrentFrameIndexHint());
 		m_velocityPass = std::make_unique<GPUDrivenVelocityPass>(GPUDrivenVelocityPass::Bindings{
 			.device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr,
 			.velocityPipeline = m_gpuDrivenVelocityPipeline,
@@ -17020,6 +17053,69 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncCSMShadowPassBindings(uint32_t frameIndex)
+	{
+		if (m_csmShadowPass == nullptr)
+		{
+			return;
+		}
+		CSMShadowPassView view{
+			.csmResources = &getCSMShadowResources(),
+			.opaquePipeline = getCSMShadowOpaquePipelineHandle(),
+			.alphaTestPipeline = getCSMShadowPipelineHandle(),
+			.cullingPipeline = getShadowCullingPipelineHandle(),
+			.cullingArgumentTable = getShadowCullingArgumentTable(frameIndex),
+			.shadowIndirectBuffer = getShadowCullingIndirectBufferRHIHandle(frameIndex),
+			.shadowPackedVertexBuffer = getShadowPackedVertexBufferRHIHandle(),
+			.shadowPackedIndexBuffer = getShadowPackedIndexBufferRHIHandle(),
+			.shadowIndirectCapacity = getShadowCullingMeshCapacity(frameIndex),
+			.substituteCounters = &m_substituteCounters,
+		};
+		for (uint32_t cascadeIndex = 0; cascadeIndex < kMaxCSMCascadeCount; ++cascadeIndex)
+		{
+			view.cascadeViews[cascadeIndex] = getCSMCascadeViewHandle(cascadeIndex);
+			view.cascadeDrawArgumentTables[cascadeIndex] = getCSMShadowMDIDrawArgumentTable(frameIndex, cascadeIndex);
+		}
+		m_csmShadowPass->setBindings(view);
+	}
+
+	void GPUDrivenRenderer::syncForwardPassBindings(uint32_t frameIndex)
+	{
+		if (m_forwardPass == nullptr)
+		{
+			return;
+		}
+		const std::span<const uint32_t> opaqueDrawIndices = getOpaqueDrawIndices();
+		const std::span<const uint32_t> alphaDrawIndices = getAlphaTestDrawIndices();
+		const std::span<const uint32_t> transparentDrawIndices = getTransparentDrawIndices();
+		MeshPool& meshPool = getMeshPool();
+		bool hasRepresentativeMesh = false;
+		for (uint32_t drawIndex : transparentDrawIndices)
+		{
+			MeshHandle meshHandle = kNullMeshHandle;
+			if (tryGetMeshHandleForDrawIndex(drawIndex, meshHandle) && meshPool.tryGet(meshHandle) != nullptr)
+			{
+				hasRepresentativeMesh = true;
+				break;
+			}
+		}
+		const rhi::BufferHandle vertexBuffer = meshPool.getSharedVertexBufferRHIHandle();
+		const rhi::BufferHandle indexBuffer = isMeshletRenderingActive()
+			? getMeshletIndexBufferRHIHandle()
+			: meshPool.getSharedIndexBufferRHIHandle();
+		m_forwardPass->setDrawView(ForwardDrawView{
+			.pipeline = getForwardMDIPipelineHandle(),
+			.drawArgumentTable = getMDIDrawArgumentTable(frameIndex),
+			.persistentIndirectBuffer = getGPUDrivenPersistentIndirectStreamBufferRHIHandle(frameIndex),
+			.vertexBuffer = vertexBuffer,
+			.indexBuffer = indexBuffer,
+			.opaqueCapacity = static_cast<uint32_t>(opaqueDrawIndices.size()),
+			.alphaCapacity = static_cast<uint32_t>(alphaDrawIndices.size()),
+			.transparentCapacity = static_cast<uint32_t>(transparentDrawIndices.size()),
+			.hasRepresentativeMesh = hasRepresentativeMesh,
+		});
+	}
+
 	void GPUDrivenRenderer::syncScreenSpacePassBindings(uint32_t frameIndex)
 	{
 		const rhi::Extent2D halfExtent = getPhase7HalfExtent();
@@ -17183,6 +17279,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncClusteredLightCullingPassBindings(frameIndex);
+		syncCSMShadowPassBindings(frameIndex);
+		syncForwardPassBindings(frameIndex);
 		syncScreenSpacePassBindings(frameIndex);
 		syncPostProcessPassBindings(frameIndex);
 		syncGlobalSDFPassBindings();
