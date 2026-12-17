@@ -7826,7 +7826,8 @@ namespace demo
 		{
 			m_visibilitySortPass = std::make_unique<GPUDrivenVisibilitySortPass>(this);
 		}
-		m_clusteredLightCullingPass = std::make_unique<GPUDrivenClusteredLightCullingPass>(this);
+		m_clusteredLightCullingPass = std::make_unique<GPUDrivenClusteredLightCullingPass>();
+		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
 		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>(this);
 		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(this);
 		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(this);
@@ -14553,10 +14554,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_lightPipelineArgumentLayouts = {m_lightingArgumentLayout, m_lightingSceneArgumentLayout};
 		m_finalColorPipelineArgumentLayouts = {
 			m_finalColorInputArgumentLayout, m_lightingSceneArgumentLayout};
+		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownLightingResources()
 	{
+		if (m_clusteredLightCullingPass != nullptr)
+		{
+			m_clusteredLightCullingPass->setBindings({});
+		}
 		if (!m_linearClampSamplerHandle.isNull())
 		{
 			getRHIDevice().destroySampler(m_linearClampSamplerHandle);
@@ -16951,6 +16957,20 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 	}
 
 
+	void GPUDrivenRenderer::syncClusteredLightCullingPassBindings(uint32_t frameIndex)
+	{
+		if (m_clusteredLightCullingPass == nullptr)
+		{
+			return;
+		}
+		m_clusteredLightCullingPass->setBindings(GPUDrivenClusteredLightCullingPass::Bindings{
+			.pipeline = getClusteredLightCullingPipelineHandle(),
+			.coarseCullingArgumentTable = getLightCoarseCullingArgumentTable(frameIndex),
+			.clusterStatsBuffer = getClusterStatsBufferHandle(frameIndex),
+			.clusterStatsReadbackBuffer = getClusterStatsReadbackBufferHandle(frameIndex),
+		});
+	}
+
 	void GPUDrivenRenderer::refreshPassBindings(uint32_t frameIndex)
 	{
 		m_passBindings.cameraArgumentTable = getCameraArgumentTable(frameIndex);
@@ -16962,11 +16982,13 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.displayExtent = getDisplayExtent();
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
+		syncClusteredLightCullingPassBindings(frameIndex);
 	}
 
 	void GPUDrivenRenderer::syncLightingPassBindings()
 	{
 		rhi::Device* device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr;
+		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
 		if (m_lightPass != nullptr)
 		{
 			m_lightPass->setBindings(GPUDrivenLightPass::Bindings{
@@ -17119,6 +17141,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 	{
 		const auto clearPassBindings = [&]()
 		{
+			if (m_clusteredLightCullingPass != nullptr)
+			{
+				m_clusteredLightCullingPass->setBindings({});
+			}
 			if (m_lightPass != nullptr)
 			{
 				m_lightPass->setBindings({});
@@ -17134,6 +17160,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		};
 		if (!m_renderer.hasRHIDevice())
 		{
+			m_clusteredLightCullingPipeline = {};
 			m_gpuDrivenLightHdrPipeline = {};
 			m_gpuDrivenSkyboxPipeline = {};
 			m_gpuDrivenVelocityPipeline = {};

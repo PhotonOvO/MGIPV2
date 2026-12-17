@@ -1,15 +1,16 @@
 #include "GPUDrivenClusteredLightCullingPass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include "../GPUDrivenLightResources.h"
 #include "../PassBindings.h"
-#include "../../shaders/shader_io.h"
+#include "../RenderTypes.h"
+#include "../ShaderInterop.h"
 
 #include <array>
 
 namespace demo
 {
-	GPUDrivenClusteredLightCullingPass::GPUDrivenClusteredLightCullingPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenClusteredLightCullingPass::GPUDrivenClusteredLightCullingPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -39,7 +40,7 @@ namespace demo
 
 	void GPUDrivenClusteredLightCullingPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+		if (context.commandBuffer == nullptr || context.params == nullptr
 			|| context.passBindings == nullptr)
 		{
 			return;
@@ -47,15 +48,14 @@ namespace demo
 
 		context.commandBuffer->beginEvent("GPUDrivenClusteredLightCulling");
 
-		const PipelineHandle pipeline = m_renderer->getClusteredLightCullingPipelineHandle();
-		const rhi::ArgumentTableHandle argumentTable = m_renderer->getLightCoarseCullingArgumentTable(
-			context.frameIndex);
+		const PipelineHandle pipeline = m_bindings.pipeline;
+		const rhi::ArgumentTableHandle argumentTable = m_bindings.coarseCullingArgumentTable;
 		if (context.params->debugOptions.enableClusteredLighting && !pipeline.isNull() && !argumentTable.isNull())
 		{
 			const bool collectStats =
 				// A314: binding environment comes from the frame, not from renderer getters.
 				(context.passBindings->temporalFrameCounter % shaderio::LClusterStatsPeriod) == 0u;
-			const rhi::BufferHandle statsBuffer = m_renderer->getClusterStatsBufferHandle(context.frameIndex);
+			const rhi::BufferHandle statsBuffer = m_bindings.clusterStatsBuffer;
 			if (collectStats && !statsBuffer.isNull())
 			{
 				rhi::ComputeEncoder* clear = context.commandBuffer->beginComputePass();
@@ -79,8 +79,7 @@ namespace demo
 			                               rhi::StageFlags::fragmentShader | rhi::StageFlags::transfer,
 			                               rhi::HazardFlags::bufferWrites);
 
-			const rhi::BufferHandle statsReadback =
-				m_renderer->getClusterStatsReadbackBufferHandle(context.frameIndex);
+			const rhi::BufferHandle statsReadback = m_bindings.clusterStatsReadbackBuffer;
 			if (collectStats && !statsBuffer.isNull() && !statsReadback.isNull())
 			{
 				rhi::ComputeEncoder* copy = context.commandBuffer->beginComputePass();

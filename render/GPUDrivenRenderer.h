@@ -2135,6 +2135,7 @@ namespace demo
 			uint32_t frameIndex, const FlaxGIOutputSnapshot& flaxOutput);
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
+		void syncClusteredLightCullingPassBindings(uint32_t frameIndex);
 		void syncLightingPassBindings();
 		void refreshPassBindings(uint32_t frameIndex);
 		void initDDGIResources();

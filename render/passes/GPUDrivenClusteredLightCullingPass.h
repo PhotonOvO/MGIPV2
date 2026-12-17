@@ -4,17 +4,26 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	class GPUDrivenClusteredLightCullingPass : public ComputePassNode
 	{
 	public:
-		explicit GPUDrivenClusteredLightCullingPass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			PipelineHandle pipeline{};
+			rhi::ArgumentTableHandle coarseCullingArgumentTable{};
+			rhi::BufferHandle clusterStatsBuffer{};
+			rhi::BufferHandle clusterStatsReadbackBuffer{};
+		};
+
+		GPUDrivenClusteredLightCullingPass() = default;
+		explicit GPUDrivenClusteredLightCullingPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
+
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenClusteredLightCulling"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

@@ -1,15 +1,27 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../ShaderInterop.h"
+
+#include <span>
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	class GPUDrivenDebugPass : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenDebugPass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			PipelineHandle debugPipeline{};
+			// Non-owning slice of per-frame debug line vertices. Callers backed by a
+			// resizable container must refresh bindings after building debug lines for
+			// the frame and clear bindings before container destruction/reset.
+			std::span<const shaderio::DebugLineVertex> debugLineVertices{};
+		};
+
+		GPUDrivenDebugPass() = default;
+		explicit GPUDrivenDebugPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenDebug"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
@@ -20,6 +32,6 @@ namespace demo
 		// (the pass is disabled), matching the prior commented-out call site.
 		void renderDebugOverlay(const PassContext& context) const;
 
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

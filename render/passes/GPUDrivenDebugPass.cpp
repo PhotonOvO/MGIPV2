@@ -1,14 +1,13 @@
 #include "GPUDrivenDebugPass.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
+#include "../RenderTypes.h"
 #include "../VisibilityFrame.h"
-#include "../../shaders/shader_io.h"
 
 #include <array>
 #include <cstring>
-#include <vector>
+#include <span>
 
 namespace demo
 {
@@ -17,8 +16,8 @@ namespace demo
 		constexpr uint32_t kDebugCullSegmentCount = 24u;
 	} // namespace
 
-	GPUDrivenDebugPass::GPUDrivenDebugPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenDebugPass::GPUDrivenDebugPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -37,8 +36,7 @@ namespace demo
 
 	void GPUDrivenDebugPass::execute(const PassContext& context) const
 	{
-		if (m_renderer != nullptr && context.commandBuffer != nullptr && context.params != nullptr && context.
-			transientAllocator != nullptr)
+		if (context.commandBuffer != nullptr && context.params != nullptr && context.transientAllocator != nullptr)
 		{
 			// renderDebugOverlay(context);
 		}
@@ -46,12 +44,6 @@ namespace demo
 
 	void GPUDrivenDebugPass::renderDebugOverlay(const PassContext& context) const
 	{
-		if (m_renderer == nullptr)
-		{
-			return;
-		}
-
-		const uint32_t safeObjectCount = m_renderer->getSafePersistentObjectCount();
 		if (context.params == nullptr || context.transientAllocator == nullptr || !context.params->debugOptions.enabled
 			|| context.passBindings == nullptr || context.visibility == nullptr
 			|| context.params->visibilityInputs == nullptr)
@@ -59,13 +51,14 @@ namespace demo
 			return;
 		}
 
+		const uint32_t safeObjectCount = context.visibility->objectCount;
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		if (frameTargets == nullptr)
 		{
 			return;
 		}
 
-		const std::vector<shaderio::DebugLineVertex>& debugVertices = m_renderer->getDebugLineVertices();
+		const std::span<const shaderio::DebugLineVertex> debugVertices = m_bindings.debugLineVertices;
 		// Debug pass only; not on draw-heavy recording path.
 		const bool hasLineDebug = !debugVertices.empty();
 		const bool hasGPUCullingDebug =
@@ -104,7 +97,7 @@ namespace demo
 			rhi::Viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f});
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
-		const PipelineHandle debugPipeline = m_renderer->getDebugPipelineHandle();
+		const PipelineHandle debugPipeline = m_bindings.debugPipeline;
 		const PipelineHandle gpuCullingDebugPipeline = context.visibility->debugPipeline;
 		if ((hasLineDebug && debugPipeline.isNull()) || (hasGPUCullingDebug && gpuCullingDebugPipeline.isNull()))
 		{
@@ -123,7 +116,13 @@ namespace demo
 		const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const rhi::ArgumentTableHandle cameraArgumentTable = context.passBindings->cameraArgumentTable;
-		const rhi::BufferHandle transientBuffer = m_renderer->getTransientBufferHandle(context.frameIndex);
+		const rhi::BufferHandle transientBuffer = context.transientAllocator->getBufferHandle();
+		if (hasLineDebug && transientBuffer.isNull())
+		{
+			context.commandBuffer->endEncoding();
+			context.commandBuffer->endEvent();
+			return;
+		}
 
 		if (hasLineDebug)
 		{
