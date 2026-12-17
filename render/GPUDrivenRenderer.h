@@ -1707,14 +1707,7 @@ namespace demo
 		}
 		// rhi-typed render targets for the fullscreen screen-space passes (skybox, etc.),
 		// so passes consume only public RHI handles from m_frameTargets.
-		struct ScreenPassTargets
-		{
-			rhi::TextureViewHandle colorView{};
-			rhi::TextureViewHandle depthView{};
-			rhi::TextureAspect depthAspect{rhi::TextureAspect::depth};
-			rhi::Extent2D extent{};
-			bool valid{false};
-		};
+		using ScreenPassTargets = demo::ScreenPassTargets;
 
 		[[nodiscard]] ScreenPassTargets getScreenColorDepthTargets() const
 		{
@@ -2142,6 +2135,8 @@ namespace demo
 			uint32_t frameIndex, const FlaxGIOutputSnapshot& flaxOutput);
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
+		void syncLightingPassBindings();
+		void refreshPassBindings(uint32_t frameIndex);
 		void initDDGIResources();
 		void shutdownDDGIResources();
 		void initFlaxDDGIResources();

@@ -1,19 +1,21 @@
 #include "GPUDrivenVelocityPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
+#include "../../common/logger.h"
+#include "../../rhi/RHIDevice.h"
 #include "../../shaders/shader_io.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenVelocityPass::GPUDrivenVelocityPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenVelocityPass::GPUDrivenVelocityPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -38,12 +40,12 @@ namespace demo
 	void GPUDrivenVelocityPass::maybeReadbackVelocity(const PassContext& context, rhi::TextureHandle velTex, rhi::Extent2D ext) const
 	{
 		const uint32_t target = context.params->debugOptions.velocityReadbackFrame;
-		if(target == 0u || m_velDone || velTex.isNull() || ext.width == 0u || m_renderer == nullptr)
+		if(target == 0u || m_velDone || velTex.isNull() || ext.width == 0u || m_bindings.device == nullptr)
 			return;
 		if (context.passBindings == nullptr)
 			return;
 		const uint64_t counter = context.passBindings->temporalFrameCounter;
-		rhi::Device& device = m_renderer->getRHIDevice();
+		rhi::Device& device = *m_bindings.device;
 		const uint64_t texels = uint64_t(ext.width) * ext.height;
 		if(m_velPendingFrame == 0u)
 		{
@@ -96,13 +98,12 @@ namespace demo
 		{
 			s_diag = true;
 			const GPUDrivenFrameTargets* sv = context.params->frameTargets;
-			LOGI("[VEL-DIAG] execute: renderer=%d cmd=%d exec=%d params=%d cameraAllocValid=%d frameTargets=%d velImageNull=%d velViewNull=%d",
-				m_renderer != nullptr, context.commandBuffer != nullptr, context.executor != nullptr,
+			LOGI("[VEL-DIAG] execute: pipeline=%d cmd=%d exec=%d params=%d cameraAllocValid=%d frameTargets=%d velImageNull=%d velViewNull=%d",
+				!m_bindings.velocityPipeline.isNull(), context.commandBuffer != nullptr, context.executor != nullptr,
 				context.params != nullptr, context.cameraAllocValid, sv != nullptr,
 				sv ? sv->temporal.velocityImage.isNull() : true, sv ? sv->temporal.velocityView.isNull() : true);
 		}
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
 			|| !context.cameraAllocValid || context.passBindings == nullptr)
 		{
 			return;
@@ -141,10 +142,10 @@ namespace demo
 		});
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
-		const PipelineHandle pipelineHandle = m_renderer->getVelocityPipelineHandle();
+		const PipelineHandle pipelineHandle = m_bindings.velocityPipeline;
 		// The velocity target is written here and never sampled, so it comes from the table
 		// whose attachment-era slots are read-only substitutes.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable = bindings.lightingOpaqueInputArgumentTable;
 		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		if (!pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull())
 		{

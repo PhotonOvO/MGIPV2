@@ -7830,8 +7830,12 @@ namespace demo
 		m_csmShadowPass = std::make_unique<GPUDrivenCSMShadowPass>(this);
 		m_shadowAtlasPass = std::make_unique<GPUDrivenShadowAtlasPass>(this);
 		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(this);
-		m_lightPass = std::make_unique<GPUDrivenLightPass>(this);
-		m_skyboxPass = std::make_unique<GPUDrivenSkyboxPass>(this);
+		m_lightPass = std::make_unique<GPUDrivenLightPass>(GPUDrivenLightPass::Bindings{
+			.lightPipeline = m_gpuDrivenLightHdrPipeline,
+		});
+		m_skyboxPass = std::make_unique<GPUDrivenSkyboxPass>(GPUDrivenSkyboxPass::Bindings{
+			.skyboxPipeline = m_gpuDrivenSkyboxPipeline,
+		});
 		m_aoPass = std::make_unique<GPUDrivenAOPass>(this);
 		m_ssrPass = std::make_unique<GPUDrivenSSRPass>(this);
 		m_sharcUpdatePass = std::make_unique<SHaRCUpdatePass>(this);
@@ -7846,7 +7850,10 @@ namespace demo
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
 		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(this);
-		m_velocityPass = std::make_unique<GPUDrivenVelocityPass>(this);
+		m_velocityPass = std::make_unique<GPUDrivenVelocityPass>(GPUDrivenVelocityPass::Bindings{
+			.device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr,
+			.velocityPipeline = m_gpuDrivenVelocityPipeline,
+		});
 		m_taaResolvePass = std::make_unique<GPUDrivenTAAResolvePass>(this);
 		m_bloomPrefilterPass = std::make_unique<GPUDrivenBloomPrefilterPass>(this);
 		m_bloomDownsamplePass = std::make_unique<GPUDrivenBloomDownsamplePass>(this);
@@ -8713,6 +8720,8 @@ namespace demo
 		context.executor = &m_passExecutor;
 		context.rtSchedule = &m_rtSchedule;
 		context.introSchedule = &m_introSchedule;
+		// Refresh per-frame pass bindings after slot preparation / resize / scene refresh.
+		refreshPassBindings(currentFrameIndex);
 		// A314: the frame owner publishes its binding environment once per frame.
 		context.passBindings = &m_passBindings;
 		// A301: the visibility module's frame input travels the same way.
@@ -10603,16 +10612,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		                          getRenderDevice().getFrameRingDepth());
 		// A314/A316: publish the frame's binding environment once, so passes stop reading the
 		// argument tables/extents back off this renderer through per-feature getters.
-		{
-			const uint32_t bindingFrameIndex = getCurrentFrameIndexHint();
-			m_passBindings.cameraArgumentTable = getCameraArgumentTable(bindingFrameIndex);
-			m_passBindings.drawArgumentTable = getDrawArgumentTable(bindingFrameIndex);
-			m_passBindings.materialArgumentTable = getGraphicsMaterialArgumentTable();
-			m_passBindings.lightingSceneArgumentTable = getLightingSceneArgumentTable(bindingFrameIndex);
-			m_passBindings.sceneExtent = getSceneExtent();
-			m_passBindings.displayExtent = getDisplayExtent();
-			m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
-		}
+		refreshPassBindings(getCurrentFrameIndexHint());
 		// Consume the transient editor material preview before preparing draw data.
 		if (m_editorMaterialColorPreview != params.editorMaterialColorPreview)
 		{
@@ -16951,12 +16951,50 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 	}
 
 
+	void GPUDrivenRenderer::refreshPassBindings(uint32_t frameIndex)
+	{
+		m_passBindings.cameraArgumentTable = getCameraArgumentTable(frameIndex);
+		m_passBindings.drawArgumentTable = getDrawArgumentTable(frameIndex);
+		m_passBindings.materialArgumentTable = getGraphicsMaterialArgumentTable();
+		m_passBindings.lightingSceneArgumentTable = getLightingSceneArgumentTable(frameIndex);
+		m_passBindings.lightingOpaqueInputArgumentTable = getLightingOpaqueInputArgumentTable(frameIndex);
+		m_passBindings.sceneExtent = getSceneExtent();
+		m_passBindings.displayExtent = getDisplayExtent();
+		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
+		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
+	}
+
+	void GPUDrivenRenderer::syncLightingPassBindings()
+	{
+		rhi::Device* device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr;
+		if (m_lightPass != nullptr)
+		{
+			m_lightPass->setBindings(GPUDrivenLightPass::Bindings{
+				.lightPipeline = m_gpuDrivenLightHdrPipeline,
+			});
+		}
+		if (m_skyboxPass != nullptr)
+		{
+			m_skyboxPass->setBindings(GPUDrivenSkyboxPass::Bindings{
+				.skyboxPipeline = m_gpuDrivenSkyboxPipeline,
+			});
+		}
+		if (m_velocityPass != nullptr)
+		{
+			m_velocityPass->setBindings(GPUDrivenVelocityPass::Bindings{
+				.device = device,
+				.velocityPipeline = m_gpuDrivenVelocityPipeline,
+			});
+		}
+	}
+
 	void GPUDrivenRenderer::initLightingPipelines()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.InitLightingPipelines");
 		if (!m_renderer.hasRHIDevice() || m_lightPipelineArgumentLayouts[0].isNull()
 			|| m_lightPipelineArgumentLayouts[1].isNull())
 		{
+			syncLightingPassBindings();
 			return;
 		}
 
@@ -17074,12 +17112,32 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			m_clusteredLightCullingPipeline = getRHIDevice().createComputePipeline(clusteredDesc);
 		}
 #endif
+		syncLightingPassBindings();
 	}
 
 	void GPUDrivenRenderer::shutdownLightingPipelines()
 	{
+		const auto clearPassBindings = [&]()
+		{
+			if (m_lightPass != nullptr)
+			{
+				m_lightPass->setBindings({});
+			}
+			if (m_skyboxPass != nullptr)
+			{
+				m_skyboxPass->setBindings({});
+			}
+			if (m_velocityPass != nullptr)
+			{
+				m_velocityPass->setBindings({});
+			}
+		};
 		if (!m_renderer.hasRHIDevice())
 		{
+			m_gpuDrivenLightHdrPipeline = {};
+			m_gpuDrivenSkyboxPipeline = {};
+			m_gpuDrivenVelocityPipeline = {};
+			clearPassBindings();
 			return;
 		}
 		const auto destroyGraphicsPipeline = [&](PipelineHandle& handle)
@@ -17103,6 +17161,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		destroyGraphicsPipeline(m_gpuDrivenFinalColorPipeline);
 		destroyGraphicsPipeline(m_gpuDrivenVelocityPipeline);
 		destroyGraphicsPipeline(m_clusteredLightCullingPipeline);
+		clearPassBindings();
 	}
 
 	void GPUDrivenRenderer::updateOwnershipDiagnostics(uint32_t frameIndex,

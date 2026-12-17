@@ -1,17 +1,17 @@
 #include "GPUDrivenSkyPass.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenSkyPass::GPUDrivenSkyPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenSkyPass::GPUDrivenSkyPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -34,8 +34,8 @@ namespace demo
 
 	void GPUDrivenSkyPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr || context.passBindings == nullptr)
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+			|| context.passBindings == nullptr)
 		{
 			return;
 		}
@@ -49,7 +49,7 @@ namespace demo
 			return;
 		}
 
-		const PipelineHandle skyPipeline = m_renderer->getSkyPipelineHandle();
+		const PipelineHandle skyPipeline = m_bindings.skyPipeline;
 		if (skyPipeline.isNull())
 		{
 			return;
@@ -78,7 +78,7 @@ namespace demo
 		enc->setPipeline(skyPipeline);
 		// This pass does not sample the scene-colour / velocity / history slots, so it uses
 		// the table whose attachment-era slots are read-only substitutes.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable = bindings.lightingOpaqueInputArgumentTable;
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
 		if (context.cameraAllocValid)

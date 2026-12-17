@@ -1,18 +1,17 @@
 #include "GPUDrivenLightPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenLightPass::GPUDrivenLightPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenLightPass::GPUDrivenLightPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -50,7 +49,7 @@ namespace demo
 
 	void GPUDrivenLightPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr
+		if (context.commandBuffer == nullptr || context.executor == nullptr
 			|| context.transientAllocator == nullptr || context.passBindings == nullptr)
 		{
 			return;
@@ -88,7 +87,7 @@ namespace demo
 		});
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
-		const PipelineHandle lightPipeline = m_renderer->getGPUDrivenLightHdrPipelineHandle();
+		const PipelineHandle lightPipeline = m_bindings.lightPipeline;
 		if (lightPipeline.isNull())
 		{
 			context.commandBuffer->endEncoding();
@@ -100,7 +99,7 @@ namespace demo
 		// This pass renders into sceneColorHdr, so it uses the lighting-table copy whose
 		// scene-colour slot is a read-only substitute; fragmentHdrMain does not sample it.
 		const rhi::ArgumentTableHandle inputTable =
-			m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
+			context.passBindings->lightingOpaqueInputArgumentTable;
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
 		if (!context.cameraAllocValid)

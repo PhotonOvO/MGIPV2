@@ -4,19 +4,30 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
+	namespace rhi
+	{
+		class Device;
+	}
 
 	class GPUDrivenVelocityPass final : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenVelocityPass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			rhi::Device* device{nullptr};
+			PipelineHandle velocityPipeline{};
+		};
+
+		GPUDrivenVelocityPass() = default;
+		explicit GPUDrivenVelocityPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenVelocityPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 		mutable rhi::BufferHandle m_velBuf{};
 		mutable uint64_t m_velPendingFrame{0};
 		mutable bool m_velDone{false};

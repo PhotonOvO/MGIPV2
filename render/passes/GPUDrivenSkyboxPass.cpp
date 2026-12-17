@@ -1,18 +1,17 @@
 #include "GPUDrivenSkyboxPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <array>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenSkyboxPass::GPUDrivenSkyboxPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenSkyboxPass::GPUDrivenSkyboxPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -30,8 +29,7 @@ namespace demo
 
 	void GPUDrivenSkyboxPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
 			|| !context.params->debugOptions.enableIBL || context.params->frameTargets == nullptr
 			|| !context.cameraAllocValid || context.passBindings == nullptr)
 		{
@@ -40,8 +38,8 @@ namespace demo
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 
-		const GPUDrivenRenderer::ScreenPassTargets targets = m_renderer->getScreenColorDepthTargets();
-		const PipelineHandle skyboxPipeline = m_renderer->getGPUDrivenSkyboxPipelineHandle();
+		const ScreenPassTargets targets = bindings.screenColorDepthTargets;
+		const PipelineHandle skyboxPipeline = m_bindings.skyboxPipeline;
 		if (!targets.valid || skyboxPipeline.isNull())
 		{
 			return;
@@ -80,7 +78,7 @@ namespace demo
 		enc->setPipeline(skyboxPipeline);
 		// The scene-colour target is written here and never sampled, so it comes from the
 		// table whose attachment-era slots are read-only substitutes.
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getLightingOpaqueInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable = bindings.lightingOpaqueInputArgumentTable;
 		enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
 		// Point the lighting-scene set at this frame's transient camera allocation, then
