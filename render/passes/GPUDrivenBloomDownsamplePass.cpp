@@ -1,20 +1,20 @@
 #include "GPUDrivenBloomDownsamplePass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
 #include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenBloomDownsamplePass::GPUDrivenBloomDownsamplePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenBloomDownsamplePass::GPUDrivenBloomDownsamplePass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -48,8 +48,8 @@ namespace demo
 
 	void GPUDrivenBloomDownsamplePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr || context.transientAllocator == nullptr || !context.cameraAllocValid
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+			|| context.transientAllocator == nullptr || !context.cameraAllocValid
 			|| !context.params->debugOptions.enablePostProcessing
 			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)
 		{
@@ -71,29 +71,29 @@ namespace demo
 			float radius{1.0f};
 		};
 
-		const PipelineHandle downsamplePipeline = m_renderer->getBloomDownsamplePipelineHandle();
-		const PipelineHandle upsamplePipeline = m_renderer->getBloomUpsamplePipelineHandle();
+		const PipelineHandle downsamplePipeline = m_bindings.downsamplePipeline;
+		const PipelineHandle upsamplePipeline = m_bindings.upsamplePipeline;
 		// 3-level bloom (half/quarter/eighth) instead of 5: dropping the widest mips
 		// removes the very wide "dreamy" glow spread; the halo stays tight around highlights.
-		const std::array<BloomStep, 4> steps{
+		const std::array<BloomStep, kBloomDownsampleStepCount> steps{
 			BloomStep{
-				m_renderer->getBloomQuarterImage(), m_renderer->getBloomQuarterView(),
-				m_renderer->getBloomQuarterExtent(), m_renderer->getBloomHalfExtent(),
+				m_bindings.quarterTarget.image, m_bindings.quarterTarget.view,
+				m_bindings.quarterTarget.extent, m_bindings.halfTarget.extent,
 				kPassBloomQuarterHandle, downsamplePipeline, 5u, 0u, 1.0f
 			},
 			BloomStep{
-				m_renderer->getBloomEighthImage(), m_renderer->getBloomEighthView(),
-				m_renderer->getBloomEighthExtent(), m_renderer->getBloomQuarterExtent(),
+				m_bindings.eighthTarget.image, m_bindings.eighthTarget.view,
+				m_bindings.eighthTarget.extent, m_bindings.quarterTarget.extent,
 				kPassBloomEighthHandle, downsamplePipeline, 6u, 0u, 1.0f
 			},
 			BloomStep{
-				m_renderer->getBloomUpsampleQuarterImage(), m_renderer->getBloomUpsampleQuarterView(),
-				m_renderer->getBloomUpsampleQuarterExtent(), m_renderer->getBloomEighthExtent(),
+				m_bindings.upsampleQuarterTarget.image, m_bindings.upsampleQuarterTarget.view,
+				m_bindings.upsampleQuarterTarget.extent, m_bindings.eighthTarget.extent,
 				kPassBloomUpsampleQuarterHandle, upsamplePipeline, 6u, 13u, 1.0f
 			},
 			BloomStep{
-				m_renderer->getBloomOutputImage(), m_renderer->getBloomOutputView(),
-				m_renderer->getBloomOutputExtent(), m_renderer->getBloomUpsampleQuarterExtent(),
+				m_bindings.outputTarget.image, m_bindings.outputTarget.view,
+				m_bindings.outputTarget.extent, m_bindings.upsampleQuarterTarget.extent,
 				kPassBloomOutputHandle, upsamplePipeline, 5u, 18u, 1.0f
 			},
 		};
@@ -101,19 +101,19 @@ namespace demo
 		// Every step samples bloom slots (source / lower level). The opaque lighting table
 		// substitutes those slots with the G-buffer base colour, which fed jittered,
 		// render-resolution albedo into the bloom chain, so bind the table with the real views.
-		std::array<rhi::ArgumentTableHandle, 4> stepInputTables{};
+		const std::array<rhi::ArgumentTableHandle, kBloomDownsampleStepCount>& stepInputTables =
+			m_bindings.stepInputArgumentTables;
 		bool bloomStepTablesValid = true;
-		for (uint32_t step = 0; step < static_cast<uint32_t>(stepInputTables.size()); ++step)
+		for (const rhi::ArgumentTableHandle& stepTable : stepInputTables)
 		{
-			stepInputTables[step] = m_renderer->getBloomStepInputArgumentTable(context.frameIndex, step);
-			bloomStepTablesValid = bloomStepTablesValid && !stepInputTables[step].isNull();
+			bloomStepTablesValid = bloomStepTablesValid && !stepTable.isNull();
 		}
 		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
-		const rhi::Extent2D bloomHalfExtent = m_renderer->getBloomHalfExtent();
+		const PostProcessTarget& bloomHalfTarget = m_bindings.halfTarget;
 		bool bloomWritesAllLevelsThisFrame = !downsamplePipeline.isNull() && !upsamplePipeline.isNull()
 			&& bloomStepTablesValid && !sceneTable.isNull()
-			&& !m_renderer->getBloomHalfImage().isNull() && !m_renderer->getBloomHalfView().isNull()
-			&& bloomHalfExtent.width > 0u && bloomHalfExtent.height > 0u
+			&& !bloomHalfTarget.image.isNull() && !bloomHalfTarget.view.isNull()
+			&& bloomHalfTarget.extent.width > 0u && bloomHalfTarget.extent.height > 0u
 			&& !context.executor->getTextureRHIHandle(kPassBloomHalfHandle).isNull();
 		for (const BloomStep& step : steps)
 		{
@@ -187,7 +187,7 @@ namespace demo
 				.params4 = glm::vec4(0.0f),
 				.params5 = glm::vec4((context.params->debugOptions.enablePostProcessing
 					                     && context.params->debugOptions.enableTAA
-					                     && !m_renderer->getTAAResolvePipelineHandle().isNull())
+					                     && !m_bindings.temporal.taaResolvePipeline.isNull())
 					                     ? 1.0f
 					                     : 0.0f,
 					                     static_cast<float>(step.sourceIndex),

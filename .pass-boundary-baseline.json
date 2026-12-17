@@ -7,10 +7,9 @@
       "files": {}
     },
     "renderer_deref": {
-      "total": 197,
+      "total": 174,
       "files": {
         "render/passes/FlaxDDGIPass.cpp": 26,
-        "render/passes/GPUDrivenBloomDownsamplePass.cpp": 23,
         "render/passes/GPUDrivenDepthPrepass.cpp": 22,
         "render/passes/GPUDrivenGBufferPass.cpp": 20,
         "render/passes/GPUDrivenShadowAtlasPass.cpp": 17,
@@ -20,10 +19,9 @@
       }
     },
     "renderer_include": {
-      "total": 10,
+      "total": 9,
       "files": {
         "render/passes/FlaxDDGIPass.cpp": 1,
-        "render/passes/GPUDrivenBloomDownsamplePass.cpp": 1,
         "render/passes/GPUDrivenDepthPrepass.cpp": 1,
         "render/passes/GPUDrivenDepthPyramidPass.cpp": 1,
         "render/passes/GPUDrivenGBufferPass.cpp": 1,

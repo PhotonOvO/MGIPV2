@@ -84,6 +84,23 @@ namespace demo
 		PostProcessTemporalView temporal{};
 	};
 
+	inline constexpr uint32_t kBloomDownsampleStepCount = 4u;
+
+	// Explicit Bloom mip-chain target / PSO / per-step ArgumentTable / temporal
+	// binding bundle consumed by GPUDrivenBloomDownsamplePass.
+	struct BloomDownsamplePassBindings
+	{
+		PostProcessTarget halfTarget{};
+		PostProcessTarget quarterTarget{};
+		PostProcessTarget eighthTarget{};
+		PostProcessTarget upsampleQuarterTarget{};
+		PostProcessTarget outputTarget{};
+		rhi::PipelineHandle downsamplePipeline{};
+		rhi::PipelineHandle upsamplePipeline{};
+		std::array<rhi::ArgumentTableHandle, kBloomDownsampleStepCount> stepInputArgumentTables{};
+		PostProcessTemporalView temporal{};
+	};
+
 	// Explicit target / PSO / ArgumentTable / extent bundle shared by half-res
 	// two-stage (trace + denoise) screen-space compute passes (e.g. AO, SSR).
 	struct ScreenSpaceEffectView

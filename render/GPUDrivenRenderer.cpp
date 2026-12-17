@@ -7907,7 +7907,7 @@ namespace demo
 			.setMetalFxHistoryValid = [this](bool valid) { setMetalFxHistoryValid(valid); },
 		});
 		m_bloomPrefilterPass = std::make_unique<GPUDrivenBloomPrefilterPass>();
-		m_bloomDownsamplePass = std::make_unique<GPUDrivenBloomDownsamplePass>(this);
+		m_bloomDownsamplePass = std::make_unique<GPUDrivenBloomDownsamplePass>();
 		m_finalColorPass = std::make_unique<GPUDrivenFinalColorPass>();
 		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 #if !defined(__ANDROID__)
@@ -8120,6 +8120,7 @@ namespace demo
 		m_editorOccurrencePass.reset();
 #endif
 		m_finalColorPass.reset();
+		m_bloomDownsamplePass.reset();
 		m_bloomPrefilterPass.reset();
 		m_taaResolvePass.reset();
 		m_velocityPass.reset();
@@ -14636,6 +14637,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			m_bloomPrefilterPass->setBindings({});
 		}
+		if (m_bloomDownsamplePass != nullptr)
+		{
+			m_bloomDownsamplePass->setBindings({});
+		}
 		if (m_finalColorPass != nullptr)
 		{
 			m_finalColorPass->setBindings({});
@@ -17163,6 +17168,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		{
 			m_bloomPrefilterPass->setTemporalView(temporal);
 		}
+		if (m_bloomDownsamplePass != nullptr)
+		{
+			m_bloomDownsamplePass->setTemporalView(temporal);
+		}
 		if (m_finalColorPass != nullptr)
 		{
 			m_finalColorPass->setTemporalView(temporal);
@@ -17202,6 +17211,44 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				.inputArgumentTable = getBloomPrefilterInputArgumentTable(frameIndex),
 				.temporal = temporal,
 			});
+		}
+		if (m_bloomDownsamplePass != nullptr)
+		{
+			BloomDownsamplePassBindings bloomBindings{
+				.halfTarget = PostProcessTarget{
+					.image = getBloomHalfImage(),
+					.view = getBloomHalfView(),
+					.extent = getBloomHalfExtent(),
+				},
+				.quarterTarget = PostProcessTarget{
+					.image = getBloomQuarterImage(),
+					.view = getBloomQuarterView(),
+					.extent = getBloomQuarterExtent(),
+				},
+				.eighthTarget = PostProcessTarget{
+					.image = getBloomEighthImage(),
+					.view = getBloomEighthView(),
+					.extent = getBloomEighthExtent(),
+				},
+				.upsampleQuarterTarget = PostProcessTarget{
+					.image = getBloomUpsampleQuarterImage(),
+					.view = getBloomUpsampleQuarterView(),
+					.extent = getBloomUpsampleQuarterExtent(),
+				},
+				.outputTarget = PostProcessTarget{
+					.image = getBloomOutputImage(),
+					.view = getBloomOutputView(),
+					.extent = getBloomOutputExtent(),
+				},
+				.downsamplePipeline = getBloomDownsamplePipelineHandle(),
+				.upsamplePipeline = getBloomUpsamplePipelineHandle(),
+				.temporal = temporal,
+			};
+			for (uint32_t step = 0u; step < kBloomDownsampleStepCount; ++step)
+			{
+				bloomBindings.stepInputArgumentTables[step] = getBloomStepInputArgumentTable(frameIndex, step);
+			}
+			m_bloomDownsamplePass->setBindings(bloomBindings);
 		}
 		if (m_finalColorPass != nullptr)
 		{
@@ -17469,6 +17516,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			if (m_bloomPrefilterPass != nullptr)
 			{
 				m_bloomPrefilterPass->setBindings({});
+			}
+			if (m_bloomDownsamplePass != nullptr)
+			{
+				m_bloomDownsamplePass->setBindings({});
 			}
 			if (m_finalColorPass != nullptr)
 			{
