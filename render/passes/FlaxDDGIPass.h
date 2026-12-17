@@ -21,25 +21,69 @@
 #include "../Pass.h"
 
 #include <array>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace demo
 {
-class GPUDrivenRenderer;
+class AccelerationStructureManager;
+class GlobalSDFPass;
 class GlobalSurfaceAtlasPass;
 struct DebugPassOptions;
+
+namespace shaderio
+{
+struct FlaxDDGIRadianceSource;
+}
+
+// Explicit narrow view of the owner-side state the Flax DDGI pass consumes.
+// The frame owner keeps the referenced objects alive for the pass lifetime and
+// refreshes the per-frame value fields before execution.
+struct FlaxDDGIView
+{
+  FlaxDDGIResources* flaxResources{nullptr}; // non-owning
+  const DDGIConfig* config{nullptr};
+  const std::vector<DDGICascadeDesc>* cascadeDescs{nullptr};
+  const GlobalSDFPass* sdfPass{nullptr};
+  const GlobalSurfaceAtlasPass* atlasPass{nullptr};
+  const AccelerationStructureManager* asManager{nullptr};
+  const std::vector<shaderio::FlaxDDGIRadianceSource>* radianceSources{nullptr};
+  rhi::TextureViewHandle iblEnvironmentView{};
+  glm::vec3 lastCameraPosition{0.0f};
+  glm::vec3 cachedLightDirection{0.0f};
+  glm::vec3 cachedLightColor{0.0f};
+  float iblEnvironmentIntensity{0.0f};
+  bool iblEnvironmentEnabled{false};
+};
 
 class FlaxDDGIPass : public ComputePassNode
 {
 public:
-  explicit FlaxDDGIPass(GPUDrivenRenderer* renderer);
+  struct Bindings
+  {
+    FlaxDDGIView view{};
+    // Owner-side predicate and side-effect callbacks the pass cannot own.
+    std::function<bool()> isFlaxStyleDDGIRequested{};
+    std::function<uint64_t(rhi::TextureViewHandle)> registerDebugTexture{};
+    std::function<void(uint64_t)> unregisterDebugTexture{};
+    std::function<void()> noteSubstituteSuppressed{};
+    std::function<void()> noteSubstituteExecuted{};
+    std::function<void()> disarmFlaxSingleStep{};
+  };
+
+  FlaxDDGIPass() = default;
+  explicit FlaxDDGIPass(Bindings bindings);
   ~FlaxDDGIPass() override = default;
+
+  void setBindings(Bindings bindings) { m_bindings = std::move(bindings); }
+  void setView(FlaxDDGIView view) { m_bindings.view = view; }
 
   [[nodiscard]] const char* getName() const override { return "FlaxDDGIPass"; }
   [[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
   void execute(const PassContext& context) const override;
 
-  // Call after FlaxDDGIResources are initialized (once, from GPUDrivenRenderer).
+  // Call after FlaxDDGIResources are initialized (once, from the frame owner).
   void initResources(rhi::Device& device, uint32_t frameCount);
 
   // Call when FlaxDDGIResources are being deinitialized.
@@ -59,7 +103,7 @@ public:
     return (parity & 1u) == 0u ? m_probesIrradianceViewA : m_probesIrradianceViewB;
   }
   // A314: the frame serial is an explicit input, so this predicate no longer reads it
-  // back off GPUDrivenRenderer (it is evaluated outside pass execution, see
+  // back off the frame owner (it is evaluated outside pass execution, see
   // tools/check_pass_boundary.py).
   [[nodiscard]] FlaxGIOutputSnapshot getLightingOutputSnapshot(
     const DebugPassOptions& debugOptions, uint64_t temporalFrameCounter) const;
@@ -76,7 +120,7 @@ public:
   [[nodiscard]] FlaxGIDebugViewSet getDebugViewSet() const;
 
 private:
-  GPUDrivenRenderer* m_renderer{nullptr};
+  Bindings m_bindings{};
   FlaxDDGIResources* m_flaxResources{nullptr}; // non-owning pointer
   rhi::Device* m_device{nullptr};
   mutable bool m_pipelinesCreated{false};

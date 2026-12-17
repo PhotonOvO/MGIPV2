@@ -3,15 +3,21 @@
 #include "../EmbeddedShaderLibrary.h"
 
 #include "../FlaxDDGIResources.h"
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
 #include "../ArgumentTables.h"
+#include "../DDGIConfig.h"
+#include "../ShaderInterop.h"
+#include "../rt/AccelerationStructureManager.h"
 #include "GlobalSDFPass.h"
 #include "GlobalSurfaceAtlasPass.h"
+#include "../../common/logger.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <span>
 
 #ifdef USE_SLANG
 #include "_autogen/ddgi_flax_classify.slang.h"
@@ -209,18 +215,19 @@ void recordBufferWriteDependency(
 }
 } // namespace
 
-FlaxDDGIPass::FlaxDDGIPass(GPUDrivenRenderer* renderer)
-  : m_renderer(renderer)
+FlaxDDGIPass::FlaxDDGIPass(Bindings bindings)
+  : m_bindings(std::move(bindings))
 {
 }
 
 void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 {
   shutdownResources();
-  if (!m_renderer) return;
+  const FlaxDDGIView& view = m_bindings.view;
+  if (view.flaxResources == nullptr) return;
 
   m_device = &device;
-  m_flaxResources = &m_renderer->getFlaxDDGIResources();
+  m_flaxResources = view.flaxResources;
 
   if (!m_flaxResources->isInitialized())
   {
@@ -230,7 +237,7 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
     return;
   }
 
-  const GlobalSDFPass* sdfPass = m_renderer->getGlobalSDFPass();
+  const GlobalSDFPass* sdfPass = view.sdfPass;
   if (sdfPass == nullptr || sdfPass->getVolume().sdfTexture.isNull())
   {
     LOGE("FlaxDDGIPass::initResources requires an initialized Global SDF volume");
@@ -505,7 +512,7 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 	if(sdfSampler.isNull()) sdfSampler = m_fallbackSampler;
 	ASSERT(!sdfSampler.isNull(), "Flax DDGI SDF sampler must be valid");
 
-	GlobalSurfaceAtlasPass* atlasPass = m_renderer->getSurfaceAtlasPass();
+	const GlobalSurfaceAtlasPass* atlasPass = view.atlasPass;
 	if(atlasPass != nullptr && atlasPass->isInitialized())
 	{
 		m_atlasDepthView = createTextureView(
@@ -572,11 +579,11 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 		{
 			writeTextureRO(traceRaysTable, 11, m_traceAlbedoView);
 		}
-		if(m_renderer->getIBLEnvironmentView().isNull())
+		if(view.iblEnvironmentView.isNull())
 			writeTextureRO(traceRaysTable, 12, m_probesIrradianceViewA);
 		else
 			writeTextureSampled(
-				traceRaysTable, 12, m_renderer->getIBLEnvironmentView());
+				traceRaysTable, 12, view.iblEnvironmentView);
 		writeCombinedTextureRO(
 			traceRaysTable, 13, m_probesDataView, m_fallbackSampler);
 		writeCombinedTextureRO(
@@ -756,7 +763,8 @@ void FlaxDDGIPass::initResources(rhi::Device& device, uint32_t frameCount)
 #endif
 
   m_pipelinesCreated = true;
-  m_debugTextureId = m_renderer->registerDebugTexture(m_debugAtlasView);
+  m_debugTextureId = m_bindings.registerDebugTexture
+    ? m_bindings.registerDebugTexture(m_debugAtlasView) : 0u;
 
   LOGI("FlaxDDGIPass initialized: %u cascades, %u max probes, %u max batches, 7 pipelines + debug atlas",
        m_flaxResources->getCascadeCount(),
@@ -787,9 +795,10 @@ void FlaxDDGIPass::shutdownResources()
     return;
   }
 
-  if(m_debugTextureId != 0 && m_renderer != nullptr)
+  if(m_debugTextureId != 0)
   {
-    m_renderer->unregisterDebugTexture(m_debugTextureId);
+    if(m_bindings.unregisterDebugTexture)
+      m_bindings.unregisterDebugTexture(m_debugTextureId);
     m_debugTextureId = 0;
   }
 
@@ -884,7 +893,7 @@ PassNode::HandleSlice<PassResourceDependency> FlaxDDGIPass::getDependencies() co
 FlaxGISpatialSnapshot FlaxDDGIPass::captureSpatialSnapshot() const
 {
   FlaxGISpatialSnapshot snapshot{};
-  if(m_renderer == nullptr || m_flaxResources == nullptr)
+  if(m_bindings.view.cascadeDescs == nullptr || m_flaxResources == nullptr)
   {
     return snapshot;
   }
@@ -896,7 +905,7 @@ FlaxGISpatialSnapshot FlaxDDGIPass::captureSpatialSnapshot() const
     return snapshot;
   }
 
-  const auto& cascades = m_renderer->getFlaxDDGICascadeDescs();
+  const auto& cascades = *m_bindings.view.cascadeDescs;
   const auto& probesPerCascade = m_flaxResources->getProbesPerCascade();
   if(cascades.size() < cascadeCount || probesPerCascade.size() < cascadeCount)
   {
@@ -936,13 +945,13 @@ FlaxGISpatialSnapshot FlaxDDGIPass::captureSpatialSnapshot() const
 // Build FlaxDDGIData from renderer state while sourcing all sampling-space
 // fields from the snapshot that will be published with the output atlas.
 static shaderio::FlaxDDGIData buildFlaxDDGIData(
-  const GPUDrivenRenderer& renderer,
+  const FlaxDDGIView& view,
   const FlaxGISpatialSnapshot& spatialSnapshot)
 {
-  const auto& config = renderer.getDDGIConfig();
-  const auto& cascades = renderer.getFlaxDDGICascadeDescs();
+  const DDGIConfig& config = *view.config;
+  const std::vector<DDGICascadeDesc>* cascadeDescs = view.cascadeDescs;
   const glm::vec3 viewPos = spatialSnapshot.cascadeCount == 0u
-    ? renderer.getFlaxLastCameraPosition()
+    ? view.lastCameraPosition
     : glm::vec3{
         spatialSnapshot.cascades[0].blendOrigin[0],
         spatialSnapshot.cascades[0].blendOrigin[1],
@@ -963,12 +972,12 @@ static shaderio::FlaxDDGIData buildFlaxDDGIData(
   ddgi.fallbackIrradiance = shaderio::vec4{config.fallbackIrradiance.x, config.fallbackIrradiance.y, config.fallbackIrradiance.z, config.fallbackIrradiance.w};
 
   ddgi.environmentParams = shaderio::vec4{
-    renderer.isIBLEnvironmentEnabledForFlax() ? 1.0f : 0.0f,
-    renderer.getIBLEnvironmentIntensityForFlax(), 0.0f, 0.0f};
+    view.iblEnvironmentEnabled ? 1.0f : 0.0f,
+    view.iblEnvironmentIntensity, 0.0f, 0.0f};
 
   // Populate SDF bounds from GlobalSDFPass volume
   {
-    auto* sdfPass = renderer.getGlobalSDFPass();
+    const GlobalSDFPass* sdfPass = view.sdfPass;
     if (sdfPass)
     {
       const auto& vol = sdfPass->getVolume();
@@ -986,19 +995,20 @@ static shaderio::FlaxDDGIData buildFlaxDDGIData(
 
   // Populate scene light direction/color from renderer cache
   {
-	const glm::vec3& lightDir = renderer.getCachedLightDirection();
-	const glm::vec3& lightColor = renderer.getCachedLightColor();
+	const glm::vec3& lightDir = view.cachedLightDirection;
+	const glm::vec3& lightColor = view.cachedLightColor;
 	ddgi.sceneLightDirection = shaderio::vec4{lightDir.x, lightDir.y, lightDir.z, 0.0f};
 	ddgi.sceneLightColor = shaderio::vec4{lightColor.x, lightColor.y, lightColor.z, 0.0f};
   }
 
-  const auto& radianceSources = renderer.getFlaxRadianceSources();
+  const size_t radianceSourceTotal = view.radianceSources != nullptr
+    ? view.radianceSources->size() : 0u;
   const uint32_t radianceSourceCount = static_cast<uint32_t>(std::min<size_t>(
-    radianceSources.size(), static_cast<size_t>(shaderio::LFlaxDDGIMaxRadianceSources)));
+    radianceSourceTotal, static_cast<size_t>(shaderio::LFlaxDDGIMaxRadianceSources)));
   ddgi.radianceSourceParams = shaderio::uvec4{radianceSourceCount, 0u, 0u, 0u};
   for (uint32_t sourceIndex = 0; sourceIndex < radianceSourceCount; ++sourceIndex)
   {
-    ddgi.radianceSources[sourceIndex] = radianceSources[sourceIndex];
+    ddgi.radianceSources[sourceIndex] = (*view.radianceSources)[sourceIndex];
   }
 
   for (uint32_t c = 0; c < ddgi.probesCounts.w; ++c)
@@ -1014,9 +1024,9 @@ static shaderio::FlaxDDGIData buildFlaxDDGIData(
     ddgi.probesScrollOffsets[c] = shaderio::ivec4{
       publishedCascade.scrollOffset[0], publishedCascade.scrollOffset[1],
       publishedCascade.scrollOffset[2], 0};
-    if(c < cascades.size())
+    if(cascadeDescs != nullptr && c < cascadeDescs->size())
     {
-      const DDGICascadeDesc& cascade = cascades[c];
+      const DDGICascadeDesc& cascade = (*cascadeDescs)[c];
       ddgi.probesScrollDeltas[c] = shaderio::ivec4{
         cascade.scrollDelta.x, cascade.scrollDelta.y, cascade.scrollDelta.z, 0};
     }
@@ -1030,9 +1040,11 @@ void FlaxDDGIPass::writeFlaxDDGIDataToBuffer(
   const std::array<uint32_t, FlaxDDGIResources::kMaxCascades>& cascadeBudgets) const
 {
 	if(frameIndex >= m_ddgiUniformBuffers.size() || m_device == nullptr) return;
-	shaderio::FlaxDDGIData ddgi = buildFlaxDDGIData(*m_renderer, spatialSnapshot);
+	const FlaxDDGIView& view = m_bindings.view;
+	if(view.config == nullptr) return;
+	shaderio::FlaxDDGIData ddgi = buildFlaxDDGIData(view, spatialSnapshot);
 	const uint32_t cascadeCount = m_flaxResources->getCascadeCount();
-	const uint32_t globalBudget = m_renderer->getDDGIConfig().maxUpdatedProbesPerFrame;
+	const uint32_t globalBudget = view.config->maxUpdatedProbesPerFrame;
 	for(uint32_t cascadeIndex = 0; cascadeIndex < cascadeCount; ++cascadeIndex)
 	{
 		const uint32_t updateOffset = cascadeIndex < m_probeUpdateOffsets.size()
@@ -1050,7 +1062,10 @@ void FlaxDDGIPass::writeFlaxDDGIDataToBuffer(
 bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions,
                                          uint64_t temporalFrameCounter) const
 {
-  if(!isReady() || m_frameCount == 0u || !m_renderer->isFlaxStyleDDGIRequested()
+  const FlaxDDGIView& view = m_bindings.view;
+  if(!isReady() || m_frameCount == 0u
+     || !m_bindings.isFlaxStyleDDGIRequested || !m_bindings.isFlaxStyleDDGIRequested()
+     || view.config == nullptr || view.cascadeDescs == nullptr
      || m_flaxResources->getCascadeCount() == 0u
      || m_flaxResources->getMaxProbesPerCascade() == 0u)
   {
@@ -1059,7 +1074,7 @@ bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions,
 
   const bool runToStageRequested = isNewFlaxGIDebugRequest(
     debugOptions.flaxGIRunToStageRequestId, m_consumedRunToStageRequestId);
-  const DDGIConfig& config = m_renderer->getDDGIConfig();
+  const DDGIConfig& config = *view.config;
   if(config.flaxGIFreeze && !config.flaxGISingleStep && !runToStageRequested)
   {
     return false;
@@ -1075,14 +1090,15 @@ bool FlaxDDGIPass::plansFullOutputUpdate(const DebugPassOptions& debugOptions,
     || config.flaxGISingleStep || runToStageRequested
     || !m_outputState.publishedSnapshot().isValid();
   return buildFlaxGICascadeSchedule(
-    config, m_renderer->getFlaxDDGICascadeDescs(),
+    config, *view.cascadeDescs,
     temporalFrameCounter, m_flaxResources->getCascadeCount(),
     m_flaxResources->getMaxProbesPerCascade(), forceUpdate).hasUpdates();
 }
 
 bool FlaxDDGIPass::hasPendingReset(const DebugPassOptions& debugOptions) const
 {
-  return isReady() && m_renderer->isFlaxStyleDDGIRequested() &&
+  return isReady() && m_bindings.isFlaxStyleDDGIRequested
+    && m_bindings.isFlaxStyleDDGIRequested() &&
     (m_runtimeResetRequested ||
      isNewFlaxGIDebugRequest(
        debugOptions.flaxGIResetRequestId, m_consumedResetRequestId));
@@ -1309,26 +1325,31 @@ void FlaxDDGIPass::maybeRecordTraceReadback(rhi::CommandBuffer& cmd, const Debug
 
 void FlaxDDGIPass::execute(const PassContext& context) const
 {
-  if (!m_renderer || !m_device || !m_flaxResources || !m_flaxResources->isInitialized()
+  const FlaxDDGIView& view = m_bindings.view;
+  if (!m_device || !m_flaxResources || !m_flaxResources->isInitialized()
+      || view.config == nullptr || view.cascadeDescs == nullptr
+      || !m_bindings.isFlaxStyleDDGIRequested
       || !m_pipelinesCreated || m_frameCount == 0u || context.commandBuffer == nullptr
       || context.passBindings == nullptr)
   {
     return;
   }
 
-  if (!m_renderer->isFlaxStyleDDGIRequested())
+  if (!m_bindings.isFlaxStyleDDGIRequested())
     return;
 
   // RTGI and Reference PT fully replace Flax DDGI; skip the pass when either is active.
   if ((context.rtSchedule != nullptr && context.rtSchedule->entryCount > 0u)
       || (context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference))
   {
-    m_renderer->noteSubstituteSuppressed(RTSubstituteWork::flaxDDGI);
+    if (m_bindings.noteSubstituteSuppressed)
+      m_bindings.noteSubstituteSuppressed();
     return;
   }
-  m_renderer->noteSubstituteExecuted(RTSubstituteWork::flaxDDGI);
+  if (m_bindings.noteSubstituteExecuted)
+    m_bindings.noteSubstituteExecuted();
 
-  const DDGIConfig& ddgiConfig = m_renderer->getDDGIConfig();
+  const DDGIConfig& ddgiConfig = *view.config;
   const DebugPassOptions defaultDebugOptions{};
   const DebugPassOptions& debugOptions = context.params != nullptr
     ? context.params->debugOptions : defaultDebugOptions;
@@ -1352,7 +1373,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   const bool forceUpdate = resetRequested || ddgiConfig.flaxGISingleStep
     || runToStageRequested || !m_outputState.publishedSnapshot().isValid();
   const FlaxGICascadeSchedule cascadeSchedule = buildFlaxGICascadeSchedule(
-    ddgiConfig, m_renderer->getFlaxDDGICascadeDescs(), sourceFrame,
+    ddgiConfig, *view.cascadeDescs, sourceFrame,
     cascadeCount, totalProbes, forceUpdate);
   if(updateRequested && !cascadeSchedule.hasUpdates() && !resetRequested)
     return;
@@ -1502,11 +1523,11 @@ void FlaxDDGIPass::execute(const PassContext& context) const
   m_debugSnapshot.totalProbes = totalProbes;
   m_debugSnapshot.raysPerProbe = ddgiConfig.raysPerProbe;
   m_debugSnapshot.surfaceAtlasSampledByTrace = false;
-  const auto& cascadeDescs = m_renderer->getFlaxDDGICascadeDescs();
+  const auto& cascadeDescs = *view.cascadeDescs;
   const float probeSpacing = cascadeDescs.empty()
     ? ddgiConfig.probeSpacing : cascadeDescs[0].probeSpacing;
   float sdfVoxelSize = 0.0f;
-  if(const GlobalSDFPass* sdfPass = m_renderer->getGlobalSDFPass())
+  if(const GlobalSDFPass* sdfPass = view.sdfPass)
   {
     sdfVoxelSize = sdfPass->getVolume().voxelSize;
   }
@@ -1630,8 +1651,8 @@ void FlaxDDGIPass::execute(const PassContext& context) const
       }
     }
     }
-    if (ddgiConfig.flaxGISingleStep)
-      m_renderer->disarmFlaxSingleStep();
+    if (ddgiConfig.flaxGISingleStep && m_bindings.disarmFlaxSingleStep)
+      m_bindings.disarmFlaxSingleStep();
   };
 
   const auto stopAfter = [&](FlaxGIDebugStage stage, bool readbackAvailable)
@@ -1774,17 +1795,18 @@ void FlaxDDGIPass::execute(const PassContext& context) const
     cmd.beginEvent("DDGI.TraceRays");
     {
       bool rtEncoded = false;
-      const auto& rtConfig = m_renderer->getDDGIConfig();
-      const auto& asManager = m_renderer->getASManager();
+      const DDGIConfig& rtConfig = ddgiConfig;
+      const AccelerationStructureManager* asManager = view.asManager;
       const bool useRTPath = rtConfig.flaxGIHardwareRayTracing || rtConfig.flaxGIHardwareRTMatchSDF;
-      if(useRTPath && asManager.isValid() && !m_traceRaysRTPipeline.isNull()
+      if(useRTPath && asManager != nullptr && asManager->isValid()
+         && !m_traceRaysRTPipeline.isNull()
          && frameCascadeIndex < m_traceRaysRTSrvTables.size())
       {
         rhi::SamplerHandle rtSdfSampler = m_fallbackSampler;
-        if(const auto* sdfPass = m_renderer->getGlobalSDFPass())
+        if(const auto* sdfPass = view.sdfPass)
           if(!sdfPass->getMeshSDFSampler().isNull()) rtSdfSampler = sdfPass->getMeshSDFSampler();
-        const rhi::TextureViewHandle envView = m_renderer->getIBLEnvironmentView().isNull()
-          ? m_probesIrradianceViewA : m_renderer->getIBLEnvironmentView();
+        const rhi::TextureViewHandle envView = view.iblEnvironmentView.isNull()
+          ? m_probesIrradianceViewA : view.iblEnvironmentView;
 
         const std::array<rhi::ArgumentWrite, 9> srvWrites{{
           {.binding = 0,  .type = rhi::ArgumentType::sampledTexture,        .textureView = m_probesDataView},
@@ -1795,7 +1817,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
           {.binding = 7,  .type = rhi::ArgumentType::sampledTexture,        .textureView = m_probesDataView},
           {.binding = 8,  .type = rhi::ArgumentType::sampledTexture,        .textureView = m_probesDistanceViewA},
           {.binding = 9,  .type = rhi::ArgumentType::sampledTexture,        .textureView = m_probesIrradianceViewA},
-          {.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = asManager.getTLAS()},
+          {.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = asManager->getTLAS()},
         }};
         const std::array<rhi::ArgumentWrite, 2> uavWrites{{
           {.binding = 0, .type = rhi::ArgumentType::storageBuffer,  .buffer = m_flaxResources->getActiveProbes(cascadeIndex)},
@@ -1812,7 +1834,7 @@ void FlaxDDGIPass::execute(const PassContext& context) const
         m_device->updateArgumentTable(m_traceRaysRTUavTables[frameCascadeIndex], uavWrites);
         m_device->updateArgumentTable(m_traceRaysRTSamplerTables[frameCascadeIndex], smpWrites);
 
-        asManager.bindResidency(cmd);
+        asManager->bindResidency(cmd);
         const uint32_t rtCascadeCBV[4] = {cascadeIndex, 0u, 0u, 0u};
         updateEncoder->setPipeline(
           rtConfig.flaxGIHardwareRTMatchSDF ? m_traceRaysMatchPipeline : m_traceRaysRTPipeline);

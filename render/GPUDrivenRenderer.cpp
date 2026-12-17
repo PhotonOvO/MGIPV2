@@ -7972,7 +7972,21 @@ namespace demo
 			.getPublishedOutputSelection = [this]() { return getFlaxDDGIPublishedOutputSelection(); },
 		});
 		syncDDGIDebugPassBindings();
-		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
+		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(FlaxDDGIPass::Bindings{
+			.isFlaxStyleDDGIRequested = [this]() { return isFlaxStyleDDGIRequested(); },
+			.registerDebugTexture = [this](rhi::TextureViewHandle view)
+			{
+				return static_cast<uint64_t>(registerDebugTexture(view));
+			},
+			.unregisterDebugTexture = [this](uint64_t textureId)
+			{
+				unregisterDebugTexture(textureId);
+			},
+			.noteSubstituteSuppressed = [this]() { noteSubstituteSuppressed(RTSubstituteWork::flaxDDGI); },
+			.noteSubstituteExecuted = [this]() { noteSubstituteExecuted(RTSubstituteWork::flaxDDGI); },
+			.disarmFlaxSingleStep = [this]() { disarmFlaxSingleStep(); },
+		});
+		syncFlaxDDGIPassBindings();
 		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(GPUDrivenForwardPass::Bindings{
 			.ensurePersistentIndirectStream = [this](uint32_t frameIndex, uint32_t requiredDrawCount)
 			{
@@ -8930,6 +8944,7 @@ namespace demo
 			                              &m_sceneMeshPool,
 			                              &m_sceneResources);
 		}
+		syncFlaxDDGIPassBindings();
 		m_flaxDDGIPass->initResources(
 			getRHIDevice(), getFrameSlotCount());
 		if (m_ddgiDebugPass != nullptr)
@@ -17635,6 +17650,29 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncFlaxDDGIPassBindings()
+	{
+		if (m_flaxDDGIPass == nullptr)
+		{
+			return;
+		}
+		m_flaxDDGIPass->setView(FlaxDDGIView{
+			.flaxResources = &m_flaxDDGIResources,
+			.config = &m_ddgiConfig,
+			.cascadeDescs = &m_flaxDDGICascades,
+			.sdfPass = m_globalSDFPass.get(),
+			.atlasPass = &m_surfaceAtlasPass,
+			.asManager = &m_asManager,
+			.radianceSources = &m_flaxRadianceSources,
+			.iblEnvironmentView = getIBLEnvironmentView(),
+			.lastCameraPosition = m_flaxLastCameraPosition,
+			.cachedLightDirection = m_cachedLightDirection,
+			.cachedLightColor = m_cachedLightColor,
+			.iblEnvironmentIntensity = getIBLEnvironmentIntensityForFlax(),
+			.iblEnvironmentEnabled = isIBLEnvironmentEnabledForFlax(),
+		});
+	}
+
 	void GPUDrivenRenderer::refreshPassBindings(uint32_t frameIndex)
 	{
 		m_passBindings.cameraArgumentTable = getCameraArgumentTable(frameIndex);
@@ -17659,6 +17697,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		syncDDGIDebugPassBindings();
 		syncSHaRCResolvePassBindings();
 		syncRTGITracePassBindings(frameIndex);
+		syncFlaxDDGIPassBindings();
 	}
 
 	void GPUDrivenRenderer::syncLightingPassBindings()
