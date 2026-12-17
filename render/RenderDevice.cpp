@@ -73,25 +73,7 @@ namespace demo
 			{{0.05F, 0.0F}, {-0.05F, 0.0F}, {0.0F, -0.05F}, {0.0F, 0.05F}});
 
 		constexpr uint32_t kPerFrameTransientAllocatorSize = 4u << 20;
-		constexpr uint32_t kLightPassTextureCount = kPackedGBufferTargetCount + 18u;
-		constexpr uint32_t kLightPassDepthTextureIndex = kPackedGBufferTargetCount;
-		constexpr uint32_t kLightPassSceneColorHdrIndex = kPackedGBufferTargetCount + 1u;
-		constexpr uint32_t kLightPassBloomHalfIndex = kPackedGBufferTargetCount + 2u;
-		constexpr uint32_t kLightPassBloomQuarterIndex = kPackedGBufferTargetCount + 3u;
-		constexpr uint32_t kLightPassVelocityIndex = kPackedGBufferTargetCount + 4u;
-		constexpr uint32_t kLightPassHistoryReadIndex = kPackedGBufferTargetCount + 5u;
-		constexpr uint32_t kLightPassHistoryWriteIndex = kPackedGBufferTargetCount + 6u;
-		constexpr uint32_t kLightPassIBLEnvironmentIndex = kPackedGBufferTargetCount + 7u;
-		constexpr uint32_t kLightPassAOIndex = kPackedGBufferTargetCount + 8u;
-		constexpr uint32_t kLightPassSSRIndex = kPackedGBufferTargetCount + 9u;
-		constexpr uint32_t kLightPassBloomEighthIndex = kPackedGBufferTargetCount + 10u;
-		constexpr uint32_t kLightPassBloomSixteenthIndex = kPackedGBufferTargetCount + 11u;
-		constexpr uint32_t kLightPassBloomThirtySecondIndex = kPackedGBufferTargetCount + 12u;
-		constexpr uint32_t kLightPassBloomUpsampleSixteenthIndex = kPackedGBufferTargetCount + 13u;
-		constexpr uint32_t kLightPassBloomUpsampleEighthIndex = kPackedGBufferTargetCount + 14u;
-		constexpr uint32_t kLightPassBloomUpsampleQuarterIndex = kPackedGBufferTargetCount + 15u;
-		constexpr uint32_t kLightPassBloomOutputIndex = kPackedGBufferTargetCount + 16u;
-		constexpr uint32_t kLightPassColorGradingLutIndex = kPackedGBufferTargetCount + 17u;
+		constexpr uint32_t kGBufferColorTargetCount = 3u;
 		constexpr uint32_t kLightCoarseCullingThreadCount = 64;
 		constexpr uint32_t kTestPointLightCount = 128;
 		constexpr const char* kDefaultIBLEnvironmentPath = "resources/environment/lilienstein_4k.ktx2";
@@ -630,20 +612,6 @@ namespace demo
 		return static_cast<rhi::ResourceVisibility>(static_cast<uint32_t>(stages));
 	}
 
-	[[nodiscard]] rhi::TextureAspect sceneDepthTextureAspect(rhi::TextureFormat format)
-	{
-		switch (format)
-		{
-		case rhi::TextureFormat::d24UnormS8:
-		case rhi::TextureFormat::d32SfloatS8:
-			return rhi::TextureAspect::depthStencil;
-		case rhi::TextureFormat::d16Unorm:
-		case rhi::TextureFormat::d32Sfloat:
-		default:
-			return rhi::TextureAspect::depth;
-		}
-	}
-
 	static bool extentChanged(rhi::Extent2D a, rhi::Extent2D b)
 	{
 		return a.width != b.width || a.height != b.height;
@@ -1003,7 +971,6 @@ namespace demo
 		// Destroy Vulkan objects that are not managed by smart pointers
 		m_device.gpuCullingArgumentTables.clear();
 		m_device.shadowCullingArgumentTables.clear();
-		destroyPassGpuProfileResources();
 		destroySceneLightBuffers();
 		destroyIBLResources();
 		// Per-frame argument tables already destroyed by destroyArgumentTablesAndLayouts() above
@@ -1194,107 +1161,14 @@ namespace demo
 		return m_swapchainDependent.sceneTargets.outputView;
 	}
 
-	RuntimeProfileSnapshot RenderDevice::getRuntimeProfileSnapshot() const
+	void RenderDevice::syncViewportSize(rhi::Extent2D viewportSize)
 	{
-		RuntimeProfileSnapshot snapshot{};
-		static constexpr size_t kMaxReasonableProfilePassCount = 256;
-		const size_t safePassCount = std::min({
-			m_passGpuProfile.passNames.size(),
-			m_passGpuProfile.latestCpuPassDurationsMs.size(),
-			m_passGpuProfile.latestPassDurationsMs.size(),
-			kMaxReasonableProfilePassCount,
-		});
-
-		snapshot.passNames.assign(m_passGpuProfile.passNames.begin(),
-		                          m_passGpuProfile.passNames.begin() + static_cast<ptrdiff_t>(safePassCount));
-		snapshot.cpuPassDurationsMs.assign(m_passGpuProfile.latestCpuPassDurationsMs.begin(),
-		                                   m_passGpuProfile.latestCpuPassDurationsMs.begin() + static_cast<ptrdiff_t>(
-			                                   safePassCount));
-		snapshot.gpuPassDurationsMs.assign(m_passGpuProfile.latestPassDurationsMs.begin(),
-		                                   m_passGpuProfile.latestPassDurationsMs.begin() + static_cast<ptrdiff_t>(
-			                                   safePassCount));
-		snapshot.gpuValid = m_passGpuProfile.latestValid;
-		return snapshot;
-	}
-
-	bool RenderDevice::renderWithPassExecutor(
-		const RenderParams& params,
-		PassExecutor& passExecutor,
-		const FrameSlotReadyCallback& onFrameSlotReady)
-	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.RenderWithPassExecutor");
-		FrameContext frame{};
+		if (viewportSize.width > 0 && viewportSize.height > 0
+			&& (viewportSize.width != m_swapchainDependent.viewportSize.width
+				|| viewportSize.height != m_swapchainDependent.viewportSize.height))
 		{
-			demo::profiling::ScopedCpuRange rendererPreRecordRange("RendererPreRecord");
-
-			{
-				demo::profiling::ScopedCpuRange profileSetupRange("RendererPreRecord.ProfileSetup");
-				if (m_passGpuProfile.passNames.size() != passExecutor.getPassCount())
-				{
-					createPassGpuProfileResources(passExecutor);
-				}
-				else
-				{
-					bool needsProfileRebuild = false;
-					for (size_t passIndex = 0; passIndex < passExecutor.getPassCount(); ++passIndex)
-					{
-						const PassNode* pass = passExecutor.getPass(passIndex);
-						const char* passName = pass != nullptr ? pass->getName() : "Unknown";
-						if (m_passGpuProfile.passNames[passIndex] != passName)
-						{
-							needsProfileRebuild = true;
-							break;
-						}
-					}
-					if (needsProfileRebuild)
-					{
-						createPassGpuProfileResources(passExecutor);
-					}
-				}
-			}
-
-			{
-				demo::profiling::ScopedCpuRange resizeCheckRange("RendererPreRecord.ResizeCheck");
-				if (params.viewportSize.width > 0 && params.viewportSize.height > 0
-					&& (params.viewportSize.width != m_swapchainDependent.viewportSize.width
-						|| params.viewportSize.height != m_swapchainDependent.viewportSize.height))
-				{
-					resize(params.viewportSize);
-				}
-			}
-
-			if (!prepareFrameResources(frame))
-				return false;
-
-			ASSERT(frame.isValid(), "prepareFrameResources must produce a valid FrameContext");
-			ASSERT(frame.frameIndex < m_perFrame.frameUserData.size(),
-			       "Prepared frame index must map to frame user data");
-			if (onFrameSlotReady)
-			{
-				demo::profiling::ScopedCpuRange frameSlotReadyRange(
-					"RendererPreRecord.FrameSlotReadyCallback");
-				onFrameSlotReady(frame);
-				ASSERT(m_runtime.frameScheduler.currentFrameIndex() == frame.frameIndex,
-				       "Frame-slot callback must not advance the frame ring");
-			}
-
-			{
-				demo::profiling::ScopedCpuRange cacheStatsRange("RendererPreRecord.CacheGPUCullingStats");
-				cacheGPUCullingStats(frame,
-				                     params.debugOptions.showGPUCullingOverlay);
-			}
+			resize(viewportSize);
 		}
-
-		{
-			demo::profiling::ScopedCpuRange recordCommandBufferRange("RecordCommandBuffer");
-			rhi::CommandBuffer& cmdBuffer = beginCommandRecording();
-			ASSERT(&cmdBuffer == frame.commandBuffer,
-			       "RenderDevice::renderWithPassExecutor command buffer must match FrameContext");
-			(void)cmdBuffer;
-			drawFrame(frame, params, passExecutor);
-		}
-		endFrame(frame);
-		return true;
 	}
 
 	void RenderDevice::createFrameSubmission(uint32_t numFrames)
@@ -1373,10 +1247,6 @@ namespace demo
 			flushPendingUploadCommands(false);
 		}
 		auto& frameUserData = m_perFrame.frameUserData[outFrame.frameIndex];
-		{
-			demo::profiling::ScopedCpuRange resolveProfileRange("PrepareFrameResources.ResolvePassGpuProfileResults");
-			resolvePassGpuProfileResults(outFrame);
-		}
 		{
 			demo::profiling::ScopedCpuRange resetTransientRange("PrepareFrameResources.ResetTransientAllocator");
 			// The frame slot's transient allocator was reset in FrameScheduler::beginFrame
@@ -2613,224 +2483,6 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::createPassGpuProfileResources(const PassExecutor& passExecutor)
-	{
-		destroyPassGpuProfileResources();
-
-		if (m_runtime.devicePtr() == nullptr)
-		{
-			return;
-		}
-
-		m_passGpuProfile.timestampPeriodNs = m_runtime.device().getTimestampPeriodNs();
-		m_passGpuProfile.queryCount = static_cast<uint32_t>(passExecutor.getPassCount() * 2);
-		m_passGpuProfile.passNames.clear();
-		m_passGpuProfile.latestCpuPassDurationsMs.clear();
-		m_passGpuProfile.latestPassDurationsMs.clear();
-		m_passGpuProfile.latestValid = false;
-		m_passGpuProfile.frames.clear();
-		m_passGpuProfile.currentCpuPassStartNs.clear();
-
-		if (m_passGpuProfile.queryCount == 0 || m_perFrame.frameUserData.empty())
-		{
-			return;
-		}
-
-		m_passGpuProfile.passNames.reserve(passExecutor.getPassCount());
-		for (size_t passIndex = 0; passIndex < passExecutor.getPassCount(); ++passIndex)
-		{
-			const PassNode* pass = passExecutor.getPass(passIndex);
-			m_passGpuProfile.passNames.push_back(pass != nullptr ? pass->getName() : "Unknown");
-		}
-		m_passGpuProfile.latestCpuPassDurationsMs.assign(passExecutor.getPassCount(), 0.0);
-		m_passGpuProfile.latestPassDurationsMs.assign(passExecutor.getPassCount(), 0.0);
-		m_passGpuProfile.currentCpuPassStartNs.assign(passExecutor.getPassCount(), 0ull);
-
-		m_passGpuProfile.frames.resize(m_perFrame.frameUserData.size());
-		for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
-		{
-			frame.queryPool = m_runtime.device().createQueryPool(m_passGpuProfile.queryCount);
-			frame.cpuPassDurationsMs.assign(passExecutor.getPassCount(), 0.0);
-			frame.passDurationsMs.assign(passExecutor.getPassCount(), 0.0);
-			frame.valid = false;
-			frame.hasRecordedQueries = false;
-		}
-	}
-
-	void RenderDevice::destroyPassGpuProfileResources()
-	{
-		if (m_runtime.devicePtr() != nullptr)
-		{
-			for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
-			{
-				if (!frame.queryPool.isNull())
-				{
-					m_runtime.device().destroyQueryPool(frame.queryPool);
-					frame.queryPool = {};
-				}
-				frame.cpuPassDurationsMs.clear();
-				frame.passDurationsMs.clear();
-				frame.valid = false;
-				frame.hasRecordedQueries = false;
-			}
-		}
-
-		m_passGpuProfile.frames.clear();
-		m_passGpuProfile.passNames.clear();
-		m_passGpuProfile.latestCpuPassDurationsMs.clear();
-		m_passGpuProfile.latestPassDurationsMs.clear();
-		m_passGpuProfile.latestValid = false;
-		m_passGpuProfile.queryCount = 0;
-		m_passGpuProfile.timestampPeriodNs = 0.0f;
-		m_passGpuProfile.currentCpuPassStartNs.clear();
-	}
-
-	void RenderDevice::resolvePassGpuProfileResults(const FrameContext& frameContext)
-	{
-		const uint32_t frameIndex = frameContext.frameIndex;
-		if (frameIndex >= m_passGpuProfile.frames.size() || m_passGpuProfile.queryCount == 0)
-		{
-			return;
-		}
-
-		PassGpuProfileFrame& frame = m_passGpuProfile.frames[frameIndex];
-		if (frame.queryPool.isNull() || !frame.hasRecordedQueries)
-		{
-			return;
-		}
-
-		std::vector<uint64_t> queryData(static_cast<size_t>(m_passGpuProfile.queryCount) * 2u, 0ull);
-		if (!m_runtime.device().getQueryPoolResultsWithAvailability(frame.queryPool, 0, queryData))
-		{
-			frame.valid = false;
-			return;
-		}
-
-		bool anyValidPass = false;
-		for (size_t passIndex = 0; passIndex < frame.passDurationsMs.size(); ++passIndex)
-		{
-			const size_t beginIndex = passIndex * 4u;
-			const size_t endIndex = beginIndex + 2u;
-			const bool beginAvailable = queryData[beginIndex + 1u] != 0ull;
-			const bool endAvailable = queryData[endIndex + 1u] != 0ull;
-			if (!beginAvailable || !endAvailable || queryData[endIndex] < queryData[beginIndex])
-			{
-				frame.passDurationsMs[passIndex] = 0.0;
-				continue;
-			}
-
-			const uint64_t delta = queryData[endIndex] - queryData[beginIndex];
-			frame.passDurationsMs[passIndex] = static_cast<double>(delta) * static_cast<double>(m_passGpuProfile.
-				timestampPeriodNs) * 1e-6;
-			anyValidPass = true;
-		}
-
-		frame.valid = anyValidPass;
-		if (m_passGpuProfile.latestCpuPassDurationsMs.size() == frame.cpuPassDurationsMs.size())
-		{
-			m_passGpuProfile.latestCpuPassDurationsMs = frame.cpuPassDurationsMs;
-		}
-		if (anyValidPass)
-		{
-			m_passGpuProfile.latestPassDurationsMs = frame.passDurationsMs;
-			m_passGpuProfile.latestValid = true;
-		}
-	}
-
-	void RenderDevice::resetPassGpuProfileQueries(const FrameContext& frame)
-	{
-		if (frame.commandBuffer == nullptr || frame.frameIndex >= m_passGpuProfile.frames.size()
-			|| m_passGpuProfile.queryCount == 0)
-		{
-			return;
-		}
-
-		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[frame.frameIndex].queryPool;
-		if (queryPool.isNull())
-		{
-			return;
-		}
-
-		frame.commandBuffer->resetQueryPool(queryPool, 0, m_passGpuProfile.queryCount);
-		m_passGpuProfile.frames[frame.frameIndex].valid = false;
-		m_passGpuProfile.frames[frame.frameIndex].hasRecordedQueries = false;
-	}
-
-	void RenderDevice::writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const
-	{
-		if (context.commandBuffer == nullptr || context.frameIndex >= m_passGpuProfile.frames.size() || m_passGpuProfile
-			.queryCount == 0)
-		{
-			return;
-		}
-
-		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[context.frameIndex].queryPool;
-		if (queryPool.isNull())
-		{
-			return;
-		}
-
-		const uint32_t queryIndex = passIndex * 2u + (isBegin ? 0u : 1u);
-		if (queryIndex >= m_passGpuProfile.queryCount)
-		{
-			return;
-		}
-
-		context.commandBuffer->writeTimestamp(queryPool, queryIndex, /*afterAllCommands=*/!isBegin);
-	}
-
-		void RenderDevice::PassProfilingHooks::beforePass(const PassContext& context, const PassNode& pass,
-		                                                  uint32_t passIndex) const
-		{
-		if (renderer != nullptr)
-		{
-			const char* passName = pass.getName();
-			if (std::strcmp(passName, "PresentPass") == 0 || std::strcmp(passName, "GPUDrivenPresent") == 0)
-			{
-				renderer->acquireSwapchainImageForPresent();
-			}
-			if (passIndex < renderer->m_passGpuProfile.currentCpuPassStartNs.size())
-			{
-				const auto now = std::chrono::steady_clock::now().time_since_epoch();
-				renderer->m_passGpuProfile.currentCpuPassStartNs[passIndex] =
-					static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-			}
-			renderer->writePassGpuProfileTimestamp(context, passIndex, true);
-		}
-	}
-
-	void RenderDevice::PassProfilingHooks::afterPass(const PassContext& context, const PassNode& pass,
-	                                                 uint32_t passIndex) const
-	{
-		(void)pass;
-		if (renderer != nullptr)
-		{
-			if (context.frameIndex < renderer->m_passGpuProfile.frames.size()
-				&& passIndex < renderer->m_passGpuProfile.currentCpuPassStartNs.size()
-				&& passIndex < renderer->m_passGpuProfile.frames[context.frameIndex].cpuPassDurationsMs.size())
-			{
-				const uint64_t startNs = renderer->m_passGpuProfile.currentCpuPassStartNs[passIndex];
-				if (startNs != 0)
-				{
-					const auto now = std::chrono::steady_clock::now().time_since_epoch();
-					const uint64_t endNs =
-						static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-					const double elapsedMs = static_cast<double>(endNs - startNs) * 1e-6;
-					renderer->m_passGpuProfile.frames[context.frameIndex].cpuPassDurationsMs[passIndex] =
-						elapsedMs;
-					// Per-pass CPU cost as a plot, so a hotspot list comes from the profiler rather
-					// than from a temporary log. One plot per pass name, microseconds.
-					if (passIndex < renderer->m_passGpuProfile.passNames.size())
-					{
-						VKDEMO_PLOT(renderer->m_passGpuProfile.passNames[passIndex].c_str(),
-						            elapsedMs * 1000.0);
-					}
-				}
-			}
-			renderer->writePassGpuProfileTimestamp(context, passIndex, false);
-		}
-	}
-
 	void RenderDevice::createGPUCullingResources()
 	{
 		const uint32_t frameCount = std::max<uint32_t>(1u, static_cast<uint32_t>(m_perFrame.frameUserData.size()));
@@ -3162,167 +2814,6 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::bindStaticPassResources(PassExecutor& passExecutor,
-	                                           const StaticPassTextureStates& textureStates) const
-	{
-		// Bind static resources that don't change per-frame
-		// Called once after swapchain/resources rebuild
-		const SceneTargetView& sceneTargets = m_swapchainDependent.sceneTargets;
-		passExecutor.bindBuffer({
-			.handle = kPassVertexBufferHandle,
-			.rhiBuffer = m_device.vertexBuffer,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassGBuffer0Handle,
-			.rhiTexture = sceneTargets.getColorImage(0),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = textureStates.gbuffer[0],
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassGBuffer1Handle,
-			.rhiTexture = sceneTargets.getColorImage(1),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = textureStates.gbuffer[1],
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassGBuffer2Handle,
-			.rhiTexture = sceneTargets.getColorImage(2),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = textureStates.gbuffer[2],
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassSceneDepthHandle,
-			.rhiTexture = sceneTargets.depthImage,
-			.aspect = sceneDepthTextureAspect(sceneTargets.depthFormat),
-			.initialState = rhi::ResourceState::Undefined,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassShadowHandle,
-			.rhiTexture = sceneTargets.shadowMapImage,
-			.aspect = rhi::TextureAspect::depth,
-			// After swapchain rebuild, cmdInitImageLayout initializes shadow map to GENERAL
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassCSMShadowHandle,
-			.rhiTexture = m_shadowLightingSnapshot.cascadeImage,
-			.aspect = rhi::TextureAspect::depth,
-			// Stable CSM layers retain their contents across frames.
-			.initialState = textureStates.csmShadow,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassDepthPyramidHandle,
-			.rhiTexture = sceneTargets.depthPyramidImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassOutputHandle,
-			.rhiTexture = sceneTargets.outputImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassSceneColorHdrHandle,
-			.rhiTexture = sceneTargets.sceneColorHdrImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = textureStates.sceneColorHdr,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomHalfHandle,
-			.rhiTexture = sceneTargets.bloomHalfImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomQuarterHandle,
-			.rhiTexture = sceneTargets.bloomQuarterImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomEighthHandle,
-			.rhiTexture = sceneTargets.bloomEighthImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomSixteenthHandle,
-			.rhiTexture = sceneTargets.bloomSixteenthImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomThirtySecondHandle,
-			.rhiTexture = sceneTargets.bloomThirtySecondImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomUpsampleSixteenthHandle,
-			.rhiTexture = sceneTargets.bloomUpsampleSixteenthImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomUpsampleEighthHandle,
-			.rhiTexture = sceneTargets.bloomUpsampleEighthImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomUpsampleQuarterHandle,
-			.rhiTexture = sceneTargets.bloomUpsampleQuarterImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassBloomOutputHandle,
-			.rhiTexture = sceneTargets.bloomOutputImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassVelocityHandle,
-			.rhiTexture = sceneTargets.velocityImage,
-			.aspect = rhi::TextureAspect::color,
-			.initialState = textureStates.velocity,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassSceneColorHistoryReadHandle,
-			.rhiTexture = sceneTargets.getSceneColorHistoryImage(1),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-		passExecutor.bindTexture({
-			.handle = kPassSceneColorHistoryWriteHandle,
-			.rhiTexture = sceneTargets.getSceneColorHistoryImage(0),
-			.aspect = rhi::TextureAspect::color,
-			.initialState = rhi::ResourceState::General,
-			.isSwapchain = false,
-		});
-	}
-
 	rhi::CommandBuffer& RenderDevice::beginCommandRecording()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.BeginCommandRecording");
@@ -3330,10 +2821,12 @@ namespace demo
 		       "FrameScheduler must begin a command buffer before recording");
 		return *m_perFrame.activeCommandBuffer;
 	}
-	void RenderDevice::drawFrame(const FrameContext& frame, const RenderParams& params, PassExecutor& passExecutor)
+
+	RenderDevice::PreparedFrameRecording RenderDevice::prepareFrameRecording(
+		const FrameContext& frame, const RenderParams& params)
 	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.DrawFrame");
-		ASSERT(frame.isValid(), "RenderDevice::drawFrame requires a valid FrameContext");
+		VKDEMO_CPU_SCOPE("Renderer.Device.PrepareFrameRecording");
+		ASSERT(frame.isValid(), "RenderDevice::prepareFrameRecording requires a valid FrameContext");
 		const uint32_t currentFrameIndex = frame.frameIndex;
 		auto& frameUserData = m_perFrame.frameUserData[currentFrameIndex];
 		// The frame slot owns its transient allocator; FrameScheduler::beginFrame
@@ -3366,68 +2859,6 @@ namespace demo
 				frameUserData.visibility.statsBufferRHI,
 				frameUserData.visibility.drawCountBufferRHI);
 			updateShadowCullingBuffers(frame, params);
-
-			// Route through pass executor to orchestrate multi-pass rendering
-			// Static resources (GBuffer, SceneDepth, Shadow, CSM, Output, VertexBuffer) are already bound
-			// in bindStaticPassResources() and persist across frames
-			// Only bind dynamic per-frame resources here
-			passExecutor.bindBuffer({
-				.handle = kTransientAllocatorBufferHandle,
-				.rhiBuffer = transientAllocator.getBufferHandle(),
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassPointLightBufferHandle,
-				.rhiBuffer = m_resourceBinding.light != nullptr
-					             ? m_resourceBinding.light->getPointLightBuffer(currentFrameIndex)
-					             : rhi::BufferHandle{},
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassSpotLightBufferHandle,
-				.rhiBuffer = m_resourceBinding.light != nullptr
-					             ? m_resourceBinding.light->getSpotLightBuffer(currentFrameIndex)
-					             : rhi::BufferHandle{},
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassPointLightCoarseBoundsHandle,
-				.rhiBuffer = m_resourceBinding.light != nullptr
-					             ? m_resourceBinding.light->getPointCoarseBoundsBuffer(currentFrameIndex)
-					             : rhi::BufferHandle{},
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassSpotLightCoarseBoundsHandle,
-				.rhiBuffer = m_resourceBinding.light != nullptr
-					             ? m_resourceBinding.light->getSpotCoarseBoundsBuffer(currentFrameIndex)
-					             : rhi::BufferHandle{},
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassLightCoarseCullingUniformHandle,
-				.rhiBuffer = m_resourceBinding.light != nullptr
-					             ? m_resourceBinding.light->getCoarseCullingUniformBuffer(currentFrameIndex)
-					             : rhi::BufferHandle{},
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassGPUCullObjectBufferHandle,
-				.rhiBuffer = frameUserData.useExternalGPUCullingObjectBuffer
-					             ? frameUserData.externalGPUCullingObjectBufferRHI
-					             : frameUserData.gpuCullingObjectBuffer,
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassGPUCullIndirectBufferHandle,
-				.rhiBuffer = frameUserData.visibility.indirectBuffer,
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassGPUCullStatsBufferHandle,
-				.rhiBuffer = frameUserData.visibility.statsBuffer,
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassGPUCullUniformBufferHandle,
-				.rhiBuffer = frameUserData.gpuCullingUniformBuffer,
-			});
-			passExecutor.bindBuffer({
-				.handle = kPassGPUCullResultBufferHandle,
-				.rhiBuffer = frameUserData.visibility.resultBuffer,
-			});
-			m_perPass.drawStream.clear();
 		}
 
 		// Allocate CameraUniforms once for all passes
@@ -3485,41 +2916,18 @@ namespace demo
 		std::memcpy(cameraAlloc.cpuPtr, &cameraData, sizeof(cameraData));
 		transientAllocator.flushAllocation(cameraAlloc, sizeof(cameraData));
 
-		demo::PassContext context{
-			&transientAllocator, currentFrameIndex, m_perFrame.frameCounter, 0, &params,
-			&m_perPass.drawStream, params.gltfModel, getCurrentMaterialArgumentTable(), cameraAlloc, true, frame.commandBuffer
+		return PreparedFrameRecording{
+			.transientAllocator = &transientAllocator,
+			.materialArgumentTable = getCurrentMaterialArgumentTable(),
+			.cameraAlloc = cameraAlloc,
+			.gpuCullObjectBuffer = frameUserData.useExternalGPUCullingObjectBuffer
+				                       ? frameUserData.externalGPUCullingObjectBufferRHI
+				                       : frameUserData.gpuCullingObjectBuffer,
+			.gpuCullIndirectBuffer = frameUserData.visibility.indirectBuffer,
+			.gpuCullStatsBuffer = frameUserData.visibility.statsBuffer,
+			.gpuCullUniformBuffer = frameUserData.gpuCullingUniformBuffer,
+			.gpuCullResultBuffer = frameUserData.visibility.resultBuffer,
 		};
-		context.executor = &passExecutor;
-		context.rtSchedule = m_rtSchedule;
-		context.introSchedule = m_introSchedule;
-		// A314: the frame owner publishes its binding environment once per frame.
-		context.passBindings = m_passBindings;
-		// A301: the visibility module's frame input travels the same way.
-		context.visibility = m_visibilityFrame;
-		m_recordingStats = {.slot = currentFrameIndex, .frameNumber = context.frameNumber};
-		m_recordingStatsToken = {};
-		context.recordingStats = &m_recordingStats;
-		resetPassGpuProfileQueries(frame);
-
-		{
-			passExecutor.execute(context, &m_passProfilingHooks);
-		}
-
-		if (currentFrameIndex < m_passGpuProfile.frames.size())
-		{
-			m_passGpuProfile.frames[currentFrameIndex].hasRecordedQueries = true;
-		}
-
-		{
-			// Update swapchain image state after rendering if this frame actually wrote a
-			// presentable image. Late-acquire frames that skipped presentation leave the
-			// swapchain ring untouched.
-			if (m_presentation.hasAcquiredImage
-				&& m_presentation.currentImageIndex < m_presentation.imageStates.size())
-			{
-				m_presentation.imageStates[m_presentation.currentImageIndex] = rhi::ResourceState::Present;
-			}
-		}
 	}
 
 	void RenderDevice::endFrame(FrameContext& frame)
@@ -3530,6 +2938,15 @@ namespace demo
 		ASSERT(frame.isValid(), "RenderDevice::endFrame requires a valid FrameContext");
 		ASSERT(m_runtime.frameScheduler.ownsRecording(*frame.commandBuffer),
 		       "RenderDevice::endFrame requires the active recording FrameContext");
+
+		// Update swapchain image state after rendering if this frame actually wrote a
+		// presentable image. Late-acquire frames that skipped presentation leave the
+		// swapchain ring untouched.
+		if (m_presentation.hasAcquiredImage
+			&& m_presentation.currentImageIndex < m_presentation.imageStates.size())
+		{
+			m_presentation.imageStates[m_presentation.currentImageIndex] = rhi::ResourceState::Present;
+		}
 
 		{
 			demo::profiling::ScopedCpuRange encodePresentRange("EncodePresent");
@@ -4904,7 +4321,7 @@ namespace demo
 			};
 
 			// No blending for GBuffer
-			const std::array<rhi::BlendAttachmentState, kPackedGBufferTargetCount> gbufferBlendStates{
+			const std::array<rhi::BlendAttachmentState, kGBufferColorTargetCount> gbufferBlendStates{
 				{
 					rhi::BlendAttachmentState{.blendEnable = false, .colorWriteMask = rhi::ColorComponentFlags::all},
 					rhi::BlendAttachmentState{.blendEnable = false, .colorWriteMask = rhi::ColorComponentFlags::all},
@@ -4913,7 +4330,7 @@ namespace demo
 			};
 
 			// Packed GBuffer formats: 3 color attachments + depth
-			const std::array<rhi::TextureFormat, kPackedGBufferTargetCount> gbufferColorFormats{
+			const std::array<rhi::TextureFormat, kGBufferColorTargetCount> gbufferColorFormats{
 				m_swapchainDependent.sceneTargets.getColorFormat(0),
 				m_swapchainDependent.sceneTargets.getColorFormat(1),
 				m_swapchainDependent.sceneTargets.getColorFormat(2),

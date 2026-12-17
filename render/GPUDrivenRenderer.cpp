@@ -88,6 +88,20 @@ namespace demo
 		constexpr bool kEnableShippingVisibilitySort = true;
 		constexpr uint32_t kDebugCullSegmentCount = 24u;
 		constexpr uint32_t kLightCoarseCullingThreadCount = 64u;
+
+		[[nodiscard]] rhi::TextureAspect sceneDepthTextureAspect(rhi::TextureFormat format)
+		{
+			switch (format)
+			{
+			case rhi::TextureFormat::d24UnormS8:
+			case rhi::TextureFormat::d32SfloatS8:
+				return rhi::TextureAspect::depthStencil;
+			case rhi::TextureFormat::d16Unorm:
+			case rhi::TextureFormat::d32Sfloat:
+			default:
+				return rhi::TextureAspect::depth;
+			}
+		}
 		constexpr uint32_t kVisibilitySortCategoryMask = 0xc0000000u;
 		constexpr uint32_t kVisibilitySortKeyMask = 0x3fffffffu;
 		constexpr uint32_t kVisibilitySortCategoryOpaque = 0x00000000u;
@@ -7852,7 +7866,7 @@ namespace demo
 			[this]() { return m_renderer.getSwapchainExtent(); },
 			GPUDrivenImguiPass::OverlayCallbacks{
 				.getGPUCullingStats = [this]() { return m_renderer.getLastGPUCullingStats(); },
-				.getRuntimeProfileSnapshot = [this]() { return m_renderer.getRuntimeProfileSnapshot(); },
+				.getRuntimeProfileSnapshot = [this]() { return getRuntimeProfileSnapshot(); },
 			});
 
 		m_passExecutor.clear();
@@ -8082,6 +8096,7 @@ namespace demo
 			m_pipelineResources.destroy(getRHIDevice());
 		}
 		shutdownCSMShadowResources();
+		destroyPassGpuProfileResources();
 		if (surface != nullptr)
 			m_renderer.shutdown(*surface);
 		else
@@ -8128,27 +8143,595 @@ namespace demo
 	void GPUDrivenRenderer::bindStaticPassResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.BindStaticPassResources");
-		RenderDevice::StaticPassTextureStates textureStates{};
-		static_assert(std::tuple_size_v<decltype(textureStates.gbuffer)>
-			== std::tuple_size_v<decltype(m_gbufferResourceStates)>);
 		for (size_t gbufferIndex = 0; gbufferIndex < m_gbufferResourceStates.size(); ++gbufferIndex)
 		{
 			trackPersistentTextureIdentity(
 				m_gbufferResourceStates[gbufferIndex],
 				getSceneGBufferImage(static_cast<uint32_t>(gbufferIndex)));
-			textureStates.gbuffer[gbufferIndex] = m_gbufferResourceStates[gbufferIndex].state;
 		}
 
 		trackPersistentTextureIdentity(m_sceneColorHdrResourceState, getSceneColorHdrImage());
-		textureStates.sceneColorHdr = m_sceneColorHdrResourceState.state;
 		trackPersistentTextureIdentity(m_velocityResourceState, getVelocityImage());
-		textureStates.velocity = m_velocityResourceState.state;
 		trackPersistentTextureIdentity(
 			m_csmResourceState, getCSMShadowResources().getCascadeImage());
-		textureStates.csmShadow = m_csmResourceState.state;
 
 		m_passExecutor.setResourceTable(&m_renderer.getRHIDevice());
-		m_renderer.bindStaticPassResources(m_passExecutor, textureStates);
+		m_passExecutor.bindBuffer({
+			.handle = kPassVertexBufferHandle,
+			.rhiBuffer = m_renderer.getVertexBufferHandle(),
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassGBuffer0Handle,
+			.rhiTexture = getSceneGBufferImage(0),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = m_gbufferResourceStates[0].state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassGBuffer1Handle,
+			.rhiTexture = getSceneGBufferImage(1),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = m_gbufferResourceStates[1].state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassGBuffer2Handle,
+			.rhiTexture = getSceneGBufferImage(2),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = m_gbufferResourceStates[2].state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassSceneDepthHandle,
+			.rhiTexture = getSceneDepthImage(),
+			.aspect = sceneDepthTextureAspect(getSceneDepthFormat()),
+			.initialState = rhi::ResourceState::Undefined,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassShadowHandle,
+			.rhiTexture = m_sceneResources.getShadowMapImage(),
+			.aspect = rhi::TextureAspect::depth,
+			// After swapchain rebuild, cmdInitImageLayout initializes shadow map to GENERAL
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassCSMShadowHandle,
+			.rhiTexture = getCSMShadowResources().getCascadeImage(),
+			.aspect = rhi::TextureAspect::depth,
+			// Stable CSM layers retain their contents across frames.
+			.initialState = m_csmResourceState.state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassDepthPyramidHandle,
+			.rhiTexture = m_sceneResources.getDepthPyramidImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassOutputHandle,
+			.rhiTexture = getOutputTextureImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassSceneColorHdrHandle,
+			.rhiTexture = getSceneColorHdrImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = m_sceneColorHdrResourceState.state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomHalfHandle,
+			.rhiTexture = getBloomHalfImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomQuarterHandle,
+			.rhiTexture = getBloomQuarterImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomEighthHandle,
+			.rhiTexture = getBloomEighthImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomSixteenthHandle,
+			.rhiTexture = getBloomSixteenthImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomThirtySecondHandle,
+			.rhiTexture = getBloomThirtySecondImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomUpsampleSixteenthHandle,
+			.rhiTexture = getBloomUpsampleSixteenthImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomUpsampleEighthHandle,
+			.rhiTexture = getBloomUpsampleEighthImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomUpsampleQuarterHandle,
+			.rhiTexture = getBloomUpsampleQuarterImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassBloomOutputHandle,
+			.rhiTexture = getBloomOutputImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassVelocityHandle,
+			.rhiTexture = getVelocityImage(),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = m_velocityResourceState.state,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassSceneColorHistoryReadHandle,
+			.rhiTexture = getSceneColorHistoryImage(1),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+		m_passExecutor.bindTexture({
+			.handle = kPassSceneColorHistoryWriteHandle,
+			.rhiTexture = getSceneColorHistoryImage(0),
+			.aspect = rhi::TextureAspect::color,
+			.initialState = rhi::ResourceState::General,
+			.isSwapchain = false,
+		});
+	}
+
+	RuntimeProfileSnapshot GPUDrivenRenderer::getRuntimeProfileSnapshot() const
+	{
+		RuntimeProfileSnapshot snapshot{};
+		static constexpr size_t kMaxReasonableProfilePassCount = 256;
+		const size_t safePassCount = std::min({
+			m_passGpuProfile.passNames.size(),
+			m_passGpuProfile.latestCpuPassDurationsMs.size(),
+			m_passGpuProfile.latestPassDurationsMs.size(),
+			kMaxReasonableProfilePassCount,
+		});
+
+		snapshot.passNames.assign(m_passGpuProfile.passNames.begin(),
+		                          m_passGpuProfile.passNames.begin() + static_cast<ptrdiff_t>(safePassCount));
+		snapshot.cpuPassDurationsMs.assign(m_passGpuProfile.latestCpuPassDurationsMs.begin(),
+		                                   m_passGpuProfile.latestCpuPassDurationsMs.begin() + static_cast<ptrdiff_t>(
+			                                   safePassCount));
+		snapshot.gpuPassDurationsMs.assign(m_passGpuProfile.latestPassDurationsMs.begin(),
+		                                   m_passGpuProfile.latestPassDurationsMs.begin() + static_cast<ptrdiff_t>(
+			                                   safePassCount));
+		snapshot.gpuValid = m_passGpuProfile.latestValid;
+		return snapshot;
+	}
+
+	void GPUDrivenRenderer::ensurePassGpuProfileResources()
+	{
+		if (m_passGpuProfile.passNames.size() != m_passExecutor.getPassCount())
+		{
+			createPassGpuProfileResources();
+			return;
+		}
+		for (size_t passIndex = 0; passIndex < m_passExecutor.getPassCount(); ++passIndex)
+		{
+			const PassNode* pass = m_passExecutor.getPass(passIndex);
+			const char* passName = pass != nullptr ? pass->getName() : "Unknown";
+			if (m_passGpuProfile.passNames[passIndex] != passName)
+			{
+				createPassGpuProfileResources();
+				return;
+			}
+		}
+	}
+
+	void GPUDrivenRenderer::createPassGpuProfileResources()
+	{
+		destroyPassGpuProfileResources();
+
+		if (!m_renderer.hasRHIDevice())
+		{
+			return;
+		}
+
+		rhi::Device& device = getRHIDevice();
+		m_passGpuProfile.timestampPeriodNs = device.getTimestampPeriodNs();
+		m_passGpuProfile.queryCount = static_cast<uint32_t>(m_passExecutor.getPassCount() * 2);
+		m_passGpuProfile.passNames.clear();
+		m_passGpuProfile.latestCpuPassDurationsMs.clear();
+		m_passGpuProfile.latestPassDurationsMs.clear();
+		m_passGpuProfile.latestValid = false;
+		m_passGpuProfile.frames.clear();
+		m_passGpuProfile.currentCpuPassStartNs.clear();
+
+		const uint32_t frameSlotCount = m_renderer.getFrameResourceCount();
+		if (m_passGpuProfile.queryCount == 0 || frameSlotCount == 0)
+		{
+			return;
+		}
+
+		m_passGpuProfile.passNames.reserve(m_passExecutor.getPassCount());
+		for (size_t passIndex = 0; passIndex < m_passExecutor.getPassCount(); ++passIndex)
+		{
+			const PassNode* pass = m_passExecutor.getPass(passIndex);
+			m_passGpuProfile.passNames.push_back(pass != nullptr ? pass->getName() : "Unknown");
+		}
+		m_passGpuProfile.latestCpuPassDurationsMs.assign(m_passExecutor.getPassCount(), 0.0);
+		m_passGpuProfile.latestPassDurationsMs.assign(m_passExecutor.getPassCount(), 0.0);
+		m_passGpuProfile.currentCpuPassStartNs.assign(m_passExecutor.getPassCount(), 0ull);
+
+		m_passGpuProfile.frames.resize(frameSlotCount);
+		for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
+		{
+			frame.queryPool = device.createQueryPool(m_passGpuProfile.queryCount);
+			frame.cpuPassDurationsMs.assign(m_passExecutor.getPassCount(), 0.0);
+			frame.passDurationsMs.assign(m_passExecutor.getPassCount(), 0.0);
+			frame.valid = false;
+			frame.hasRecordedQueries = false;
+		}
+	}
+
+	void GPUDrivenRenderer::destroyPassGpuProfileResources()
+	{
+		if (m_renderer.hasRHIDevice())
+		{
+			rhi::Device& device = getRHIDevice();
+			for (PassGpuProfileFrame& frame : m_passGpuProfile.frames)
+			{
+				if (!frame.queryPool.isNull())
+				{
+					device.destroyQueryPool(frame.queryPool);
+					frame.queryPool = {};
+				}
+				frame.cpuPassDurationsMs.clear();
+				frame.passDurationsMs.clear();
+				frame.valid = false;
+				frame.hasRecordedQueries = false;
+			}
+		}
+
+		m_passGpuProfile.frames.clear();
+		m_passGpuProfile.passNames.clear();
+		m_passGpuProfile.latestCpuPassDurationsMs.clear();
+		m_passGpuProfile.latestPassDurationsMs.clear();
+		m_passGpuProfile.latestValid = false;
+		m_passGpuProfile.queryCount = 0;
+		m_passGpuProfile.timestampPeriodNs = 0.0f;
+		m_passGpuProfile.currentCpuPassStartNs.clear();
+	}
+
+	void GPUDrivenRenderer::resolvePassGpuProfileResults(const FrameContext& frameContext)
+	{
+		const uint32_t frameIndex = frameContext.frameIndex;
+		if (frameIndex >= m_passGpuProfile.frames.size() || m_passGpuProfile.queryCount == 0
+			|| !m_renderer.hasRHIDevice())
+		{
+			return;
+		}
+
+		PassGpuProfileFrame& frame = m_passGpuProfile.frames[frameIndex];
+		if (frame.queryPool.isNull() || !frame.hasRecordedQueries)
+		{
+			return;
+		}
+
+		std::vector<uint64_t> queryData(static_cast<size_t>(m_passGpuProfile.queryCount) * 2u, 0ull);
+		if (!getRHIDevice().getQueryPoolResultsWithAvailability(frame.queryPool, 0, queryData))
+		{
+			frame.valid = false;
+			return;
+		}
+
+		bool anyValidPass = false;
+		for (size_t passIndex = 0; passIndex < frame.passDurationsMs.size(); ++passIndex)
+		{
+			const size_t beginIndex = passIndex * 4u;
+			const size_t endIndex = beginIndex + 2u;
+			const bool beginAvailable = queryData[beginIndex + 1u] != 0ull;
+			const bool endAvailable = queryData[endIndex + 1u] != 0ull;
+			if (!beginAvailable || !endAvailable || queryData[endIndex] < queryData[beginIndex])
+			{
+				frame.passDurationsMs[passIndex] = 0.0;
+				continue;
+			}
+
+			const uint64_t delta = queryData[endIndex] - queryData[beginIndex];
+			frame.passDurationsMs[passIndex] = static_cast<double>(delta) * static_cast<double>(m_passGpuProfile.
+				timestampPeriodNs) * 1e-6;
+			anyValidPass = true;
+		}
+
+		frame.valid = anyValidPass;
+		if (m_passGpuProfile.latestCpuPassDurationsMs.size() == frame.cpuPassDurationsMs.size())
+		{
+			m_passGpuProfile.latestCpuPassDurationsMs = frame.cpuPassDurationsMs;
+		}
+		if (anyValidPass)
+		{
+			m_passGpuProfile.latestPassDurationsMs = frame.passDurationsMs;
+			m_passGpuProfile.latestValid = true;
+		}
+	}
+
+	void GPUDrivenRenderer::resetPassGpuProfileQueries(const FrameContext& frame)
+	{
+		if (frame.commandBuffer == nullptr || frame.frameIndex >= m_passGpuProfile.frames.size()
+			|| m_passGpuProfile.queryCount == 0)
+		{
+			return;
+		}
+
+		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[frame.frameIndex].queryPool;
+		if (queryPool.isNull())
+		{
+			return;
+		}
+
+		frame.commandBuffer->resetQueryPool(queryPool, 0, m_passGpuProfile.queryCount);
+		m_passGpuProfile.frames[frame.frameIndex].valid = false;
+		m_passGpuProfile.frames[frame.frameIndex].hasRecordedQueries = false;
+	}
+
+	void GPUDrivenRenderer::writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex,
+	                                                     bool isBegin) const
+	{
+		if (context.commandBuffer == nullptr || context.frameIndex >= m_passGpuProfile.frames.size()
+			|| m_passGpuProfile.queryCount == 0)
+		{
+			return;
+		}
+
+		const rhi::QueryPoolHandle queryPool = m_passGpuProfile.frames[context.frameIndex].queryPool;
+		if (queryPool.isNull())
+		{
+			return;
+		}
+
+		const uint32_t queryIndex = passIndex * 2u + (isBegin ? 0u : 1u);
+		if (queryIndex >= m_passGpuProfile.queryCount)
+		{
+			return;
+		}
+
+		context.commandBuffer->writeTimestamp(queryPool, queryIndex, /*afterAllCommands=*/!isBegin);
+	}
+
+	void GPUDrivenRenderer::PassProfilingHooks::beforePass(const PassContext& context, const PassNode& pass,
+	                                                       uint32_t passIndex) const
+	{
+		if (renderer != nullptr)
+		{
+			const char* passName = pass.getName();
+			if (std::strcmp(passName, "PresentPass") == 0 || std::strcmp(passName, "GPUDrivenPresent") == 0)
+			{
+				renderer->m_renderer.acquireSwapchainImageForPresent();
+			}
+			if (passIndex < renderer->m_passGpuProfile.currentCpuPassStartNs.size())
+			{
+				const auto now = std::chrono::steady_clock::now().time_since_epoch();
+				renderer->m_passGpuProfile.currentCpuPassStartNs[passIndex] =
+					static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+			}
+			renderer->writePassGpuProfileTimestamp(context, passIndex, true);
+		}
+	}
+
+	void GPUDrivenRenderer::PassProfilingHooks::afterPass(const PassContext& context, const PassNode& pass,
+	                                                      uint32_t passIndex) const
+	{
+		(void)pass;
+		if (renderer != nullptr)
+		{
+			if (context.frameIndex < renderer->m_passGpuProfile.frames.size()
+				&& passIndex < renderer->m_passGpuProfile.currentCpuPassStartNs.size()
+				&& passIndex < renderer->m_passGpuProfile.frames[context.frameIndex].cpuPassDurationsMs.size())
+			{
+				const uint64_t startNs = renderer->m_passGpuProfile.currentCpuPassStartNs[passIndex];
+				if (startNs != 0)
+				{
+					const auto now = std::chrono::steady_clock::now().time_since_epoch();
+					const uint64_t endNs =
+						static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+					const double elapsedMs = static_cast<double>(endNs - startNs) * 1e-6;
+					renderer->m_passGpuProfile.frames[context.frameIndex].cpuPassDurationsMs[passIndex] =
+						elapsedMs;
+					// Per-pass CPU cost as a plot, so a hotspot list comes from the profiler rather
+					// than from a temporary log. One plot per pass name, microseconds.
+					if (passIndex < renderer->m_passGpuProfile.passNames.size())
+					{
+						VKDEMO_PLOT(renderer->m_passGpuProfile.passNames[passIndex].c_str(),
+						            elapsedMs * 1000.0);
+					}
+				}
+			}
+			renderer->writePassGpuProfileTimestamp(context, passIndex, false);
+		}
+	}
+
+	bool GPUDrivenRenderer::executePassGraph(
+		const RenderParams& params,
+		const RenderDevice::FrameSlotReadyCallback& onFrameSlotReady)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.ExecutePassGraph");
+		FrameContext frame{};
+		{
+			demo::profiling::ScopedCpuRange rendererPreRecordRange("RendererPreRecord");
+
+			{
+				demo::profiling::ScopedCpuRange profileSetupRange("RendererPreRecord.ProfileSetup");
+				ensurePassGpuProfileResources();
+			}
+
+			{
+				demo::profiling::ScopedCpuRange resizeCheckRange("RendererPreRecord.ResizeCheck");
+				m_renderer.syncViewportSize(params.viewportSize);
+			}
+
+			if (!m_renderer.prepareFrameResources(frame))
+				return false;
+
+			ASSERT(frame.isValid(), "prepareFrameResources must produce a valid FrameContext");
+			ASSERT(frame.frameIndex < m_renderer.getFrameResourceCount(),
+			       "Prepared frame index must map to frame user data");
+			{
+				demo::profiling::ScopedCpuRange resolveProfileRange("PrepareFrameResources.ResolvePassGpuProfileResults");
+				resolvePassGpuProfileResults(frame);
+			}
+
+			if (onFrameSlotReady)
+			{
+				demo::profiling::ScopedCpuRange frameSlotReadyRange(
+					"RendererPreRecord.FrameSlotReadyCallback");
+				onFrameSlotReady(frame);
+				ASSERT(m_renderer.getCurrentFrameIndexHint() == frame.frameIndex,
+				       "Frame-slot callback must not advance the frame ring");
+			}
+
+			{
+				demo::profiling::ScopedCpuRange cacheStatsRange("RendererPreRecord.CacheGPUCullingStats");
+				m_renderer.cacheGPUCullingStats(frame,
+				                                params.debugOptions.showGPUCullingOverlay);
+			}
+		}
+
+		{
+			demo::profiling::ScopedCpuRange recordCommandBufferRange("RecordCommandBuffer");
+			rhi::CommandBuffer& cmdBuffer = m_renderer.beginCommandRecording();
+			ASSERT(&cmdBuffer == frame.commandBuffer,
+			       "GPUDrivenRenderer::executePassGraph command buffer must match FrameContext");
+			(void)cmdBuffer;
+			recordPassGraph(frame, params);
+		}
+		m_renderer.endFrame(frame);
+		return true;
+	}
+
+	void GPUDrivenRenderer::recordPassGraph(const FrameContext& frame, const RenderParams& params)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.RecordPassGraph");
+		ASSERT(frame.isValid(), "GPUDrivenRenderer::recordPassGraph requires a valid FrameContext");
+		const uint32_t currentFrameIndex = frame.frameIndex;
+		const RenderDevice::PreparedFrameRecording prepared =
+			m_renderer.prepareFrameRecording(frame, params);
+
+		// Route through pass executor to orchestrate multi-pass rendering.
+		// Static resources (GBuffer, SceneDepth, Shadow, CSM, Output, VertexBuffer) are already bound
+		// in bindStaticPassResources() and persist across frames.
+		// Only bind dynamic per-frame resources here.
+		m_passExecutor.bindBuffer({
+			.handle = kTransientAllocatorBufferHandle,
+			.rhiBuffer = prepared.transientAllocator->getBufferHandle(),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassPointLightBufferHandle,
+			.rhiBuffer = m_sceneLightResources.getPointLightBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassSpotLightBufferHandle,
+			.rhiBuffer = m_sceneLightResources.getSpotLightBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassPointLightCoarseBoundsHandle,
+			.rhiBuffer = m_sceneLightResources.getPointCoarseBoundsBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassSpotLightCoarseBoundsHandle,
+			.rhiBuffer = m_sceneLightResources.getSpotCoarseBoundsBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassLightCoarseCullingUniformHandle,
+			.rhiBuffer = m_sceneLightResources.getCoarseCullingUniformBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullObjectBufferHandle,
+			.rhiBuffer = prepared.gpuCullObjectBuffer,
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullIndirectBufferHandle,
+			.rhiBuffer = prepared.gpuCullIndirectBuffer,
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullStatsBufferHandle,
+			.rhiBuffer = prepared.gpuCullStatsBuffer,
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullUniformBufferHandle,
+			.rhiBuffer = prepared.gpuCullUniformBuffer,
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullResultBufferHandle,
+			.rhiBuffer = prepared.gpuCullResultBuffer,
+		});
+		m_drawStream.clear();
+
+		const uint64_t frameNumber = m_renderer.getFrameNumber();
+		demo::PassContext context{
+			prepared.transientAllocator,
+			currentFrameIndex,
+			frameNumber,
+			0,
+			&params,
+			&m_drawStream,
+			params.gltfModel,
+			prepared.materialArgumentTable,
+			prepared.cameraAlloc,
+			true,
+			frame.commandBuffer,
+		};
+		context.executor = &m_passExecutor;
+		context.rtSchedule = &m_rtSchedule;
+		context.introSchedule = &m_introSchedule;
+		// A314: the frame owner publishes its binding environment once per frame.
+		context.passBindings = &m_passBindings;
+		// A301: the visibility module's frame input travels the same way.
+		context.visibility = &m_visibilityFrame;
+		PassRecordingStats recordingStats{.slot = currentFrameIndex, .frameNumber = frameNumber};
+		m_renderer.resetRecordingStats(currentFrameIndex, frameNumber);
+		context.recordingStats = &recordingStats;
+		resetPassGpuProfileQueries(frame);
+
+		{
+			m_passExecutor.execute(context, &m_passProfilingHooks);
+		}
+
+		m_renderer.setRecordingStats(recordingStats.slot,
+		                             recordingStats.frameNumber,
+		                             recordingStats.cullInputs,
+		                             recordingStats.gbufferDirectDraws,
+		                             recordingStats.gbufferIndirectLimit);
+
+		if (currentFrameIndex < m_passGpuProfile.frames.size())
+		{
+			m_passGpuProfile.frames[currentFrameIndex].hasRecordedQueries = true;
+		}
 	}
 
 	void GPUDrivenRenderer::initFlaxDDGIResources()
@@ -8417,17 +9000,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.ShutdownDDGI");
 		shutdownFlaxDDGIResources();
-		m_renderer.getDDGIConfig().gridDims = glm::uvec3(0u);
+		m_ddgiConfig.gridDims = glm::uvec3(0u);
 	}
 
 	void GPUDrivenRenderer::setDDGIEnabled(bool enabled)
 	{
-		if (m_renderer.getDDGIConfig().enabled == enabled)
+		if (m_ddgiConfig.enabled == enabled)
 		{
 			return;
 		}
 
-		m_renderer.getDDGIConfig().enabled = enabled;
+		m_ddgiConfig.enabled = enabled;
 		if (enabled)
 		{
 			initFlaxDDGIResources();
@@ -8441,7 +9024,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::setEditableDDGIConfig(const DDGIConfig& config)
 	{
-		const DDGIConfig previousConfig = m_renderer.getDDGIConfig();
+		const DDGIConfig previousConfig = m_ddgiConfig;
 		const bool wasEnabled = previousConfig.enabled;
 		const bool willBeEnabled = config.enabled;
 		const bool requiresResourceReset =
@@ -8464,7 +9047,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			config.rtgiEnabled || config.hybridRTDirectLightingEnabled
 			|| config.rtaoEnabled || config.flaxGIHardwareRayTracing;
 
-		m_renderer.getDDGIConfig() = config;
+		m_ddgiConfig = config;
 
 		// A ray tracing feature just turned on in a live session. The scene acceleration
 		// structure is only built when RT is requested (rebuildRayTracingScene gating), so
@@ -8693,7 +9276,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		};
 		m_ddgiMeshSDFLoaded = true;
 		m_ddgiMeshSDFPath = path.string();
-		m_renderer.getDDGIConfig().enabled = true;
+		m_ddgiConfig.enabled = true;
 		resetDDGIHistory();
 		if (m_globalSDFPass->getMeshSDFCount() > 0u)
 		{
@@ -10014,9 +10597,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// T035: map a counter slot only once the frame ring has completed the frame that wrote it.
 		m_hybridTelemetry.collect(getRHIDevice(), getRenderDevice().getFrameNumber(),
 		                          getRenderDevice().getFrameRingDepth());
-		// Forward into the pass context so passes consult the schedule rather than the renderer.
-		getRenderDevice().m_rtSchedule = &m_rtSchedule;
-		getRenderDevice().m_introSchedule = &m_introSchedule;
 		// A314/A316: publish the frame's binding environment once, so passes stop reading the
 		// argument tables/extents back off this renderer through per-feature getters.
 		{
@@ -10028,7 +10608,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_passBindings.sceneExtent = getSceneExtent();
 			m_passBindings.displayExtent = getDisplayExtent();
 			m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
-			getRenderDevice().m_passBindings = &m_passBindings;
 		}
 		// Consume the transient editor material preview before preparing draw data.
 		if (m_editorMaterialColorPreview != params.editorMaterialColorPreview)
@@ -13513,7 +14092,6 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Readback metadata for this slot is complete: prepareFrameResources() already
 		// waited for the submission that owned the slot.
 		m_visibilityFrame.previousResultCount = getGPUCullingResultCount(frameIndex);
-		getRenderDevice().m_visibilityFrame = &m_visibilityFrame;
 	}
 
 	uint32_t GPUDrivenRenderer::getSafePersistentObjectCount() const

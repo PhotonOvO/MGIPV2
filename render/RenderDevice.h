@@ -5,15 +5,10 @@
 #include "scene/MaterialResources.h"
 #include "../common/AtomicSharedPtr.h"
 #include "ArgumentTables.h"
-#include "DrawStream.h"
-#include "DrawStreamDecoder.h"
-#include "PassExecutor.h"
 #include "scene/MeshRecord.h"
 #include "../loader/GltfLoader.h"
 #include "../scene/SceneAsset.h"
 #include "../scene/SceneUploadPlan.h"
-#include "DDGIConfig.h"
-#include "rt/intro/IntroHybridPipeline.h"
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
 #include "RenderTypes.h"
@@ -40,23 +35,20 @@
 
 namespace demo
 {
-	struct FeatureSchedule;
-	struct PassBindings;
-	struct VisibilityFrameData;
 	class GPUDrivenSceneTransactionBridge;
 	class RenderDevice
 	{
 	public:
-		struct StaticPassTextureStates
+		struct PreparedFrameRecording
 		{
-			std::array<rhi::ResourceState, 3> gbuffer{
-				rhi::ResourceState::General,
-				rhi::ResourceState::General,
-				rhi::ResourceState::General,
-			};
-			rhi::ResourceState sceneColorHdr{rhi::ResourceState::General};
-			rhi::ResourceState velocity{rhi::ResourceState::General};
-			rhi::ResourceState csmShadow{rhi::ResourceState::General};
+			TransientAllocator* transientAllocator{nullptr};
+			rhi::ArgumentTableHandle materialArgumentTable{};
+			TransientAllocator::Allocation cameraAlloc{};
+			rhi::BufferHandle gpuCullObjectBuffer{};
+			rhi::BufferHandle gpuCullIndirectBuffer{};
+			rhi::BufferHandle gpuCullStatsBuffer{};
+			rhi::BufferHandle gpuCullUniformBuffer{};
+			rhi::BufferHandle gpuCullResultBuffer{};
 		};
 
 		using FrameSlotReadyCallback = std::function<void(const FrameContext&)>;
@@ -91,12 +83,8 @@ namespace demo
 		void setFullscreen(bool enabled, void* platformHandle = nullptr);
 		[[nodiscard]] const char* getSwapchainPresentModeName() const;
 		void resize(rhi::Extent2D size);
-		// Invokes onFrameSlotReady synchronously after prepareFrameResources has waited/
-		// begun the authoritative slot and before beginCommandRecording()/drawFrame().
-		[[nodiscard]] bool renderWithPassExecutor(
-			const RenderParams& params,
-			PassExecutor& passExecutor,
-			const FrameSlotReadyCallback& onFrameSlotReady = {});
+		void syncViewportSize(rhi::Extent2D viewportSize);
+		bool acquireSwapchainImageForPresent();
 
 		[[nodiscard]] rhi::ResourceIndex getSceneBindlessResourceIndex() const { return kSceneBindlessInfoIndex; }
 
@@ -175,8 +163,10 @@ namespace demo
 			m_resourceBinding = {};
 			m_swapchainDependent.sceneTargets = {};
 		}
-		void bindStaticPassResources(PassExecutor& passExecutor,
-		                             const StaticPassTextureStates& textureStates) const;
+		[[nodiscard]] rhi::BufferHandle getVertexBufferHandle() const noexcept
+		{
+			return m_device.vertexBuffer;
+		}
 		void waitForIdle();
 		// Render-resolution extent of the scene targets (drives scene/velocity/AO/HiZ).
 		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_swapchainDependent.sceneTargets.renderExtent; }
@@ -301,7 +291,6 @@ namespace demo
 			return m_visibilityResources.overlayObjects;
 		}
 
-		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept
 		{
 			return m_runtime.devicePtr() != nullptr
@@ -315,11 +304,6 @@ namespace demo
 				m_runtime.device().resetHotPathCounters();
 			}
 		}
-
-		// DDGI (Wave D1-2): master config access for the DDGI / Global SDF passes.
-		// enabled defaults to false so default rendering behavior is unchanged.
-		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_ddgiConfig; }
-		[[nodiscard]] DDGIConfig& getDDGIConfig() { return m_ddgiConfig; }
 
 		const shaderio::CameraUniforms& getShadowCameraUniforms() const { return m_frameLightingState.shadowCamera; }
 		const shaderio::LightParams& getLightPassParams() const { return m_frameLightingState.lightParams; }
@@ -682,17 +666,6 @@ namespace demo
 	private:
 		friend class GPUDrivenSceneTransactionBridge;
 		friend class GPUDrivenRenderer;
-		// Hybrid RT schedule for the frame being recorded (feature 001-hybrid-rt-gi, T022). Owned by
-		// GPUDrivenRenderer for the duration of one render() call; RenderDevice only forwards the
-		// pointer into PassContext so passes stop asking the renderer whether their effect is active.
-		const FeatureSchedule* m_rtSchedule{nullptr};
-		const IntroFrameSchedule* m_introSchedule{nullptr};
-		// A314: pass binding environment for the frame being recorded. Owned by
-		// GPUDrivenRenderer for the duration of one render() call; RenderDevice only
-		// forwards the pointer into PassContext.
-		const PassBindings* m_passBindings{nullptr};
-		// A301: visibility module inputs for the frame being recorded.
-		const VisibilityFrameData* m_visibilityFrame{nullptr};
 		// Created during RenderDevice::init() after feature negotiation.
 		// Destroyed during RenderDevice::shutdown() after the backend device is idle.
 		// Rebuild trigger: none while device is alive; recreated only on full renderer/device re-init.
@@ -815,22 +788,10 @@ namespace demo
 			uint64_t frameCounter{1};
 		};
 
-		// Pass-scoped scratch and pass-owned descriptors will move here in later tasks.
-		// Lifetime trigger: reset each recorded pass; no persistent renderer-owned pass data yet.
-		struct PerPassResources
-		{
-			DrawStream drawStream;
-		};
-
-
 		// Authoritative device-side GPU culling staging readback snapshot and lifecycle counters.
 		GPUCullingReadbackState m_visibilityResources{};
 		// Read-only borrowed CSM shadow snapshot owned by the renderer (see ShadowLightingSnapshot).
 		ShadowLightingSnapshot m_shadowLightingSnapshot{};
-
-		// DDGI (Wave D0-1): config skeleton; enabled=false keeps default rendering unchanged
-		// until later waves wire the DDGI passes in.
-		DDGIConfig m_ddgiConfig{};
 
 		// GBuffer uniform buffer bind groups (per-frame)
 
@@ -939,14 +900,33 @@ namespace demo
 		void createFrameSubmission(uint32_t numFrames);
 		void rebuildSwapchainDependentResources(std::optional<rhi::Extent2D> requestedViewportSize = std::nullopt);
 		bool prepareFrameResources(FrameContext& outFrame);
-		bool acquireSwapchainImageForPresent();
 		// Shared init/shutdown halves used by both the WSI and headless paths.
 		void initDeviceBackend();
 		void initCommonResources(uint32_t imageCount);
 		void shutdownInternal(rhi::Surface* surface);
 		rhi::CommandBuffer& beginCommandRecording();
-		void drawFrame(const FrameContext& frame, const RenderParams& params, PassExecutor& passExecutor);
+		[[nodiscard]] PreparedFrameRecording prepareFrameRecording(const FrameContext& frame,
+		                                                           const RenderParams& params);
 		void endFrame(FrameContext& frame);
+		void resetRecordingStats(uint32_t slot, uint64_t frameNumber) noexcept
+		{
+			m_recordingStats = {.slot = slot, .frameNumber = frameNumber};
+			m_recordingStatsToken = {};
+		}
+		void setRecordingStats(uint32_t slot,
+		                       uint64_t frameNumber,
+		                       uint32_t cullInputs,
+		                       uint32_t gbufferDirectDraws,
+		                       uint32_t gbufferIndirectLimit) noexcept
+		{
+			m_recordingStats = {
+				.slot = slot,
+				.frameNumber = frameNumber,
+				.cullInputs = cullInputs,
+				.gbufferDirectDraws = gbufferDirectDraws,
+				.gbufferIndirectLimit = gbufferIndirectLimit,
+			};
+		}
 		void updateLightingUniformBuffer(const FrameContext& frame, const shaderio::LightingUniforms& lightingUniforms);
 		void updateLightCullingUniformBuffer(const FrameContext& frame,
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
@@ -982,11 +962,6 @@ namespace demo
 		                                                   uint32_t requiredDrawCount);
 		void updateShadowCullingBuffers(const FrameContext& frame, const RenderParams& params);
 		void cacheGPUCullingStats(const FrameContext& frame, bool readOverlayObjects);
-		void createPassGpuProfileResources(const PassExecutor& passExecutor);
-		void destroyPassGpuProfileResources();
-		void resolvePassGpuProfileResults(const FrameContext& frame);
-		void resetPassGpuProfileQueries(const FrameContext& frame);
-		void writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const;
 		void createMaterialArgumentTable(); // Create material argument table early for pipeline layout
 		void createGraphicsArgumentTables();
 		void updateGraphicsArgumentTables();
@@ -1041,38 +1016,13 @@ namespace demo
 		[[nodiscard]] std::array<glm::vec3, 8> computeOrthoFrustumCorners(const glm::mat4& inverseViewProjection) const;
 		void buildDebugDrawList(const RenderParams& params);
 
-		struct PassGpuProfileFrame
+		struct FrameRecordingStats
 		{
-			rhi::QueryPoolHandle queryPool{};
-			std::vector<double> cpuPassDurationsMs;
-			std::vector<double> passDurationsMs;
-			bool valid{false};
-			bool hasRecordedQueries{false};
-		};
-
-		struct PassGpuProfileState
-		{
-			float timestampPeriodNs{0.0f};
-			uint32_t queryCount{0};
-			std::vector<std::string> passNames;
-			std::vector<double> latestCpuPassDurationsMs;
-			std::vector<double> latestPassDurationsMs;
-			bool latestValid{false};
-			std::vector<PassGpuProfileFrame> frames;
-			std::vector<uint64_t> currentCpuPassStartNs;
-		};
-
-		struct PassProfilingHooks final : PassExecutor::ExecutionHooks
-		{
-			explicit PassProfilingHooks(RenderDevice* owner)
-				: renderer(owner)
-			{
-			}
-
-			void beforePass(const PassContext& context, const PassNode& pass, uint32_t passIndex) const override;
-			void afterPass(const PassContext& context, const PassNode& pass, uint32_t passIndex) const override;
-
-			RenderDevice* renderer{nullptr};
+			uint32_t slot{};
+			uint64_t frameNumber{};
+			uint32_t cullInputs{};
+			uint32_t gbufferDirectDraws{};
+			uint32_t gbufferIndirectLimit{};
 		};
 
 		GPURuntime m_runtime; // Must outlive presentation and renderer resources.
@@ -1089,7 +1039,6 @@ namespace demo
 		bool m_headless{false};
 		float m_sceneRenderScale{1.0f};
 		PerFrameResources m_perFrame;
-		PerPassResources m_perPass;
 		PerDrawData m_perDraw;
 		MaterialResources m_materials;
 		RendererResourceBinding m_resourceBinding{};
@@ -1104,11 +1053,9 @@ namespace demo
 		std::string m_pendingFrameHdrDumpPath;
 		// Submit token of each frame slot's most recent submission. Used to gate staging readback.
 		std::vector<rhi::SubmissionToken> m_frameSlotSubmissions;
-		PassRecordingStats m_recordingStats{};
+		FrameRecordingStats m_recordingStats{};
 		rhi::SubmissionToken m_recordingStatsToken{};
 		const shaderio::GPUCullObject* m_externalGPUCullingOverlayObjects{nullptr};
 		uint32_t m_externalGPUCullingOverlayObjectCount{0};
-		PassGpuProfileState m_passGpuProfile;
-		PassProfilingHooks m_passProfilingHooks{this};
 	};
 } // namespace demo

@@ -58,6 +58,9 @@
 #include "passes/EditorOverlayPass.h"
 #endif
 #include "PassBindings.h"
+#include "DDGIConfig.h"
+#include "DrawStream.h"
+#include "PassExecutor.h"
 #include "PipelineResources.h"
 #include "ImGuiOverlayHost.h"
 #include "CSMShadowResources.h"
@@ -644,10 +647,7 @@ namespace demo
 			m_taaHistoryWrittenThisFrame = true;
 		}
 
-		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const
-		{
-			return m_renderer.getRuntimeProfileSnapshot();
-		}
+		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept
 		{
 			return m_renderer.getRhiHotPathCounters();
@@ -1634,7 +1634,7 @@ namespace demo
 		[[nodiscard]] uint32_t getCurrentFrameIndexHint() const { return m_renderer.getCurrentFrameIndexHint(); }
 		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_renderer.getRHIDevice(); }
 		// DDGI (Wave D1-2): config gate for the FlaxDDGI / Global SDF fallback passes.
-		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_renderer.getDDGIConfig(); }
+		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_ddgiConfig; }
 		// Global SDF volume access for FlaxDDGI SDF fallback tracing.
 		[[nodiscard]] const GlobalSDFPass* getGlobalSDFPass() const { return m_globalSDFPass.get(); }
 		// Monotonically increasing temporal frame counter (never the frames-in-flight ring index).
@@ -1821,8 +1821,7 @@ namespace demo
 			bool submitted = false;
 			try
 			{
-				submitted = m_renderer.renderWithPassExecutor(
-					params, m_passExecutor, onFrameSlotReady);
+				submitted = executePassGraph(params, onFrameSlotReady);
 			}
 			catch (...)
 			{
@@ -1876,6 +1875,51 @@ namespace demo
 			                                       uint32_t outputCapacity);
 
 	private:
+		struct PassGpuProfileFrame
+		{
+			rhi::QueryPoolHandle queryPool{};
+			std::vector<double> cpuPassDurationsMs;
+			std::vector<double> passDurationsMs;
+			bool valid{false};
+			bool hasRecordedQueries{false};
+		};
+
+		struct PassGpuProfileState
+		{
+			float timestampPeriodNs{0.0f};
+			uint32_t queryCount{0};
+			std::vector<std::string> passNames;
+			std::vector<double> latestCpuPassDurationsMs;
+			std::vector<double> latestPassDurationsMs;
+			bool latestValid{false};
+			std::vector<PassGpuProfileFrame> frames;
+			std::vector<uint64_t> currentCpuPassStartNs;
+		};
+
+		struct PassProfilingHooks final : PassExecutor::ExecutionHooks
+		{
+			explicit PassProfilingHooks(GPUDrivenRenderer* owner)
+				: renderer(owner)
+			{
+			}
+
+			void beforePass(const PassContext& context, const PassNode& pass, uint32_t passIndex) const override;
+			void afterPass(const PassContext& context, const PassNode& pass, uint32_t passIndex) const override;
+
+			GPUDrivenRenderer* renderer{nullptr};
+		};
+
+		[[nodiscard]] bool executePassGraph(
+			const RenderParams& params,
+			const RenderDevice::FrameSlotReadyCallback& onFrameSlotReady);
+		void recordPassGraph(const FrameContext& frame, const RenderParams& params);
+		void ensurePassGpuProfileResources();
+		void createPassGpuProfileResources();
+		void destroyPassGpuProfileResources();
+		void resolvePassGpuProfileResults(const FrameContext& frame);
+		void resetPassGpuProfileQueries(const FrameContext& frame);
+		void writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const;
+
 		void initRendererResources();
 		void shutdownInternal(rhi::Surface* surface);
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
@@ -2237,6 +2281,10 @@ namespace demo
 		bool m_editorDeviceIdentityInitialized{false};
 #endif
 		PassExecutor m_passExecutor;
+		DrawStream m_drawStream;
+		DDGIConfig m_ddgiConfig{};
+		PassGpuProfileState m_passGpuProfile;
+		PassProfilingHooks m_passProfilingHooks{this};
 		GPUSceneRegistry m_sceneRegistry;
 		HiZDepthPyramid m_hiZDepthPyramid;
 		GPUDrivenLightResources m_lightResources;
