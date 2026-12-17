@@ -2137,6 +2137,7 @@ namespace demo
 		void syncPostProcessTemporalBindings();
 		void syncPostProcessPassBindings(uint32_t frameIndex);
 		void syncGlobalSDFPassBindings();
+		void syncDDGIDebugPassBindings();
 		void syncSHaRCResolvePassBindings();
 		void syncLightingPassBindings();
 		void refreshPassBindings(uint32_t frameIndex);

@@ -14,23 +14,34 @@
 // All resources go through rhi:: only — no native graphics types
 // (DDGI hard constraint 1).
 
+#include "../FlaxGIDebugModel.h"
 #include "../Pass.h"
+#include "../PassBindings.h"
 #include "../../rhi/RHIDevice.h"
 
 #include <array>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	class DDGIDebugPass final : public RenderPassNode
 	{
 	public:
+		struct Bindings
+		{
+			DDGIDebugDataView data{};
+			std::function<FlaxGIOutputSelection()> getPublishedOutputSelection{};
+		};
+
 		// Debug sphere world-space radius (plan: unit sphere, scale 0.1).
 		static constexpr float kProbeRadius = 0.1f;
 
-		explicit DDGIDebugPass(GPUDrivenRenderer* renderer);
+		DDGIDebugPass() = default;
+		explicit DDGIDebugPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = std::move(bindings); }
+		void setDataView(DDGIDebugDataView data) { m_bindings.data = data; }
 
 		// Requires DDGIProbeVolume::init to have run; only called when
 		// DDGIConfig::enabled is true.
@@ -46,7 +57,7 @@ namespace demo
 		                   uint32_t cascadeIndex,
 		                   const PassContext& context) const;
 
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 		rhi::Device* m_device{nullptr};
 		uint32_t m_frameCount{0};
 

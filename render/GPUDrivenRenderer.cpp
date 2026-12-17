@@ -7859,14 +7859,20 @@ namespace demo
 		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_temporalSurfaceHistory);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>();
 		syncGlobalSDFPassBindings();
-		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
+		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(DDGIDebugPass::Bindings{
+			.getPublishedOutputSelection = [this]() { return getFlaxDDGIPublishedOutputSelection(); },
+		});
+		syncDDGIDebugPassBindings();
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
 		m_forwardPass = std::make_unique<GPUDrivenForwardPass>(this);
 		m_velocityPass = std::make_unique<GPUDrivenVelocityPass>(GPUDrivenVelocityPass::Bindings{
 			.device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr,
 			.velocityPipeline = m_gpuDrivenVelocityPipeline,
 		});
-		m_taaResolvePass = std::make_unique<GPUDrivenTAAResolvePass>(this);
+		m_taaResolvePass = std::make_unique<GPUDrivenTAAResolvePass>(GPUDrivenTAAResolvePass::Bindings{
+			.onHistoryWritten = [this]() { markTAAResolveHistoryWrittenThisFrame(); },
+			.setMetalFxHistoryValid = [this](bool valid) { setMetalFxHistoryValid(valid); },
+		});
 		m_bloomPrefilterPass = std::make_unique<GPUDrivenBloomPrefilterPass>();
 		m_bloomDownsamplePass = std::make_unique<GPUDrivenBloomDownsamplePass>(this);
 		m_finalColorPass = std::make_unique<GPUDrivenFinalColorPass>();
@@ -8792,14 +8798,19 @@ namespace demo
 		}
 		m_flaxDDGIPass->initResources(
 			getRHIDevice(), getFrameSlotCount());
-		m_ddgiDebugPass->initResources(
-			getRHIDevice(), getFrameSlotCount());
+		if (m_ddgiDebugPass != nullptr)
+		{
+			syncDDGIDebugPassBindings();
+			m_ddgiDebugPass->initResources(
+				getRHIDevice(), getFrameSlotCount());
+		}
 		if (m_ddgiMeshSDFLoaded && m_globalSDFPass != nullptr)
 		{
 			m_globalSDFPass->setMeshSDFList(&m_ddgiMeshSDFEntry, 1u);
 		}
 
 		m_flaxDDGICascades.clear();
+		syncDDGIDebugPassBindings();
 		m_flaxCascadeFrameCounters.assign(cascadeCount, 0u);
 		m_flaxLastCameraPosition = glm::vec3(0.0f);
 		m_flaxCascadesNeedUpdate = true;
@@ -9007,6 +9018,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (m_ddgiDebugPass != nullptr)
 		{
 			m_ddgiDebugPass->shutdownResources();
+			m_ddgiDebugPass->setDataView({});
 		}
 		if (m_flaxDDGIPass != nullptr)
 		{
@@ -14583,6 +14595,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			m_clusteredLightCullingPass->setBindings({});
 		}
+		if (m_taaResolvePass != nullptr)
+		{
+			m_taaResolvePass->setView({});
+		}
 		if (m_bloomPrefilterPass != nullptr)
 		{
 			m_bloomPrefilterPass->setBindings({});
@@ -17059,6 +17075,21 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 
 	void GPUDrivenRenderer::syncPostProcessPassBindings(uint32_t frameIndex)
 	{
+		if (m_taaResolvePass != nullptr)
+		{
+			const glm::vec2 jitterUv = getCurrentTAAJitterUv();
+			m_taaResolvePass->setView(TAAResolveView{
+				.device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr,
+				.sceneDepthImage = getSceneDepthImage(),
+				.pipeline = getTAAResolveExecutionPipelineHandle(),
+				.inputArgumentTable = getTAAResolveInputArgumentTable(frameIndex),
+				.currentJitterUvX = jitterUv.x,
+				.currentJitterUvY = jitterUv.y,
+				.taaHistoryValid = isTAAHistoryValid(),
+				.metalFxTemporalActive = metalFxTemporalActive(),
+				.metalFxHistoryValid = isMetalFxHistoryValid(),
+			});
+		}
 		const PostProcessTemporalView temporal{
 			.taaResolvePipeline = getTAAResolvePipelineHandle(),
 			.metalFxTemporalActive = metalFxTemporalActive(),
@@ -17106,6 +17137,26 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncDDGIDebugPassBindings()
+	{
+		if (m_ddgiDebugPass == nullptr)
+		{
+			return;
+		}
+		const DDGIConfig& ddgiConfig = getDDGIConfig();
+		const auto& cascades = getFlaxDDGICascadeDescs();
+		m_ddgiDebugPass->setDataView(DDGIDebugDataView{
+			.flaxResources = &getFlaxDDGIResources(),
+			.cascades = cascades.empty() ? nullptr : cascades.data(),
+			.cascadeCount = static_cast<uint32_t>(cascades.size()),
+			.sceneColorHdrFormat = getSceneColorHdrFormat(),
+			.sceneDepthFormat = getSceneDepthFormat(),
+			.ddgiGamma = ddgiConfig.ddgiGamma,
+			.flaxStyleDDGIRequested = isFlaxStyleDDGIRequested(),
+			.ddgiProbeDataPathEnabled = isDDGIProbeDataPathEnabled(),
+		});
+	}
+
 	void GPUDrivenRenderer::syncSHaRCResolvePassBindings()
 	{
 		if (m_sharcResolvePass == nullptr)
@@ -17135,6 +17186,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		syncScreenSpacePassBindings(frameIndex);
 		syncPostProcessPassBindings(frameIndex);
 		syncGlobalSDFPassBindings();
+		syncDDGIDebugPassBindings();
 		syncSHaRCResolvePassBindings();
 	}
 
@@ -17311,6 +17363,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			if (m_velocityPass != nullptr)
 			{
 				m_velocityPass->setBindings({});
+			}
+			if (m_taaResolvePass != nullptr)
+			{
+				m_taaResolvePass->setView({});
 			}
 			if (m_bloomPrefilterPass != nullptr)
 			{

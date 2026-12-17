@@ -1,21 +1,23 @@
 #include "GPUDrivenTAAResolvePass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
 #include "../PassExecutor.h"
+#include "../RenderTypes.h"
+#include "../../common/logger.h"
+#include "../../rhi/RHIDevice.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenTAAResolvePass::GPUDrivenTAAResolvePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenTAAResolvePass::GPUDrivenTAAResolvePass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -40,7 +42,7 @@ namespace demo
 	void GPUDrivenTAAResolvePass::maybeRecordTemporalDiff(const PassContext& context, rhi::TextureHandle output) const
 	{
 		const uint32_t target = context.params->debugOptions.temporalDiffFrame;
-		if(target == 0u || m_diffStage >= 3u || output.isNull() || m_renderer == nullptr
+		if(target == 0u || m_diffStage >= 3u || output.isNull() || m_bindings.view.device == nullptr
 			|| context.passBindings == nullptr)
 			return;
 		// A314: frame bindings, not renderer getters.
@@ -50,7 +52,7 @@ namespace demo
 			return;
 		const uint64_t texels = uint64_t(ext.width) * ext.height;
 		const uint64_t bytes = texels * 8u; // rgba16float
-		rhi::Device& device = m_renderer->getRHIDevice();
+		rhi::Device& device = *m_bindings.view.device;
 		auto ensureBuf = [&](rhi::BufferHandle& b){
 			if(b.isNull())
 				b = device.createBuffer(rhi::BufferDesc{.size = bytes,
@@ -112,13 +114,14 @@ namespace demo
 
 	void GPUDrivenTAAResolvePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr || context.transientAllocator == nullptr || !context.cameraAllocValid
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+			|| context.transientAllocator == nullptr || !context.cameraAllocValid
 			|| context.passBindings == nullptr)
 		{
 			return;
 		}
 		const PassBindings& bindings = *context.passBindings;
+		const TAAResolveView& taa = m_bindings.view;
 
 		const DebugPassOptions& options = context.params->debugOptions;
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
@@ -126,20 +129,20 @@ namespace demo
 		// MetalFX temporal upscaling replaces the internal TAA resolve: it reconstructs
 		// the display-resolution image from render-res color+depth+motion and writes it
 		// into the history texture the post chain already reads.
-		if (m_renderer->metalFxTemporalActive())
+		if (taa.metalFxTemporalActive)
 		{
 			const rhi::Extent2D renderExtent = bindings.sceneExtent;
 			const rhi::Extent2D displayExtent = bindings.displayExtent;
-			if (frameTargets != nullptr && !frameTargets->surface.sceneColorHdrImage.isNull()
+			if (taa.device != nullptr && frameTargets != nullptr && !frameTargets->surface.sceneColorHdrImage.isNull()
 				&& !frameTargets->temporal.velocityImage.isNull()
 				&& !frameTargets->temporal.sceneColorHistoryWriteImage.isNull()
-				&& !m_renderer->getSceneDepthImage().isNull()
+				&& !taa.sceneDepthImage.isNull()
 				&& renderExtent.width > 0u && renderExtent.height > 0u
 				&& displayExtent.width > 0u && displayExtent.height > 0u)
 			{
 				rhi::Device::TemporalUpscaleDesc upscaleDesc{};
 				upscaleDesc.color = frameTargets->surface.sceneColorHdrImage;
-				upscaleDesc.depth = m_renderer->getSceneDepthImage();
+				upscaleDesc.depth = taa.sceneDepthImage;
 				upscaleDesc.motion = frameTargets->temporal.velocityImage;
 				upscaleDesc.output = frameTargets->temporal.sceneColorHistoryWriteImage;
 				upscaleDesc.inputWidth = renderExtent.width;
@@ -151,19 +154,25 @@ namespace demo
 				// framebuffer pixel shift (what MetalFX's jitterOffset must equal) is:
 				//   X: -jitterNdc.x * W/2  (no Y flip)  -> negate
 				//   Y: +jitterNdc.y * H/2  (NDC->fb Y flip cancels the -) -> keep sign
-				// m_currentTAAJitterUv = jitterNdc * 0.5.
-				upscaleDesc.jitterX = -m_renderer->getCurrentTAAJitterUv().x * static_cast<float>(renderExtent.width);
-				upscaleDesc.jitterY = m_renderer->getCurrentTAAJitterUv().y * static_cast<float>(renderExtent.height);
+				// currentJitterUv = jitterNdc * 0.5.
+				upscaleDesc.jitterX = -taa.currentJitterUvX * static_cast<float>(renderExtent.width);
+				upscaleDesc.jitterY = taa.currentJitterUvY * static_cast<float>(renderExtent.height);
 				upscaleDesc.depthReversed = true;
-				upscaleDesc.resetHistory = !m_renderer->isMetalFxHistoryValid();
+				upscaleDesc.resetHistory = !taa.metalFxHistoryValid;
 				context.commandBuffer->beginEvent("MetalFXTemporalUpscale");
 				const rhi::TextureHandle upscaled =
-					m_renderer->getRHIDevice().encodeTemporalUpscale(*context.commandBuffer, upscaleDesc);
+					taa.device->encodeTemporalUpscale(*context.commandBuffer, upscaleDesc);
 				context.commandBuffer->endEvent();
 				if (!upscaled.isNull())
 				{
-					m_renderer->markTAAResolveHistoryWrittenThisFrame();
-					m_renderer->setMetalFxHistoryValid(true);
+					if (m_bindings.onHistoryWritten)
+					{
+						m_bindings.onHistoryWritten();
+					}
+					if (m_bindings.setMetalFxHistoryValid)
+					{
+						m_bindings.setMetalFxHistoryValid(true);
+					}
 				}
 			}
 			maybeRecordTemporalDiff(context, frameTargets != nullptr ? frameTargets->temporal.sceneColorHistoryWriteImage : rhi::TextureHandle{});
@@ -172,9 +181,8 @@ namespace demo
 
 		const rhi::Extent2D renderExtent = bindings.sceneExtent;
 		const rhi::Extent2D displayExtent = bindings.displayExtent;
-		const PipelineHandle pipelineHandle = m_renderer->getTAAResolveExecutionPipelineHandle();
-		const rhi::ArgumentTableHandle inputTable =
-			m_renderer->getTAAResolveInputArgumentTable(context.frameIndex);
+		const PipelineHandle pipelineHandle = taa.pipeline;
+		const rhi::ArgumentTableHandle inputTable = taa.inputArgumentTable;
 		const rhi::ArgumentTableHandle sceneTable = bindings.lightingSceneArgumentTable;
 		const bool taaWritesHistoryThisFrame = options.enablePostProcessing && options.enableTAA
 			&& frameTargets != nullptr
@@ -227,8 +235,8 @@ namespace demo
 			                     1.0f / static_cast<float>(std::max(1u, displayExtent.width)),
 			                     1.0f / static_cast<float>(std::max(1u, displayExtent.height))),
 			// params2.xy = 当前帧 jitter（render-res 像素单位），filterInput 的 Lanczos 核中心
-			.params2 = glm::vec4(m_renderer->getCurrentTAAJitterUv().x * static_cast<float>(renderExtent.width),
-			                     m_renderer->getCurrentTAAJitterUv().y * static_cast<float>(renderExtent.height),
+			.params2 = glm::vec4(taa.currentJitterUvX * static_cast<float>(renderExtent.width),
+			                     taa.currentJitterUvY * static_cast<float>(renderExtent.height),
 			                     0.0f, 0.0f),
 			.params3 = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
 			// params4 = TAA 特性开关：filterInput / varianceBox / lottes / catmullRom
@@ -237,7 +245,7 @@ namespace demo
 			                     options.taaPreventFlicker ? 1.0f : 0.0f,
 			                     options.taaCatmullRom ? 1.0f : 0.0f),
 			.params5 = glm::vec4(1.0f,
-			                     m_renderer->isTAAHistoryValid() ? 1.0f : 0.0f,
+			                     taa.taaHistoryValid ? 1.0f : 0.0f,
 			                     std::clamp(options.taaBlendWeight, 0.0f, 0.98f),
 			                     0.0f),
 		};
@@ -251,7 +259,10 @@ namespace demo
 		                      postProcessAlloc.offset, 0);
 		enc->setArgumentTable(rhi::ShaderStage::allGraphics, kSceneDynamicBufferTableSlot, sceneTable);
 		enc->draw(rhi::DrawDesc{.vertexCount = 3, .instanceCount = 1, .firstVertex = 0, .firstInstance = 0});
-		m_renderer->markTAAResolveHistoryWrittenThisFrame();
+		if (m_bindings.onHistoryWritten)
+		{
+			m_bindings.onHistoryWritten();
+		}
 
 		context.commandBuffer->endEncoding();
 		context.commandBuffer->endEvent();

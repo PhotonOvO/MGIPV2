@@ -7,9 +7,8 @@
       "files": {}
     },
     "renderer_deref": {
-      "total": 253,
+      "total": 225,
       "files": {
-        "render/passes/DDGIDebugPass.cpp": 12,
         "render/passes/FlaxDDGIPass.cpp": 26,
         "render/passes/GPUDrivenBloomDownsamplePass.cpp": 23,
         "render/passes/GPUDrivenCSMShadowPass.cpp": 14,
@@ -17,16 +16,14 @@
         "render/passes/GPUDrivenForwardPass.cpp": 14,
         "render/passes/GPUDrivenGBufferPass.cpp": 20,
         "render/passes/GPUDrivenShadowAtlasPass.cpp": 17,
-        "render/passes/GPUDrivenTAAResolvePass.cpp": 16,
         "render/passes/RTGIDenoisePass.cpp": 23,
         "render/passes/RTGITracePass.cpp": 48,
         "render/passes/SHaRCUpdatePass.cpp": 18
       }
     },
     "renderer_include": {
-      "total": 14,
+      "total": 12,
       "files": {
-        "render/passes/DDGIDebugPass.cpp": 1,
         "render/passes/FlaxDDGIPass.cpp": 1,
         "render/passes/GPUDrivenBloomDownsamplePass.cpp": 1,
         "render/passes/GPUDrivenCSMShadowPass.cpp": 1,
@@ -35,7 +32,6 @@
         "render/passes/GPUDrivenForwardPass.cpp": 1,
         "render/passes/GPUDrivenGBufferPass.cpp": 1,
         "render/passes/GPUDrivenShadowAtlasPass.cpp": 1,
-        "render/passes/GPUDrivenTAAResolvePass.cpp": 1,
         "render/passes/GPUDrivenVisibilitySortPass.cpp": 1,
         "render/passes/RTGIDenoisePass.cpp": 1,
         "render/passes/RTGITracePass.cpp": 1,

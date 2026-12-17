@@ -26,6 +26,13 @@
 
 namespace demo
 {
+	namespace rhi
+	{
+		class Device;
+	}
+
+	class FlaxDDGIResources;
+	struct DDGICascadeDesc;
 	struct RTSubstituteCounters;
 
 	// Fullscreen color/depth render target pair (sceneColorHdr + sceneDepth)
@@ -87,6 +94,38 @@ namespace demo
 		rhi::ArgumentTableHandle traceArgumentTable{};
 		rhi::ArgumentTableHandle denoiseArgumentTable{};
 		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// Explicit TAA history / target / pipeline binding view consumed by
+	// GPUDrivenTAAResolvePass. Carries per-frame handles and temporal state
+	// published by the frame owner; history-write notifications stay on the
+	// pass's narrow callback bindings.
+	struct TAAResolveView
+	{
+		rhi::Device* device{nullptr};
+		rhi::TextureHandle sceneDepthImage{};
+		rhi::PipelineHandle pipeline{};
+		rhi::ArgumentTableHandle inputArgumentTable{};
+		float currentJitterUvX{0.0f};
+		float currentJitterUvY{0.0f};
+		bool taaHistoryValid{false};
+		bool metalFxTemporalActive{false};
+		bool metalFxHistoryValid{false};
+	};
+
+	// Explicit DDGI probe visualization data view consumed by DDGIDebugPass.
+	// Carries non-owning references to the active FlaxDDGI probe resources,
+	// cascade descriptors, attachment formats, and DDGI enablement / gamma state.
+	struct DDGIDebugDataView
+	{
+		const FlaxDDGIResources* flaxResources{nullptr};
+		const DDGICascadeDesc* cascades{nullptr};
+		uint32_t cascadeCount{0};
+		rhi::TextureFormat sceneColorHdrFormat{rhi::TextureFormat::undefined};
+		rhi::TextureFormat sceneDepthFormat{rhi::TextureFormat::undefined};
+		float ddgiGamma{5.0f};
+		bool flaxStyleDDGIRequested{false};
+		bool ddgiProbeDataPathEnabled{false};
 	};
 
 	struct PassBindings
