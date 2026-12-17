@@ -1,20 +1,25 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../PassBindings.h"
 
 namespace demo
 {
-	class GPUDrivenRenderer;
-
 	class GPUDrivenFinalColorPass : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenFinalColorPass(GPUDrivenRenderer* renderer);
+		using Bindings = PostProcessPassBindings;
+
+		GPUDrivenFinalColorPass() = default;
+		explicit GPUDrivenFinalColorPass(Bindings bindings);
+		void setBindings(Bindings bindings) { m_bindings = bindings; }
+		void setTemporalView(PostProcessTemporalView temporal) { m_bindings.temporal = temporal; }
+
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenFinalColor"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo

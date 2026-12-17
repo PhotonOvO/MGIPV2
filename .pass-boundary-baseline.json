@@ -7,16 +7,14 @@
       "files": {}
     },
     "renderer_deref": {
-      "total": 287,
+      "total": 274,
       "files": {
         "render/passes/DDGIDebugPass.cpp": 12,
         "render/passes/FlaxDDGIPass.cpp": 26,
         "render/passes/GPUDrivenAOPass.cpp": 10,
         "render/passes/GPUDrivenBloomDownsamplePass.cpp": 23,
-        "render/passes/GPUDrivenBloomPrefilterPass.cpp": 7,
         "render/passes/GPUDrivenCSMShadowPass.cpp": 14,
         "render/passes/GPUDrivenDepthPrepass.cpp": 22,
-        "render/passes/GPUDrivenFinalColorPass.cpp": 6,
         "render/passes/GPUDrivenForwardPass.cpp": 14,
         "render/passes/GPUDrivenGBufferPass.cpp": 20,
         "render/passes/GPUDrivenSSRPass.cpp": 11,
@@ -28,17 +26,15 @@
       }
     },
     "renderer_include": {
-      "total": 18,
+      "total": 16,
       "files": {
         "render/passes/DDGIDebugPass.cpp": 1,
         "render/passes/FlaxDDGIPass.cpp": 1,
         "render/passes/GPUDrivenAOPass.cpp": 1,
         "render/passes/GPUDrivenBloomDownsamplePass.cpp": 1,
-        "render/passes/GPUDrivenBloomPrefilterPass.cpp": 1,
         "render/passes/GPUDrivenCSMShadowPass.cpp": 1,
         "render/passes/GPUDrivenDepthPrepass.cpp": 1,
         "render/passes/GPUDrivenDepthPyramidPass.cpp": 1,
-        "render/passes/GPUDrivenFinalColorPass.cpp": 1,
         "render/passes/GPUDrivenForwardPass.cpp": 1,
         "render/passes/GPUDrivenGBufferPass.cpp": 1,
         "render/passes/GPUDrivenSSRPass.cpp": 1,

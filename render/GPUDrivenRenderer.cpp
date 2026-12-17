@@ -7861,9 +7861,10 @@ namespace demo
 			.velocityPipeline = m_gpuDrivenVelocityPipeline,
 		});
 		m_taaResolvePass = std::make_unique<GPUDrivenTAAResolvePass>(this);
-		m_bloomPrefilterPass = std::make_unique<GPUDrivenBloomPrefilterPass>(this);
+		m_bloomPrefilterPass = std::make_unique<GPUDrivenBloomPrefilterPass>();
 		m_bloomDownsamplePass = std::make_unique<GPUDrivenBloomDownsamplePass>(this);
-		m_finalColorPass = std::make_unique<GPUDrivenFinalColorPass>(this);
+		m_finalColorPass = std::make_unique<GPUDrivenFinalColorPass>();
+		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 #if !defined(__ANDROID__)
 		m_editorOccurrencePass =
 			std::make_unique<GPUDrivenEditorOccurrencePass>(*this);
@@ -8073,6 +8074,8 @@ namespace demo
 			m_editorHighlightPass.reset();
 		m_editorOccurrencePass.reset();
 #endif
+		m_finalColorPass.reset();
+		m_bloomPrefilterPass.reset();
 		m_taaResolvePass.reset();
 		m_velocityPass.reset();
 		m_forwardPass.reset();
@@ -8126,6 +8129,7 @@ namespace demo
 	{
 		m_taaHistoryValid = false;
 		m_taaHistoryWrittenThisFrame = false;
+		syncPostProcessTemporalBindings();
 		m_taaHistoryWriteIndex = 0u;
 		m_sceneColorHistoryStates.fill(rhi::ResourceState::General);
 		m_bloomResourceStates.fill(rhi::ResourceState::General);
@@ -9395,6 +9399,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.isSwapchain = false,
 		});
 		bindPhase7PassResources();
+		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 		// Size-dependent temporal images were recreated; their contents and the
 		// previous Hi-Z camera relation are no longer valid across the resize.
 		if (sceneResourcesRecreated)
@@ -13048,6 +13053,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_previousCameraValid = false;
 		m_taaHistoryValid = false;
 		m_taaHistoryWrittenThisFrame = false;
+		syncPostProcessTemporalBindings();
 		m_taaHistoryWriteIndex = 0u;
 		m_temporalFrameCounter = 0;
 	}
@@ -14561,6 +14567,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_finalColorPipelineArgumentLayouts = {
 			m_finalColorInputArgumentLayout, m_lightingSceneArgumentLayout};
 		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
+		syncPostProcessPassBindings(getCurrentFrameIndexHint());
 	}
 
 	void GPUDrivenRenderer::shutdownLightingResources()
@@ -14568,6 +14575,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		if (m_clusteredLightCullingPass != nullptr)
 		{
 			m_clusteredLightCullingPass->setBindings({});
+		}
+		if (m_bloomPrefilterPass != nullptr)
+		{
+			m_bloomPrefilterPass->setBindings({});
+		}
+		if (m_finalColorPass != nullptr)
+		{
+			m_finalColorPass->setBindings({});
 		}
 		if (!m_linearClampSamplerHandle.isNull())
 		{
@@ -16977,6 +16992,62 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::markTAAResolveHistoryWrittenThisFrame()
+	{
+		m_taaHistoryWrittenThisFrame = true;
+		syncPostProcessTemporalBindings();
+	}
+
+	void GPUDrivenRenderer::syncPostProcessTemporalBindings()
+	{
+		const PostProcessTemporalView temporal{
+			.taaResolvePipeline = getTAAResolvePipelineHandle(),
+			.metalFxTemporalActive = metalFxTemporalActive(),
+		};
+		if (m_bloomPrefilterPass != nullptr)
+		{
+			m_bloomPrefilterPass->setTemporalView(temporal);
+		}
+		if (m_finalColorPass != nullptr)
+		{
+			m_finalColorPass->setTemporalView(temporal);
+		}
+	}
+
+	void GPUDrivenRenderer::syncPostProcessPassBindings(uint32_t frameIndex)
+	{
+		const PostProcessTemporalView temporal{
+			.taaResolvePipeline = getTAAResolvePipelineHandle(),
+			.metalFxTemporalActive = metalFxTemporalActive(),
+		};
+		if (m_bloomPrefilterPass != nullptr)
+		{
+			m_bloomPrefilterPass->setBindings(PostProcessPassBindings{
+				.target = PostProcessTarget{
+					.image = getBloomHalfImage(),
+					.view = getBloomHalfView(),
+					.extent = getBloomHalfExtent(),
+				},
+				.pipeline = getBloomPrefilterPipelineHandle(),
+				.inputArgumentTable = getBloomPrefilterInputArgumentTable(frameIndex),
+				.temporal = temporal,
+			});
+		}
+		if (m_finalColorPass != nullptr)
+		{
+			m_finalColorPass->setBindings(PostProcessPassBindings{
+				.target = PostProcessTarget{
+					.image = getOutputTextureImage(),
+					.view = getOutputTextureView(),
+					.extent = getDisplayExtent(),
+				},
+				.pipeline = getFinalColorPipelineHandle(),
+				.inputArgumentTable = getFinalColorInputArgumentTable(frameIndex),
+				.temporal = temporal,
+			});
+		}
+	}
+
 	void GPUDrivenRenderer::syncGlobalSDFPassBindings()
 	{
 		if (m_globalSDFPass == nullptr)
@@ -17018,6 +17089,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncClusteredLightCullingPassBindings(frameIndex);
+		syncPostProcessPassBindings(frameIndex);
 		syncGlobalSDFPassBindings();
 		syncSHaRCResolvePassBindings();
 	}
@@ -17025,7 +17097,9 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 	void GPUDrivenRenderer::syncLightingPassBindings()
 	{
 		rhi::Device* device = m_renderer.hasRHIDevice() ? &getRHIDevice() : nullptr;
-		syncClusteredLightCullingPassBindings(getCurrentFrameIndexHint());
+		const uint32_t frameIndex = getCurrentFrameIndexHint();
+		syncClusteredLightCullingPassBindings(frameIndex);
+		syncPostProcessPassBindings(frameIndex);
 		if (m_lightPass != nullptr)
 		{
 			m_lightPass->setBindings(GPUDrivenLightPass::Bindings{
@@ -17194,12 +17268,25 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			{
 				m_velocityPass->setBindings({});
 			}
+			if (m_bloomPrefilterPass != nullptr)
+			{
+				m_bloomPrefilterPass->setBindings({});
+			}
+			if (m_finalColorPass != nullptr)
+			{
+				m_finalColorPass->setBindings({});
+			}
 		};
 		if (!m_renderer.hasRHIDevice())
 		{
 			m_clusteredLightCullingPipeline = {};
 			m_gpuDrivenLightHdrPipeline = {};
 			m_gpuDrivenSkyboxPipeline = {};
+			m_gpuDrivenTAAResolvePipeline = {};
+			m_gpuDrivenBloomPrefilterPipeline = {};
+			m_gpuDrivenBloomDownsamplePipeline = {};
+			m_gpuDrivenBloomUpsamplePipeline = {};
+			m_gpuDrivenFinalColorPipeline = {};
 			m_gpuDrivenVelocityPipeline = {};
 			clearPassBindings();
 			return;

@@ -1,20 +1,19 @@
 #include "GPUDrivenBloomPrefilterPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenBloomPrefilterPass::GPUDrivenBloomPrefilterPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenBloomPrefilterPass::GPUDrivenBloomPrefilterPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -33,8 +32,8 @@ namespace demo
 
 	void GPUDrivenBloomPrefilterPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+			|| context.transientAllocator == nullptr
 			|| !context.params->debugOptions.enablePostProcessing
 			|| !context.params->debugOptions.enableBloom || context.passBindings == nullptr)
 		{
@@ -43,9 +42,9 @@ namespace demo
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 
-		const rhi::TextureHandle bloomImage = m_renderer->getBloomHalfImage();
-		const rhi::TextureViewHandle bloomView = m_renderer->getBloomHalfView();
-		const rhi::Extent2D bloomExtent = m_renderer->getBloomHalfExtent();
+		const rhi::TextureHandle bloomImage = m_bindings.target.image;
+		const rhi::TextureViewHandle bloomView = m_bindings.target.view;
+		const rhi::Extent2D bloomExtent = m_bindings.target.extent;
 		if (bloomImage.isNull() || bloomView.isNull() || bloomExtent.width == 0u || bloomExtent.height == 0u)
 		{
 			return;
@@ -72,22 +71,21 @@ namespace demo
 		});
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
-		const PipelineHandle pipelineHandle = m_renderer->getBloomPrefilterPipelineHandle();
+		const PipelineHandle pipelineHandle = m_bindings.pipeline;
 		if (pipelineHandle.isNull())
 		{
 			context.commandBuffer->endEncoding();
 			context.commandBuffer->endEvent();
 			return;
 		}
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getBloomPrefilterInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable = m_bindings.inputArgumentTable;
 		if (!pipelineHandle.isNull() && !inputTable.isNull())
 		{
 			enc->setPipeline(pipelineHandle);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures, inputTable);
 
-			const bool readResolvedHistory = (context.params->debugOptions.enableTAA
-				&& !m_renderer->getTAAResolvePipelineHandle().isNull())
-				|| m_renderer->metalFxTemporalActive();
+			const bool readResolvedHistory =
+				m_bindings.temporal.hasResolvedHistory(context.params->debugOptions.enableTAA);
 			// The resolved history (TAA or MetalFX) is display-resolution; the raw HDR
 			// scene color is render-resolution.
 			const rhi::Extent2D sourceExtent = readResolvedHistory

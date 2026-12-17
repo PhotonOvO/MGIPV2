@@ -1,21 +1,20 @@
 #include "GPUDrivenFinalColorPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
+#include "../RenderTypes.h"
 #include "../rt/intro/IntroHybridPipeline.h"
 #include "../../shaders/shader_io.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
 
 namespace demo
 {
-	GPUDrivenFinalColorPass::GPUDrivenFinalColorPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenFinalColorPass::GPUDrivenFinalColorPass(Bindings bindings)
+		: m_bindings(bindings)
 	{
 	}
 
@@ -42,17 +41,17 @@ namespace demo
 
 	void GPUDrivenFinalColorPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.executor == nullptr || context.params
-			== nullptr || context.passBindings == nullptr)
+		if (context.commandBuffer == nullptr || context.executor == nullptr || context.params == nullptr
+			|| context.transientAllocator == nullptr || context.passBindings == nullptr)
 		{
 			return;
 		}
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 
-		const rhi::TextureHandle outputImage = m_renderer->getOutputTextureImage();
-		const rhi::TextureViewHandle outputView = m_renderer->getOutputTextureView();
-		const rhi::Extent2D outputExtent = bindings.displayExtent;
+		const rhi::TextureHandle outputImage = m_bindings.target.image;
+		const rhi::TextureViewHandle outputView = m_bindings.target.view;
+		const rhi::Extent2D outputExtent = m_bindings.target.extent;
 		if (outputImage.isNull() || outputView.isNull() || outputExtent.width == 0u || outputExtent.height == 0u)
 		{
 			return;
@@ -78,14 +77,14 @@ namespace demo
 		});
 		enc->setScissor(rhi::Rect2D{{0, 0}, outputExtent});
 
-		const PipelineHandle pipelineHandle = m_renderer->getFinalColorPipelineHandle();
+		const PipelineHandle pipelineHandle = m_bindings.pipeline;
 		if (pipelineHandle.isNull())
 		{
 			context.commandBuffer->endEncoding();
 			context.commandBuffer->endEvent();
 			return;
 		}
-		const rhi::ArgumentTableHandle inputTable = m_renderer->getFinalColorInputArgumentTable(context.frameIndex);
+		const rhi::ArgumentTableHandle inputTable = m_bindings.inputArgumentTable;
 		if (!pipelineHandle.isNull() && !inputTable.isNull())
 		{
 			enc->setPipeline(pipelineHandle);
@@ -96,6 +95,8 @@ namespace demo
 			// and bypass raster bloom so both the window and --dump-frame display the reference image.
 			const bool introReferenceActive =
 				context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference;
+			const bool useResolvedHistory =
+				m_bindings.temporal.hasResolvedHistory(context.params->debugOptions.enableTAA);
 			const float exposure = context.params->debugOptions.enablePostProcessing
 				                       ? std::max(context.params->debugOptions.postExposure, 0.01f)
 				                       : 1.0f;
@@ -148,9 +149,7 @@ namespace demo
 					                                0.0f, 0.5f)),
 				.params5 = glm::vec4((!introReferenceActive
 					                     && context.params->debugOptions.enablePostProcessing
-					                     && ((context.params->debugOptions.enableTAA
-					                          && !m_renderer->getTAAResolvePipelineHandle().isNull())
-					                         || m_renderer->metalFxTemporalActive()))
+					                     && useResolvedHistory)
 					                     ? 1.0f
 					                     : 0.0f,
 					                     std::clamp(context.params->debugOptions.agxShadowCompression,

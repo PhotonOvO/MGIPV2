@@ -642,10 +642,7 @@ namespace demo
 			return m_taaHistoryWrittenThisFrame;
 		}
 
-		void markTAAResolveHistoryWrittenThisFrame()
-		{
-			m_taaHistoryWrittenThisFrame = true;
-		}
+		void markTAAResolveHistoryWrittenThisFrame();
 
 		[[nodiscard]] RuntimeProfileSnapshot getRuntimeProfileSnapshot() const;
 		[[nodiscard]] rhi::RHIHotPathCounters getRhiHotPathCounters() const noexcept
@@ -2136,6 +2133,8 @@ namespace demo
 		void initLightingPipelines();
 		void shutdownLightingPipelines();
 		void syncClusteredLightCullingPassBindings(uint32_t frameIndex);
+		void syncPostProcessTemporalBindings();
+		void syncPostProcessPassBindings(uint32_t frameIndex);
 		void syncGlobalSDFPassBindings();
 		void syncSHaRCResolvePassBindings();
 		void syncLightingPassBindings();

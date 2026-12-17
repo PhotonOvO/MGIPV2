@@ -38,6 +38,41 @@ namespace demo
 		bool valid{false};
 	};
 
+	// Explicit render target tuple (image + view + extent) for post-processing
+	// passes (bloom chain, final color composite).
+	struct PostProcessTarget
+	{
+		rhi::TextureHandle image{};
+		rhi::TextureViewHandle view{};
+		rhi::Extent2D extent{};
+	};
+
+	// Narrow value view of temporal history availability shared by post-processing
+	// passes that run after TAAResolvePass (bloom prefilter/downsample, final
+	// color). Frame owners publish the active TAA resolve pipeline handle (empty
+	// until TAA resolve records history for the current frame) and MetalFX state.
+	struct PostProcessTemporalView
+	{
+		rhi::PipelineHandle taaResolvePipeline{};
+		bool metalFxTemporalActive{false};
+
+		[[nodiscard]] bool hasResolvedHistory(bool enableTAA) const noexcept
+		{
+			return (enableTAA && !taaResolvePipeline.isNull()) || metalFxTemporalActive;
+		}
+	};
+
+	// Explicit target / PSO / ArgumentTable / temporal binding bundle consumed
+	// by single-target fullscreen post-processing passes (e.g. BloomPrefilter,
+	// FinalColor).
+	struct PostProcessPassBindings
+	{
+		PostProcessTarget target{};
+		rhi::PipelineHandle pipeline{};
+		rhi::ArgumentTableHandle inputArgumentTable{};
+		PostProcessTemporalView temporal{};
+	};
+
 	struct PassBindings
 	{
 		// Bindless tables a pass binds before its draws/dispatches.
