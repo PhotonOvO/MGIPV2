@@ -5053,9 +5053,362 @@ namespace demo
 	}
 #endif
 
+	void GPUDrivenRenderer::SceneResourceBinding::create(rhi::Device& device, rhi::CommandBuffer& cmd,
+	                                                     const SceneCreateParams& params)
+	{
+		if (m_owner == nullptr)
+		{
+			return;
+		}
+		const std::vector<rhi::TextureFormat> colorFormats(params.color.begin(), params.color.end());
+		m_owner->m_sceneResources.init(device, cmd, SceneResources::CreateInfo{
+			.size = params.size,
+			.color = colorFormats,
+			.depth = params.depth,
+			.linearSampler = params.linearSampler,
+			.imguiRenderer = nullptr,
+			.renderScale = params.renderScale,
+		});
+	}
+
+	void GPUDrivenRenderer::SceneResourceBinding::update(rhi::CommandBuffer& cmd, rhi::Extent2D size,
+	                                                     float renderScale)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneResources.update(cmd, size, renderScale);
+		}
+	}
+
+	void GPUDrivenRenderer::SceneResourceBinding::destroy()
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneResources.deinit();
+		}
+	}
+
+	SceneTargetView GPUDrivenRenderer::SceneResourceBinding::getTargetView() const
+	{
+		SceneTargetView view{};
+		if (m_owner == nullptr)
+		{
+			return view;
+		}
+		const SceneResources& scene = m_owner->m_sceneResources;
+		const rhi::Extent2D size = scene.getSize();
+		if (size.width == 0u || size.height == 0u)
+		{
+			return view;
+		}
+		view.displayExtent = size;
+		view.renderExtent = scene.getRenderExtent();
+		view.renderScale = scene.getRenderScale();
+		for (uint32_t index = 0; index < view.colorImages.size(); ++index)
+		{
+			view.colorImages[index] = scene.getColorImage(index);
+			view.colorViews[index] = scene.getColorImageView(index);
+			view.colorFormats[index] = scene.getColorFormat(index);
+		}
+		view.depthImage = scene.getDepthImage();
+		view.depthView = scene.getDepthImageView();
+		view.depthFormat = scene.getDepthFormat();
+		view.shadowMapImage = scene.getShadowMapImage();
+		view.shadowMapView = scene.getShadowMapView();
+		view.shadowMapExtent = scene.getShadowMapExtent();
+		view.depthPyramidImage = scene.getDepthPyramidImage();
+		view.depthPyramidExtent = scene.getDepthPyramidExtent();
+		view.depthPyramidMipCount = scene.getDepthPyramidMipCount();
+		view.depthPyramidMipViews.resize(view.depthPyramidMipCount);
+		for (uint32_t mip = 0; mip < view.depthPyramidMipCount; ++mip)
+		{
+			view.depthPyramidMipViews[mip] = scene.getDepthPyramidMipView(mip);
+		}
+		view.outputImage = scene.getOutputTextureImage();
+		view.outputView = scene.getOutputTextureView();
+		view.outputFormat = scene.getOutputTextureFormat();
+		view.outputEstimatedBytes = scene.getOutputTextureEstimatedBytes();
+		view.sceneColorHdrImage = scene.getSceneColorHdrImage();
+		view.sceneColorHdrView = scene.getSceneColorHdrView();
+		view.sceneColorHdrFormat = scene.getSceneColorHdrFormat();
+		view.sceneColorHdrEstimatedBytes = scene.getSceneColorHdrEstimatedBytes();
+		view.bloomHalfImage = scene.getBloomHalfImage();
+		view.bloomHalfView = scene.getBloomHalfView();
+		view.bloomHalfExtent = scene.getBloomHalfExtent();
+		view.bloomQuarterImage = scene.getBloomQuarterImage();
+		view.bloomQuarterView = scene.getBloomQuarterView();
+		view.bloomQuarterExtent = scene.getBloomQuarterExtent();
+		view.bloomEighthImage = scene.getBloomEighthImage();
+		view.bloomEighthView = scene.getBloomEighthView();
+		view.bloomEighthExtent = scene.getBloomEighthExtent();
+		view.bloomSixteenthImage = scene.getBloomSixteenthImage();
+		view.bloomSixteenthView = scene.getBloomSixteenthView();
+		view.bloomSixteenthExtent = scene.getBloomSixteenthExtent();
+		view.bloomThirtySecondImage = scene.getBloomThirtySecondImage();
+		view.bloomThirtySecondView = scene.getBloomThirtySecondView();
+		view.bloomThirtySecondExtent = scene.getBloomThirtySecondExtent();
+		view.bloomUpsampleSixteenthImage = scene.getBloomUpsampleSixteenthImage();
+		view.bloomUpsampleSixteenthView = scene.getBloomUpsampleSixteenthView();
+		view.bloomUpsampleSixteenthExtent = scene.getBloomUpsampleSixteenthExtent();
+		view.bloomUpsampleEighthImage = scene.getBloomUpsampleEighthImage();
+		view.bloomUpsampleEighthView = scene.getBloomUpsampleEighthView();
+		view.bloomUpsampleEighthExtent = scene.getBloomUpsampleEighthExtent();
+		view.bloomUpsampleQuarterImage = scene.getBloomUpsampleQuarterImage();
+		view.bloomUpsampleQuarterView = scene.getBloomUpsampleQuarterView();
+		view.bloomUpsampleQuarterExtent = scene.getBloomUpsampleQuarterExtent();
+		view.bloomOutputImage = scene.getBloomOutputImage();
+		view.bloomOutputView = scene.getBloomOutputView();
+		view.bloomOutputExtent = scene.getBloomOutputExtent();
+		view.bloomEstimatedBytes = scene.getBloomEstimatedBytes();
+		view.colorGradingLutImage = scene.getColorGradingLutImage();
+		view.colorGradingLutView = scene.getColorGradingLutView();
+		view.colorGradingLutExtent = scene.getColorGradingLutExtent();
+		view.velocityImage = scene.getVelocityImage();
+		view.velocityView = scene.getVelocityView();
+		view.velocityFormat = scene.getVelocityFormat();
+		view.velocityEstimatedBytes = scene.getVelocityEstimatedBytes();
+		view.sceneColorHistoryImages[0] = scene.getSceneColorHistoryImage(0);
+		view.sceneColorHistoryImages[1] = scene.getSceneColorHistoryImage(1);
+		view.sceneColorHistoryViews[0] = scene.getSceneColorHistoryView(0);
+		view.sceneColorHistoryViews[1] = scene.getSceneColorHistoryView(1);
+		view.sceneColorHistoryEstimatedBytes = scene.getSceneColorHistoryEstimatedBytes();
+		return view;
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::init(
+		rhi::Device* device, const upload::StaticBufferUploadPolicy& policy)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.init(device, policy);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::deinit()
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.deinit();
+		}
+	}
+
+	const MeshRecord* GPUDrivenRenderer::MeshResourceBindingAdapter::tryGet(MeshHandle handle) const
+	{
+		return m_owner != nullptr ? m_owner->m_sceneMeshPool.tryGet(handle) : nullptr;
+	}
+
+	uint64_t GPUDrivenRenderer::MeshResourceBindingAdapter::nextRetirementId() const noexcept
+	{
+		return m_owner != nullptr ? m_owner->m_sceneMeshPool.nextRetirementId() : 0u;
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::markUploadSubmitted(
+		uint64_t firstId, rhi::SubmissionToken token)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.markUploadSubmitted(firstId, token);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::collectCompletedUploads()
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.collectCompletedUploads();
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::reserve(
+		uint64_t additionalVertexBytes, uint64_t additionalIndexBytes, rhi::CommandBuffer& cmd)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.reserve(additionalVertexBytes, additionalIndexBytes, cmd);
+		}
+	}
+
+	MeshHandle GPUDrivenRenderer::MeshResourceBindingAdapter::uploadMesh(
+		const GltfMeshData& meshData, rhi::CommandBuffer& cmd, BatchUploadContext* batchUpload)
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneMeshPool.uploadMesh(meshData, cmd, batchUpload)
+			       : kNullMeshHandle;
+	}
+
+	MeshHandle GPUDrivenRenderer::MeshResourceBindingAdapter::uploadMesh(
+		const SceneMeshData& meshData, rhi::CommandBuffer& cmd, BatchUploadContext* batchUpload)
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneMeshPool.uploadMesh(meshData, cmd, batchUpload)
+			       : kNullMeshHandle;
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::setMeshAlphaMode(
+		MeshHandle handle, int32_t alphaMode, float alphaCutoff)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.setMeshAlphaMode(handle, alphaMode, alphaCutoff);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::setMeshMaterialData(
+		MeshHandle handle,
+		const glm::vec4& baseColorFactor,
+		int32_t baseColorTextureIndex,
+		int32_t normalTextureIndex,
+		int32_t metallicRoughnessTextureIndex,
+		int32_t occlusionTextureIndex,
+		int32_t emissiveTextureIndex,
+		float metallicFactor,
+		float roughnessFactor,
+		float normalScale,
+		float occlusionStrength,
+		const glm::vec4& emissiveFactor,
+		int32_t materialWorkflow)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.setMeshMaterialData(
+				handle, baseColorFactor, baseColorTextureIndex, normalTextureIndex,
+				metallicRoughnessTextureIndex, occlusionTextureIndex, emissiveTextureIndex,
+				metallicFactor, roughnessFactor, normalScale, occlusionStrength, emissiveFactor,
+				materialWorkflow);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::deferStagingBuffer(
+		rhi::BufferHandle buffer, uint64_t bytes)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.deferStagingBuffer(buffer, bytes);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::destroyMesh(MeshHandle handle)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.destroyMesh(handle);
+		}
+	}
+
+	void GPUDrivenRenderer::MeshResourceBindingAdapter::updateTransform(
+		MeshHandle handle, const glm::mat4& transform)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneMeshPool.updateTransform(handle, transform);
+		}
+	}
+
+	void GPUDrivenRenderer::LightResourceBindingAdapter::init(rhi::Device& device,
+	                                                          const LightCreateParams& params)
+	{
+		if (m_owner == nullptr)
+		{
+			return;
+		}
+		m_owner->m_sceneLightResources.init(device, LightResources::CreateInfo{
+			.maxPointLights = params.maxPointLights,
+			.maxSpotLights = params.maxSpotLights,
+			.frameCount = params.frameCount,
+		});
+	}
+
+	void GPUDrivenRenderer::LightResourceBindingAdapter::deinit()
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneLightResources.deinit();
+		}
+	}
+
+	void GPUDrivenRenderer::LightResourceBindingAdapter::updatePointLights(
+		uint32_t frameIndex, const std::vector<shaderio::LightData>& lights)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneLightResources.updatePointLights(frameIndex, lights);
+		}
+	}
+
+	void GPUDrivenRenderer::LightResourceBindingAdapter::updateSpotLights(
+		uint32_t frameIndex, const std::vector<shaderio::LightData>& lights)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneLightResources.updateSpotLights(frameIndex, lights);
+		}
+	}
+
+	void GPUDrivenRenderer::LightResourceBindingAdapter::updateCoarseCullingUniforms(
+		uint32_t frameIndex, const shaderio::LightCoarseCullingUniforms& uniforms)
+	{
+		if (m_owner != nullptr)
+		{
+			m_owner->m_sceneLightResources.updateCoarseCullingUniforms(frameIndex, uniforms);
+		}
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::LightResourceBindingAdapter::getPointLightBuffer(
+		uint32_t frameIndex) const
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneLightResources.getPointLightBuffer(frameIndex)
+			       : rhi::BufferHandle{};
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::LightResourceBindingAdapter::getSpotLightBuffer(
+		uint32_t frameIndex) const
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneLightResources.getSpotLightBuffer(frameIndex)
+			       : rhi::BufferHandle{};
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::LightResourceBindingAdapter::getPointCoarseBoundsBuffer(
+		uint32_t frameIndex) const
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneLightResources.getPointCoarseBoundsBuffer(frameIndex)
+			       : rhi::BufferHandle{};
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::LightResourceBindingAdapter::getSpotCoarseBoundsBuffer(
+		uint32_t frameIndex) const
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneLightResources.getSpotCoarseBoundsBuffer(frameIndex)
+			       : rhi::BufferHandle{};
+	}
+
+	rhi::BufferHandle GPUDrivenRenderer::LightResourceBindingAdapter::getCoarseCullingUniformBuffer(
+		uint32_t frameIndex) const
+	{
+		return m_owner != nullptr
+			       ? m_owner->m_sceneLightResources.getCoarseCullingUniformBuffer(frameIndex)
+			       : rhi::BufferHandle{};
+	}
+
+	void GPUDrivenRenderer::installResourceBindings() noexcept
+	{
+		m_sceneResourceBinding.attach(*this);
+		m_sceneMeshResourceBinding.attach(*this);
+		m_sceneLightResourceBinding.attach(*this);
+		m_renderer.setResourceBinding(RendererResourceBinding{
+			.scene = &m_sceneResourceBinding,
+			.mesh = &m_sceneMeshResourceBinding,
+			.light = &m_sceneLightResourceBinding,
+		});
+	}
+
 	GPUDrivenRenderer::GPUDrivenRenderer(rhi::BackendType backend)
 		: m_renderer(backend)
 	{
+		installResourceBindings();
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		m_editorRendererIdentity = {nextEditorRendererIdentityValue(), 1u};
 		m_editorDeviceIdentity = {nextEditorRendererIdentityValue(), 1u};
@@ -5066,6 +5419,7 @@ namespace demo
 		std::unique_ptr<rhi::Device> sceneTransactionDevice)
 		: m_renderer(std::move(sceneTransactionDevice))
 	{
+		installResourceBindings();
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		m_editorRendererIdentity = {nextEditorRendererIdentityValue(), 1u};
 		m_editorDeviceIdentity = {nextEditorRendererIdentityValue(), 1u};
@@ -5075,6 +5429,7 @@ namespace demo
 	GPUDrivenRenderer::~GPUDrivenRenderer()
 	{
 		shutdownCSMShadowResources();
+		m_renderer.clearResourceBinding();
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		m_sceneTransactionRendererStateLease.reset();
 		m_sceneTransactionBridge.reset();
@@ -7040,7 +7395,7 @@ namespace demo
 				const MeshRecord* mesh =
 					m_renderer.tryGetSceneTransactionMesh(draw.meshHandle);
 				if (mesh == nullptr)
-					mesh = m_renderer.getMeshPool().tryGet(draw.meshHandle);
+					mesh = m_sceneMeshPool.tryGet(draw.meshHandle);
 				if (mesh == nullptr || mesh->vertexBuffer.isNull() ||
 					mesh->indexBuffer.isNull() || mesh->indexCount == 0u)
 				{
@@ -7266,7 +7621,7 @@ namespace demo
 			m_renderer.getSwapchainImageFormat(),
 			m_renderer.getFrameResourceCount(),
 			window);
-		m_renderer.getSceneResources().attachImGuiRenderer(m_imguiHost.renderer());
+		m_sceneResources.attachImGuiRenderer(m_imguiHost.renderer());
 		initRendererResources();
 	}
 
@@ -7720,7 +8075,7 @@ namespace demo
 		shutdownIBLResources();
 		shutdownLightingResources();
 		m_sceneRegistry.deinit();
-		m_renderer.getSceneResources().detachImGuiRenderer();
+		m_sceneResources.detachImGuiRenderer();
 		m_imguiHost.shutdown();
 		if (m_renderer.hasRHIDevice())
 		{
@@ -7819,8 +8174,8 @@ namespace demo
 		{
 			m_surfaceAtlasPass.init(getRHIDevice(), config);
 			m_surfaceAtlasRasterPass.init(getRHIDevice(), m_surfaceAtlasPass,
-			                              &m_renderer.getMeshPool(),
-			                              &m_renderer.getSceneResources());
+			                              &m_sceneMeshPool,
+			                              &m_sceneResources);
 		}
 		m_flaxDDGIPass->initResources(
 			getRHIDevice(), getFrameSlotCount());
@@ -7974,7 +8329,7 @@ void GPUDrivenRenderer::rebuildSurfaceAtlasObjects()
 	if (dataManager.getFrameIndex() == 0)
 	{
 		// First registration: iterate all scene objects
-		const auto& meshPool = m_renderer.getMeshPool();
+		const auto& meshPool = m_sceneMeshPool;
 		for (const auto& [meshKey, objectHandle] : m_objectHandleByMeshHandle)
 		{
 			// Unpack mesh key: generation in high 32, index in low 32
@@ -9715,7 +10070,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// rebuilds scene targets AND refreshes HiZ / pass bindings), never mid-recording.
 		const float requestedRenderScale = std::clamp(params.debugOptions.renderScale, 0.1f, 1.0f);
 		const bool renderScaleChanged =
-			requestedRenderScale != m_renderer.getSceneResources().getRenderScale();
+			requestedRenderScale != m_sceneResources.getRenderScale();
 		setSceneRenderScale(requestedRenderScale);
 		// GPUDrivenRenderer owns all extent-dependent resources layered over
 		// RenderDevice. Consume viewport changes before refreshing scene handles or
@@ -9825,7 +10180,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 							mesh = m_renderer.tryGetSceneTransactionMesh(meshHandle);
 #endif
-							if (mesh == nullptr) mesh = m_renderer.getMeshPool().tryGet(meshHandle);
+							if (mesh == nullptr) mesh = m_sceneMeshPool.tryGet(meshHandle);
 							if (mesh == nullptr)
 							{
 								continue;
@@ -10645,7 +11000,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::updateMeshTransform(MeshHandle handle, const glm::mat4& transform)
 	{
 		const uint64_t meshKey = packMeshHandleKey(handle);
-		if (const MeshRecord* previousMeshRecord = m_renderer.getMeshPool().tryGet(handle))
+		if (const MeshRecord* previousMeshRecord = m_sceneMeshPool.tryGet(handle))
 		{
 			m_previousTransformByMeshHandle.try_emplace(meshKey, previousMeshRecord->transform);
 		}
@@ -10656,7 +11011,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const auto objectHandlesIt = m_objectHandlesByMeshHandle.find(meshKey);
 		const auto objectHandleIt = m_objectHandleByMeshHandle.find(meshKey);
 
-		const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(handle);
+		const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(handle);
 		if (meshRecord == nullptr)
 		{
 			return;
@@ -10768,7 +11123,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return;
 		}
 
-		const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(meshHandle);
+		const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(meshHandle);
 		if (meshRecord == nullptr)
 		{
 			return;
@@ -11337,7 +11692,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				continue;
 			}
 
-			const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(meshHandle);
+			const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(meshHandle);
 			if (meshRecord == nullptr)
 			{
 				continue;
@@ -11704,7 +12059,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 				const MeshHandle meshHandle = drawRecord.meshHandle;
 				const uint64_t meshKey = packMeshHandleKey(meshHandle);
-				const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(meshHandle);
+				const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(meshHandle);
 				if (meshRecord == nullptr)
 				{
 					continue;
@@ -11787,7 +12142,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				}
 
 				const MeshHandle meshHandle = drawRecord.meshHandle;
-				const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(meshHandle);
+				const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(meshHandle);
 				if (meshRecord == nullptr)
 				{
 					continue;
@@ -11921,7 +12276,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				continue;
 			}
 
-			const MeshRecord* meshRecord = m_renderer.getMeshPool().tryGet(meshHandle);
+			const MeshRecord* meshRecord = m_sceneMeshPool.tryGet(meshHandle);
 			if (meshRecord == nullptr)
 			{
 				continue;
@@ -12471,7 +12826,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			mesh = m_renderer.tryGetSceneTransactionMesh(meshHandle);
 #endif
-			if (mesh == nullptr) mesh = m_renderer.getMeshPool().tryGet(meshHandle);
+			if (mesh == nullptr) mesh = m_sceneMeshPool.tryGet(meshHandle);
 			if (mesh == nullptr)
 			{
 				m_persistentDrawData[drawIndex] = shaderio::DrawUniforms{};
@@ -13059,7 +13414,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 					mesh = m_renderer.tryGetSceneTransactionMesh(meshHandle);
 #endif
-					if (mesh == nullptr) mesh = m_renderer.getMeshPool().tryGet(meshHandle);
+					if (mesh == nullptr) mesh = m_sceneMeshPool.tryGet(meshHandle);
 					if (mesh == nullptr)
 					{
 						continue;
@@ -15312,7 +15667,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const float sceneRange = m_sceneView.sceneBoundsValid
 			? std::max(glm::length(m_sceneView.sceneBoundsMax - m_sceneView.sceneBoundsMin) * 1.25f, 4.0f)
 			: 32.0f;
-		m_renderer.getMeshPool().forEachActive(
+		m_sceneMeshPool.forEachActive(
 			[&](MeshHandle, MeshRecord& mesh)
 			{
 				if (m_flaxRadianceSources.size() >= maxSources)

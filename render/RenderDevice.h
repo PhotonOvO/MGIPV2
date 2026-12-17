@@ -8,12 +8,10 @@
 #include "DrawStream.h"
 #include "DrawStreamDecoder.h"
 #include "PassExecutor.h"
-#include "MeshPool.h"
-#include "LightResources.h"
+#include "scene/MeshRecord.h"
 #include "../loader/GltfLoader.h"
 #include "../scene/SceneAsset.h"
 #include "../scene/SceneUploadPlan.h"
-#include "SceneResources.h"
 #include "DDGIConfig.h"
 #include "rt/intro/IntroHybridPipeline.h"
 #include "TransientAllocator.h"
@@ -82,7 +80,7 @@ namespace demo
 		void init(void* window, rhi::Surface& surface, bool vSync);
 		// H04: initialize the full GPU pipeline set without a window, Surface,
 		// Swapchain or ImGui. Output is sized by `extent` and the caller reads
-		// SceneResources' offscreen targets.
+		// the renderer-owned offscreen scene targets.
 		void initHeadless(rhi::Extent2D extent, rhi::TextureFormat format);
 		[[nodiscard]] std::unique_ptr<rhi::Surface> createSurface() const;
 		void shutdown(rhi::Surface& surface);
@@ -165,17 +163,25 @@ namespace demo
 		// Execute upload commands with internal command buffer management
 		void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn);
 
-		MeshPool& getMeshPool() { return m_meshPool; }
-		const MeshPool& getMeshPool() const { return m_meshPool; }
-		SceneResources& getSceneResources() { return m_swapchainDependent.sceneResources; }
-		const SceneResources& getSceneResources() const { return m_swapchainDependent.sceneResources; }
+		// Install renderer-owned scene target, mesh storage, and light buffer bindings
+		// before init() / initHeadless() so both WSI and headless lifecycles drive
+		// creation, resize, and teardown consistently.
+		void setResourceBinding(const RendererResourceBinding& binding) noexcept
+		{
+			m_resourceBinding = binding;
+		}
+		void clearResourceBinding() noexcept
+		{
+			m_resourceBinding = {};
+			m_swapchainDependent.sceneTargets = {};
+		}
 		void bindStaticPassResources(PassExecutor& passExecutor,
 		                             const StaticPassTextureStates& textureStates) const;
 		void waitForIdle();
 		// Render-resolution extent of the scene targets (drives scene/velocity/AO/HiZ).
-		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_swapchainDependent.sceneResources.getRenderExtent(); }
+		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_swapchainDependent.sceneTargets.renderExtent; }
 		// Display-resolution extent (post/output/present).
-		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_swapchainDependent.sceneResources.getSize(); }
+		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_swapchainDependent.sceneTargets.displayExtent; }
 		void setSceneRenderScale(float scale);
 		void configureFrameGeneration(bool enabled, const rhi::Swapchain::FrameGenerationDesc& desc);
 
@@ -432,228 +438,228 @@ namespace demo
 		}
 		rhi::TextureHandle getCurrentSwapchainTextureHandle() const;
 		rhi::TextureViewHandle getOrRegisterSwapchainViewHandle(uint32_t idx) const;
-		rhi::TextureFormat getSceneDepthFormat() const { return m_swapchainDependent.sceneResources.getDepthFormat(); }
-		rhi::TextureHandle getSceneDepthImage() const { return m_swapchainDependent.sceneResources.getDepthImage(); }
+		rhi::TextureFormat getSceneDepthFormat() const { return m_swapchainDependent.sceneTargets.depthFormat; }
+		rhi::TextureHandle getSceneDepthImage() const { return m_swapchainDependent.sceneTargets.depthImage; }
 
 		rhi::TextureViewHandle getSceneDepthImageView() const
 		{
-			return m_swapchainDependent.sceneResources.getDepthImageView();
+			return m_swapchainDependent.sceneTargets.depthView;
 		}
 
 		rhi::TextureHandle getSceneGBufferImage(uint32_t index) const
 		{
-			return m_swapchainDependent.sceneResources.getColorImage(index);
+			return m_swapchainDependent.sceneTargets.getColorImage(index);
 		}
 
 		rhi::TextureViewHandle getSceneGBufferImageView(uint32_t index) const
 		{
-			return m_swapchainDependent.sceneResources.getGBufferImageView(index);
+			return m_swapchainDependent.sceneTargets.getColorImageView(index);
 		}
 
 		rhi::TextureHandle getOutputTextureImage() const
 		{
-			return m_swapchainDependent.sceneResources.getOutputTextureImage();
+			return m_swapchainDependent.sceneTargets.outputImage;
 		}
 
 		rhi::TextureViewHandle getOutputTextureView() const;
 
 		rhi::TextureFormat getOutputTextureFormat() const
 		{
-			return m_swapchainDependent.sceneResources.getOutputTextureFormat();
+			return m_swapchainDependent.sceneTargets.outputFormat;
 		}
 
 		uint64_t getOutputTextureEstimatedBytes() const
 		{
-			return m_swapchainDependent.sceneResources.getOutputTextureEstimatedBytes();
+			return m_swapchainDependent.sceneTargets.outputEstimatedBytes;
 		}
 
 		rhi::TextureHandle getSceneColorHdrImage() const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHdrImage();
+			return m_swapchainDependent.sceneTargets.sceneColorHdrImage;
 		}
 
 		rhi::TextureViewHandle getSceneColorHdrView() const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHdrView();
+			return m_swapchainDependent.sceneTargets.sceneColorHdrView;
 		}
 
 		rhi::TextureFormat getSceneColorHdrFormat() const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHdrFormat();
+			return m_swapchainDependent.sceneTargets.sceneColorHdrFormat;
 		}
 
 		uint64_t getSceneColorHdrEstimatedBytes() const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHdrEstimatedBytes();
+			return m_swapchainDependent.sceneTargets.sceneColorHdrEstimatedBytes;
 		}
 
-		rhi::TextureHandle getBloomHalfImage() const { return m_swapchainDependent.sceneResources.getBloomHalfImage(); }
+		rhi::TextureHandle getBloomHalfImage() const { return m_swapchainDependent.sceneTargets.bloomHalfImage; }
 
 		rhi::TextureViewHandle getBloomHalfView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomHalfView();
+			return m_swapchainDependent.sceneTargets.bloomHalfView;
 		}
 
-		rhi::Extent2D getBloomHalfExtent() const { return m_swapchainDependent.sceneResources.getBloomHalfExtent(); }
+		rhi::Extent2D getBloomHalfExtent() const { return m_swapchainDependent.sceneTargets.bloomHalfExtent; }
 
 		rhi::TextureHandle getBloomQuarterImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomQuarterImage();
+			return m_swapchainDependent.sceneTargets.bloomQuarterImage;
 		}
 
 		rhi::TextureViewHandle getBloomQuarterView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomQuarterView();
+			return m_swapchainDependent.sceneTargets.bloomQuarterView;
 		}
 
 		rhi::Extent2D getBloomQuarterExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomQuarterExtent();
+			return m_swapchainDependent.sceneTargets.bloomQuarterExtent;
 		}
 
 		rhi::TextureHandle getBloomEighthImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomEighthImage();
+			return m_swapchainDependent.sceneTargets.bloomEighthImage;
 		}
 
 		rhi::TextureViewHandle getBloomEighthView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomEighthView();
+			return m_swapchainDependent.sceneTargets.bloomEighthView;
 		}
 
 		rhi::Extent2D getBloomEighthExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomEighthExtent();
+			return m_swapchainDependent.sceneTargets.bloomEighthExtent;
 		}
 
 		rhi::TextureHandle getBloomSixteenthImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomSixteenthImage();
+			return m_swapchainDependent.sceneTargets.bloomSixteenthImage;
 		}
 
 		rhi::TextureViewHandle getBloomSixteenthView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomSixteenthView();
+			return m_swapchainDependent.sceneTargets.bloomSixteenthView;
 		}
 
 		rhi::Extent2D getBloomSixteenthExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomSixteenthExtent();
+			return m_swapchainDependent.sceneTargets.bloomSixteenthExtent;
 		}
 
 		rhi::TextureHandle getBloomThirtySecondImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomThirtySecondImage();
+			return m_swapchainDependent.sceneTargets.bloomThirtySecondImage;
 		}
 
 		rhi::TextureViewHandle getBloomThirtySecondView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomThirtySecondView();
+			return m_swapchainDependent.sceneTargets.bloomThirtySecondView;
 		}
 
 		rhi::Extent2D getBloomThirtySecondExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomThirtySecondExtent();
+			return m_swapchainDependent.sceneTargets.bloomThirtySecondExtent;
 		}
 
 		rhi::TextureHandle getBloomUpsampleSixteenthImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleSixteenthImage();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleSixteenthImage;
 		}
 
 		rhi::TextureViewHandle getBloomUpsampleSixteenthView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleSixteenthView();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleSixteenthView;
 		}
 
 		rhi::Extent2D getBloomUpsampleSixteenthExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleSixteenthExtent();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleSixteenthExtent;
 		}
 
 		rhi::TextureHandle getBloomUpsampleEighthImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleEighthImage();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleEighthImage;
 		}
 
 		rhi::TextureViewHandle getBloomUpsampleEighthView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleEighthView();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleEighthView;
 		}
 
 		rhi::Extent2D getBloomUpsampleEighthExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleEighthExtent();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleEighthExtent;
 		}
 
 		rhi::TextureHandle getBloomUpsampleQuarterImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleQuarterImage();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleQuarterImage;
 		}
 
 		rhi::TextureViewHandle getBloomUpsampleQuarterView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleQuarterView();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleQuarterView;
 		}
 
 		rhi::Extent2D getBloomUpsampleQuarterExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomUpsampleQuarterExtent();
+			return m_swapchainDependent.sceneTargets.bloomUpsampleQuarterExtent;
 		}
 
 		rhi::TextureHandle getBloomOutputImage() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomOutputImage();
+			return m_swapchainDependent.sceneTargets.bloomOutputImage;
 		}
 
 		rhi::TextureViewHandle getBloomOutputView() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomOutputView();
+			return m_swapchainDependent.sceneTargets.bloomOutputView;
 		}
 
 		rhi::Extent2D getBloomOutputExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getBloomOutputExtent();
+			return m_swapchainDependent.sceneTargets.bloomOutputExtent;
 		}
 
 		rhi::TextureHandle getColorGradingLutImage() const
 		{
-			return m_swapchainDependent.sceneResources.getColorGradingLutImage();
+			return m_swapchainDependent.sceneTargets.colorGradingLutImage;
 		}
 
 		rhi::TextureViewHandle getColorGradingLutView() const
 		{
-			return m_swapchainDependent.sceneResources.getColorGradingLutView();
+			return m_swapchainDependent.sceneTargets.colorGradingLutView;
 		}
 
 		rhi::Extent2D getColorGradingLutExtent() const
 		{
-			return m_swapchainDependent.sceneResources.getColorGradingLutExtent();
+			return m_swapchainDependent.sceneTargets.colorGradingLutExtent;
 		}
 
-		uint64_t getBloomEstimatedBytes() const { return m_swapchainDependent.sceneResources.getBloomEstimatedBytes(); }
-		rhi::TextureHandle getVelocityImage() const { return m_swapchainDependent.sceneResources.getVelocityImage(); }
-		rhi::TextureViewHandle getVelocityView() const { return m_swapchainDependent.sceneResources.getVelocityView(); }
-		rhi::TextureFormat getVelocityFormat() const { return m_swapchainDependent.sceneResources.getVelocityFormat(); }
+		uint64_t getBloomEstimatedBytes() const { return m_swapchainDependent.sceneTargets.bloomEstimatedBytes; }
+		rhi::TextureHandle getVelocityImage() const { return m_swapchainDependent.sceneTargets.velocityImage; }
+		rhi::TextureViewHandle getVelocityView() const { return m_swapchainDependent.sceneTargets.velocityView; }
+		rhi::TextureFormat getVelocityFormat() const { return m_swapchainDependent.sceneTargets.velocityFormat; }
 
 		uint64_t getVelocityEstimatedBytes() const
 		{
-			return m_swapchainDependent.sceneResources.getVelocityEstimatedBytes();
+			return m_swapchainDependent.sceneTargets.velocityEstimatedBytes;
 		}
 
 		rhi::TextureHandle getSceneColorHistoryImage(uint32_t index) const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHistoryImage(index);
+			return m_swapchainDependent.sceneTargets.getSceneColorHistoryImage(index);
 		}
 
 		rhi::TextureViewHandle getSceneColorHistoryView(uint32_t index) const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHistoryView(index);
+			return m_swapchainDependent.sceneTargets.getSceneColorHistoryView(index);
 		}
 
 		uint64_t getSceneColorHistoryEstimatedBytes() const
 		{
-			return m_swapchainDependent.sceneResources.getSceneColorHistoryEstimatedBytes();
+			return m_swapchainDependent.sceneTargets.sceneColorHistoryEstimatedBytes;
 		}
 
 		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_runtime.device(); }
@@ -699,7 +705,7 @@ namespace demo
 			std::vector<rhi::BufferHandle> rhiStagingBuffers;
 			upload::StaticBufferUploadPolicy staticBufferUploadPolicy{};
 			// Shared samplers created through the RHI (rhi::Device::createSampler), held as handles.
-			// sceneLinear feeds SceneResources; gbufferLinear feeds the GBuffer descriptor set.
+			// sceneLinear feeds scene offscreen targets; gbufferLinear feeds the GBuffer descriptor set.
 			rhi::SamplerHandle sceneLinearSamplerHandle{};
 			rhi::SamplerHandle gbufferLinearSamplerHandle{};
 
@@ -719,11 +725,11 @@ namespace demo
 			std::vector<rhi::ArgumentTableHandle> shadowCullingArgumentTables;
 		};
 
-		// Created during init(), reinitialized whenever swapchain indicates rebuild, and destroyed before device teardown.
-		// Rebuild trigger: WSI/surface resize, suboptimal/out-of-date acquire or explicit requestSwapchainRebuild().
+		// Created during init()/initHeadless(), reinitialized whenever swapchain/viewport indicates rebuild,
+		// and destroyed before device teardown.
 		struct SwapchainDependentResources
 		{
-			SceneResources sceneResources;
+			SceneTargetView sceneTargets{};
 			rhi::Extent2D windowSize{1920, 1080};
 			rhi::Extent2D viewportSize{1920, 1080};
 			rhi::TextureFormat swapchainImageFormat{rhi::TextureFormat::bgra8Unorm};
@@ -816,9 +822,6 @@ namespace demo
 			DrawStream drawStream;
 		};
 
-
-		// glTF support
-		MeshPool m_meshPool;
 
 		// Authoritative device-side GPU culling staging readback snapshot and lifecycle counters.
 		GPUCullingReadbackState m_visibilityResources{};
@@ -949,7 +952,14 @@ namespace demo
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
 		void createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines);
 		void createPrebuiltComputePipelineVariant(PipelineResources& outPipelines);
-		void createLightResources();
+		void initMeshBinding();
+		void destroyMeshBinding();
+		void createSceneTargets(rhi::CommandBuffer& cmd);
+		void updateSceneTargets(rhi::CommandBuffer& cmd, rhi::Extent2D size, float renderScale);
+		void publishSceneTargets();
+		void destroySceneTargets();
+		void createSceneLightBuffers();
+		void destroySceneLightBuffers();
 		void createGPUCullingResources();
 		void updateGPUCullingArgumentTable(uint32_t frameIndex);
 		void createGPUCullingPipeline(PipelineResources& outPipelines);
@@ -1082,7 +1092,7 @@ namespace demo
 		PerPassResources m_perPass;
 		PerDrawData m_perDraw;
 		MaterialResources m_materials;
-		LightResources m_lightResources;
+		RendererResourceBinding m_resourceBinding{};
 		std::vector<shaderio::LightData> m_testPointLights;
 		std::vector<TestPointLightMotion> m_testPointLightMotions;
 		Aabb m_testPointLightSceneBounds{};

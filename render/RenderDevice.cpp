@@ -828,7 +828,7 @@ namespace demo
 			LOGI("Static buffer upload: host staging to device-local buffers");
 		}
 
-		m_meshPool.init(m_runtime.devicePtr(), m_device.staticBufferUploadPolicy);
+		initMeshBinding();
 	}
 
 	void RenderDevice::init(void* window, rhi::Surface& surface, bool vSync)
@@ -877,28 +877,8 @@ namespace demo
 
 		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
-			const rhi::TextureFormat depthFormat = findPortableDepthFormat(m_runtime.device());
-			const rhi::TextureFormat emissiveFormat = findPortableGBufferEmissiveFormat(m_runtime.device());
-			const rhi::TextureFormat gbufferNormalFormat =
-#if defined(__ANDROID__)
-				rhi::TextureFormat::rgba8Unorm;
-#else
-				rhi::TextureFormat::rgba16Sfloat;
-#endif
-			SceneResources::CreateInfo sceneResourcesInit{
-				.size = m_swapchainDependent.windowSize,
-				.color = {
-					rhi::TextureFormat::rgba8Unorm, // GBuffer0: BaseColor.rgb + roughness
-					gbufferNormalFormat, // GBuffer1: oct normal.xy (16-bit on desktop) + metallic + AO
-					emissiveFormat, // GBuffer2: emissive.rgb (alpha is unused)
-				},
-				.depth = depthFormat,
-				.linearSampler = m_device.sceneLinearSamplerHandle,
-				.imguiRenderer = nullptr,
-				.renderScale = m_sceneRenderScale,
-			};
 			LOGI("RenderDevice::init: scene resources begin");
-			m_swapchainDependent.sceneResources.init(m_runtime.device(), rhiCmd, sceneResourcesInit);
+			createSceneTargets(rhiCmd);
 			LOGI("RenderDevice::init: scene resources completed");
 			LOGI("RenderDevice::init: IBL resources begin");
 			createIBLResources(rhiCmd);
@@ -910,7 +890,7 @@ namespace demo
 			createShadowCullingResources();
 			LOGI("RenderDevice::init: shadow culling resources completed");
 			LOGI("RenderDevice::init: light resources begin");
-			createLightResources();
+			createSceneLightBuffers();
 			LOGI("RenderDevice::init: light resources completed");
 		});
 
@@ -1024,7 +1004,7 @@ namespace demo
 		m_device.gpuCullingArgumentTables.clear();
 		m_device.shadowCullingArgumentTables.clear();
 		destroyPassGpuProfileResources();
-		m_lightResources.deinit();
+		destroySceneLightBuffers();
 		destroyIBLResources();
 		// Per-frame argument tables already destroyed by destroyArgumentTablesAndLayouts() above
 		// Just cleanup the transient allocators
@@ -1090,9 +1070,9 @@ namespace demo
 		}
 
 		m_shadowLightingSnapshot = {};
-		m_swapchainDependent.sceneResources.deinit();
+		destroySceneTargets();
 
-		m_meshPool.deinit();
+		destroyMeshBinding();
 		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
 		if (m_runtime.devicePtr())
 		{
@@ -1211,7 +1191,7 @@ namespace demo
 	}
 	rhi::TextureViewHandle RenderDevice::getOutputTextureView() const
 	{
-		return m_swapchainDependent.sceneResources.getOutputTextureView();
+		return m_swapchainDependent.sceneTargets.outputView;
 	}
 
 	RuntimeProfileSnapshot RenderDevice::getRuntimeProfileSnapshot() const
@@ -2024,7 +2004,9 @@ namespace demo
 		{
 			for (uint32_t meshIndex = 0; meshIndex < objectCount; ++meshIndex)
 			{
-				const MeshRecord* meshRecord = m_meshPool.tryGet(params.gltfModel->meshes[meshIndex]);
+				const MeshRecord* meshRecord = m_resourceBinding.mesh != nullptr
+					                               ? m_resourceBinding.mesh->tryGet(params.gltfModel->meshes[meshIndex])
+					                               : nullptr;
 				if (meshRecord == nullptr)
 				{
 					continue;
@@ -2459,7 +2441,8 @@ namespace demo
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			meshRecord = tryGetSceneTransactionMesh(meshHandle);
 #endif
-			if (meshRecord == nullptr) meshRecord = m_meshPool.tryGet(meshHandle);
+			if (meshRecord == nullptr && m_resourceBinding.mesh != nullptr)
+				meshRecord = m_resourceBinding.mesh->tryGet(meshHandle);
 			if (meshRecord == nullptr)
 			{
 				continue;
@@ -2956,8 +2939,8 @@ namespace demo
 			return;
 		}
 
-		SceneResources& sceneResources = m_swapchainDependent.sceneResources;
-		const uint32_t mipCount = sceneResources.getDepthPyramidMipCount();
+		const SceneTargetView& sceneTargets = m_swapchainDependent.sceneTargets;
+		const uint32_t mipCount = sceneTargets.depthPyramidMipCount;
 		if (mipCount == 0)
 		{
 			return;
@@ -2992,7 +2975,7 @@ namespace demo
 				.binding = 5,
 				.arrayElement = i,
 				.type = rhi::ArgumentType::sampledTexture,
-				.textureView = sceneResources.getDepthPyramidMipView(std::min(i, mipCount - 1u)),
+				.textureView = sceneTargets.getDepthPyramidMipView(std::min(i, mipCount - 1u)),
 			});
 		}
 		writes.push_back(rhi::ArgumentWrite{
@@ -3009,15 +2992,99 @@ namespace demo
 		m_runtime.device().updateArgumentTable(m_device.gpuCullingArgumentTables[frameIndex], writes);
 	}
 
-	void RenderDevice::createLightResources()
+	void RenderDevice::initMeshBinding()
 	{
+		if (m_resourceBinding.mesh != nullptr)
+		{
+			m_resourceBinding.mesh->init(m_runtime.devicePtr(), m_device.staticBufferUploadPolicy);
+		}
+	}
+
+	void RenderDevice::destroyMeshBinding()
+	{
+		if (m_resourceBinding.mesh != nullptr)
+		{
+			m_resourceBinding.mesh->deinit();
+		}
+	}
+
+	void RenderDevice::createSceneTargets(rhi::CommandBuffer& cmd)
+	{
+		if (m_resourceBinding.scene == nullptr)
+		{
+			m_swapchainDependent.sceneTargets = {};
+			return;
+		}
+		const rhi::TextureFormat depthFormat = findPortableDepthFormat(m_runtime.device());
+		const rhi::TextureFormat emissiveFormat = findPortableGBufferEmissiveFormat(m_runtime.device());
+		const rhi::TextureFormat gbufferNormalFormat =
+#if defined(__ANDROID__)
+			rhi::TextureFormat::rgba8Unorm;
+#else
+			rhi::TextureFormat::rgba16Sfloat;
+#endif
+		const SceneCreateParams createParams{
+			.size = m_swapchainDependent.windowSize,
+			.color = {
+				rhi::TextureFormat::rgba8Unorm, // GBuffer0: BaseColor.rgb + roughness
+				gbufferNormalFormat, // GBuffer1: oct normal.xy (16-bit on desktop) + metallic + AO
+				emissiveFormat, // GBuffer2: emissive.rgb (alpha is unused)
+			},
+			.depth = depthFormat,
+			.linearSampler = m_device.sceneLinearSamplerHandle,
+			.renderScale = m_sceneRenderScale,
+		};
+		m_resourceBinding.scene->create(m_runtime.device(), cmd, createParams);
+		publishSceneTargets();
+	}
+
+	void RenderDevice::updateSceneTargets(rhi::CommandBuffer& cmd, rhi::Extent2D size, float renderScale)
+	{
+		if (m_resourceBinding.scene == nullptr)
+		{
+			return;
+		}
+		m_resourceBinding.scene->update(cmd, size, renderScale);
+		publishSceneTargets();
+	}
+
+	void RenderDevice::publishSceneTargets()
+	{
+		m_swapchainDependent.sceneTargets = m_resourceBinding.scene != nullptr
+			                                    ? m_resourceBinding.scene->getTargetView()
+			                                    : SceneTargetView{};
+	}
+
+	void RenderDevice::destroySceneTargets()
+	{
+		if (m_resourceBinding.scene != nullptr)
+		{
+			m_resourceBinding.scene->destroy();
+		}
+		m_swapchainDependent.sceneTargets = {};
+	}
+
+	void RenderDevice::createSceneLightBuffers()
+	{
+		if (m_resourceBinding.light == nullptr)
+		{
+			return;
+		}
 		const uint32_t frameCount = std::max<uint32_t>(1U, static_cast<uint32_t>(m_perFrame.frameUserData.size()));
-		m_lightResources.init(m_runtime.device(),
-		                      LightResources::CreateInfo{
-			                      .maxPointLights = 256,
-			                      .maxSpotLights = 128,
-			                      .frameCount = frameCount,
-		                      });
+		m_resourceBinding.light->init(m_runtime.device(),
+		                              LightCreateParams{
+			                              .maxPointLights = 256u,
+			                              .maxSpotLights = 128u,
+			                              .frameCount = frameCount,
+		                              });
+	}
+
+	void RenderDevice::destroySceneLightBuffers()
+	{
+		if (m_resourceBinding.light != nullptr)
+		{
+			m_resourceBinding.light->deinit();
+		}
 	}
 
 
@@ -3067,16 +3134,16 @@ namespace demo
 			LOGI("Swapchain rebuilt after rebuild request: %ux%u", extent.width, extent.height);
 		}
 
-		const rhi::Extent2D gBufferSize = m_swapchainDependent.sceneResources.getSize();
+		const rhi::Extent2D gBufferSize = m_swapchainDependent.sceneTargets.displayExtent;
 		const bool renderScaleChanged =
-			m_swapchainDependent.sceneResources.getRenderScale() != m_sceneRenderScale;
+			m_swapchainDependent.sceneTargets.renderScale != m_sceneRenderScale;
 		if (!extentChanged(gBufferSize, m_swapchainDependent.viewportSize) && !renderScaleChanged)
 		{
 			return;
 		}
 
-		// SceneResources are referenced by every graphics pass. Before destroying and
-		// recreating them, wait for every frame slot to retire so no in-flight command
+		// Scene offscreen targets are referenced by every graphics pass. Before destroying
+		// and recreating them, wait for every frame slot to retire so no in-flight command
 		// buffer can still reference the old attachments.
 		const uint32_t frameCount = m_runtime.frameScheduler.frameCount();
 		for (uint32_t i = 0; i < frameCount; ++i)
@@ -3086,7 +3153,7 @@ namespace demo
 
 		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
-			m_swapchainDependent.sceneResources.update(rhiCmd, m_swapchainDependent.viewportSize, m_sceneRenderScale);
+			updateSceneTargets(rhiCmd, m_swapchainDependent.viewportSize, m_sceneRenderScale);
 		});
 
 		for (uint32_t frameIndex = 0; frameIndex < m_perFrame.frameUserData.size(); ++frameIndex)
@@ -3100,41 +3167,42 @@ namespace demo
 	{
 		// Bind static resources that don't change per-frame
 		// Called once after swapchain/resources rebuild
+		const SceneTargetView& sceneTargets = m_swapchainDependent.sceneTargets;
 		passExecutor.bindBuffer({
 			.handle = kPassVertexBufferHandle,
 			.rhiBuffer = m_device.vertexBuffer,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassGBuffer0Handle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getColorImage(0),
+			.rhiTexture = sceneTargets.getColorImage(0),
 			.aspect = rhi::TextureAspect::color,
 			.initialState = textureStates.gbuffer[0],
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassGBuffer1Handle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getColorImage(1),
+			.rhiTexture = sceneTargets.getColorImage(1),
 			.aspect = rhi::TextureAspect::color,
 			.initialState = textureStates.gbuffer[1],
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassGBuffer2Handle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getColorImage(2),
+			.rhiTexture = sceneTargets.getColorImage(2),
 			.aspect = rhi::TextureAspect::color,
 			.initialState = textureStates.gbuffer[2],
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassSceneDepthHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getDepthImage(),
-			.aspect = sceneDepthTextureAspect(m_swapchainDependent.sceneResources.getDepthFormat()),
+			.rhiTexture = sceneTargets.depthImage,
+			.aspect = sceneDepthTextureAspect(sceneTargets.depthFormat),
 			.initialState = rhi::ResourceState::Undefined,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassShadowHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getShadowMapImage(),
+			.rhiTexture = sceneTargets.shadowMapImage,
 			.aspect = rhi::TextureAspect::depth,
 			// After swapchain rebuild, cmdInitImageLayout initializes shadow map to GENERAL
 			.initialState = rhi::ResourceState::General,
@@ -3150,106 +3218,105 @@ namespace demo
 		});
 		passExecutor.bindTexture({
 			.handle = kPassDepthPyramidHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getDepthPyramidImage(),
+			.rhiTexture = sceneTargets.depthPyramidImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassOutputHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getOutputTextureImage(),
+			.rhiTexture = sceneTargets.outputImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassSceneColorHdrHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getSceneColorHdrImage(),
+			.rhiTexture = sceneTargets.sceneColorHdrImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = textureStates.sceneColorHdr,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomHalfHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomHalfImage(),
+			.rhiTexture = sceneTargets.bloomHalfImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomQuarterHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomQuarterImage(),
+			.rhiTexture = sceneTargets.bloomQuarterImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomEighthHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomEighthImage(),
+			.rhiTexture = sceneTargets.bloomEighthImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomSixteenthHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomSixteenthImage(),
+			.rhiTexture = sceneTargets.bloomSixteenthImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomThirtySecondHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomThirtySecondImage(),
+			.rhiTexture = sceneTargets.bloomThirtySecondImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomUpsampleSixteenthHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.
-			                                                             getBloomUpsampleSixteenthImage(),
+			.rhiTexture = sceneTargets.bloomUpsampleSixteenthImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomUpsampleEighthHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomUpsampleEighthImage(),
+			.rhiTexture = sceneTargets.bloomUpsampleEighthImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomUpsampleQuarterHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomUpsampleQuarterImage(),
+			.rhiTexture = sceneTargets.bloomUpsampleQuarterImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassBloomOutputHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getBloomOutputImage(),
+			.rhiTexture = sceneTargets.bloomOutputImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassVelocityHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getVelocityImage(),
+			.rhiTexture = sceneTargets.velocityImage,
 			.aspect = rhi::TextureAspect::color,
 			.initialState = textureStates.velocity,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassSceneColorHistoryReadHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getSceneColorHistoryImage(1),
+			.rhiTexture = sceneTargets.getSceneColorHistoryImage(1),
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
 		});
 		passExecutor.bindTexture({
 			.handle = kPassSceneColorHistoryWriteHandle,
-			.rhiTexture = m_swapchainDependent.sceneResources.getSceneColorHistoryImage(0),
+			.rhiTexture = sceneTargets.getSceneColorHistoryImage(0),
 			.aspect = rhi::TextureAspect::color,
 			.initialState = rhi::ResourceState::General,
 			.isSwapchain = false,
@@ -3310,23 +3377,33 @@ namespace demo
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassPointLightBufferHandle,
-				.rhiBuffer = m_lightResources.getPointLightBuffer(currentFrameIndex),
+				.rhiBuffer = m_resourceBinding.light != nullptr
+					             ? m_resourceBinding.light->getPointLightBuffer(currentFrameIndex)
+					             : rhi::BufferHandle{},
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassSpotLightBufferHandle,
-				.rhiBuffer = m_lightResources.getSpotLightBuffer(currentFrameIndex),
+				.rhiBuffer = m_resourceBinding.light != nullptr
+					             ? m_resourceBinding.light->getSpotLightBuffer(currentFrameIndex)
+					             : rhi::BufferHandle{},
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassPointLightCoarseBoundsHandle,
-				.rhiBuffer = m_lightResources.getPointCoarseBoundsBuffer(currentFrameIndex),
+				.rhiBuffer = m_resourceBinding.light != nullptr
+					             ? m_resourceBinding.light->getPointCoarseBoundsBuffer(currentFrameIndex)
+					             : rhi::BufferHandle{},
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassSpotLightCoarseBoundsHandle,
-				.rhiBuffer = m_lightResources.getSpotCoarseBoundsBuffer(currentFrameIndex),
+				.rhiBuffer = m_resourceBinding.light != nullptr
+					             ? m_resourceBinding.light->getSpotCoarseBoundsBuffer(currentFrameIndex)
+					             : rhi::BufferHandle{},
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassLightCoarseCullingUniformHandle,
-				.rhiBuffer = m_lightResources.getCoarseCullingUniformBuffer(currentFrameIndex),
+				.rhiBuffer = m_resourceBinding.light != nullptr
+					             ? m_resourceBinding.light->getCoarseCullingUniformBuffer(currentFrameIndex)
+					             : rhi::BufferHandle{},
 			});
 			passExecutor.bindBuffer({
 				.handle = kPassGPUCullObjectBufferHandle,
@@ -3354,7 +3431,7 @@ namespace demo
 		}
 
 		// Allocate CameraUniforms once for all passes
-		const rhi::Extent2D viewportExtent = m_swapchainDependent.sceneResources.getSize();
+		const rhi::Extent2D viewportExtent = m_swapchainDependent.sceneTargets.displayExtent;
 		const float viewportWidth = static_cast<float>(viewportExtent.width);
 		const float viewportHeight = static_cast<float>(viewportExtent.height);
 		TransientAllocator::Allocation cameraAlloc =
@@ -3621,7 +3698,8 @@ namespace demo
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			mesh = tryGetSceneTransactionMesh(meshHandle);
 #endif
-			if (mesh == nullptr) mesh = m_meshPool.tryGet(meshHandle);
+			if (mesh == nullptr && m_resourceBinding.mesh != nullptr)
+				mesh = m_resourceBinding.mesh->tryGet(meshHandle);
 			if (mesh == nullptr)
 			{
 				continue;
@@ -3885,7 +3963,7 @@ namespace demo
 	shaderio::LightCullingUniforms RenderDevice::buildLightCullingUniforms(const RenderParams& params) const
 	{
 		shaderio::LightCullingUniforms uniforms{};
-		const rhi::Extent2D extent = m_swapchainDependent.sceneResources.getSize();
+		const rhi::Extent2D extent = m_swapchainDependent.sceneTargets.displayExtent;
 
 		shaderio::CameraUniforms camera{};
 		if (params.cameraUniforms != nullptr)
@@ -3928,10 +4006,10 @@ namespace demo
 	                                                                   uint32_t objectCount) const
 	{
 		shaderio::GPUCullingUniforms uniforms{};
-		const rhi::Extent2D screenExtent = m_swapchainDependent.sceneResources.getSize();
-		const rhi::Extent2D pyramidExtent = m_swapchainDependent.sceneResources.getDepthPyramidExtent();
+		const rhi::Extent2D screenExtent = m_swapchainDependent.sceneTargets.displayExtent;
+		const rhi::Extent2D pyramidExtent = m_swapchainDependent.sceneTargets.depthPyramidExtent;
 		const uint32_t mipCount =
-			std::min<uint32_t>(m_swapchainDependent.sceneResources.getDepthPyramidMipCount(),
+			std::min<uint32_t>(m_swapchainDependent.sceneTargets.depthPyramidMipCount,
 			                   shaderio::LDepthPyramidMaxMips);
 
 		shaderio::CameraUniforms camera{};
@@ -4132,7 +4210,11 @@ namespace demo
 
 			const float xyExtent = std::max(maxExtents.x - minExtents.x, maxExtents.y - minExtents.y) * 0.5f + 2.0f;
 			glm::vec2 lightSpaceCenter((minExtents.x + maxExtents.x) * 0.5f, (minExtents.y + maxExtents.y) * 0.5f);
-			const float texelWorldSize = (xyExtent * 2.0f) / static_cast<float>(SceneResources::kShadowMapSize);
+			const uint32_t shadowMapSize =
+				m_swapchainDependent.sceneTargets.shadowMapExtent.width > 0u
+					? m_swapchainDependent.sceneTargets.shadowMapExtent.width
+					: SceneTargetView::kDefaultShadowMapSize;
+			const float texelWorldSize = (xyExtent * 2.0f) / static_cast<float>(shadowMapSize);
 			lightSpaceCenter = glm::floor(lightSpaceCenter / texelWorldSize) * texelWorldSize;
 
 			minExtents.x = lightSpaceCenter.x - xyExtent;
@@ -4408,7 +4490,7 @@ namespace demo
 
 		const std::array<rhi::TextureFormat, 1> colorFormats{
 			{
-				(m_swapchainDependent.sceneResources.getColorFormat()),
+				(m_swapchainDependent.sceneTargets.getColorFormat(0)),
 			}
 		};
 
@@ -4422,7 +4504,7 @@ namespace demo
 			.renderingInfo =
 			{
 				.colorFormats = colorFormats,
-				.depthFormat = (m_swapchainDependent.sceneResources.getDepthFormat()),
+				.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
 			},
 			.bindingSchema = graphicsBindingSchema.view(),
 		};
@@ -4725,7 +4807,7 @@ namespace demo
 				.renderingInfo =
 				{
 					.colorFormats = {},
-					.depthFormat = (m_swapchainDependent.sceneResources.getDepthFormat()),
+					.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
 				},
 				.bindingSchema = depthBindingSchema.view(),
 			};
@@ -4832,9 +4914,9 @@ namespace demo
 
 			// Packed GBuffer formats: 3 color attachments + depth
 			const std::array<rhi::TextureFormat, kPackedGBufferTargetCount> gbufferColorFormats{
-				m_swapchainDependent.sceneResources.getColorFormat(0),
-				m_swapchainDependent.sceneResources.getColorFormat(1),
-				m_swapchainDependent.sceneResources.getColorFormat(2),
+				m_swapchainDependent.sceneTargets.getColorFormat(0),
+				m_swapchainDependent.sceneTargets.getColorFormat(1),
+				m_swapchainDependent.sceneTargets.getColorFormat(2),
 			};
 
 			// Specialization constant for alpha test (uint32_t = 4 bytes)
@@ -4889,7 +4971,7 @@ namespace demo
 				.renderingInfo =
 				{
 					.colorFormats = gbufferColorFormats,
-					.depthFormat = (m_swapchainDependent.sceneResources.getDepthFormat()),
+					.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
 				},
 				.bindingSchema = gbufferBindingSchema.view(),
 			};
@@ -5144,9 +5226,9 @@ namespace demo
 			// Render to swapchain format
 			const rhi::TextureFormat swapchainFormat = m_swapchainDependent.swapchainImageFormat;
 			const rhi::TextureFormat hdrSceneColorFormat =
-				(SceneResources::kSceneColorHdrFormat);
+				(m_swapchainDependent.sceneTargets.sceneColorHdrFormat);
 			const rhi::TextureFormat depthFormat = (
-				m_swapchainDependent.sceneResources.getDepthFormat());
+				m_swapchainDependent.sceneTargets.depthFormat);
 
 			const rhi::PipelineBindingSchemaStorage forwardBindingSchema{outPipelines.gbufferArgumentLayouts};
 			rhi::GraphicsPipelineDesc forwardGraphicsDesc{
@@ -6209,9 +6291,13 @@ namespace demo
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.ExecuteUploadCommand");
 		// Upload cmd pool + fence lifecycle sunk into VulkanDevice (UPL-02).
-		const uint64_t firstId = m_meshPool.nextRetirementId();
+		const uint64_t firstId =
+			m_resourceBinding.mesh != nullptr ? m_resourceBinding.mesh->nextRetirementId() : 0u;
 		const auto token = m_runtime.uploadManager.execute(uploadFn);
-		m_meshPool.markUploadSubmitted(firstId, token);
+		if (m_resourceBinding.mesh != nullptr)
+		{
+			m_resourceBinding.mesh->markUploadSubmitted(firstId, token);
+		}
 	}
 
 	void RenderDevice::flushPendingUploadCommands(bool waitForCompletion)
@@ -6229,7 +6315,10 @@ namespace demo
 		// rhiStagingBuffers (rhi::BufferHandle retirement queue) stays here — VulkanDevice
 		// cannot hold render-layer handle vectors (D-05 UPL-03 fence-gated free).
 		freeRhiStagingBuffers(m_runtime.devicePtr(), m_device.rhiStagingBuffers);
-		m_meshPool.collectCompletedUploads();
+		if (m_resourceBinding.mesh != nullptr)
+		{
+			m_resourceBinding.mesh->collectCompletedUploads();
+		}
 	}
 
 	GltfUploadResult RenderDevice::uploadGltfModel(const GltfModel& model, rhi::CommandBuffer& cmd)
@@ -6398,7 +6487,7 @@ namespace demo
 			estimatedVertexUploadBytes += meshPlan.vertexByteSize;
 			estimatedIndexUploadBytes += meshPlan.indexByteSize;
 			// An asset built with buildMeshLod carries a derived LOD index chain per mesh.
-			// MeshPool stages those levels right after the source indices in the same batch
+			// The mesh storage stages those levels right after the source indices in the same batch
 			// context, so leaving them out under-sizes the staging buffer and aborts the upload.
 			if (meshPlan.meshIndex < asset.meshLodPayloads.size())
 			{
@@ -6420,7 +6509,9 @@ namespace demo
 		BatchUploadContext meshBatchUpload;
 		meshBatchUpload.init(m_runtime.device(),
 		                     static_cast<uint64_t>(estimatedVertexUploadBytes + estimatedIndexUploadBytes));
-		m_meshPool.reserve(estimatedVertexUploadBytes, estimatedIndexUploadBytes, cmd);
+		ASSERT(m_resourceBinding.mesh != nullptr,
+		       "RenderDevice::commitSceneUploadPlan requires an installed mesh resource binding");
+		m_resourceBinding.mesh->reserve(estimatedVertexUploadBytes, estimatedIndexUploadBytes, cmd);
 
 		for (PreparedSceneTextureUpload& prepared : preparedTextureUploads)
 		{
@@ -6610,7 +6701,7 @@ namespace demo
 				.materialIndex = static_cast<int32_t>(mesh.materialIndex),
 			};
 
-			MeshHandle meshHandle = m_meshPool.uploadMesh(sceneMeshData, cmd, &meshBatchUpload);
+			MeshHandle meshHandle = m_resourceBinding.mesh->uploadMesh(sceneMeshData, cmd, &meshBatchUpload);
 			if (meshHandle.isNull())
 			{
 				continue;
@@ -6623,8 +6714,8 @@ namespace demo
 				                                : nullptr;
 			if (material != nullptr)
 			{
-				m_meshPool.setMeshAlphaMode(meshHandle, material->alphaMode, material->alphaCutoff);
-				m_meshPool.setMeshMaterialData(meshHandle,
+				m_resourceBinding.mesh->setMeshAlphaMode(meshHandle, material->alphaMode, material->alphaCutoff);
+				m_resourceBinding.mesh->setMeshMaterialData(meshHandle,
 				                               material->baseColorFactor,
 				                               material->baseColorTexture >= 0
 					                               ? static_cast<int32_t>(getGltfTextureBaseIndex() + material->
@@ -6857,7 +6948,7 @@ namespace demo
 		rhi::BufferHandle meshStagingBuffer = meshBatchUpload.releaseStagingBuffer();
 		if (!meshStagingBuffer.isNull())
 		{
-			m_meshPool.deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
+			m_resourceBinding.mesh->deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
 		}
 
 		const uint32_t gltfTextureBaseIndex = getGltfTextureBaseIndex();
@@ -7067,7 +7158,9 @@ namespace demo
 			selectedVertexBytes += static_cast<uint64_t>(meshData.positions.size() / 3u) * 48ull;
 			selectedIndexBytes += static_cast<uint64_t>(meshData.indices.size()) * sizeof(uint32_t);
 		}
-		m_meshPool.reserve(selectedVertexBytes, selectedIndexBytes, cmd);
+		ASSERT(m_resourceBinding.mesh != nullptr,
+		       "RenderDevice::uploadGltfModelBatch requires an installed mesh resource binding");
+		m_resourceBinding.mesh->reserve(selectedVertexBytes, selectedIndexBytes, cmd);
 
 		for (PreparedGltfTextureUpload& prepared : preparedTextureUploads)
 		{
@@ -7235,7 +7328,7 @@ namespace demo
 			}
 
 			const GltfMeshData& meshData = model.meshes[meshIndex];
-			MeshHandle meshHandle = m_meshPool.uploadMesh(meshData, cmd, &meshBatchUpload);
+			MeshHandle meshHandle = m_resourceBinding.mesh->uploadMesh(meshData, cmd, &meshBatchUpload);
 			if (meshHandle.isNull())
 			{
 				continue;
@@ -7246,8 +7339,8 @@ namespace demo
 			if (meshData.materialIndex >= 0 && meshData.materialIndex < static_cast<int>(model.materials.size()))
 			{
 				const auto& matData = model.materials[meshData.materialIndex];
-				m_meshPool.setMeshAlphaMode(meshHandle, matData.alphaMode, matData.alphaCutoff);
-				m_meshPool.setMeshMaterialData(meshHandle,
+				m_resourceBinding.mesh->setMeshAlphaMode(meshHandle, matData.alphaMode, matData.alphaCutoff);
+				m_resourceBinding.mesh->setMeshMaterialData(meshHandle,
 				                               matData.baseColorFactor,
 				                               matData.baseColorTexture >= 0
 					                               ? static_cast<int32_t>(getGltfTextureBaseIndex() + matData.
@@ -7328,7 +7421,7 @@ namespace demo
 		rhi::BufferHandle meshStagingBuffer = meshBatchUpload.releaseStagingBuffer();
 		if (!meshStagingBuffer.isNull())
 		{
-			m_meshPool.deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
+			m_resourceBinding.mesh->deferStagingBuffer(meshStagingBuffer, meshStagingBytes);
 		}
 
 		const uint32_t gltfTextureBaseIndex = kDemoMaterialSlotCount;
@@ -7415,8 +7508,8 @@ namespace demo
 			{
 				continue;
 			}
-			const MeshRecord* meshRecord = meshIndex < result.meshes.size()
-				                               ? m_meshPool.tryGet(result.meshes[meshIndex])
+			const MeshRecord* meshRecord = (meshIndex < result.meshes.size() && m_resourceBinding.mesh != nullptr)
+				                               ? m_resourceBinding.mesh->tryGet(result.meshes[meshIndex])
 				                               : nullptr;
 
 			const uint32_t vertexCount = static_cast<uint32_t>(meshData.positions.size() / 3u);
@@ -7594,9 +7687,9 @@ namespace demo
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 				meshRecord = tryGetSceneTransactionMesh(drawRecord.meshHandle);
 #endif
-				if (meshRecord == nullptr)
+				if (meshRecord == nullptr && m_resourceBinding.mesh != nullptr)
 				{
-					meshRecord = m_meshPool.tryGet(drawRecord.meshHandle);
+					meshRecord = m_resourceBinding.mesh->tryGet(drawRecord.meshHandle);
 				}
 				if (meshRecord == nullptr)
 				{
@@ -7629,7 +7722,9 @@ namespace demo
 					continue;
 				}
 
-				const MeshRecord* meshRecord = m_meshPool.tryGet(result.meshes[meshIndex]);
+				const MeshRecord* meshRecord = m_resourceBinding.mesh != nullptr
+					                               ? m_resourceBinding.mesh->tryGet(result.meshes[meshIndex])
+					                               : nullptr;
 				if (meshRecord == nullptr)
 				{
 					continue;
@@ -7670,9 +7765,12 @@ namespace demo
 		destroyUploadBufferRecord(m_runtime.devicePtr(), result.shadowPackedIndexBuffer);
 
 		// Destroy meshes
-		for (MeshHandle handle : result.meshes)
+		if (m_resourceBinding.mesh != nullptr)
 		{
-			m_meshPool.destroyMesh(handle);
+			for (MeshHandle handle : result.meshes)
+			{
+				m_resourceBinding.mesh->destroyMesh(handle);
+			}
 		}
 
 		// Destroy materials
@@ -7704,7 +7802,10 @@ namespace demo
 
 	void RenderDevice::updateMeshTransform(MeshHandle handle, const glm::mat4& transform)
 	{
-		m_meshPool.updateTransform(handle, transform);
+		if (m_resourceBinding.mesh != nullptr)
+		{
+			m_resourceBinding.mesh->updateTransform(handle, transform);
+		}
 	}
 
 	uint32_t RenderDevice::getFrameResourceCount() const
@@ -7760,9 +7861,12 @@ namespace demo
 	void RenderDevice::updateLightCoarseCullingResources(uint32_t frameIndex,
 	                                                     const shaderio::LightCoarseCullingUniforms& uniforms)
 	{
-		m_lightResources.updatePointLights(frameIndex, m_testPointLights);
-		m_lightResources.updateSpotLights(frameIndex, m_testSpotLights);
-		m_lightResources.updateCoarseCullingUniforms(frameIndex, uniforms);
+		if (m_resourceBinding.light != nullptr)
+		{
+			m_resourceBinding.light->updatePointLights(frameIndex, m_testPointLights);
+			m_resourceBinding.light->updateSpotLights(frameIndex, m_testSpotLights);
+			m_resourceBinding.light->updateCoarseCullingUniforms(frameIndex, uniforms);
+		}
 	}
 
 	rhi::GpuPtr RenderDevice::getGPUCullingObjectBufferAddress(uint32_t frameIndex) const

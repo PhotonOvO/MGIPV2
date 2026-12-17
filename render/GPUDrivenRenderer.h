@@ -61,6 +61,9 @@
 #include "PipelineResources.h"
 #include "ImGuiOverlayHost.h"
 #include "CSMShadowResources.h"
+#include "SceneResources.h"
+#include "MeshPool.h"
+#include "LightResources.h"
 #include "VisibilityFrame.h"
 #include "VisibilityResources.h"
 #include "RenderDevice.h"
@@ -435,9 +438,9 @@ namespace demo
 			switch (ref.kind)
 			{
 			case RenderDevice::ViewportTextureRef::Kind::viewportAttachment:
-				return static_cast<ImTextureID>(m_renderer.getSceneResources().getImTextureID(ref.attachmentIndex));
+				return static_cast<ImTextureID>(m_sceneResources.getImTextureID(ref.attachmentIndex));
 			case RenderDevice::ViewportTextureRef::Kind::outputTexture:
-				return static_cast<ImTextureID>(m_renderer.getSceneResources().getOutputTextureImID());
+				return static_cast<ImTextureID>(m_sceneResources.getOutputTextureImID());
 			case RenderDevice::ViewportTextureRef::Kind::none:
 			default:
 				return ImTextureID{};
@@ -737,8 +740,10 @@ namespace demo
 			const SceneUploadResult* upload) const;
 		[[nodiscard]] std::span<const shaderio::DrawUniforms>
 		getActivePersistentDrawUniforms() const noexcept;
-		[[nodiscard]] MeshPool& getMeshPool() { return m_renderer.getMeshPool(); }
-		[[nodiscard]] const MeshPool& getMeshPool() const { return m_renderer.getMeshPool(); }
+		[[nodiscard]] MeshPool& getMeshPool() { return m_sceneMeshPool; }
+		[[nodiscard]] const MeshPool& getMeshPool() const { return m_sceneMeshPool; }
+		[[nodiscard]] SceneResources& getSceneResources() { return m_sceneResources; }
+		[[nodiscard]] const SceneResources& getSceneResources() const { return m_sceneResources; }
 
 		[[nodiscard]] PipelineHandle getDepthPrepassOpaquePipelineHandle() const
 		{
@@ -2128,12 +2133,94 @@ namespace demo
 		                                    uint32_t requiredCount);
 #endif
 
+		class SceneResourceBinding final : public ISceneResourceBinding
+		{
+		public:
+			void attach(GPUDrivenRenderer& owner) noexcept { m_owner = &owner; }
+			void create(rhi::Device& device, rhi::CommandBuffer& cmd,
+			            const SceneCreateParams& params) override;
+			void update(rhi::CommandBuffer& cmd, rhi::Extent2D size, float renderScale) override;
+			void destroy() override;
+			[[nodiscard]] SceneTargetView getTargetView() const override;
+
+		private:
+			GPUDrivenRenderer* m_owner{nullptr};
+		};
+
+		class MeshResourceBindingAdapter final : public IMeshResourceBinding
+		{
+		public:
+			void attach(GPUDrivenRenderer& owner) noexcept { m_owner = &owner; }
+			void init(rhi::Device* device, const upload::StaticBufferUploadPolicy& policy) override;
+			void deinit() override;
+			[[nodiscard]] const MeshRecord* tryGet(MeshHandle handle) const override;
+			[[nodiscard]] uint64_t nextRetirementId() const noexcept override;
+			void markUploadSubmitted(uint64_t firstId, rhi::SubmissionToken token) override;
+			void collectCompletedUploads() override;
+			void reserve(uint64_t additionalVertexBytes, uint64_t additionalIndexBytes,
+			             rhi::CommandBuffer& cmd) override;
+			MeshHandle uploadMesh(const GltfMeshData& meshData, rhi::CommandBuffer& cmd,
+			                      BatchUploadContext* batchUpload) override;
+			MeshHandle uploadMesh(const SceneMeshData& meshData, rhi::CommandBuffer& cmd,
+			                      BatchUploadContext* batchUpload) override;
+			void setMeshAlphaMode(MeshHandle handle, int32_t alphaMode, float alphaCutoff) override;
+			void setMeshMaterialData(MeshHandle handle,
+			                         const glm::vec4& baseColorFactor,
+			                         int32_t baseColorTextureIndex,
+			                         int32_t normalTextureIndex,
+			                         int32_t metallicRoughnessTextureIndex,
+			                         int32_t occlusionTextureIndex,
+			                         int32_t emissiveTextureIndex,
+			                         float metallicFactor,
+			                         float roughnessFactor,
+			                         float normalScale,
+			                         float occlusionStrength,
+			                         const glm::vec4& emissiveFactor,
+			                         int32_t materialWorkflow) override;
+			void deferStagingBuffer(rhi::BufferHandle buffer, uint64_t bytes) override;
+			void destroyMesh(MeshHandle handle) override;
+			void updateTransform(MeshHandle handle, const glm::mat4& transform) override;
+
+		private:
+			GPUDrivenRenderer* m_owner{nullptr};
+		};
+
+		class LightResourceBindingAdapter final : public ILightResourceBinding
+		{
+		public:
+			void attach(GPUDrivenRenderer& owner) noexcept { m_owner = &owner; }
+			void init(rhi::Device& device, const LightCreateParams& params) override;
+			void deinit() override;
+			void updatePointLights(uint32_t frameIndex,
+			                       const std::vector<shaderio::LightData>& lights) override;
+			void updateSpotLights(uint32_t frameIndex,
+			                      const std::vector<shaderio::LightData>& lights) override;
+			void updateCoarseCullingUniforms(
+				uint32_t frameIndex, const shaderio::LightCoarseCullingUniforms& uniforms) override;
+			[[nodiscard]] rhi::BufferHandle getPointLightBuffer(uint32_t frameIndex) const override;
+			[[nodiscard]] rhi::BufferHandle getSpotLightBuffer(uint32_t frameIndex) const override;
+			[[nodiscard]] rhi::BufferHandle getPointCoarseBoundsBuffer(uint32_t frameIndex) const override;
+			[[nodiscard]] rhi::BufferHandle getSpotCoarseBoundsBuffer(uint32_t frameIndex) const override;
+			[[nodiscard]] rhi::BufferHandle getCoarseCullingUniformBuffer(uint32_t frameIndex) const override;
+
+		private:
+			GPUDrivenRenderer* m_owner{nullptr};
+		};
+
+		void installResourceBindings() noexcept;
+
 		RenderDevice m_renderer;
 		// A109: declared after m_renderer so reverse member destruction keeps the
-		// underlying rhi::Device alive longer than externalized pipeline/ImGui/CSM hosts.
+		// underlying rhi::Device alive longer than externalized pipeline/ImGui/CSM/scene hosts.
 		PipelineResources m_pipelineResources;
 		ImGuiOverlayHost m_imguiHost;
 		CSMShadowResources m_csmShadowResources{};
+		SceneResources m_sceneResources{};
+		MeshPool m_sceneMeshPool{};
+		LightResources m_sceneLightResources{};
+		SceneResourceBinding m_sceneResourceBinding{};
+		MeshResourceBindingAdapter m_sceneMeshResourceBinding{};
+		LightResourceBindingAdapter m_sceneLightResourceBinding{};
 		std::array<rhi::TextureViewHandle, shaderio::LCascadeCount> m_csmCascadeViewHandles{};
 		rhi::TextureViewHandle m_csmCascadeArrayViewHandle{};
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
