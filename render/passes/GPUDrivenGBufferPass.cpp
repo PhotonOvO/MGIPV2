@@ -1,24 +1,23 @@
 #include "GPUDrivenGBufferPass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../ClipSpaceConvention.h"
-#include "../GPUDrivenRenderer.h"
 #include "../DrawStreamRecorder.h"
-#include "../MeshPool.h"
-#include "../VisibilityFrame.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
-#include "../../shaders/shader_io.h"
+#include "../RenderTypes.h"
+#include "../ShaderInterop.h"
+#include "../VisibilityFrame.h"
+#include "../scene/MeshRecord.h"
 
 #include <array>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
+#include <span>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenGBufferPass::GPUDrivenGBufferPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenGBufferPass::GPUDrivenGBufferPass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -40,7 +39,7 @@ namespace demo
 
 	void GPUDrivenGBufferPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.params == nullptr || context.transientAllocator == nullptr
+		if (context.params == nullptr || context.transientAllocator == nullptr
 			|| context.commandBuffer == nullptr || context.executor == nullptr
 			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
@@ -49,6 +48,7 @@ namespace demo
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 		const VisibilityFrameData& visibility = *context.visibility;
+		const GBufferPassView& view = m_bindings.view;
 
 		context.commandBuffer->beginEvent("GPUDrivenGBufferPass");
 
@@ -100,18 +100,21 @@ namespace demo
 			&& currentIndirectObjectCount > 0u
 			&& !currentRawIndirectBuffer.isNull()
 			&& !currentRawCountBuffer.isNull();
-		if (currentRawCullingProduced)
+		if (currentRawCullingProduced && m_bindings.publishRawCullingBootstrap)
 		{
-			m_renderer->publishRawCullingBootstrapStateForFrame(context.frameIndex, currentIndirectObjectCount);
+			m_bindings.publishRawCullingBootstrap(context.frameIndex, currentIndirectObjectCount);
 		}
 		// GPU culling already compacts opaque and alpha commands into the N and 2N
 		// partitions. Material-order sorting has no correctness value for these passes;
 		// only transparent draws retain the sorted visibility-patch path.
 		const bool useCurrentRawStream = context.drawStream != nullptr && currentRawCullingProduced;
-		m_renderer->recordGBufferRawVisibilitySource(useCurrentRawStream, currentIndirectObjectCount);
+		if (m_bindings.recordRawVisibilitySource)
+		{
+			m_bindings.recordRawVisibilitySource(useCurrentRawStream, currentIndirectObjectCount);
+		}
 
 		bool drawReady = false;
-		bool directDrawReady = m_renderer->hasActiveSceneTransactionState() && context.cameraAllocValid;
+		bool directDrawReady = view.directDraws.active && context.cameraAllocValid;
 		rhi::BufferHandle vertexBuffer{};
 		rhi::BufferHandle indexBuffer{};
 		rhi::ArgumentTableHandle cameraTable{};
@@ -120,7 +123,6 @@ namespace demo
 		rhi::DrawIndirectCountDesc alphaDraw{};
 		if (context.drawStream != nullptr && context.cameraAllocValid)
 		{
-			MeshPool& meshPool = m_renderer->getMeshPool();
 			const rhi::BufferHandle indirectBuffer =
 				useCurrentRawStream ? currentRawIndirectBuffer : rhi::BufferHandle{};
 			const rhi::BufferHandle countBuffer =
@@ -128,41 +130,12 @@ namespace demo
 			const uint32_t indirectCommandStride = visibility.indirectCommandStride;
 			cameraTable = bindings.cameraArgumentTable;
 			const rhi::ArgumentTableHandle drawTable = bindings.drawArgumentTable;
-			mdiDrawTable = m_renderer->getGBufferMDIDrawArgumentTable(context.frameIndex);
+			mdiDrawTable = view.mdiDrawArgumentTable;
 			if (!indirectBuffer.isNull() && !countBuffer.isNull() && !drawTable.isNull() && !mdiDrawTable.isNull())
 			{
-				const auto pickRepresentativeMesh = [&]() -> const MeshRecord*
-				{
-					for (uint32_t drawIndex : m_renderer->getOpaqueDrawIndices())
-					{
-						MeshHandle meshHandle = kNullMeshHandle;
-						if (m_renderer->tryGetMeshHandleForDrawIndex(drawIndex, meshHandle))
-						{
-							if (const MeshRecord* mesh = meshPool.tryGet(meshHandle))
-							{
-								return mesh;
-							}
-						}
-					}
-					for (uint32_t drawIndex : m_renderer->getAlphaTestDrawIndices())
-					{
-						MeshHandle meshHandle = kNullMeshHandle;
-						if (m_renderer->tryGetMeshHandleForDrawIndex(drawIndex, meshHandle))
-						{
-							if (const MeshRecord* mesh = meshPool.tryGet(meshHandle))
-							{
-								return mesh;
-							}
-						}
-					}
-					return nullptr;
-				};
-
-				vertexBuffer = meshPool.getSharedVertexBufferRHIHandle();
-				indexBuffer = m_renderer->isMeshletRenderingActive()
-					                  ? m_renderer->getMeshletIndexBufferRHIHandle()
-					                  : meshPool.getSharedIndexBufferRHIHandle();
-				if (!directDrawReady && pickRepresentativeMesh() != nullptr && !vertexBuffer.isNull() && !indexBuffer.isNull())
+				vertexBuffer = view.vertexBuffer;
+				indexBuffer = view.indexBuffer;
+				if (!directDrawReady && view.hasRepresentativeMesh && !vertexBuffer.isNull() && !indexBuffer.isNull())
 				{
 					const uint64_t opaqueCommandOffset =
 						static_cast<uint64_t>(currentIndirectObjectCount) * indirectCommandStride;
@@ -214,96 +187,92 @@ namespace demo
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 		if (directDrawReady)
 		{
-			const rhi::ArgumentTableHandle cameraTable = bindings.cameraArgumentTable;
+			const rhi::ArgumentTableHandle directCameraTable = bindings.cameraArgumentTable;
 			const rhi::ArgumentTableHandle drawTable = bindings.drawArgumentTable;
 			const TransientAllocator::Allocation& cameraAlloc = context.cameraAlloc;
-				const auto drawRecords = m_renderer->getActiveSceneTransactionDrawRecords();
-				const auto drawUniforms = m_renderer->getActivePersistentDrawUniforms();
-				const rhi::BufferHandle transientBuffer = context.transientAllocator->getBufferHandle();
-				const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
-				const auto recordDirectDraws = [&](std::span<const uint32_t> indices,
-				                                  PipelineHandle pipeline)
+			const SceneTransactionDirectDrawView& directDraws = view.directDraws;
+			const rhi::BufferHandle transientBuffer = context.transientAllocator->getBufferHandle();
+			const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
+			const auto recordDirectDraws = [&](std::span<const uint32_t> indices,
+			                                   PipelineHandle pipeline)
+			{
+				if (pipeline.isNull() || materialTable.isNull() || directCameraTable.isNull() ||
+					drawTable.isNull() || transientBuffer.isNull() ||
+					directDraws.drawUniforms == nullptr || !m_bindings.tryGetTransactionMeshForDraw)
 				{
-					if (pipeline.isNull() || materialTable.isNull() || cameraTable.isNull() ||
-						drawTable.isNull() || transientBuffer.isNull())
+					return;
+				}
+				enc->setPipeline(pipeline);
+				enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
+				                      materialTable);
+				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics,
+				                      kSceneDynamicBufferTableSlot, {},
+				                      cameraAlloc.offset, 0u);
+				enc->setDynamicBuffer(rhi::ShaderStage::allGraphics,
+				                      kSceneDynamicBufferTableSlot, {}, 0u, 0u);
+				enc->setArgumentTable(rhi::ShaderStage::allGraphics,
+				                      kSceneDynamicBufferTableSlot, directCameraTable);
+				rhi::BufferHandle boundVertexBuffer{};
+				std::uint64_t boundVertexOffset = 0u;
+				rhi::BufferHandle boundIndexBuffer{};
+				std::uint64_t boundIndexOffset = 0u;
+				for (const uint32_t drawIndex : indices)
+				{
+					if (drawIndex >= directDraws.drawRecordCount || drawIndex >= directDraws.drawUniformCount)
 					{
-						return;
+						continue;
 					}
-					enc->setPipeline(pipeline);
-					enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
-					                      materialTable);
+					const MeshRecord* mesh = m_bindings.tryGetTransactionMeshForDraw(drawIndex);
+					if (mesh == nullptr || mesh->vertexBuffer.isNull() ||
+						mesh->indexBuffer.isNull() || mesh->indexCount == 0u)
+					{
+						continue;
+					}
+					const TransientAllocator::Allocation drawAlloc =
+						context.transientAllocator->allocateAndWrite(directDraws.drawUniforms[drawIndex], 256u);
+					if (drawAlloc.cpuPtr == nullptr || drawAlloc.handle.isNull())
+					{
+						continue;
+					}
 					enc->setDynamicBuffer(rhi::ShaderStage::allGraphics,
-					                      kSceneDynamicBufferTableSlot, {},
-					                      cameraAlloc.offset, 0u);
-					enc->setDynamicBuffer(rhi::ShaderStage::allGraphics,
-					                      kSceneDynamicBufferTableSlot, {}, 0u, 0u);
+					                      shaderio::LSetDraw, transientBuffer,
+					                      drawAlloc.offset, 0u);
 					enc->setArgumentTable(rhi::ShaderStage::allGraphics,
-					                      kSceneDynamicBufferTableSlot, cameraTable);
-					rhi::BufferHandle boundVertexBuffer{};
-					std::uint64_t boundVertexOffset = 0u;
-					rhi::BufferHandle boundIndexBuffer{};
-					std::uint64_t boundIndexOffset = 0u;
-					for (const uint32_t drawIndex : indices)
+					                      shaderio::LSetDraw, drawTable);
+					if (mesh->vertexBuffer != boundVertexBuffer ||
+						mesh->vertexBufferOffset != boundVertexOffset)
 					{
-						if (drawIndex >= drawRecords.size() || drawIndex >= drawUniforms.size())
-						{
-							continue;
-						}
-						const auto& draw = drawRecords[drawIndex];
-						const MeshRecord* mesh = m_renderer->tryGetActiveSceneTransactionMesh(
-							draw.meshHandle);
-						if (mesh == nullptr || mesh->vertexBuffer.isNull() ||
-							mesh->indexBuffer.isNull() || mesh->indexCount == 0u)
-						{
-							continue;
-						}
-						const TransientAllocator::Allocation drawAlloc =
-							context.transientAllocator->allocateAndWrite(drawUniforms[drawIndex], 256u);
-						if (drawAlloc.cpuPtr == nullptr || drawAlloc.handle.isNull())
-						{
-							continue;
-						}
-						enc->setDynamicBuffer(rhi::ShaderStage::allGraphics,
-						                      shaderio::LSetDraw, transientBuffer,
-						                      drawAlloc.offset, 0u);
-						enc->setArgumentTable(rhi::ShaderStage::allGraphics,
-						                      shaderio::LSetDraw, drawTable);
-						if (mesh->vertexBuffer != boundVertexBuffer ||
-							mesh->vertexBufferOffset != boundVertexOffset)
-						{
-							enc->bindVertexBuffer(0u, mesh->vertexBuffer,
-							                      mesh->vertexBufferOffset);
-							boundVertexBuffer = mesh->vertexBuffer;
-							boundVertexOffset = mesh->vertexBufferOffset;
-						}
-						if (mesh->indexBuffer != boundIndexBuffer ||
-							mesh->indexBufferOffset != boundIndexOffset)
-						{
-							enc->bindIndexBuffer(mesh->indexBuffer,
-							                     mesh->indexBufferOffset,
-							                     rhi::IndexFormat::uint32);
-							boundIndexBuffer = mesh->indexBuffer;
-							boundIndexOffset = mesh->indexBufferOffset;
-						}
-						enc->drawIndexed(rhi::DrawIndexedDesc{
-							.indexCount = mesh->indexCount,
-							.instanceCount = 1u,
-							.firstIndex = mesh->firstIndex,
-							.vertexOffset = mesh->vertexOffset,
-							.firstInstance = 0u,
-						});
-						if (context.recordingStats)
-							++context.recordingStats->gbufferDirectDraws;
+						enc->bindVertexBuffer(0u, mesh->vertexBuffer,
+						                      mesh->vertexBufferOffset);
+						boundVertexBuffer = mesh->vertexBuffer;
+						boundVertexOffset = mesh->vertexBufferOffset;
 					}
-				};
-				recordDirectDraws(m_renderer->getOpaqueDrawIndices(),
-				                  m_renderer->getGBufferOpaquePipelineHandle());
-				recordDirectDraws(m_renderer->getAlphaTestDrawIndices(),
-				                  m_renderer->getGBufferAlphaTestPipelineHandle());
+					if (mesh->indexBuffer != boundIndexBuffer ||
+						mesh->indexBufferOffset != boundIndexOffset)
+					{
+						enc->bindIndexBuffer(mesh->indexBuffer,
+						                     mesh->indexBufferOffset,
+						                     rhi::IndexFormat::uint32);
+						boundIndexBuffer = mesh->indexBuffer;
+						boundIndexOffset = mesh->indexBufferOffset;
+					}
+					enc->drawIndexed(rhi::DrawIndexedDesc{
+						.indexCount = mesh->indexCount,
+						.instanceCount = 1u,
+						.firstIndex = mesh->firstIndex,
+						.vertexOffset = mesh->vertexOffset,
+						.firstInstance = 0u,
+					});
+					if (context.recordingStats)
+						++context.recordingStats->gbufferDirectDraws;
+				}
+			};
+			recordDirectDraws(directDraws.opaqueDrawIndices, view.opaquePipeline);
+			recordDirectDraws(directDraws.alphaTestDrawIndices, view.alphaTestPipeline);
 		}
 		else if (drawReady)
 		{
-			enc->setPipeline(m_renderer->getGBufferOpaqueMDIPipelineHandle());
+			enc->setPipeline(view.opaqueMDIPipeline);
 			enc->bindVertexBuffer(0, vertexBuffer, 0);
 			enc->bindIndexBuffer(indexBuffer, 0, rhi::IndexFormat::uint32);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
@@ -318,7 +287,7 @@ namespace demo
 			enc->setArgumentTable(rhi::ShaderStage::allGraphics, shaderio::LSetDraw, mdiDrawTable);
 			DrawStreamRecorder::recordIndexedIndirectCount(*enc, opaqueDraw);
 
-			enc->setPipeline(m_renderer->getGBufferAlphaTestMDIPipelineHandle());
+			enc->setPipeline(view.alphaTestMDIPipeline);
 			DrawStreamRecorder::recordIndexedIndirectCount(*enc, alphaDraw);
 			if (context.recordingStats)
 				context.recordingStats->gbufferIndirectLimit = currentIndirectObjectCount;

@@ -5496,6 +5496,10 @@ namespace demo
 		{
 			m_depthPrepass->setView({});
 		}
+		if (m_gbufferPass != nullptr)
+		{
+			m_gbufferPass->setView({});
+		}
 		m_sceneTransactionBridge.reset();
 		m_sceneTransactionRendererState.store(nullptr, std::memory_order_release);
 		m_sceneTransactionRendererStateGeneration = 0u;
@@ -7871,7 +7875,26 @@ namespace demo
 			.setAllocatedTiles = [this](uint32_t tiles) { setShadowAtlasAllocatedTiles(tiles); },
 		});
 		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
-		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(this);
+		m_gbufferPass = std::make_unique<GPUDrivenGBufferPass>(GPUDrivenGBufferPass::Bindings{
+			.tryGetTransactionMeshForDraw = [this](uint32_t drawIndex) -> const MeshRecord*
+			{
+				const auto drawRecords = getActiveSceneTransactionDrawRecords();
+				if (drawIndex >= drawRecords.size())
+				{
+					return nullptr;
+				}
+				return tryGetActiveSceneTransactionMesh(drawRecords[drawIndex].meshHandle);
+			},
+			.publishRawCullingBootstrap = [this](uint32_t frameIndex, uint32_t objectCount)
+			{
+				publishRawCullingBootstrapStateForFrame(frameIndex, objectCount);
+			},
+			.recordRawVisibilitySource = [this](bool usedRawCullingStream, uint32_t objectCount)
+			{
+				recordGBufferRawVisibilitySource(usedRawCullingStream, objectCount);
+			},
+		});
+		syncGBufferPassBindings(getCurrentFrameIndexHint());
 		m_lightPass = std::make_unique<GPUDrivenLightPass>(GPUDrivenLightPass::Bindings{
 			.lightPipeline = m_gpuDrivenLightHdrPipeline,
 		});
@@ -13126,6 +13149,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			m_depthPrepass->setView({});
 		}
+		if (m_gbufferPass != nullptr)
+		{
+			m_gbufferPass->setView({});
+		}
 		m_sceneView = {};
 		m_visibilityInputs = {};
 		m_frameTargets = {};
@@ -17165,6 +17192,70 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		});
 	}
 
+	void GPUDrivenRenderer::syncGBufferPassBindings(uint32_t frameIndex)
+	{
+		if (m_gbufferPass == nullptr)
+		{
+			return;
+		}
+		const std::span<const uint32_t> opaqueDrawIndices = getOpaqueDrawIndices();
+		const std::span<const uint32_t> alphaTestDrawIndices = getAlphaTestDrawIndices();
+		MeshPool& meshPool = getMeshPool();
+		bool hasRepresentativeMesh = false;
+		for (uint32_t drawIndex : opaqueDrawIndices)
+		{
+			MeshHandle meshHandle = kNullMeshHandle;
+			if (tryGetMeshHandleForDrawIndex(drawIndex, meshHandle) && meshPool.tryGet(meshHandle) != nullptr)
+			{
+				hasRepresentativeMesh = true;
+				break;
+			}
+		}
+		if (!hasRepresentativeMesh)
+		{
+			for (uint32_t drawIndex : alphaTestDrawIndices)
+			{
+				MeshHandle meshHandle = kNullMeshHandle;
+				if (tryGetMeshHandleForDrawIndex(drawIndex, meshHandle) && meshPool.tryGet(meshHandle) != nullptr)
+				{
+					hasRepresentativeMesh = true;
+					break;
+				}
+			}
+		}
+		const rhi::BufferHandle vertexBuffer = meshPool.getSharedVertexBufferRHIHandle();
+		const rhi::BufferHandle indexBuffer = isMeshletRenderingActive()
+			? getMeshletIndexBufferRHIHandle()
+			: meshPool.getSharedIndexBufferRHIHandle();
+
+		SceneTransactionDirectDrawView directDraws{};
+		if (hasActiveSceneTransactionState())
+		{
+			const auto drawRecords = getActiveSceneTransactionDrawRecords();
+			const auto drawUniforms = getActivePersistentDrawUniforms();
+			directDraws = SceneTransactionDirectDrawView{
+				.active = true,
+				.opaqueDrawIndices = opaqueDrawIndices,
+				.alphaTestDrawIndices = alphaTestDrawIndices,
+				.drawUniforms = drawUniforms.empty() ? nullptr : drawUniforms.data(),
+				.drawUniformCount = static_cast<uint32_t>(drawUniforms.size()),
+				.drawRecordCount = static_cast<uint32_t>(drawRecords.size()),
+			};
+		}
+
+		m_gbufferPass->setView(GBufferPassView{
+			.mdiDrawArgumentTable = getGBufferMDIDrawArgumentTable(frameIndex),
+			.vertexBuffer = vertexBuffer,
+			.indexBuffer = indexBuffer,
+			.hasRepresentativeMesh = hasRepresentativeMesh,
+			.opaquePipeline = getGBufferOpaquePipelineHandle(),
+			.alphaTestPipeline = getGBufferAlphaTestPipelineHandle(),
+			.opaqueMDIPipeline = getGBufferOpaqueMDIPipelineHandle(),
+			.alphaTestMDIPipeline = getGBufferAlphaTestMDIPipelineHandle(),
+			.directDraws = directDraws,
+		});
+	}
+
 	void GPUDrivenRenderer::syncClusteredLightCullingPassBindings(uint32_t frameIndex)
 	{
 		if (m_clusteredLightCullingPass == nullptr)
@@ -17467,6 +17558,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
 		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
 		syncDepthPrepassBindings(frameIndex);
+		syncGBufferPassBindings(frameIndex);
 		syncClusteredLightCullingPassBindings(frameIndex);
 		syncCSMShadowPassBindings(frameIndex);
 		syncShadowAtlasPassBindings(frameIndex);

@@ -247,6 +247,23 @@ namespace demo
 		SceneTransactionDirectDrawView directDraws{};
 	};
 
+	// Explicit per-frame binding view consumed by GPUDrivenGBufferPass.
+	// Carries explicit shared geometry buffers, GBuffer MDI draw argument table,
+	// direct/MDI opaque and alpha-test PSOs, and active scene-transaction direct
+	// draw state.
+	struct GBufferPassView
+	{
+		rhi::ArgumentTableHandle mdiDrawArgumentTable{};
+		rhi::BufferHandle vertexBuffer{};
+		rhi::BufferHandle indexBuffer{};
+		bool hasRepresentativeMesh{false};
+		rhi::PipelineHandle opaquePipeline{};
+		rhi::PipelineHandle alphaTestPipeline{};
+		rhi::PipelineHandle opaqueMDIPipeline{};
+		rhi::PipelineHandle alphaTestMDIPipeline{};
+		SceneTransactionDirectDrawView directDraws{};
+	};
+
 	struct PassBindings
 	{
 		// Bindless tables a pass binds before its draws/dispatches.
