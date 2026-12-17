@@ -24,6 +24,12 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
+
+namespace shaderio
+{
+	struct DrawUniforms;
+} // namespace shaderio
 
 namespace demo
 {
@@ -35,7 +41,9 @@ namespace demo
 	class CSMShadowResources;
 	class FlaxDDGIResources;
 	struct DDGICascadeDesc;
+	struct MeshRecord;
 	struct RTSubstituteCounters;
+	struct VisibilityResources;
 
 	// Fullscreen color/depth render target pair (sceneColorHdr + sceneDepth)
 	// consumed by screen-space passes that composite over scene HDR with depth
@@ -200,6 +208,43 @@ namespace demo
 		rhi::BufferHandle shadowPackedVertexBuffer{};
 		rhi::BufferHandle shadowPackedIndexBuffer{};
 		RTSubstituteCounters* substituteCounters{nullptr};
+	};
+
+	// Narrow non-owning view of active scene-transaction direct draws shared by
+	// raster passes (DepthPrepass, GBuffer) when private per-mesh transaction
+	// buffers replace the legacy shared-arena MDI stream.
+	struct SceneTransactionDirectDrawView
+	{
+		bool active{false};
+		std::span<const uint32_t> opaqueDrawIndices{};
+		std::span<const uint32_t> alphaTestDrawIndices{};
+		const shaderio::DrawUniforms* drawUniforms{nullptr};
+		uint32_t drawUniformCount{0};
+		uint32_t drawRecordCount{0};
+	};
+
+	// Explicit per-frame binding view consumed by GPUDrivenDepthPrepass.
+	// Reuses VisibilityResources for temporal bootstrap validation while carrying
+	// explicit previous-frame indirect/count buffers, shared geometry buffers,
+	// MDI/direct PSOs, depth MDI argument table, and active scene-transaction
+	// direct draw state.
+	struct DepthPrepassView
+	{
+		const VisibilityResources* visibilityResources{nullptr};
+		uint32_t frameSlotCount{0};
+		uint64_t sceneTopologyVersion{0};
+		rhi::BufferHandle previousRawIndirectBuffer{};
+		rhi::BufferHandle previousRawCountBuffer{};
+		rhi::BufferHandle previousSortedIndirectBuffer{};
+		rhi::ArgumentTableHandle mdiDrawArgumentTable{};
+		rhi::BufferHandle vertexBuffer{};
+		rhi::BufferHandle indexBuffer{};
+		bool hasRepresentativeMesh{false};
+		rhi::PipelineHandle opaquePipeline{};
+		rhi::PipelineHandle alphaTestPipeline{};
+		rhi::PipelineHandle opaqueMDIPipeline{};
+		rhi::PipelineHandle alphaTestMDIPipeline{};
+		SceneTransactionDirectDrawView directDraws{};
 	};
 
 	struct PassBindings

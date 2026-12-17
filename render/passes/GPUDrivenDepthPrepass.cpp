@@ -1,24 +1,24 @@
 #include "GPUDrivenDepthPrepass.h"
 
 #include "../ArgumentTables.h"
-
-#include "../ClipSpaceConvention.h"
-#include "../GPUDrivenRenderer.h"
 #include "../DrawStreamRecorder.h"
-#include "../MeshPool.h"
-#include "../VisibilityFrame.h"
 #include "../PassBindings.h"
-#include "../PassExecutor.h"
-#include "../../shaders/shader_io.h"
+#include "../RenderTypes.h"
+#include "../ShaderInterop.h"
+#include "../VisibilityFrame.h"
+#include "../VisibilityResources.h"
+#include "../scene/MeshRecord.h"
 
 #include <array>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
+#include <span>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenDepthPrepass::GPUDrivenDepthPrepass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenDepthPrepass::GPUDrivenDepthPrepass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -34,16 +34,16 @@ namespace demo
 
 	void GPUDrivenDepthPrepass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.params == nullptr || context.transientAllocator == nullptr
+		if (context.params == nullptr || context.transientAllocator == nullptr
 			|| context.commandBuffer == nullptr || context.executor == nullptr
-			|| context.passBindings == nullptr || context.visibility == nullptr
-)
+			|| context.passBindings == nullptr || context.visibility == nullptr)
 		{
 			return;
 		}
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
 		const VisibilityFrameData& visibility = *context.visibility;
+		const DepthPrepassView& view = m_bindings.view;
 
 		context.commandBuffer->beginEvent("GPUDrivenDepthPrepass");
 
@@ -83,67 +83,54 @@ namespace demo
 		{
 			cameraTable = bindings.cameraArgumentTable;
 			drawTable = bindings.drawArgumentTable;
-			MeshPool& meshPool = m_renderer->getMeshPool();
 
-			directDrawReady = m_renderer->hasActiveSceneTransactionState();
-			const GPUDrivenRenderer::PreviousRawCullingBootstrap previousRawBootstrap =
-				directDrawReady
-					? GPUDrivenRenderer::PreviousRawCullingBootstrap{}
-					: m_renderer->getPreviousRawCullingBootstrap(context.frameIndex);
+			directDrawReady = view.directDraws.active;
+			uint32_t previousIndirectObjectCount = 0u;
+			uint32_t previousFrameIndex = 0u;
+			bool previousRawBootstrapValid = false;
+			if (!directDrawReady && view.visibilityResources != nullptr
+				&& view.frameSlotCount > 0u && context.frameIndex < view.frameSlotCount
+				&& view.visibilityResources->bootstrap.rawSlots() == view.frameSlotCount)
+			{
+				previousFrameIndex = (context.frameIndex + view.frameSlotCount - 1u) % view.frameSlotCount;
+				if (view.visibilityResources->bootstrap.previousRaw(previousFrameIndex,
+				                                                    view.sceneTopologyVersion,
+				                                                    previousIndirectObjectCount)
+					&& !view.previousRawIndirectBuffer.isNull()
+					&& !view.previousRawCountBuffer.isNull())
+				{
+					previousRawBootstrapValid = true;
+				}
+			}
 			uint32_t previousOpaqueCapacity = 0u;
 			uint32_t previousAlphaCapacity = 0u;
 			const bool previousSortedBootstrapValid =
 				!directDrawReady
-				&& previousRawBootstrap.valid
-				&& m_renderer->getPreviousSortedBootstrapState(context.frameIndex, previousOpaqueCapacity,
-				                                               previousAlphaCapacity);
+				&& previousRawBootstrapValid
+				&& view.visibilityResources != nullptr
+				&& view.visibilityResources->bootstrap.previousSorted(previousFrameIndex,
+				                                                      view.sceneTopologyVersion,
+				                                                      previousOpaqueCapacity,
+				                                                      previousAlphaCapacity);
 			const rhi::BufferHandle previousBootstrapIndirectBuffer = previousSortedBootstrapValid
-				                                                             ? m_renderer->
-				                                                             getPreviousGPUDrivenPersistentIndirectStreamBufferRHIHandle(
-					                                                             context.frameIndex)
-				                                                             : rhi::BufferHandle{};
+				                                                          ? view.previousSortedIndirectBuffer
+				                                                          : rhi::BufferHandle{};
 			const rhi::BufferHandle indirectBuffer = !previousBootstrapIndirectBuffer.isNull()
 				                                         ? previousBootstrapIndirectBuffer
-				                                         : previousRawBootstrap.indirectBuffer;
-			const rhi::BufferHandle countBuffer = previousRawBootstrap.countBuffer;
-			const uint32_t previousIndirectObjectCount = previousRawBootstrap.objectCount;
+				                                         : (previousRawBootstrapValid
+					                                            ? view.previousRawIndirectBuffer
+					                                            : rhi::BufferHandle{});
+			const rhi::BufferHandle countBuffer = previousRawBootstrapValid
+				                                      ? view.previousRawCountBuffer
+				                                      : rhi::BufferHandle{};
 			const uint32_t indirectCommandStride = visibility.indirectCommandStride;
-			mdiDrawTable = m_renderer->getDepthMDIDrawArgumentTable(context.frameIndex);
-			if (!directDrawReady && previousRawBootstrap.valid && !indirectBuffer.isNull() && !countBuffer.isNull()
+			mdiDrawTable = view.mdiDrawArgumentTable;
+			if (!directDrawReady && previousRawBootstrapValid && !indirectBuffer.isNull() && !countBuffer.isNull()
 				&& previousIndirectObjectCount > 0u && !drawTable.isNull() && !mdiDrawTable.isNull())
 			{
-				const auto pickRepresentativeMesh = [&]() -> const MeshRecord*
-				{
-					for (uint32_t drawIndex : m_renderer->getOpaqueDrawIndices())
-					{
-						MeshHandle meshHandle = kNullMeshHandle;
-						if (m_renderer->tryGetMeshHandleForDrawIndex(drawIndex, meshHandle))
-						{
-							if (const MeshRecord* mesh = meshPool.tryGet(meshHandle))
-							{
-								return mesh;
-							}
-						}
-					}
-					for (uint32_t drawIndex : m_renderer->getAlphaTestDrawIndices())
-					{
-						MeshHandle meshHandle = kNullMeshHandle;
-						if (m_renderer->tryGetMeshHandleForDrawIndex(drawIndex, meshHandle))
-						{
-							if (const MeshRecord* mesh = meshPool.tryGet(meshHandle))
-							{
-								return mesh;
-							}
-						}
-					}
-					return nullptr;
-				};
-
-				vertexBuffer = meshPool.getSharedVertexBufferRHIHandle();
-				indexBuffer = m_renderer->isMeshletRenderingActive()
-					                  ? m_renderer->getMeshletIndexBufferRHIHandle()
-					                  : meshPool.getSharedIndexBufferRHIHandle();
-				if (pickRepresentativeMesh() != nullptr && !vertexBuffer.isNull() && !indexBuffer.isNull())
+				vertexBuffer = view.vertexBuffer;
+				indexBuffer = view.indexBuffer;
+				if (view.hasRepresentativeMesh && !vertexBuffer.isNull() && !indexBuffer.isNull())
 				{
 					const uint64_t opaqueCommandOffset = !previousBootstrapIndirectBuffer.isNull()
 						                                     ? 0u
@@ -159,11 +146,14 @@ namespace demo
 					const uint32_t alphaMaxDrawCount = !previousBootstrapIndirectBuffer.isNull()
 						                                   ? previousAlphaCapacity
 						                                   : previousIndirectObjectCount;
-					m_renderer->recordDepthPrepassVisibilitySource(true,
-					                                               !previousBootstrapIndirectBuffer.isNull(),
-					                                               previousIndirectObjectCount,
-					                                               opaqueMaxDrawCount,
-					                                               alphaMaxDrawCount);
+					if (m_bindings.recordVisibilitySource)
+					{
+						m_bindings.recordVisibilitySource(true,
+						                                  !previousBootstrapIndirectBuffer.isNull(),
+						                                  previousIndirectObjectCount,
+						                                  opaqueMaxDrawCount,
+						                                  alphaMaxDrawCount);
+					}
 
 					opaqueDraw = rhi::DrawIndirectCountDesc{
 						.argsBuffer = indirectBuffer,
@@ -200,12 +190,6 @@ namespace demo
 			}
 		}
 
-		else if (directDrawReady)
-		{
-			cameraTable = bindings.cameraArgumentTable;
-			drawTable = bindings.drawArgumentTable;
-		}
-
 		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(passDesc);
 		enc->setViewport(rhi::Viewport{
 			0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f
@@ -217,15 +201,15 @@ namespace demo
 			// Transaction generations use private per-mesh buffers. Record a direct
 			// depth draw for each occurrence instead of attempting to bind the legacy
 			// shared-arena MDI stream.
-			const auto drawRecords = m_renderer->getActiveSceneTransactionDrawRecords();
-			const auto drawUniforms = m_renderer->getActivePersistentDrawUniforms();
+			const SceneTransactionDirectDrawView& directDraws = view.directDraws;
 			const rhi::BufferHandle transientBuffer = context.transientAllocator->getBufferHandle();
 			const rhi::ArgumentTableHandle materialTable = bindings.materialArgumentTable;
 			const auto recordDirectDepth = [&](std::span<const uint32_t> indices,
 			                                  PipelineHandle pipeline)
 			{
 				if (pipeline.isNull() || materialTable.isNull() || cameraTable.isNull() ||
-					drawTable.isNull() || transientBuffer.isNull())
+					drawTable.isNull() || transientBuffer.isNull() ||
+					directDraws.drawUniforms == nullptr || !m_bindings.tryGetTransactionMeshForDraw)
 				{
 					return;
 				}
@@ -245,20 +229,18 @@ namespace demo
 				std::uint64_t boundIndexOffset = 0u;
 				for (const uint32_t drawIndex : indices)
 				{
-					if (drawIndex >= drawRecords.size() || drawIndex >= drawUniforms.size())
+					if (drawIndex >= directDraws.drawRecordCount || drawIndex >= directDraws.drawUniformCount)
 					{
 						continue;
 					}
-					const auto& draw = drawRecords[drawIndex];
-					const MeshRecord* mesh = m_renderer->tryGetActiveSceneTransactionMesh(
-						draw.meshHandle);
+					const MeshRecord* mesh = m_bindings.tryGetTransactionMeshForDraw(drawIndex);
 					if (mesh == nullptr || mesh->vertexBuffer.isNull() ||
 						mesh->indexBuffer.isNull() || mesh->indexCount == 0u)
 					{
 						continue;
 					}
 					const TransientAllocator::Allocation drawAlloc =
-						context.transientAllocator->allocateAndWrite(drawUniforms[drawIndex], 256u);
+						context.transientAllocator->allocateAndWrite(directDraws.drawUniforms[drawIndex], 256u);
 					if (drawAlloc.cpuPtr == nullptr || drawAlloc.handle.isNull())
 					{
 						continue;
@@ -294,14 +276,12 @@ namespace demo
 					});
 				}
 			};
-			recordDirectDepth(m_renderer->getOpaqueDrawIndices(),
-			                  m_renderer->getDepthPrepassOpaquePipelineHandle());
-			recordDirectDepth(m_renderer->getAlphaTestDrawIndices(),
-			                  m_renderer->getDepthPrepassAlphaTestPipelineHandle());
+			recordDirectDepth(directDraws.opaqueDrawIndices, view.opaquePipeline);
+			recordDirectDepth(directDraws.alphaTestDrawIndices, view.alphaTestPipeline);
 		}
 		else if (drawReady)
 		{
-			enc->setPipeline(m_renderer->getDepthPrepassOpaqueMDIPipelineHandle());
+			enc->setPipeline(view.opaqueMDIPipeline);
 			enc->bindVertexBuffer(0, vertexBuffer, 0);
 			enc->bindIndexBuffer(indexBuffer, 0, rhi::IndexFormat::uint32);
 			enc->setArgumentTable(rhi::ShaderStage::fragment, shaderio::LSetTextures,
@@ -316,7 +296,7 @@ namespace demo
 			enc->setArgumentTable(rhi::ShaderStage::allGraphics, shaderio::LSetDraw, mdiDrawTable);
 			DrawStreamRecorder::recordIndexedIndirectCount(*enc, opaqueDraw);
 
-			enc->setPipeline(m_renderer->getDepthPrepassAlphaTestMDIPipelineHandle());
+			enc->setPipeline(view.alphaTestMDIPipeline);
 			DrawStreamRecorder::recordIndexedIndirectCount(*enc, alphaDraw);
 		}
 
