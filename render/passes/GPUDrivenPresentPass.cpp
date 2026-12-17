@@ -1,15 +1,16 @@
 #include "GPUDrivenPresentPass.h"
 
-#include "../GPUDrivenRenderer.h"
 #include "../PassBindings.h"
+#include "../Presentation.h"
+#include "../RenderTypes.h"
 
 #include <array>
-#include <cstdio>
+#include <utility>
 
 namespace demo
 {
-	GPUDrivenPresentPass::GPUDrivenPresentPass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	GPUDrivenPresentPass::GPUDrivenPresentPass(Bindings bindings)
+		: m_bindings(std::move(bindings))
 	{
 	}
 
@@ -29,7 +30,7 @@ namespace demo
 
 	void GPUDrivenPresentPass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr
+		if (m_bindings.presentation == nullptr || context.commandBuffer == nullptr || context.params == nullptr
 			|| context.passBindings == nullptr)
 		{
 			return;
@@ -42,13 +43,20 @@ namespace demo
 		// extent after MetalFX temporal upscaling), so blit from the display extent,
 		// not the scaled scene render extent.
 		const rhi::Extent2D srcExtent = bindings.displayExtent;
-		const rhi::Extent2D dstExtent = m_renderer->getSwapchainExtent();
+		const rhi::Extent2D dstExtent =
+			m_bindings.getSwapchainExtent ? m_bindings.getSwapchainExtent() : rhi::Extent2D{};
 		// Wave 6: blit through the registry. Both images are color, single mip/layer, so
 		// the resourceBarrier aspect/range pitfalls that block depth/array textures do not
 		// apply here. If either handle is unresolved, the pass exits without recording a blit.
-		const rhi::TextureHandle srcTex = m_renderer->getPassOutputTextureRHIHandle();
-		const rhi::TextureHandle dstTex = m_renderer->getCurrentSwapchainTextureRHIHandle();
-		if (srcTex.isNull() || dstTex.isNull())
+		const rhi::TextureHandle srcTex =
+			m_bindings.getSourceTexture ? m_bindings.getSourceTexture() : rhi::TextureHandle{};
+		const rhi::TextureHandle dstTex =
+			(m_bindings.presentation->swapchain != nullptr && m_bindings.presentation->hasAcquiredImage)
+				? m_bindings.presentation->swapchain->currentTexture()
+				: rhi::TextureHandle{};
+		if (srcTex.isNull() || dstTex.isNull()
+			|| srcExtent.width == 0u || srcExtent.height == 0u
+			|| dstExtent.width == 0u || dstExtent.height == 0u)
 		{
 			context.commandBuffer->endEvent();
 			return;

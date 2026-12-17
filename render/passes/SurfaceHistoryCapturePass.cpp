@@ -1,13 +1,14 @@
 #include "SurfaceHistoryCapturePass.h"
 
-#include "../GPUDrivenRenderer.h"
+#include "../RenderTypes.h"
+#include "../scene/TemporalSurfaceHistory.h"
 
 #include <array>
 
 namespace demo
 {
-	SurfaceHistoryCapturePass::SurfaceHistoryCapturePass(GPUDrivenRenderer* renderer)
-		: m_renderer(renderer)
+	SurfaceHistoryCapturePass::SurfaceHistoryCapturePass(TemporalSurfaceHistory* surfaceHistory)
+		: m_surfaceHistory(surfaceHistory)
 	{
 	}
 
@@ -24,7 +25,7 @@ namespace demo
 
 	void SurfaceHistoryCapturePass::execute(const PassContext& context) const
 	{
-		if (m_renderer == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
+		if (m_surfaceHistory == nullptr || context.commandBuffer == nullptr || context.params == nullptr)
 		{
 			return;
 		}
@@ -39,7 +40,7 @@ namespace demo
 			return;
 		}
 		context.commandBuffer->beginEvent("SurfaceHistoryCapturePass");
-		m_renderer->getTemporalSurfaceHistory().encodeCapture(*context.commandBuffer, context.frameIndex, extent);
+		m_surfaceHistory->encodeCapture(*context.commandBuffer, context.frameIndex, extent);
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

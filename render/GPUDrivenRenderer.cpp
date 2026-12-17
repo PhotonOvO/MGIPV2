@@ -7841,7 +7841,7 @@ namespace demo
 		m_rtgiDenoisePass = std::make_unique<RTGIDenoisePass>(this);
 		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
 		m_rtaoPass = std::make_unique<RTAOPass>(this);
-		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(this);
+		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_temporalSurfaceHistory);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>(this);
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(this);
 		m_flaxDDGIPass = std::make_unique<FlaxDDGIPass>(this);
@@ -7859,7 +7859,11 @@ namespace demo
 			initEditorPickingResources();
 			initEditorOverlayResources(frameSlotCount);
 #endif
-		m_presentPass = std::make_unique<GPUDrivenPresentPass>(this);
+		m_presentPass = std::make_unique<GPUDrivenPresentPass>(GPUDrivenPresentPass::Bindings{
+			.presentation = &m_renderer.getPresentation(),
+			.getSwapchainExtent = [this]() { return m_renderer.getSwapchainExtent(); },
+			.getSourceTexture = [this]() { return m_passExecutor.getTextureRHIHandle(kPassOutputHandle); },
+		});
 		m_imguiPass = std::make_unique<GPUDrivenImguiPass>(
 			&m_imguiHost,
 			&m_renderer.getPresentation(),

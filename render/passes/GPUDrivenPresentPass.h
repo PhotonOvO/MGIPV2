@@ -2,20 +2,29 @@
 
 #include "../Pass.h"
 
+#include <functional>
+
 namespace demo
 {
-	class GPUDrivenRenderer;
+	struct Presentation;
 
 	class GPUDrivenPresentPass : public RenderPassNode
 	{
 	public:
-		explicit GPUDrivenPresentPass(GPUDrivenRenderer* renderer);
+		struct Bindings
+		{
+			const Presentation* presentation{nullptr};
+			std::function<rhi::Extent2D()> getSwapchainExtent{};
+			std::function<rhi::TextureHandle()> getSourceTexture{};
+		};
+
+		explicit GPUDrivenPresentPass(Bindings bindings);
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenPresent"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		Bindings m_bindings{};
 	};
 } // namespace demo
