@@ -10787,7 +10787,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		context.commandBuffer->endEvent();
 	}
 
-	void GPUDrivenRenderer::render(const RenderParams& params)
+	bool GPUDrivenRenderer::render(const RenderParams& params)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Render");
 		updateRTSchedule();
@@ -11412,7 +11412,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_hiZCameraHistoryValid = temporalStateBeforeFrame.hiZCameraHistoryValid;
 			m_lastHiZFastCameraFallbackTriggered =
 				temporalStateBeforeFrame.lastHiZFastCameraFallbackTriggered;
-			return;
+			return false;
 		}
 		ASSERT(preparedFrameIndex != std::numeric_limits<uint32_t>::max(),
 		       "Submitted GPU-driven frame must retain its prepared frame index");
@@ -11723,6 +11723,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_taaHistoryValid = gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA
 			&& !getTAAResolvePipelineHandle().isNull();
 		++m_temporalFrameCounter;
+		return frameSubmitted;
 	}
 
 	GltfUploadResult GPUDrivenRenderer::uploadGltfModel(const GltfModel& model, rhi::CommandBuffer& cmd)

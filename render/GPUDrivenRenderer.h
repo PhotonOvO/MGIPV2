@@ -422,7 +422,8 @@ namespace demo
 		[[nodiscard]] uint32_t getFrameSlotCount() const { return m_renderer.getFrameResourceCount(); }
 		void resize(rhi::Extent2D size);
 		void beginUiFrame() { m_imguiHost.beginFrame(); }
-		void render(const RenderParams& params);
+		// True when the frame was submitted, regardless of presentation status.
+		bool render(const RenderParams& params);
 		void setSceneRenderingSuspended(bool suspended) { m_suspendSceneRendering = suspended; }
 		[[nodiscard]] bool isSceneRenderingSuspended() const { return m_suspendSceneRendering; }
 		ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view)
