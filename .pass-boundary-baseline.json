@@ -7,22 +7,12 @@
       "files": {}
     },
     "renderer_deref": {
-      "total": 115,
-      "files": {
-        "render/passes/FlaxDDGIPass.cpp": 26,
-        "render/passes/RTGIDenoisePass.cpp": 23,
-        "render/passes/RTGITracePass.cpp": 48,
-        "render/passes/SHaRCUpdatePass.cpp": 18
-      }
+      "total": 0,
+      "files": {}
     },
     "renderer_include": {
-      "total": 4,
-      "files": {
-        "render/passes/FlaxDDGIPass.cpp": 1,
-        "render/passes/RTGIDenoisePass.cpp": 1,
-        "render/passes/RTGITracePass.cpp": 1,
-        "render/passes/SHaRCUpdatePass.cpp": 1
-      }
+      "total": 0,
+      "files": {}
     },
     "visibility_getter": {
       "total": 0,

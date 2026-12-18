@@ -25,17 +25,19 @@
 #include <utility>
 #include <vector>
 
+// Declared at global scope: a nested demo::shaderio would shadow ::shaderio
+// for every unqualified shaderio:: reference inside namespace demo.
+namespace shaderio
+{
+struct FlaxDDGIRadianceSource;
+}
+
 namespace demo
 {
 class AccelerationStructureManager;
 class GlobalSDFPass;
 class GlobalSurfaceAtlasPass;
 struct DebugPassOptions;
-
-namespace shaderio
-{
-struct FlaxDDGIRadianceSource;
-}
 
 // Explicit narrow view of the owner-side state the Flax DDGI pass consumes.
 // The frame owner keeps the referenced objects alive for the pass lifetime and
