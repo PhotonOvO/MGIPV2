@@ -1371,6 +1371,14 @@ namespace demo::rhi::vulkan
 		m_capabilities.explicitResidency = ExplicitResidencyLevel::validatedNoOp;
 
 		m_capabilities.coreGraphics = m_graphicsQueue.familyIndex != ~0u;
+		if (m_capabilities.coreGraphics && m_deviceFeatures.features.multiDrawIndirect &&
+		    m_deviceFeatures.features.drawIndirectFirstInstance)
+		{
+			VkPhysicalDeviceProperties properties{};
+			vkGetPhysicalDeviceProperties(m_physicalDevice, &properties);
+			m_capabilities.indirect = {IndexedIndirectLayout::indexed,
+				m_features12.drawIndirectCount == VK_TRUE, false, properties.limits.maxDrawIndirectCount};
+		}
 		m_capabilities.coreCompute = m_computeQueue.familyIndex != ~0u;
 
 		const bool bindlessDescriptorIndexing = m_features12.descriptorIndexing == VK_TRUE;

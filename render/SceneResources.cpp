@@ -1419,7 +1419,11 @@ namespace demo
 		m_owner.getRHIDevice().destroySampler(m_materials->materialSamplerHandle);
 		m_materials->materialSamplerHandle = {};
 	}
-	void SceneAssetResources::resetBindings() { m_materials->resetBindings(0); }
+	void SceneAssetResources::resetBindings()
+	{
+		m_materialBindings.shutdown(m_owner.getRHIDevice());
+		m_materials->resetBindings(0);
+	}
 	rhi::ArgumentTableHandle SceneAssetResources::defaultTable() const { return m_materials->materialArgumentTable; }
 	rhi::ArgumentTableHandle SceneAssetResources::table(uint32_t slot) const { return m_materials->materialArgumentTables[slot]; }
 	bool SceneAssetResources::needsUpdate(uint32_t slot) const { return m_materials->needsUpdate(slot); }
@@ -1660,17 +1664,11 @@ namespace demo
 		const uint32_t frameCount = std::max<uint32_t>(1u, m_owner.getFrameResourceCount());
 		m_materials->resetBindings(frameCount);
 
-		const rhi::ArgumentLayoutHandle materialLayout = m_owner.createArgumentLayoutFromBindings(
+		const rhi::ArgumentLayoutHandle materialLayout = m_materialBindings.layout(m_owner.getRHIDevice(),
 			layoutEntries, "material-texture-bind-group");
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
-			m_materials->materialArgumentTables.push_back(m_owner.createArgumentTable(ArgumentTableDesc{
-				.slot = ArgumentSlot::material,
-				.layout = materialLayout,
-				.table = m_owner.getRHIDevice().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-				.primaryLogicalIndex = kMaterialBindlessTexturesIndex,
-				.debugName = "material-texture-bind-group",
-			}));
+			m_materials->materialArgumentTables.push_back(m_materialBindings.persistent(m_owner.getRHIDevice(), materialLayout, "material-texture-bind-group"));
 		}
 
 		m_materials->materialArgumentTable =
@@ -1686,17 +1684,11 @@ namespace demo
 			const auto layoutEntries = m_materials->buildLayout(m_owner.m_backend == rhi::BackendType::metal);
 			const size_t existingCount = m_materials->materialArgumentTables.size();
 			m_materials->reserveTables(m_owner.getFrameResourceCount());
-			const rhi::ArgumentLayoutHandle materialLayout = m_owner.createArgumentLayoutFromBindings(
+			const rhi::ArgumentLayoutHandle materialLayout = m_materialBindings.layout(m_owner.getRHIDevice(),
 				layoutEntries, "material-texture-bind-group");
 			for (size_t frameIndex = existingCount; frameIndex < m_owner.getFrameResourceCount(); ++frameIndex)
 			{
-				m_materials->materialArgumentTables.push_back(m_owner.createArgumentTable(ArgumentTableDesc{
-					.slot = ArgumentSlot::material,
-					.layout = materialLayout,
-					.table = m_owner.getRHIDevice().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-					.primaryLogicalIndex = kMaterialBindlessTexturesIndex,
-					.debugName = "material-texture-bind-group",
-				}));
+				m_materials->materialArgumentTables.push_back(m_materialBindings.persistent(m_owner.getRHIDevice(), materialLayout, "material-texture-bind-group"));
 			}
 		}
 	}
@@ -3570,51 +3562,20 @@ namespace demo
 		return source;
 	}
 
-	void RenderDevice::createIBLResources(rhi::CommandBuffer& cmd)
+	void SceneAssetResources::refreshEnvironment()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.CreateIBLResources");
-		destroyIBLResources();
-
-		m_device.iblEnvironmentPath = kDefaultIBLEnvironmentPath;
-		m_device.iblUsingFallback = true;
-		m_device.iblEnvironmentStatus = "Using flat ambient fallback";
-
-		const std::filesystem::path environmentPath(kDefaultIBLEnvironmentPath);
-		const SceneAssetResources::IblEnvironmentSource source =
-			m_sceneAssets->loadIblEnvironment(environmentPath);
-		if (!source.usable)
+		m_environmentPath = kDefaultIBLEnvironmentPath;
+		m_environment = loadIblEnvironment(m_environmentPath);
+		if (!m_environment.usable)
 		{
-			m_device.iblEnvironmentStatus = source.status;
 			return;
 		}
-
-		// The equirect environment image itself is consumed by GPUDrivenRenderer's own IBL
-		// split-sum pipeline (m_iblResources); RenderDevice only needs the metadata below
-		// for status reporting and the lighting mip-count uniform. No device-side image is kept.
-		m_device.iblEnvironmentFormat = source.format;
-		m_device.iblEnvironmentExtent = {source.width, source.height};
-		m_device.iblEnvironmentMipCount = source.mipLevels;
-		m_device.iblEnvironmentEstimatedBytes = source.estimatedBytes;
-		m_device.iblEnvironmentLoaded = true;
-		m_device.iblUsingFallback = false;
-		m_device.iblEnvironmentStatus = "Loaded equirect HDR KTX2";
+		m_environment.status = "Loaded equirect HDR KTX2";
 		LOGI("Loaded IBL environment %s (%ux%u, %u mips, %s, %.2f MiB)",
-		     environmentPath.string().c_str(),
-		     source.width,
-		     source.height,
-		     source.mipLevels,
-		     formatDisplayName(source.format),
-		     static_cast<double>(source.estimatedBytes) / (1024.0 * 1024.0));
-	}
-
-	void RenderDevice::destroyIBLResources()
-	{
-		m_device.iblEnvironmentFormat = rhi::TextureFormat::undefined;
-		m_device.iblEnvironmentExtent = {};
-		m_device.iblEnvironmentMipCount = 0;
-		m_device.iblEnvironmentEstimatedBytes = 0;
-		m_device.iblEnvironmentLoaded = false;
-		m_device.iblUsingFallback = true;
+		     m_environmentPath.c_str(), m_environment.width, m_environment.height,
+		     m_environment.mipLevels, formatDisplayName(m_environment.format),
+		     static_cast<double>(m_environment.estimatedBytes) / (1024.0 * 1024.0));
 	}
 
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
@@ -3653,7 +3614,6 @@ namespace demo
 	void RenderDevice::acquireSceneTransactionFrameResources(
 		std::shared_ptr<SceneTransactionResources> resources) noexcept
 	{
-		m_lastSubmittedFrameToken = {};
 		if (resources == nullptr || resources->frameUse == nullptr)
 		{
 			m_sceneTransactionFrameResources.store(nullptr, std::memory_order_release);

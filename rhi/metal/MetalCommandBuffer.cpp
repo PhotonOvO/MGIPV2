@@ -623,13 +623,9 @@ void MetalRenderEncoder::bindIndexBuffer(
   });
 }
 
-void MetalRenderEncoder::readInputAttachment(uint32_t index)
+void MetalRenderEncoder::readInputAttachment(uint32_t)
 {
-  requireActive();
-  // Metal shaders consume the fallback sampled view through the composed table.
-  m_owner->recordCommand([index](MetalCommandBuffer& owner) {
-    owner.m_renderEncoder.readInputAttachment(index);
-  });
+  throw std::logic_error("Metal tile-local attachment reads are unsupported");
 }
 
 void MetalRenderEncoder::bindSnapshot()
@@ -1654,6 +1650,8 @@ MetalCommandAllocator& MetalCommandBuffer::allocator() const
 
 RenderEncoder* MetalCommandBuffer::beginRenderPass(const RenderPassDesc& desc)
 {
+  if (desc.enableLocalRead)
+    throw std::invalid_argument("Metal tile-local attachment reads are unsupported");
   requireRecording("MetalCommandBuffer::beginRenderPass");
   requireQueueOperation(QueueOperation::render, "MetalCommandBuffer::beginRenderPass");
   if(m_active != EncoderKind::none)

@@ -20,11 +20,18 @@ namespace demo
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::readWrite,
 			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
-			                                rhi::ResourceState::General),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::DepthStencilReadOnly),
+			                                rhi::ResourceState::ColorAttachment).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::DepthStencilReadOnly).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
+	}
+
+	bool GPUDrivenSkyboxPass::shouldRecord(const PassContext& context) const
+	{
+		return context.commandBuffer && context.params && context.params->debugOptions.enableIBL
+			&& context.params->frameTargets && context.cameraAllocValid && context.passBindings
+			&& context.passBindings->screenColorDepthTargets.valid && !m_bindings.skyboxPipeline.isNull();
 	}
 
 	void GPUDrivenSkyboxPass::execute(const PassContext& context) const
@@ -92,6 +99,7 @@ namespace demo
 		enc->draw(rhi::DrawDesc{.vertexCount = 3, .instanceCount = 1, .firstVertex = 0, .firstInstance = 0});
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 
 		context.commandBuffer->endEvent();
 	}

@@ -7,6 +7,14 @@ namespace demo
 {
 	class GPUDrivenFinalColorPass : public RenderPassNode
 	{
+	private:
+		const IntroFrameSchedule* m_introSchedule{};
+	public:
+		void setFrameInputs(const IntroFrameSchedule* introSchedule) noexcept
+		{
+			m_introSchedule = introSchedule;
+		}
+
 	public:
 		using Bindings = PostProcessPassBindings;
 

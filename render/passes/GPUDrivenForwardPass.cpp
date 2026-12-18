@@ -24,9 +24,9 @@ namespace demo
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::readWrite,
 			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
-			                                rhi::ResourceState::General),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::DepthStencilReadOnly),
+			                                rhi::ResourceState::ColorAttachment).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::DepthStencilReadOnly).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -35,13 +35,14 @@ namespace demo
 	{
 		if (context.params == nullptr || context.transientAllocator == nullptr
 			|| context.commandBuffer == nullptr
-			|| context.passBindings == nullptr || context.visibility == nullptr)
+			|| context.passBindings == nullptr || m_visibility == nullptr)
 		{
+			context.skip();
 			return;
 		}
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
-		const VisibilityFrameData& visibility = *context.visibility;
+		const VisibilityFrameData& visibility = *m_visibility;
 
 		context.commandBuffer->beginEvent("GPUDrivenForwardPass");
 
@@ -49,6 +50,7 @@ namespace demo
 		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull() || frameTargets->surface.sceneColorHdrView.isNull())
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -57,6 +59,7 @@ namespace demo
 		if (outputImageView.isNull() || renderExtent.width == 0 || renderExtent.height == 0)
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -66,6 +69,7 @@ namespace demo
 		if (objectCount == 0 || indirectBuffer.isNull() || countBuffer.isNull())
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -89,12 +93,14 @@ namespace demo
 		if (forwardPipeline.isNull())
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
 		if (!context.cameraAllocValid)
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -105,6 +111,7 @@ namespace demo
 		if (drawTable.isNull())
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -112,6 +119,7 @@ namespace demo
 		if (transparentCapacity == 0u)
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -137,6 +145,7 @@ namespace demo
 		if (!transparentPatched)
 		{
 			context.commandBuffer->endEvent();
+			context.skip();
 			return;
 		}
 
@@ -199,6 +208,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

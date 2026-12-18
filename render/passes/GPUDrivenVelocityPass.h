@@ -24,6 +24,7 @@ namespace demo
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenVelocityPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		[[nodiscard]] bool shouldRecord(const PassContext& context) const override;
 		void execute(const PassContext& context) const override;
 
 	private:

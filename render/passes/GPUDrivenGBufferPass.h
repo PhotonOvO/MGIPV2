@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../Pass.h"
+#include "../DrawStreamWriter.h"
+#include <vector>
 #include "../PassBindings.h"
 
 #include <cstdint>
@@ -13,6 +15,14 @@ namespace demo
 
 	class GPUDrivenGBufferPass : public RenderPassNode
 	{
+	private:
+		const VisibilityFrameData* m_visibility{};
+	public:
+		void setFrameInputs(const VisibilityFrameData* visibility) noexcept
+		{
+			m_visibility = visibility;
+		}
+
 	public:
 		struct Bindings
 		{
@@ -29,9 +39,13 @@ namespace demo
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenGBufferPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		[[nodiscard]] bool shouldRecord(const PassContext& context) const override;
 		void execute(const PassContext& context) const override;
 
 	private:
+		// CPU scratch is reused between phases. Mesh records are borrowed only during replay.
+		mutable DrawStreamWriter m_directStream;
+		mutable std::vector<const MeshRecord*> m_directMeshes;
 		Bindings m_bindings{};
 	};
 } // namespace demo

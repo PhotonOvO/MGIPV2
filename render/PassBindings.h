@@ -294,6 +294,13 @@ namespace demo
 	// Explicit per-frame view consumed by RTGIDenoisePass. Carries the RTGI
 	// raw/history/resolved handles, the previous-frame surface history views,
 	// the light-content key and the SignalReconstruction service the pass runs.
+	struct DenoiseHistoryWrites
+	{
+		bool diffuse{};
+		bool reflection{};
+		uint64_t lightKey{};
+	};
+
 	struct RTGIDenoiseView
 	{
 		const DDGIConfig* config{nullptr};
@@ -315,6 +322,8 @@ namespace demo
 		rhi::TextureViewHandle reflectionResolvedView{};
 		rhi::TextureHandle reflectionResolvedImage{};
 		uint64_t lightContentKey{0};
+		DenoiseHistoryWrites previous{};
+		DenoiseHistoryWrites* recorded{nullptr};
 	};
 
 	// Explicit per-frame view consumed by SHaRCUpdatePass. Carries the SHaRC

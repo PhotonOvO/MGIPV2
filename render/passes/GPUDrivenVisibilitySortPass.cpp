@@ -53,6 +53,7 @@ namespace demo
 
 		if (sort.paddedElementCount <= 1u)
 		{
+			context.produced();
 			return;
 		}
 
@@ -78,6 +79,7 @@ namespace demo
 				                               rhi::HazardFlags::bufferWrites);
 			}
 		}
+		context.produced();
 	}
 
 	GPUDrivenVisibilitySortPass::GPUDrivenVisibilitySortPass(Bindings bindings)
@@ -89,9 +91,9 @@ namespace demo
 	{
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			PassResourceDependency::buffer(kPassGPUDrivenSortKeyBufferHandle, ResourceAccess::readWrite,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::transfer | rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(false),
 			PassResourceDependency::buffer(kPassGPUDrivenSortValueBufferHandle, ResourceAccess::readWrite,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::transfer | rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(false),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}

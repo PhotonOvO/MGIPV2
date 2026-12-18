@@ -58,6 +58,16 @@ namespace demo
 	// runs as its own compute pass before AO/SSR/lighting.
 	class RTGITracePass final : public ComputePassNode
 	{
+	private:
+		const FeatureSchedule* m_rtSchedule{};
+		const IntroFrameSchedule* m_introSchedule{};
+	public:
+		void setFrameInputs(const FeatureSchedule* rtSchedule, const IntroFrameSchedule* introSchedule) noexcept
+		{
+			m_rtSchedule = rtSchedule;
+			m_introSchedule = introSchedule;
+		}
+
 	public:
 		struct Bindings
 		{
@@ -81,6 +91,7 @@ namespace demo
 
 		[[nodiscard]] const char* getName() const override { return "RTGITracePass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		[[nodiscard]] bool shouldRecord(const PassContext& context) const override;
 		void execute(const PassContext& context) const override;
 
 	private:

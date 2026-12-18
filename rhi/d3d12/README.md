@@ -440,3 +440,12 @@ D3D12CreateDevice(adapter, featureLevel, IID_PPV_ARGS(&device));
 - [ ] Multi-queue support
 - [ ] Async compute scheduling
 - [ ] D3D12MA integration for memory management
+
+### Render scope attachment reads
+
+This backend does not advertise `tileLocalRead`. Requesting `enableLocalRead`
+or calling `readInputAttachment` is unsupported. Use an explicit sampled
+texture in a separate scope for a sampling algorithm. See the
+[A408 capability and evidence requirements](../../roadmap/slices/A319-A408.md).
+
+See [A409 and A410](../../roadmap/slices/A409-A410.md) for the GPU culling command layout, preparation and synchronization contract.

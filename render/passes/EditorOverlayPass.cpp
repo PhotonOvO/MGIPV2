@@ -1098,6 +1098,7 @@ void EditorOverlayPass::execute(const PassContext &context) const {
   if (slot.noDraw) {
     slot.recorded = true;
     ++m_diagnostics.recordedFrames;
+    context.skip();
     return;
   }
   if (!m_surface.valid() || slot.argumentTable.isNull()) {
@@ -1281,6 +1282,7 @@ void EditorOverlayPass::execute(const PassContext &context) const {
     commandBuffer.endEvent();
     eventOpen = false;
     slot.recorded = true;
+    context.produced();
     ++m_diagnostics.recordedFrames;
     m_diagnostics.lastError = EditorOverlayPassError::none;
     m_diagnostics.lastRecordingStage = EditorOverlayRecordingStage::none;
@@ -1594,14 +1596,14 @@ EditorOverlayPass::getDependencies() const {
       PassResourceDependency::texture(
           kPassOutputHandle, ResourceAccess::readWrite,
           rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
-          rhi::ResourceState::ColorAttachment),
+          rhi::ResourceState::ColorAttachment).required(),
       PassResourceDependency::texture(
           kPassSceneDepthHandle, ResourceAccess::read,
-          rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+          rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
       PassResourceDependency::texture(
           kPassEditorOverlayHelperDepthHandle, ResourceAccess::write,
           rhi::StageFlags::rasterDepthOut, rhi::HazardFlags::depthStencil,
-          rhi::ResourceState::DepthStencilAttachment),
+          rhi::ResourceState::DepthStencilAttachment).required(),
   };
   return {dependencies.data(), static_cast<std::uint32_t>(dependencies.size())};
 }

@@ -61,6 +61,16 @@ struct FlaxDDGIView
 
 class FlaxDDGIPass : public ComputePassNode
 {
+	private:
+		const FeatureSchedule* m_rtSchedule{};
+		const IntroFrameSchedule* m_introSchedule{};
+	public:
+		void setFrameInputs(const FeatureSchedule* rtSchedule, const IntroFrameSchedule* introSchedule) noexcept
+		{
+			m_rtSchedule = rtSchedule;
+			m_introSchedule = introSchedule;
+		}
+
 public:
   struct Bindings
   {

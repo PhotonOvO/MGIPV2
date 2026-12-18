@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Pass.h"
+#include "../rhi/RHIQueue.h"
 #include "../rhi/RHITypes.h"
 
 #include <cstddef>
@@ -17,12 +18,6 @@ namespace demo
 	class PassExecutor
 	{
 	public:
-		enum class MissingBindingPolicy : uint8_t
-		{
-			ignore = 0,
-			skipPass,
-		};
-
 		static constexpr uint32_t kInvalidPassIndex = ~0u;
 
 		// Execution record for one registered pass in the most recent execute()
@@ -37,6 +32,10 @@ namespace demo
 				executed,
 				skippedDisabled,
 				skippedMissingBindings,
+				skippedPredicate,
+				skippedInvalidContent,
+				skippedRecording,
+				invoked,
 			};
 
 			Outcome outcome{Outcome::notRun};
@@ -82,6 +81,10 @@ namespace demo
 			rhi::TextureAspect aspect{rhi::TextureAspect::color};
 			rhi::ResourceState initialState{rhi::ResourceState::General};
 			bool isSwapchain{false};
+			// Each imported view names one independently tracked subresource interval.
+			uint32_t baseMipLevel{}, levelCount{~0u};
+			uint32_t baseArrayLayer{}, layerCount{~0u};
+			bool contentValid{false};
 
 			bool operator==(const TextureBinding&) const = default;
 		};
@@ -90,20 +93,33 @@ namespace demo
 		{
 			BufferHandle handle{};
 			rhi::BufferHandle rhiBuffer{};
+			bool contentValid{false};
 
 			bool operator==(const BufferBinding&) const = default;
 		};
 
+		// Legacy handles are import names. New schedules may also allocate local names.
+		[[nodiscard]] TextureHandle importTexture(TextureBinding binding);
+		[[nodiscard]] BufferHandle importBuffer(BufferBinding binding);
+		[[nodiscard]] bool textureContentValid(TextureHandle handle) const;
+		[[nodiscard]] bool bufferContentValid(BufferHandle handle) const;
+		enum class Status : uint8_t { idle, recording, recorded, submitted, abandoned };
+		struct Execution
+		{
+			Status status{Status::idle};
+			uint64_t serial{};
+			uint64_t frameNumber{};
+			uint32_t frameIndex{};
+			rhi::SubmissionToken submission{};
+			rhi::QueueIdentity queue{};
+		};
+		[[nodiscard]] Execution execution() const noexcept { return m_execution; }
+		void commitSubmission(uint64_t serial, rhi::SubmissionToken token);
+		void abandonRecording() noexcept;
 		void clear();
-		void addPass(
-			const PassNode& pass,
-			MissingBindingPolicy missingBindingPolicy = MissingBindingPolicy::ignore);
+		void addPass(const PassNode& pass);
 		[[nodiscard]] bool setPassEnabled(const PassNode& pass, bool enabled);
 		[[nodiscard]] bool isPassEnabled(const PassNode& pass) const;
-		[[nodiscard]] bool setMissingBindingPolicy(
-			const PassNode& pass, MissingBindingPolicy policy);
-		[[nodiscard]] MissingBindingPolicy getMissingBindingPolicy(
-			const PassNode& pass) const;
 		// Optional: when set, bindTexture mirrors each native image into the backend
 		// registry so explicit resource boundaries can use TextureHandles.
 		void setResourceTable(rhi::Device* device);
@@ -130,21 +146,34 @@ namespace demo
 		// group use this instead of reaching back into RenderDevice.
 		[[nodiscard]] rhi::Device* getDevice() const { return m_device; }
 
-		void execute(const PassContext& context, const ExecutionHooks* hooks = nullptr) const;
+		uint64_t execute(const PassContext& context, const ExecutionHooks* hooks = nullptr,
+		                 rhi::QueueIdentity queue = {});
 
 	private:
 		struct PassEntry
 		{
 			const PassNode* pass{nullptr};
 			bool enabled{true};
-			MissingBindingPolicy missingBindingPolicy{MissingBindingPolicy::ignore};
+
 		};
 
+		struct PlannedPass
+		{
+			const PassNode* pass{};
+			size_t first{};
+			uint32_t count{};
+		};
+		void plan(const PassContext&);
+		void record(const PassContext&, const ExecutionHooks*);
+		[[nodiscard]] uint64_t textureKey(const TextureBinding&) const;
+		[[nodiscard]] bool inputsValid(const PlannedPass&) const;
+		void publishWrites(const PlannedPass&, bool produced);
 		struct BufferUsageState
 		{
 			rhi::StageFlags stages{rhi::StageFlags::none};
 			rhi::HazardFlags hazards{rhi::HazardFlags::none};
 			ResourceAccess access{ResourceAccess::read};
+			bool valid{false};
 		};
 
 		struct TextureUsageState
@@ -152,6 +181,7 @@ namespace demo
 			rhi::StageFlags stages{rhi::StageFlags::none};
 			rhi::HazardFlags hazards{rhi::HazardFlags::none};
 			ResourceAccess access{ResourceAccess::read};
+			bool valid{false};
 			rhi::ResourceState state{rhi::ResourceState::Undefined};
 		};
 
@@ -177,18 +207,21 @@ namespace demo
 		[[nodiscard]] PassEntry* findPassEntry(const PassNode& pass);
 		[[nodiscard]] const PassEntry* findPassEntry(const PassNode& pass) const;
 
+		Execution m_execution{};
+		uint32_t m_nextLocalIndex{1};
+		uint32_t m_localGeneration{1};
+		std::vector<PlannedPass> m_plan;
+		std::vector<PassResourceDependency> m_dependencies;
 		std::vector<PassEntry> m_passes;
 		std::vector<TextureBinding> m_textureBindings;
 		std::vector<BufferBinding> m_bufferBindings;
 		rhi::Device* m_device{nullptr};
-		// owned=false native-image -> handle cache for pass-driven resourceBarrier. Small
-		// (a handful of attachments); linear scan avoids a hashmap on the recording path.
 		// Per-execute dependency records for barriers and terminal texture queries.
 		// These are not a legacy per-draw resource-state tracker.
 		mutable std::vector<BufferExecutionState> m_executionBufferStates;
 		mutable std::vector<TextureExecutionState> m_executionTextureStates;
 		// Aligned with m_passes; reset at the start of each execute(). The last
-		// entry actually executed is the terminal point of the run.
+		// entry with a reported output is the terminal producer of the run.
 		mutable std::vector<TerminalState> m_terminalStates;
 		mutable TerminalState m_lastTerminalState{};
 	};

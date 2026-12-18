@@ -12,28 +12,42 @@ namespace demo
 {
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenCullingPass::getDependencies() const
 	{
-		static const std::array<PassResourceDependency, 6> dependencies = {
+		static const std::array<PassResourceDependency, 7> dependencies = {
 			// hiz-depth-pyramid is a storage image written by compute, so Vulkan requires it to
 			// stay in GENERAL for both the write and the sampled read.
-			PassResourceDependency::texture(kPassDepthPyramidHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::General),
+			PassResourceDependency::texture(kPassDepthPyramidHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::General).optional(),
 			PassResourceDependency::buffer(kPassGPUCullObjectBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(false),
+			PassResourceDependency::buffer(kPassGPUCullDrawCountHandle, ResourceAccess::write,
+				rhi::StageFlags::compute, rhi::HazardFlags::drawArguments | rhi::HazardFlags::bufferWrites).required(),
 			PassResourceDependency::buffer(kPassGPUCullIndirectBufferHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::drawArguments | rhi::HazardFlags::bufferWrites).required(),
 			PassResourceDependency::buffer(kPassGPUCullStatsBufferHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassGPUCullUniformBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(false),
 			PassResourceDependency::buffer(kPassGPUCullResultBufferHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
 
+	bool GPUDrivenCullingPass::shouldRecord(const PassContext& context) const
+	{
+		if (!context.commandBuffer || !context.params || !context.params->cameraUniforms || !m_visibility)
+			return false;
+		const auto* inputs = context.params->visibilityInputs;
+		const bool external = inputs && inputs->usePersistentCullingObjects &&
+			inputs->gpuCullObjectBuffer.isValid() && m_visibility->objectCount != 0;
+		return (external || (context.params->gltfModel && !context.params->gltfModel->meshes.empty()))
+			&& !m_visibility->cullingPipeline.isNull() && !m_visibility->cullingArgumentTable.isNull()
+			&& !m_visibility->indirectBuffer.isNull() && !m_visibility->drawCountBuffer.isNull();
+	}
+
 	void GPUDrivenCullingPass::execute(const PassContext& context) const
 	{
-		if (context.commandBuffer == nullptr || context.params == nullptr || context.visibility == nullptr)
+		if (context.commandBuffer == nullptr || context.params == nullptr || m_visibility == nullptr)
 		{
 			return;
 		}
@@ -43,7 +57,7 @@ namespace demo
 
 		const RenderParams& params = *context.params;
 		// A301: the visibility module publishes its inputs once per frame.
-		const VisibilityFrameData& visibility = *context.visibility;
+		const VisibilityFrameData& visibility = *m_visibility;
 		const uint32_t safeObjectCount = visibility.objectCount;
 		static const bool traceCull = std::getenv("MGIP_CULL_TRACE") != nullptr;
 		if (traceCull)
@@ -81,6 +95,7 @@ namespace demo
 					.groupCountZ = 1u
 				});
 				cmdBuffer->endEncoding();
+				context.produced();
 
 				// Culling writes category-compacted indirect args/counts. Opaque and alpha
 				// consume them directly as command input; transparent draws may first read

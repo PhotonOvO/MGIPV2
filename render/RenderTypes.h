@@ -404,6 +404,9 @@ namespace demo
 		const editor::EditorViewportMetrics* editorViewportMetrics{nullptr};
 		const EditorOverlayFrameSnapshot* editorOverlayFrame{nullptr};
 #endif
+		// Explicit discontinuity. Invalidates content without changing texture layouts.
+		// A serial survives dropped render packets and failed frame preparation.
+		uint64_t cameraCutSerial{0};
 	};
 
 #if !defined(__ANDROID__)

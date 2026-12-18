@@ -9,6 +9,14 @@ namespace demo
 {
 	class GPUDrivenDebugPass : public RenderPassNode
 	{
+	private:
+		const VisibilityFrameData* m_visibility{};
+	public:
+		void setFrameInputs(const VisibilityFrameData* visibility) noexcept
+		{
+			m_visibility = visibility;
+		}
+
 	public:
 		struct Bindings
 		{

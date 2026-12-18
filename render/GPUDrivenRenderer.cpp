@@ -1,4 +1,5 @@
 #include "GPUDrivenRenderer.h"
+#include "RendererPipelines.h"
 #include "scene/RenderDeviceSceneResources.h"
 #include "../loader/GltfLoader.h"
 #include "../common/ProfilerMarkers.h"
@@ -705,7 +706,7 @@ namespace demo
 			static const std::array dependencies{
 				PassResourceDependency::buffer(
 					kPassVertexBufferHandle, ResourceAccess::read,
-					rhi::ShaderStage::vertex),
+					rhi::StageFlags::vertexShader, rhi::HazardFlags::bufferWrites).required(false),
 			};
 			return {dependencies.data(),
 			        static_cast<uint32_t>(dependencies.size())};
@@ -744,7 +745,7 @@ namespace demo
 						kPassOutputHandle, ResourceAccess::readWrite,
 						rhi::StageFlags::rasterColorOut,
 						rhi::HazardFlags::textureWrites,
-						rhi::ResourceState::ColorAttachment),
+						rhi::ResourceState::ColorAttachment).required(),
 			};
 			return {dependencies.data(),
 			        static_cast<uint32_t>(dependencies.size())};
@@ -7510,6 +7511,7 @@ namespace demo
 	void GPUDrivenRenderer::executeEditorHighlightPass(
 		const PassContext& context)
 	{
+		context.skip();
 		const std::lock_guard lock(m_editorPickingMutex);
 		if (context.commandBuffer == nullptr || context.frameIndex >=
 			m_editorHighlightFrames.size() || !m_editorPickingRecordedFrame ||
@@ -7613,6 +7615,7 @@ namespace demo
 			std::as_bytes(std::span{&push, 1u}));
 		encoder->draw({.vertexCount = 3u, .instanceCount = 1u});
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 		if (m_editorInteractionDiagnostics.highlightPassExecutions !=
 			std::numeric_limits<uint64_t>::max())
@@ -7823,13 +7826,45 @@ namespace demo
 		return pushConstants;
 	}
 
+	void GPUDrivenRenderer::initRendererPipelines()
+	{
+		VKDEMO_CPU_SCOPE("Renderer.Device.BuildPipelineResources");
+		auto& device = getRHIDevice();
+		m_pipelineResources.destroy(device);
+		const auto inputs = m_renderer.prepareRasterBindings();
+		if (inputs.backend != rhi::BackendType::d3d12)
+		{
+			buildSampleRasterPipelines(device, inputs, m_pipelineResources);
+		}
+		setRasterLayouts(inputs, m_pipelineResources);
+		buildDepthPipelines(device, inputs, m_pipelineResources);
+		buildGBufferPipelines(device, inputs, m_pipelineResources);
+		buildShadowPipelines(device, inputs, m_pipelineResources);
+		buildForwardPipelines(device, inputs, m_pipelineResources);
+		buildDebugPipelines(device, inputs, m_pipelineResources);
+		if (inputs.backend != rhi::BackendType::d3d12)
+		{
+			buildSampleComputePipeline(device, m_pipelineResources);
+		}
+#ifdef USE_SLANG
+		if (const auto table = m_renderer.getGPUCullingArgumentTable(0); !table.isNull())
+		{
+			buildVisibilityPipeline(device, device.getArgumentTableLayout(table), m_pipelineResources);
+		}
+		if (const auto table = m_renderer.getShadowCullingArgumentTable(0); !table.isNull())
+		{
+			buildShadowCullingPipeline(device, device.getArgumentTableLayout(table), m_pipelineResources);
+		}
+#endif
+	}
+
 	void GPUDrivenRenderer::initRendererResources()
 	{
 		resetTemporalAndPersistentTextureStates();
 		const uint32_t frameSlotCount = getFrameSlotCount();
 		ASSERT(frameSlotCount > 0u, "GPU-driven renderer requires at least one frame resource slot");
 		initCSMShadowResources();
-		m_renderer.buildPipelineResources(m_pipelineResources);
+		initRendererPipelines();
 		m_sceneRegistry.init(&m_renderer.getRHIDevice(), frameSlotCount);
 		initLightingResources();
 		initIBLResources();
@@ -7972,7 +8007,7 @@ namespace demo
 		syncRTGIDenoisePassBindings();
 		m_stochasticDirectLightPass = std::make_unique<StochasticDirectLightPass>(this);
 		m_rtaoPass = std::make_unique<RTAOPass>(this);
-		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_temporalSurfaceHistory);
+		m_surfaceHistoryCapturePass = std::make_unique<SurfaceHistoryCapturePass>(&m_history.surface);
 		m_globalSDFPass = std::make_unique<GlobalSDFPass>();
 		syncGlobalSDFPassBindings();
 		m_ddgiDebugPass = std::make_unique<DDGIDebugPass>(DDGIDebugPass::Bindings{
@@ -8057,6 +8092,22 @@ namespace demo
 			});
 
 		m_passExecutor.clear();
+		// Stable borrows into this renderer. Values are republished before each recording.
+		m_ddgiDebugPass->setFrameInputs(&m_rtSchedule);
+		m_flaxDDGIPass->setFrameInputs(&m_rtSchedule, &m_introSchedule);
+		m_aoPass->setFrameInputs(&m_rtSchedule);
+		m_csmShadowPass->setFrameInputs(&m_visibilityFrame, &m_rtSchedule);
+		m_gpuCullingPass->setFrameInputs(&m_visibilityFrame);
+		m_depthPrepass->setFrameInputs(&m_visibilityFrame);
+		m_depthPyramidPass->setFrameInputs(&m_visibilityFrame);
+		m_finalColorPass->setFrameInputs(&m_introSchedule);
+		m_forwardPass->setFrameInputs(&m_visibilityFrame);
+		m_gbufferPass->setFrameInputs(&m_visibilityFrame);
+		m_shadowAtlasPass->setFrameInputs(&m_rtSchedule);
+		m_ssrPass->setFrameInputs(&m_rtSchedule);
+		m_rtgiDenoisePass->setFrameInputs(&m_rtSchedule);
+		m_rtgiTracePass->setFrameInputs(&m_rtSchedule, &m_introSchedule);
+
 		m_passExecutor.addPass(*m_depthPrepass);
 		m_passExecutor.addPass(*m_depthPyramidPass);
 		m_passExecutor.addPass(*m_gpuCullingPass);
@@ -8111,8 +8162,7 @@ namespace demo
 			if (m_editorOverlayPass != nullptr)
 			{
 				m_passExecutor.addPass(
-					*m_editorOverlayPass,
-					PassExecutor::MissingBindingPolicy::skipPass);
+					*m_editorOverlayPass);
 				(void)m_passExecutor.setPassEnabled(*m_editorOverlayPass, false);
 			}
 #endif
@@ -8209,6 +8259,7 @@ namespace demo
 		shutdownTransparentVisibilityPatchResources();
 		shutdownPhase7Resources();
 		shutdownPTDebugQuadResources();
+		shutdownIntroReferenceResources();
 		m_sharcRenderer.shutdown(m_renderer);
 		m_hybridTelemetry.shutdown(m_renderer);
 		clearDDGIMeshSDF();
@@ -8292,60 +8343,28 @@ namespace demo
 			m_renderer.shutdown(*surface);
 		else
 			m_renderer.shutdownHeadless();
-		resetTemporalAndPersistentTextureStates();
+		m_history.shutdown();
+		syncPostProcessTemporalBindings();
 	}
 
 	void GPUDrivenRenderer::resetTemporalAndPersistentTextureStates()
 	{
-		m_taaHistoryValid = false;
-		m_taaHistoryWrittenThisFrame = false;
+		m_history.resetImages();
 		syncPostProcessTemporalBindings();
-		m_taaHistoryWriteIndex = 0u;
-		m_sceneColorHistoryStates.fill(rhi::ResourceState::General);
-		m_bloomResourceStates.fill(rhi::ResourceState::General);
-		m_gbufferResourceStates.fill(PersistentTextureState{});
-		m_sceneColorHdrResourceState = {};
-		m_velocityResourceState = {};
-		m_csmResourceState = {};
-	}
-
-	void GPUDrivenRenderer::trackPersistentTextureIdentity(PersistentTextureState& textureState,
-	                                                       rhi::TextureHandle texture)
-	{
-		if (!texture.isNull() && textureState.texture != texture)
-		{
-			// SceneResources initializes newly created persistent color textures to
-			// General. A physical-image generation change must not inherit the old
-			// image's terminal ShaderRead layout, even if Vulkan reuses a native handle.
-			textureState.texture = texture;
-			textureState.state = rhi::ResourceState::General;
-		}
-	}
-
-	void GPUDrivenRenderer::commitPersistentTextureState(PersistentTextureState& textureState,
-	                                                      rhi::TextureHandle texture,
-	                                                      rhi::ResourceState terminalState)
-	{
-		if (!texture.isNull() && textureState.texture == texture)
-		{
-			textureState.state = terminalState;
-		}
 	}
 
 	void GPUDrivenRenderer::bindStaticPassResources()
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.BindStaticPassResources");
-		for (size_t gbufferIndex = 0; gbufferIndex < m_gbufferResourceStates.size(); ++gbufferIndex)
+		for (size_t gbufferIndex = 0; gbufferIndex < m_history.gbufferResourceStates.size(); ++gbufferIndex)
 		{
-			trackPersistentTextureIdentity(
-				m_gbufferResourceStates[gbufferIndex],
-				getSceneGBufferImage(static_cast<uint32_t>(gbufferIndex)));
+			m_history.gbufferResourceStates[gbufferIndex].track(getSceneGBufferImage(static_cast<uint32_t>(gbufferIndex)));
 		}
 
-		trackPersistentTextureIdentity(m_sceneColorHdrResourceState, getSceneColorHdrImage());
-		trackPersistentTextureIdentity(m_velocityResourceState, getVelocityImage());
-		trackPersistentTextureIdentity(
-			m_csmResourceState, getCSMShadowResources().getCascadeImage());
+		m_history.sceneColorHdrResourceState.track(getSceneColorHdrImage());
+		m_history.velocityResourceState.track(getVelocityImage());
+		m_history.depthResourceState.track(getSceneDepthImage(), rhi::ResourceState::Undefined);
+		m_history.csmResourceState.track(getCSMShadowResources().getCascadeImage());
 
 		m_passExecutor.setResourceTable(&m_renderer.getRHIDevice());
 		m_passExecutor.bindBuffer({
@@ -8356,28 +8375,28 @@ namespace demo
 			.handle = kPassGBuffer0Handle,
 			.rhiTexture = getSceneGBufferImage(0),
 			.aspect = rhi::TextureAspect::color,
-			.initialState = m_gbufferResourceStates[0].state,
+			.initialState = m_history.gbufferResourceStates[0].state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
 			.handle = kPassGBuffer1Handle,
 			.rhiTexture = getSceneGBufferImage(1),
 			.aspect = rhi::TextureAspect::color,
-			.initialState = m_gbufferResourceStates[1].state,
+			.initialState = m_history.gbufferResourceStates[1].state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
 			.handle = kPassGBuffer2Handle,
 			.rhiTexture = getSceneGBufferImage(2),
 			.aspect = rhi::TextureAspect::color,
-			.initialState = m_gbufferResourceStates[2].state,
+			.initialState = m_history.gbufferResourceStates[2].state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
 			.handle = kPassSceneDepthHandle,
 			.rhiTexture = getSceneDepthImage(),
 			.aspect = sceneDepthTextureAspect(getSceneDepthFormat()),
-			.initialState = rhi::ResourceState::Undefined,
+			.initialState = m_history.depthResourceState.state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
@@ -8393,7 +8412,7 @@ namespace demo
 			.rhiTexture = getCSMShadowResources().getCascadeImage(),
 			.aspect = rhi::TextureAspect::depth,
 			// Stable CSM layers retain their contents across frames.
-			.initialState = m_csmResourceState.state,
+			.initialState = m_history.csmResourceState.state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
@@ -8414,7 +8433,7 @@ namespace demo
 			.handle = kPassSceneColorHdrHandle,
 			.rhiTexture = getSceneColorHdrImage(),
 			.aspect = rhi::TextureAspect::color,
-			.initialState = m_sceneColorHdrResourceState.state,
+			.initialState = m_history.sceneColorHdrResourceState.state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
@@ -8484,7 +8503,7 @@ namespace demo
 			.handle = kPassVelocityHandle,
 			.rhiTexture = getVelocityImage(),
 			.aspect = rhi::TextureAspect::color,
-			.initialState = m_velocityResourceState.state,
+			.initialState = m_history.velocityResourceState.state,
 			.isSwapchain = false,
 		});
 		m_passExecutor.bindTexture({
@@ -8822,7 +8841,9 @@ namespace demo
 			(void)cmdBuffer;
 			recordPassGraph(frame, params);
 		}
+		const auto recorded = m_passExecutor.execution();
 		m_renderer.endFrame(frame);
+		m_passExecutor.commitSubmission(recorded.serial, frame.submission);
 		return true;
 	}
 
@@ -8863,8 +8884,28 @@ namespace demo
 			.rhiBuffer = m_sceneLightResources.getCoarseCullingUniformBuffer(currentFrameIndex),
 		});
 		m_passExecutor.bindBuffer({
+			.handle = kPassClusteredLightUniformHandle,
+			.rhiBuffer = m_lightResources.getClusteredUniformBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassClusterLightCountsHandle,
+			.rhiBuffer = m_lightResources.getClusterCountsBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassClusterLightIndicesHandle,
+			.rhiBuffer = m_lightResources.getClusterIndicesBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassClusterLightStatsHandle,
+			.rhiBuffer = m_lightResources.getClusterStatsBuffer(currentFrameIndex),
+		});
+		m_passExecutor.bindBuffer({
 			.handle = kPassGPUCullObjectBufferHandle,
 			.rhiBuffer = prepared.gpuCullObjectBuffer,
+		});
+		m_passExecutor.bindBuffer({
+			.handle = kPassGPUCullDrawCountHandle,
+			.rhiBuffer = getGPUCullingDrawCountBufferRHIHandle(currentFrameIndex),
 		});
 		m_passExecutor.bindBuffer({
 			.handle = kPassGPUCullIndirectBufferHandle,
@@ -8882,7 +8923,6 @@ namespace demo
 			.handle = kPassGPUCullResultBufferHandle,
 			.rhiBuffer = prepared.gpuCullResultBuffer,
 		});
-		m_drawStream.clear();
 
 		const uint64_t frameNumber = m_renderer.getFrameNumber();
 		// Refresh per-frame pass bindings after slot preparation / resize / scene refresh.
@@ -8895,22 +8935,19 @@ namespace demo
 			.frameNumber = frameNumber,
 			.passIndex = 0u,
 			.params = &params,
-			.drawStream = &m_drawStream,
 			.cameraAlloc = prepared.cameraAlloc,
 			.cameraAllocValid = true,
 			.commandBuffer = frame.commandBuffer,
-			.rtSchedule = &m_rtSchedule,
-			.introSchedule = &m_introSchedule,
 			// A314: the frame owner publishes its binding environment once per frame.
 			.passBindings = &m_passBindings,
-			// A301: the visibility module's frame input travels the same way.
-			.visibility = &m_visibilityFrame,
 			.recordingStats = &recordingStats,
 		};
 		resetPassGpuProfileQueries(frame);
 
 		{
-			m_passExecutor.execute(context, &m_passProfilingHooks);
+			auto* graphics = getRHIDevice().getQueue(rhi::QueueClass::graphics);
+			if (!graphics) throw std::logic_error("Pass graph requires a graphics queue");
+			m_passExecutor.execute(context, &m_passProfilingHooks, graphics->identity());
 		}
 
 		m_renderer.setRecordingStats(recordingStats.slot,
@@ -9291,13 +9328,15 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	{
 		if (!isDDGIProbeDataPathEnabled())
 		{
-			m_temporalFrameCounter = 0;
+			m_history.frame.temporalFrameCounter = 0;
+			m_history.frame.denoise = {};
 			return;
 		}
 
 		waitForIdle();
 		shutdownDDGIResources();
-		m_temporalFrameCounter = 0;
+		m_history.frame.temporalFrameCounter = 0;
+		m_history.frame.denoise = {};
 		initFlaxDDGIResources();
 		if (m_ddgiMeshSDFLoaded && m_globalSDFPass != nullptr)
 		{
@@ -9312,7 +9351,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		status.ddgiEnabled = config.enabled;
 		status.flaxRequested = config.enabled;
 		status.meshSDFLoaded = m_ddgiMeshSDFLoaded;
-		status.temporalFrameCounter = m_temporalFrameCounter;
+		status.temporalFrameCounter = m_history.frame.temporalFrameCounter;
 
 		status.globalSDFPassReady = m_globalSDFPass != nullptr;
 		if (m_globalSDFPass != nullptr)
@@ -9352,7 +9391,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		FlaxGIDebugSnapshot snapshot = m_flaxDDGIPass != nullptr
 			? m_flaxDDGIPass->getDebugSnapshot() : FlaxGIDebugSnapshot{};
 		const FlaxGIDebugStatus readiness = getFlaxGIDebugStatus();
-		const uint64_t frame = m_temporalFrameCounter;
+		const uint64_t frame = m_history.frame.temporalFrameCounter;
 		const auto setStage = [&](FlaxGIDebugStage stage, FlaxGIDebugStageState state,
 		                          std::string_view reason = {})
 		{
@@ -9548,7 +9587,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const rhi::Extent2D previousSceneExtent = getSceneExtent();
 		m_renderer.resize(size);
 		const bool sceneResourcesRecreated =
-			getSceneExtent().width != previousSceneExtent.width
+			m_history.sceneColorHistoryStates[0].texture != getSceneColorHistoryImage(0)
+			|| getSceneExtent().width != previousSceneExtent.width
 			|| getSceneExtent().height != previousSceneExtent.height;
 		if (sceneResourcesRecreated)
 		{
@@ -9583,13 +9623,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// previous Hi-Z camera relation are no longer valid across the resize.
 		if (sceneResourcesRecreated)
 		{
-			m_hiZCameraHistoryValid = false;
+			m_history.frame.hiZCameraHistoryValid = false;
 			if (std::getenv("MGIP_RTGI_HISTORY_TRACE") != nullptr)
 			{
 				std::fprintf(stderr, "[HistoryReset] reason=extent temporal=%llu old=%ux%u new=%ux%u taa_valid=%u surface_valid=%u\n",
-					static_cast<unsigned long long>(m_temporalFrameCounter), previousSceneExtent.width,
+					static_cast<unsigned long long>(m_history.frame.temporalFrameCounter), previousSceneExtent.width,
 					previousSceneExtent.height, getSceneExtent().width, getSceneExtent().height,
-					m_taaHistoryValid ? 1u : 0u, m_temporalSurfaceHistory.isValid() ? 1u : 0u);
+					m_history.frame.taaHistoryValid ? 1u : 0u, m_history.surface.isValid() ? 1u : 0u);
 			}
 		}
 	}
@@ -9686,7 +9726,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_introSchedule = schedule;
 		if (modeChanged)
 		{
-			m_introReferenceState.restartedThisFrame = true;
+			m_history.frame.reference.restartedThisFrame = true;
 		}
 		// Turning Reference PT on in a live DDGI session needs the scene acceleration structure
 		// just like enabling RTGI does in setDDGIConfig().
@@ -9738,18 +9778,44 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::setIntroReferenceTargetSamples(uint32_t samples)
 	{
-		m_introReferenceState.targetSamples = samples;
+		m_history.frame.reference.targetSamples = samples;
 	}
 
 	void GPUDrivenRenderer::setIntroReferenceMaxBounces(uint32_t bounces)
 	{
 		const uint32_t clamped = std::clamp(bounces, 1u, 16u);
-		if (m_introReferenceState.maxBounces != clamped || m_introReferenceState.maxDiffuseBounces != clamped)
+		if (m_history.frame.reference.maxBounces != clamped || m_history.frame.reference.maxDiffuseBounces != clamped)
 		{
-			m_introReferenceState.maxBounces = clamped;
-			m_introReferenceState.maxDiffuseBounces = clamped;
-			m_introReferenceState.restartedThisFrame = true;
+			m_history.frame.reference.maxBounces = clamped;
+			m_history.frame.reference.maxDiffuseBounces = clamped;
+			m_history.frame.reference.restartedThisFrame = true;
 		}
+	}
+
+	void GPUDrivenRenderer::shutdownIntroReferenceResources()
+	{
+		if (!m_renderer.hasRHIDevice()) return;
+		auto& device = getRHIDevice();
+		if (!m_introReferencePipeline.isNull()) device.destroyPipeline(m_introReferencePipeline);
+		m_introReferencePipeline = {};
+		for (auto* tables : {m_introRefSrvTables, m_introRefUavTables, m_introRefSamplerTables})
+		{
+			for (size_t i = 0; i < std::size(m_introRefSrvTables); ++i)
+			{
+				if (!tables[i].isNull()) device.destroyArgumentTable(tables[i]);
+				tables[i] = {};
+			}
+		}
+		for (auto* layout : {&m_introRefSrvLayout, &m_introRefUavLayout, &m_introRefSamplerLayout})
+		{
+			if (!layout->isNull()) device.destroyArgumentLayout(*layout);
+			*layout = {};
+		}
+		m_introReferenceTarget.release(device);
+		m_history.frame.initializedReferenceImage = {};
+		m_introReferenceReady = false;
+		m_history.frame.reference.accumulatedSamples = 0;
+		m_history.frame.reference.restartedThisFrame = true;
 	}
 
 	bool GPUDrivenRenderer::initIntroReferenceResources()
@@ -9797,10 +9863,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		for (uint32_t f = 0; f < 3u; ++f)
 		{
-			m_introRefSrvTables[f] = m_renderer.createPersistentArgumentTable(m_introRefSrvLayout, "intro-ref-srv");
-			m_introRefUavTables[f] = m_renderer.createPersistentArgumentTable(m_introRefUavLayout, "intro-ref-uav");
+			m_introRefSrvTables[f] = createOwnedTable(getRHIDevice(), m_introRefSrvLayout, "intro-ref-srv");
+			m_introRefUavTables[f] = createOwnedTable(getRHIDevice(), m_introRefUavLayout, "intro-ref-uav");
 			m_introRefSamplerTables[f] =
-				m_renderer.createPersistentArgumentTable(m_introRefSamplerLayout, "intro-ref-smp");
+				createOwnedTable(getRHIDevice(), m_introRefSamplerLayout, "intro-ref-smp");
 			if (m_introRefSrvTables[f].isNull() || m_introRefUavTables[f].isNull()
 			    || m_introRefSamplerTables[f].isNull())
 			{
@@ -9845,12 +9911,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	bool GPUDrivenRenderer::recordIntroReference(const PassContext& context)
 	{
 		if (context.commandBuffer == nullptr || context.params == nullptr
-		    || context.introSchedule == nullptr || context.params->cameraUniforms == nullptr)
+		    || context.params->cameraUniforms == nullptr)
 		{
 			return false;
 		}
 		// Reference mode bypasses the step table entirely; a realtime step never runs this pass.
-		if (context.introSchedule->mode != IntroMode::Reference)
+		if (m_introSchedule.mode != IntroMode::Reference)
 		{
 			return false;
 		}
@@ -9862,6 +9928,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			if (!initIntroReferenceResources())
 			{
+				shutdownIntroReferenceResources();
 				return false;
 			}
 			m_introReferenceReady = true;
@@ -9897,7 +9964,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		mix(static_cast<float>(extent.height));
 		mix(sun.direction.x); mix(sun.direction.y); mix(sun.direction.z);
 		mix(sun.color.r); mix(sun.color.g); mix(sun.color.b);
-		mix(static_cast<float>(context.introSchedule->activeStep));
+		mix(static_cast<float>(m_introSchedule.activeStep));
 		// Local analytic lights change converged radiance, so a light being added, moved, retinted or
 		// dimmed must restart the accumulator. Without this the reference blended samples from two
 		// different lighting states (feature 002 review, "PT reset condition" gap).
@@ -9947,7 +10014,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.baseArrayLayer = 0,
 			.layerCount = 1,
 		};
-		if (m_introReferenceInitializedImage != m_introReferenceTarget.image())
+		if (m_history.frame.initializedReferenceImage != m_introReferenceTarget.image())
 		{
 			const rhi::TextureBarrier initAccum{
 				.texture = m_introReferenceTarget.image(),
@@ -9956,20 +10023,20 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.range = colorRange,
 			};
 			context.commandBuffer->resourceBarrier(std::span{&initAccum, 1}, {});
-			m_introReferenceInitializedImage = m_introReferenceTarget.image();
-			m_introReferenceState.restartedThisFrame = true;
+			m_history.frame.initializedReferenceImage = m_introReferenceTarget.image();
+			m_history.frame.reference.restartedThisFrame = true;
 		}
 
 		const bool furnaceActive = isRTGIFurnaceEnabled() && !isRTGIFurnaceNormalMode();
 		// Block size for this dispatch: the furnace identity is per sample (E == PI exactly), so it must
 		// not be averaged over a block of noisy samples. Set on the master state so the sample counter and
 		// the kernel agree on how much was dispatched.
-		m_introReferenceState.samplesPerDispatch =
+		m_history.frame.reference.samplesPerDispatch =
 			furnaceActive ? 1u : kReferenceSamplesPerDispatch;
-		const uint32_t samplesBefore = m_introReferenceState.accumulatedSamples;
-		const bool restartRequested = m_introReferenceState.restartedThisFrame ||
-		                              m_introReferenceState.lastRevisionHash != revision;
-		const bool shouldTrace = introAdvanceReference(m_introReferenceState, revision, furnaceActive);
+		const uint32_t samplesBefore = m_history.frame.reference.accumulatedSamples;
+		const bool restartRequested = m_history.frame.reference.restartedThisFrame ||
+		                              m_history.frame.reference.lastRevisionHash != revision;
+		const bool shouldTrace = introAdvanceReference(m_history.frame.reference, revision, furnaceActive);
 		if (shouldTrace)
 		{
 			IntroReferenceInputs in{};
@@ -10023,12 +10090,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			// introAdvanceReference has already incremented accumulatedSamples for this dispatch.
 			// The shader expects the count of samples *already* in the accumulator (0 on the first
 			// sample after a restart so introAccumulateSample overwrites with weight 1.0).
-			ReferenceAccumulatorState dispatchState = m_introReferenceState;
-			const uint32_t dispatchedBlock = m_introReferenceState.samplesPerDispatch != 0u
-				? m_introReferenceState.samplesPerDispatch : 1u;
+			ReferenceAccumulatorState dispatchState = m_history.frame.reference;
+			const uint32_t dispatchedBlock = m_history.frame.reference.samplesPerDispatch != 0u
+				? m_history.frame.reference.samplesPerDispatch : 1u;
 			dispatchState.accumulatedSamples =
-				m_introReferenceState.accumulatedSamples > dispatchedBlock
-					? (m_introReferenceState.accumulatedSamples - dispatchedBlock)
+				m_history.frame.reference.accumulatedSamples > dispatchedBlock
+					? (m_history.frame.reference.accumulatedSamples - dispatchedBlock)
 					: 0u;
 			dispatchState.restartedThisFrame = (dispatchState.accumulatedSamples == 0u);
 			if (furnaceActive)
@@ -10227,14 +10294,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				m_introReferenceLogged = true;
 				LOGI("[IntroRef] first dispatch %ux%u bounces=%u target_samples=%u",
 				     extent.width, extent.height,
-				     m_introReferenceState.maxBounces,
-				     m_introReferenceState.targetSamples);
+				     m_history.frame.reference.maxBounces,
+				     m_history.frame.reference.targetSamples);
 			}
-			if (m_introReferenceState.accumulatedSamples % 32u == 0u
-			    || m_introReferenceState.converged())
+			if (m_history.frame.reference.accumulatedSamples % 32u == 0u
+			    || m_history.frame.reference.converged())
 			{
-				LOGI("[IntroRef] samples=%u/%u viewport=%ux%u", m_introReferenceState.accumulatedSamples,
-				     m_introReferenceState.targetSamples, extent.width, extent.height);
+				LOGI("[IntroRef] samples=%u/%u viewport=%ux%u", m_history.frame.reference.accumulatedSamples,
+				     m_history.frame.reference.targetSamples, extent.width, extent.height);
 			}
 		}
 		if (std::getenv("MGIP_REF_REVISION_TRACE") != nullptr)
@@ -10246,7 +10313,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			     context.params->timeSeconds, static_cast<unsigned long long>(revision),
 			     static_cast<unsigned long long>(getLightContentKey()),
 			     static_cast<unsigned long long>(publicationGeneration),
-			     samplesBefore, m_introReferenceState.accumulatedSamples, m_introReferenceState.targetSamples,
+			     samplesBefore, m_history.frame.reference.accumulatedSamples, m_history.frame.reference.targetSamples,
 			     shouldTrace ? 1u : 0u, restartRequested ? 1u : 0u,
 			     shouldTrace ? m_introReferenceConstants.params0[0] : -1.0f,
 			     shouldTrace ? m_introReferenceConstants.params0[3] : 0.0f, extent.width, extent.height,
@@ -10366,7 +10433,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		for (uint32_t f = 0u; f < 3u; ++f)
 		{
-			m_ptDebugQuadTables[f] = m_renderer.createPersistentArgumentTable(m_ptDebugQuadLayout, "pt-debug-quad");
+			m_ptDebugQuadTables[f] = createOwnedTable(getRHIDevice(), m_ptDebugQuadLayout, "pt-debug-quad");
 			if (m_ptDebugQuadTables[f].isNull())
 			{
 				shutdownPTDebugQuadResources();
@@ -10535,7 +10602,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		{
 			if (!t.isNull())
 			{
-				m_renderer.destroyArgumentTable(t);
+				getRHIDevice().destroyArgumentTable(t);
 				t = {};
 			}
 		}
@@ -10600,10 +10667,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 
 		const rhi::TextureViewHandle fallbackColor = frameTargets->surface.gbufferViews[0];
-		const rhi::TextureViewHandle giView = !m_rtgiDiffuseResolvedView.isNull()
-			? m_rtgiDiffuseResolvedView : fallbackColor;
-		const rhi::TextureViewHandle reflView = !m_rtReflectionResolvedView.isNull()
-			? m_rtReflectionResolvedView : fallbackColor;
+		const rhi::TextureViewHandle giView = !m_targets.rtgiDiffuseResolvedView.isNull()
+			? m_targets.rtgiDiffuseResolvedView : fallbackColor;
+		const rhi::TextureViewHandle reflView = !m_targets.rtReflectionResolvedView.isNull()
+			? m_targets.rtReflectionResolvedView : fallbackColor;
 		const rhi::TextureViewHandle directView = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
 			? m_stochasticDirectLightFeature.getDirectDiffuseResolvedView() : fallbackColor;
 		const rhi::TextureViewHandle velView = !frameTargets->temporal.velocityView.isNull()
@@ -10642,14 +10709,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_ptDebugUintFallbackInitialized = true;
 		}
 
-		const rhi::TextureViewHandle giRawView = !m_rtgiDiffuseRawView.isNull()
-			? m_rtgiDiffuseRawView : fallbackColor;
-		const rhi::TextureViewHandle reflRawView = !m_rtReflectionRawView.isNull()
-			? m_rtReflectionRawView : fallbackColor;
+		const rhi::TextureViewHandle giRawView = !m_targets.rtgiDiffuseRawView.isNull()
+			? m_targets.rtgiDiffuseRawView : fallbackColor;
+		const rhi::TextureViewHandle reflRawView = !m_targets.rtReflectionRawView.isNull()
+			? m_targets.rtReflectionRawView : fallbackColor;
 		const rhi::TextureViewHandle rtaoView = !m_stochasticDirectLightFeature.getRTAOResolvedView().isNull()
 			? m_stochasticDirectLightFeature.getRTAOResolvedView() : fallbackColor;
 		const bool refAccumValid = !m_introReferenceTarget.view().isNull()
-			&& m_introReferenceState.accumulatedSamples > 0u;
+			&& m_history.frame.reference.accumulatedSamples > 0u;
 		const rhi::TextureViewHandle refView = refAccumValid
 			? m_introReferenceTarget.view() : fallbackColor;
 		const auto tokenView = debugOccurrenceView();
@@ -10669,10 +10736,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[0]},
 			{.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]},
 			{.binding = 4, .type = rhi::ArgumentType::sampledTexture, .textureView = giView,
-			 .accessIntent = !m_rtgiDiffuseResolvedView.isNull()
+			 .accessIntent = !m_targets.rtgiDiffuseResolvedView.isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			{.binding = 5, .type = rhi::ArgumentType::sampledTexture, .textureView = reflView,
-			 .accessIntent = !m_rtReflectionResolvedView.isNull()
+			 .accessIntent = !m_targets.rtReflectionResolvedView.isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			{.binding = 6, .type = rhi::ArgumentType::sampledTexture, .textureView = directView,
 			 .accessIntent = !m_stochasticDirectLightFeature.getDirectDiffuseResolvedView().isNull()
@@ -10691,10 +10758,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			 .offset = context.cameraAlloc.offset,
 			 .size = sizeof(shaderio::CameraUniforms)},
 			{.binding = 13, .type = rhi::ArgumentType::sampledTexture, .textureView = giRawView,
-			 .accessIntent = !m_rtgiDiffuseRawView.isNull()
+			 .accessIntent = !m_targets.rtgiDiffuseRawView.isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			{.binding = 14, .type = rhi::ArgumentType::sampledTexture, .textureView = reflRawView,
-			 .accessIntent = !m_rtReflectionRawView.isNull()
+			 .accessIntent = !m_targets.rtReflectionRawView.isNull()
 				 ? rhi::ArgumentAccessIntent::readWrite : rhi::ArgumentAccessIntent::sampledRead},
 			{.binding = 15, .type = rhi::ArgumentType::sampledTexture, .textureView = rtaoView,
 			 .accessIntent = !m_stochasticDirectLightFeature.getRTAOResolvedView().isNull()
@@ -10725,10 +10792,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		// Unjitter offset in framebuffer UV so pre-TAA GBuffer debug quadrants stay steady
 		// even in Realtime modes when TAA Halton jitter is active.
-		const float jitterUvX = -m_currentTAAJitterUv.x;
+		const float jitterUvX = -m_history.frame.currentTAAJitterUv.x;
 		const float jitterUvY = (getRHIDevice().getBackendInfo().type == rhi::BackendType::vulkan)
-			? -m_currentTAAJitterUv.y
-			: m_currentTAAJitterUv.y;
+			? -m_history.frame.currentTAAJitterUv.y
+			: m_history.frame.currentTAAJitterUv.y;
 
 		glm::vec4 csmSplits(12.0f, 28.0f, 55.0f, 100.0f);
 		if (const shaderio::ShadowUniforms* shadowData = getCSMShadowResources().getShadowUniformsData();
@@ -10867,7 +10934,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			resize(params.viewportSize);
 		}
 		const bool sceneRenderingSuspended = m_suspendSceneRendering;
-		m_taaHistoryWrittenThisFrame = false;
+		if (params.cameraCutSerial != m_history.frame.cameraCutSerial)
+		{
+			m_history.invalidateContent();
+			m_history.frame.cameraCutSerial = params.cameraCutSerial;
+		}
+		FrameHistory::Attempt historyAttempt(m_history);
 		{
 			m_hiZDepthPyramid.resize(getSceneExtent());
 		}
@@ -10910,8 +10982,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// history ping-pong 视图在 frame-slot-ready callback 中 refreshSceneView
 		// 之后、lighting descriptor update 之前选择，确保 RenderDevice 内部的
 		// resize/rebuild 不会留下 stale views。
-		// TAA 奇偶性由 m_taaHistoryWriteIndex 独立维护，并且只在真正写 history 后推进；
-		// 全局 m_temporalFrameCounter 继续服务 jitter/DDGI。飞行帧 ring index 不能代替
+		// TAA 奇偶性由 m_history.frame.taaHistoryWriteIndex 独立维护，并且只在真正写 history 后推进；
+		// 全局 m_history.frame.temporalFrameCounter 继续服务 jitter/DDGI。飞行帧 ring index 不能代替
 		// 任何时间奇偶性，否则交换链 ≥3 镜像时会周期性读到旧历史。
 		bool csmCascadeMatricesPrepared = params.csmCascadeMatricesPrepared;
 		if (shouldUpdateCSMCascadeMatrices(params))
@@ -11047,62 +11119,33 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_visibilitySortInputSceneObjects.clear();
 		}
 
-		// A failed prepare path must not consume temporal history. CPU scene caches and
-		// pending upload ranges remain retryable, while these frame-to-frame values are
-		// restored below if RenderDevice reports that no frame was submitted.
-		struct TemporalStateSnapshot
-		{
-			shaderio::CameraUniforms temporalCamera;
-			shaderio::CameraUniforms previousCamera;
-			glm::mat4 previousJitteredViewProjection;
-			glm::vec3 lastHiZCameraPosition;
-			glm::vec2 currentTAAJitterUv;
-			glm::vec2 previousTAAJitterUv;
-			float lastHiZCameraDeltaDistance;
-			bool previousCameraValid;
-			bool hiZCameraHistoryValid;
-			bool lastHiZFastCameraFallbackTriggered;
-		};
-		const TemporalStateSnapshot temporalStateBeforeFrame{
-			.temporalCamera = m_temporalCameraUniforms,
-			.previousCamera = m_previousCameraUniforms,
-			.previousJitteredViewProjection = m_previousJitteredViewProjection,
-			.lastHiZCameraPosition = m_lastHiZCameraPosition,
-			.currentTAAJitterUv = m_currentTAAJitterUv,
-			.previousTAAJitterUv = m_previousTAAJitterUv,
-			.lastHiZCameraDeltaDistance = m_lastHiZCameraDeltaDistance,
-			.previousCameraValid = m_previousCameraValid,
-			.hiZCameraHistoryValid = m_hiZCameraHistoryValid,
-			.lastHiZFastCameraFallbackTriggered = m_lastHiZFastCameraFallbackTriggered,
-		};
-
 		RenderParams gpuParams = params;
 		gpuParams.csmCascadeMatricesPrepared = csmCascadeMatricesPrepared;
-		m_previousTAAJitterUv = m_currentTAAJitterUv;
-		m_currentTAAJitterUv = glm::vec2(0.0f);
+		m_history.frame.previousTAAJitterUv = m_history.frame.currentTAAJitterUv;
+		m_history.frame.currentTAAJitterUv = glm::vec2(0.0f);
 		if (params.cameraUniforms != nullptr)
 		{
 			const shaderio::CameraUniforms unjitteredCamera = *params.cameraUniforms;
-			if (!m_previousCameraValid)
+			if (!m_history.frame.previousCameraValid)
 			{
-				m_previousCameraUniforms = unjitteredCamera;
-				m_previousJitteredViewProjection = unjitteredCamera.viewProjection;
+				m_history.frame.previousCameraUniforms = unjitteredCamera;
+				m_history.frame.previousJitteredViewProjection = unjitteredCamera.viewProjection;
 			}
 
-			m_temporalCameraUniforms = unjitteredCamera;
-			m_temporalCameraUniforms.prevView = m_previousCameraUniforms.view;
-			m_temporalCameraUniforms.prevProjection = m_previousCameraUniforms.projection;
-			m_temporalCameraUniforms.prevViewProjection = m_previousCameraUniforms.viewProjection;
-			m_temporalCameraUniforms.unjitteredViewProjection = unjitteredCamera.viewProjection;
-			m_temporalCameraUniforms.unjitteredInverseViewProjection = unjitteredCamera.inverseViewProjection;
-			m_temporalCameraUniforms.prevUnjitteredViewProjection = m_previousCameraUniforms.viewProjection;
-			m_temporalCameraUniforms.prevJitteredViewProjection = m_previousJitteredViewProjection;
+			m_history.frame.temporalCameraUniforms = unjitteredCamera;
+			m_history.frame.temporalCameraUniforms.prevView = m_history.frame.previousCameraUniforms.view;
+			m_history.frame.temporalCameraUniforms.prevProjection = m_history.frame.previousCameraUniforms.projection;
+			m_history.frame.temporalCameraUniforms.prevViewProjection = m_history.frame.previousCameraUniforms.viewProjection;
+			m_history.frame.temporalCameraUniforms.unjitteredViewProjection = unjitteredCamera.viewProjection;
+			m_history.frame.temporalCameraUniforms.unjitteredInverseViewProjection = unjitteredCamera.inverseViewProjection;
+			m_history.frame.temporalCameraUniforms.prevUnjitteredViewProjection = m_history.frame.previousCameraUniforms.viewProjection;
+			m_history.frame.temporalCameraUniforms.prevJitteredViewProjection = m_history.frame.previousJitteredViewProjection;
 			// Decide whether MetalFX temporal upscaling replaces the internal TAA resolve.
-			m_metalFxTemporalActive = gpuParams.debugOptions.enablePostProcessing
+			m_history.frame.metalFxTemporalActive = gpuParams.debugOptions.enablePostProcessing
 				&& gpuParams.debugOptions.upscalingMode == 3
 				&& getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
 				&& getRHIDevice().supportsTemporalUpscaling();
-			if (m_metalFxTemporalActive)
+			if (m_history.frame.metalFxTemporalActive)
 			{
 				static bool loggedMetalFx = false;
 				if (!loggedMetalFx)
@@ -11118,35 +11161,35 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			const rhi::Extent2D temporalExtent = getSceneExtent();
 			if (m_introSchedule.mode != IntroMode::Reference
 				&& gpuParams.debugOptions.enablePostProcessing
-				&& (gpuParams.debugOptions.enableTAA || m_metalFxTemporalActive)
+				&& (gpuParams.debugOptions.enableTAA || m_history.frame.metalFxTemporalActive)
 				&& temporalExtent.width > 0u && temporalExtent.height > 0u)
 			{
-				const uint64_t jitterIndex = m_temporalFrameCounter + 1u;
+				const uint64_t jitterIndex = m_history.frame.temporalFrameCounter + 1u;
 				const glm::vec2 jitter = (glm::vec2(halton(jitterIndex, 2u), halton(jitterIndex, 3u)) - glm::vec2(0.5f))
 					* (2.0f * gpuParams.debugOptions.taaJitterScale);
 				const glm::vec2 jitterNdc = glm::vec2(jitter.x / static_cast<float>(temporalExtent.width),
 				                                      jitter.y / static_cast<float>(temporalExtent.height));
-				m_currentTAAJitterUv = jitterNdc * 0.5f;
-				if (clipspace::isOrthographicProjection(m_temporalCameraUniforms.projection))
+				m_history.frame.currentTAAJitterUv = jitterNdc * 0.5f;
+				if (clipspace::isOrthographicProjection(m_history.frame.temporalCameraUniforms.projection))
 				{
-					m_temporalCameraUniforms.projection[3][0] += jitterNdc.x;
-					m_temporalCameraUniforms.projection[3][1] += jitterNdc.y;
+					m_history.frame.temporalCameraUniforms.projection[3][0] += jitterNdc.x;
+					m_history.frame.temporalCameraUniforms.projection[3][1] += jitterNdc.y;
 				}
 				else
 				{
-					m_temporalCameraUniforms.projection[2][0] += jitterNdc.x;
-					m_temporalCameraUniforms.projection[2][1] += jitterNdc.y;
+					m_history.frame.temporalCameraUniforms.projection[2][0] += jitterNdc.x;
+					m_history.frame.temporalCameraUniforms.projection[2][1] += jitterNdc.y;
 				}
-				m_temporalCameraUniforms.viewProjection = m_temporalCameraUniforms.projection * m_temporalCameraUniforms
+				m_history.frame.temporalCameraUniforms.viewProjection = m_history.frame.temporalCameraUniforms.projection * m_history.frame.temporalCameraUniforms
 					.view;
-				m_temporalCameraUniforms.inverseViewProjection = glm::inverse(m_temporalCameraUniforms.viewProjection);
+				m_history.frame.temporalCameraUniforms.inverseViewProjection = glm::inverse(m_history.frame.temporalCameraUniforms.viewProjection);
 			}
-			gpuParams.cameraUniforms = &m_temporalCameraUniforms;
+			gpuParams.cameraUniforms = &m_history.frame.temporalCameraUniforms;
 
 			// MetalFX frame generation: interpolate an extra frame between rendered
 			// frames and dual-present. Only meaningful alongside temporal upscaling.
 			const bool frameGenRequested =
-				gpuParams.debugOptions.frameGeneration && m_metalFxTemporalActive;
+				gpuParams.debugOptions.frameGeneration && m_history.frame.metalFxTemporalActive;
 			if (frameGenRequested)
 			{
 				rhi::Swapchain::FrameGenerationDesc fgDesc{};
@@ -11156,11 +11199,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				// framebuffer UV (Y-down), so X negates and Y keeps +height.
 				fgDesc.motionScaleX = -static_cast<float>(temporalExtent.width);
 				fgDesc.motionScaleY = static_cast<float>(temporalExtent.height);
-				fgDesc.jitterX = -m_currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
+				fgDesc.jitterX = -m_history.frame.currentTAAJitterUv.x * static_cast<float>(temporalExtent.width);
 				// Match MetalFXTemporalUpscale's jitter sign convention:
 				// projection[2][0/1] += jitterNdc shifts NDC by -jitterNdc -> fb X shift is
 				// -jitterUv.x * W, fb Y shift is +jitterUv.y * H (Y-flip cancels the minus).
-				fgDesc.jitterY = m_currentTAAJitterUv.y * static_cast<float>(temporalExtent.height);
+				fgDesc.jitterY = m_history.frame.currentTAAJitterUv.y * static_cast<float>(temporalExtent.height);
 				const glm::mat4& proj = params.cameraUniforms->projection;
 				fgDesc.fovRadians = 2.0f * std::atan(1.0f / proj[1][1]);
 				// Reversed-Z [0,1] perspective depth row: near = B/(1+A), far = B/A.
@@ -11182,23 +11225,23 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{
 				gpuParams.debugOptions.enableGPUOcclusionCulling = params.debugOptions.enableGPUMeshletOcclusionCulling;
 			}
-			m_lastHiZCameraDeltaDistance = 0.0f;
-			m_lastHiZFastCameraFallbackTriggered = false;
+			m_history.frame.lastHiZCameraDeltaDistance = 0.0f;
+			m_history.frame.lastHiZFastCameraFallbackTriggered = false;
 			if (params.cameraUniforms != nullptr)
 			{
 				const glm::vec3 cameraPosition = params.cameraUniforms->cameraPosition;
-				if (m_hiZCameraHistoryValid)
+				if (m_history.frame.hiZCameraHistoryValid)
 				{
-					m_lastHiZCameraDeltaDistance = glm::length(cameraPosition - m_lastHiZCameraPosition);
-					m_lastHiZFastCameraFallbackTriggered =
-						m_lastHiZCameraDeltaDistance > kGPUDrivenHiZFastCameraFallbackDistance;
-					if (m_lastHiZFastCameraFallbackTriggered)
+					m_history.frame.lastHiZCameraDeltaDistance = glm::length(cameraPosition - m_history.frame.lastHiZCameraPosition);
+					m_history.frame.lastHiZFastCameraFallbackTriggered =
+						m_history.frame.lastHiZCameraDeltaDistance > kGPUDrivenHiZFastCameraFallbackDistance;
+					if (m_history.frame.lastHiZFastCameraFallbackTriggered)
 					{
 						gpuParams.debugOptions.enableGPUOcclusionCulling = false;
 					}
 				}
-				m_lastHiZCameraPosition = cameraPosition;
-				m_hiZCameraHistoryValid = true;
+				m_history.frame.lastHiZCameraPosition = cameraPosition;
+				m_history.frame.hiZCameraHistoryValid = true;
 			}
 			const bool publishViews = !sceneRenderingSuspended && m_visibilityInputs.usePersistentCullingObjects;
 			gpuParams.gpuDrivenSceneView = publishViews ? &m_sceneView : nullptr;
@@ -11213,9 +11256,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		uint32_t preparedFrameIndex = std::numeric_limits<uint32_t>::max();
 		uint32_t preparedHistoryReadIndex = std::numeric_limits<uint32_t>::max();
 		uint32_t preparedHistoryWriteIndex = std::numeric_limits<uint32_t>::max();
-		bool preparedHistoryReadBound = false;
-		bool preparedHistoryWriteBound = false;
-		std::array<bool, 9> preparedBloomResourcesBound{};
+		rhi::TextureHandle preparedHistoryReadImage{};
+		rhi::TextureHandle preparedHistoryWriteImage{};
+		std::array<rhi::TextureHandle, 9> preparedBloomImages{};
 		std::array<rhi::TextureHandle, 3> preparedGBufferImages{};
 		rhi::TextureHandle preparedSceneColorHdrImage{};
 		rhi::TextureHandle preparedVelocityImage{};
@@ -11277,7 +11320,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				preparedSceneColorHdrImage = m_frameTargets.surface.sceneColorHdrImage;
 				preparedVelocityImage = m_frameTargets.temporal.velocityImage;
 				preparedCSMImage = getCSMShadowResources().getCascadeImage();
-				const uint32_t historyWriteIndex = m_taaHistoryWriteIndex;
+				const uint32_t historyWriteIndex = m_history.frame.taaHistoryWriteIndex;
 				const uint32_t historyReadIndex = historyWriteIndex ^ 1u;
 				preparedHistoryReadIndex = historyReadIndex;
 				preparedHistoryWriteIndex = historyWriteIndex;
@@ -11307,8 +11350,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				};
 				for (size_t bloomIndex = 0; bloomIndex < bloomResources.size(); ++bloomIndex)
 				{
-					preparedBloomResourcesBound[bloomIndex] =
-						!bloomResources[bloomIndex].isNull();
+					preparedBloomImages[bloomIndex] =
+						bloomResources[bloomIndex];
 				}
 
 				if (isFlaxStyleDDGIRequested() && params.cameraUniforms != nullptr)
@@ -11341,25 +11384,28 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					.handle = kPassVelocityHandle,
 					.rhiTexture = m_frameTargets.temporal.velocityImage,
 					.aspect = rhi::TextureAspect::color,
-					.initialState = m_velocityResourceState.state,
+					.initialState = m_history.velocityResourceState.state,
 					.isSwapchain = false,
 				});
 				const rhi::TextureHandle historyReadTexture = m_frameTargets.temporal.sceneColorHistoryReadImage;
 				const rhi::TextureHandle historyWriteTexture = m_frameTargets.temporal.sceneColorHistoryWriteImage;
-				preparedHistoryReadBound = !historyReadTexture.isNull();
-				preparedHistoryWriteBound = !historyWriteTexture.isNull();
+				preparedHistoryReadImage = historyReadTexture;
+				m_history.sceneColorHistoryStates[historyReadIndex].track(preparedHistoryReadImage);
+				preparedHistoryWriteImage = historyWriteTexture;
+				m_history.sceneColorHistoryStates[historyWriteIndex].track(preparedHistoryWriteImage);
 				m_passExecutor.bindTexture({
 					.handle = kPassSceneColorHistoryReadHandle,
 					.rhiTexture = historyReadTexture,
 					.aspect = rhi::TextureAspect::color,
-					.initialState = m_sceneColorHistoryStates[historyReadIndex],
+					.initialState = m_history.sceneColorHistoryStates[historyReadIndex].state,
 					.isSwapchain = false,
+					.contentValid = m_history.frame.taaHistoryValid,
 				});
 				m_passExecutor.bindTexture({
 					.handle = kPassSceneColorHistoryWriteHandle,
 					.rhiTexture = historyWriteTexture,
 					.aspect = rhi::TextureAspect::color,
-					.initialState = m_sceneColorHistoryStates[historyWriteIndex],
+					.initialState = m_history.sceneColorHistoryStates[historyWriteIndex].state,
 					.isSwapchain = false,
 				});
 
@@ -11404,46 +11450,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					&& !getClusterStatsReadbackBufferHandle(frameIndex).isNull();
 				preparedFrameIndex = frameIndex;
 			});
-			if (!frameSubmitted)
-			{
+		if (!frameSubmitted)
+		{
 #if !defined(__ANDROID__)
-				reconcileEditorOverlayFrameAfterRenderAttempt();
-				abandonEditorPickingRecordedFrame();
+			reconcileEditorOverlayFrameAfterRenderAttempt();
+			abandonEditorPickingRecordedFrame();
 #endif
-			ASSERT(preparedFrameIndex == std::numeric_limits<uint32_t>::max(),
-			       "A failed frame preparation must not invoke the slot-ready callback");
-			m_temporalCameraUniforms = temporalStateBeforeFrame.temporalCamera;
-			m_previousCameraUniforms = temporalStateBeforeFrame.previousCamera;
-			m_previousJitteredViewProjection = temporalStateBeforeFrame.previousJitteredViewProjection;
-			m_lastHiZCameraPosition = temporalStateBeforeFrame.lastHiZCameraPosition;
-			m_currentTAAJitterUv = temporalStateBeforeFrame.currentTAAJitterUv;
-			m_previousTAAJitterUv = temporalStateBeforeFrame.previousTAAJitterUv;
-			m_lastHiZCameraDeltaDistance = temporalStateBeforeFrame.lastHiZCameraDeltaDistance;
-			m_previousCameraValid = temporalStateBeforeFrame.previousCameraValid;
-			m_hiZCameraHistoryValid = temporalStateBeforeFrame.hiZCameraHistoryValid;
-			m_lastHiZFastCameraFallbackTriggered =
-				temporalStateBeforeFrame.lastHiZFastCameraFallbackTriggered;
 			return false;
 		}
+		historyAttempt.submitted(gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA);
 		ASSERT(preparedFrameIndex != std::numeric_limits<uint32_t>::max(),
 		       "Submitted GPU-driven frame must retain its prepared frame index");
-		ASSERT(preparedHistoryReadIndex < m_sceneColorHistoryStates.size()
-			&& preparedHistoryWriteIndex < m_sceneColorHistoryStates.size(),
+		ASSERT(preparedHistoryReadIndex < m_history.sceneColorHistoryStates.size()
+			&& preparedHistoryWriteIndex < m_history.sceneColorHistoryStates.size(),
 		       "Submitted GPU-driven frame must retain its physical TAA history parity");
 		commitSubmittedSceneTransformHistory();
 #if !defined(__ANDROID__)
 		reconcileEditorOverlayFrameAfterRenderAttempt();
-		publishEditorPickingFrameSubmission(
-			getRHIDevice().getQueue(rhi::QueueClass::graphics) != nullptr
-				? getRHIDevice().getQueue(rhi::QueueClass::graphics)
-					  ->lastSubmittedToken()
-				: rhi::SubmissionToken{});
+		publishEditorPickingFrameSubmission(m_passExecutor.execution().submission);
 #endif
 		// Publish the executor's recorded terminal texture states only after submission.
-		const auto terminalState = [this](TextureHandle handle)
-		{
-			return m_passExecutor.terminalTextureState(handle).value_or(rhi::ResourceState::ShaderRead);
-		};
 		constexpr std::array<TextureHandle, 3> gbufferHandles{
 			kPassGBuffer0Handle,
 			kPassGBuffer1Handle,
@@ -11451,31 +11477,17 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		};
 		for (size_t gbufferIndex = 0; gbufferIndex < preparedGBufferImages.size(); ++gbufferIndex)
 		{
-			commitPersistentTextureState(
-				m_gbufferResourceStates[gbufferIndex],
-				preparedGBufferImages[gbufferIndex],
-				terminalState(gbufferHandles[gbufferIndex]));
+			m_history.gbufferResourceStates[gbufferIndex].commit(preparedGBufferImages[gbufferIndex], m_passExecutor, gbufferHandles[gbufferIndex]);
 		}
-		commitPersistentTextureState(m_sceneColorHdrResourceState,
-		                             preparedSceneColorHdrImage,
-		                             terminalState(kPassSceneColorHdrHandle));
-		commitPersistentTextureState(m_velocityResourceState,
-		                             preparedVelocityImage,
-		                             terminalState(kPassVelocityHandle));
-		commitPersistentTextureState(m_csmResourceState,
-		                             preparedCSMImage,
-		                             terminalState(kPassCSMShadowHandle));
-		// Only an actual resolve draw publishes history content and advances parity.
-		if (preparedHistoryReadBound)
-		{
-			m_sceneColorHistoryStates[preparedHistoryReadIndex] =
-				terminalState(kPassSceneColorHistoryReadHandle);
-		}
-		if (preparedHistoryWriteBound)
-		{
-			m_sceneColorHistoryStates[preparedHistoryWriteIndex] =
-				terminalState(kPassSceneColorHistoryWriteHandle);
-		}
+		m_history.sceneColorHdrResourceState.commit(preparedSceneColorHdrImage, m_passExecutor, kPassSceneColorHdrHandle);
+		m_history.depthResourceState.commit(getSceneDepthImage(), m_passExecutor, kPassSceneDepthHandle);
+		m_history.velocityResourceState.commit(preparedVelocityImage, m_passExecutor, kPassVelocityHandle);
+		m_history.csmResourceState.commit(preparedCSMImage, m_passExecutor, kPassCSMShadowHandle);
+		// Track the two physical images independently of content validity and parity.
+		m_history.sceneColorHistoryStates[preparedHistoryReadIndex].commit(preparedHistoryReadImage,
+			m_passExecutor, kPassSceneColorHistoryReadHandle);
+		m_history.sceneColorHistoryStates[preparedHistoryWriteIndex].commit(preparedHistoryWriteImage,
+			m_passExecutor, kPassSceneColorHistoryWriteHandle);
 		constexpr std::array<TextureHandle, 9> bloomHandles{
 			kPassBloomHalfHandle,
 			kPassBloomQuarterHandle,
@@ -11487,21 +11499,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			kPassBloomUpsampleQuarterHandle,
 			kPassBloomOutputHandle,
 		};
-		for (size_t bloomIndex = 0; bloomIndex < preparedBloomResourcesBound.size(); ++bloomIndex)
+		for (size_t bloomIndex = 0; bloomIndex < preparedBloomImages.size(); ++bloomIndex)
 		{
-			if (preparedBloomResourcesBound[bloomIndex])
-			{
-				m_bloomResourceStates[bloomIndex] = terminalState(bloomHandles[bloomIndex]);
-			}
-		}
-		if (m_taaHistoryWrittenThisFrame)
-		{
-			m_taaHistoryValid = true;
-			m_taaHistoryWriteIndex ^= 1u;
-		}
-		else
-		{
-			m_taaHistoryValid = false;
+			m_history.bloomResourceStates[bloomIndex].commit(preparedBloomImages[bloomIndex],
+				m_passExecutor, bloomHandles[bloomIndex]);
 		}
 		const uint32_t frameIndex = preparedFrameIndex;
 		// renderWithPassExecutor returns only after submitting the recorded graph.
@@ -11548,8 +11549,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.nearRejectEpsilon = kGPUDrivenHiZNearRejectEpsilon,
 				.largeObjectFootprintThreshold = kGPUDrivenHiZLargeObjectFootprintThreshold,
 				.fastCameraFallbackDistance = kGPUDrivenHiZFastCameraFallbackDistance,
-				.cameraDeltaDistance = m_lastHiZCameraDeltaDistance,
-				.fastCameraFallbackTriggered = m_lastHiZFastCameraFallbackTriggered,
+				.cameraDeltaDistance = m_history.frame.lastHiZCameraDeltaDistance,
+				.fastCameraFallbackTriggered = m_history.frame.lastHiZFastCameraFallbackTriggered,
 			};
 			const rhi::Extent2D postExtent = getSceneExtent();
 			const rhi::TextureFormat outputFormat = getOutputTextureFormat();
@@ -11599,7 +11600,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.taaPassActive = gpuParams.debugOptions.enablePostProcessing
 				&& gpuParams.debugOptions.enableTAA
 				&& !getTAAResolvePipelineHandle().isNull(),
-				.taaHistoryValid = m_taaHistoryValid,
+				.taaHistoryValid = m_history.frame.taaHistoryValid,
 				.temporalUpscalingActive = false,
 				.internalRenderScaleBlocked = gpuParams.debugOptions.renderScale < 0.999f,
 				.exposurePassActive = gpuParams.debugOptions.enablePostProcessing,
@@ -11640,7 +11641,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					              : (getIBLEnvironmentLoaded() ? "equirect_fallback" : "flat_ambient"),
 				.status = getIBLEnvironmentStatus(),
 			};
-			if ((m_temporalFrameCounter % shaderio::LClusterStatsPeriod) == 0u)
+			if ((m_history.frame.temporalFrameCounter % shaderio::LClusterStatsPeriod) == 0u)
 			{
 				m_lightResources.cacheClusterStats(frameIndex);
 			}
@@ -11667,26 +11668,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.fallbackActive = !gpuParams.debugOptions.enableClusteredLighting || !lightDiagnostics.
 				clusteredDescriptorsReady,
 			};
-			const uint64_t aoBytes = estimateImageBytes(m_phase7HalfExtent, 2u) * 2u;
-			const uint64_t ssrBytes = estimateImageBytes(m_phase7HalfExtent, 8u) * 2u;
+			const uint64_t aoBytes = estimateImageBytes(m_targets.phase7HalfExtent, 2u) * 2u;
+			const uint64_t ssrBytes = estimateImageBytes(m_targets.phase7HalfExtent, 8u) * 2u;
 			m_runtimeStats.aoReflectionDiagnostics = GPUDrivenAOReflectionDiagnostics{
-				.aoWidth = m_phase7HalfExtent.width,
-				.aoHeight = m_phase7HalfExtent.height,
-				.ssrWidth = m_phase7HalfExtent.width,
-				.ssrHeight = m_phase7HalfExtent.height,
+				.aoWidth = m_targets.phase7HalfExtent.width,
+				.aoHeight = m_targets.phase7HalfExtent.height,
+				.ssrWidth = m_targets.phase7HalfExtent.width,
+				.ssrHeight = m_targets.phase7HalfExtent.height,
 				.estimatedMemoryBytes = aoBytes + ssrBytes,
 				.aoEnabled = gpuParams.debugOptions.enableAO,
-				.aoReady = !m_aoDenoisedView.isNull() && !m_gtaoPipelineHandle.isNull() && !
+				.aoReady = !m_targets.aoDenoisedView.isNull() && !m_gtaoPipelineHandle.isNull() && !
 				m_aoDenoisePipelineHandle.isNull(),
 				.ssrEnabled = gpuParams.debugOptions.enableSSR,
-				.ssrReady = !m_ssrDenoisedView.isNull() && !m_ssrTracePipelineHandle.isNull() && !
+				.ssrReady = !m_targets.ssrDenoisedView.isNull() && !m_ssrTracePipelineHandle.isNull() && !
 				m_ssrDenoisePipelineHandle.isNull(),
 			};
 			const uint32_t shadowAtlasTileSize = std::max(1u, m_shadowAtlasTileSize);
 			const uint32_t shadowAtlasCapacity =
-				(m_shadowAtlasExtent.width / shadowAtlasTileSize) * (m_shadowAtlasExtent.height / shadowAtlasTileSize);
+				(m_targets.shadowAtlasExtent.width / shadowAtlasTileSize) * (m_targets.shadowAtlasExtent.height / shadowAtlasTileSize);
 			CSMShadowResources& shadowAtlasCsm = getCSMShadowResources();
-			const bool shadowAtlasReady = !m_shadowAtlasView.isNull() && !m_shadowAtlasImage.isNull()
+			const bool shadowAtlasReady = !m_targets.shadowAtlasView.isNull() && !m_targets.shadowAtlasImage.isNull()
 				&& !getCSMShadowPipelineHandle().isNull();
 			const bool shadowAtlasHasScene = m_visibilityInputs.usePersistentCullingObjects
 				&& m_sceneView.shadowPackedMeshes != nullptr
@@ -11707,12 +11708,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 							      : "Rendering cascade tiles into GPUDriven shadow atlas; lighting still samples CSM fallback"));
 			m_shadowAtlasAllocatedTiles = shadowAtlasExpectedTiles;
 			m_runtimeStats.shadowAtlasDiagnostics = GPUDrivenShadowAtlasDiagnostics{
-				.atlasWidth = m_shadowAtlasExtent.width,
-				.atlasHeight = m_shadowAtlasExtent.height,
+				.atlasWidth = m_targets.shadowAtlasExtent.width,
+				.atlasHeight = m_targets.shadowAtlasExtent.height,
 				.tileSize = shadowAtlasTileSize,
 				.tileCapacity = shadowAtlasCapacity,
 				.allocatedTiles = shadowAtlasExpectedTiles,
-				.estimatedMemoryBytes = estimateImageBytes(m_shadowAtlasExtent, 4u),
+				.estimatedMemoryBytes = estimateImageBytes(m_targets.shadowAtlasExtent, 4u),
 				.enabled = gpuParams.debugOptions.enableShadowAtlas,
 				.ready = shadowAtlasReady,
 				.fallbackToCSM = true,
@@ -11727,13 +11728,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		if (params.cameraUniforms != nullptr)
 		{
-			m_previousCameraUniforms = *params.cameraUniforms;
-			m_previousJitteredViewProjection = m_temporalCameraUniforms.viewProjection;
-			m_previousCameraValid = true;
+			m_history.frame.previousCameraUniforms = *params.cameraUniforms;
+			m_history.frame.previousJitteredViewProjection = m_history.frame.temporalCameraUniforms.viewProjection;
+			m_history.frame.previousCameraValid = true;
 		}
-		m_taaHistoryValid = gpuParams.debugOptions.enablePostProcessing && gpuParams.debugOptions.enableTAA
-			&& !getTAAResolvePipelineHandle().isNull();
-		++m_temporalFrameCounter;
+		++m_history.frame.temporalFrameCounter;
+		// Present cannot roll back an already submitted graph, including on exceptions.
+		m_renderer.presentFrame();
 		return frameSubmitted;
 	}
 
@@ -11927,13 +11928,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		advanceShadowContentVersion();
 
-		if (drawRecordIndex >= m_transformHistoryByDrawRecord.size())
+		if (drawRecordIndex >= m_history.transforms.size())
 		{
-			m_transformHistoryByDrawRecord.resize(drawRecordIndex + 1u);
-			m_transformHistoryByDrawRecord[drawRecordIndex] =
+			m_history.transforms.resize(drawRecordIndex + 1u);
+			m_history.transforms[drawRecordIndex] =
 				makeSubmittedTransformHistory(drawRecord.worldTransform);
 		}
-		SubmittedTransformHistory& transformHistory = m_transformHistoryByDrawRecord[drawRecordIndex];
+		SubmittedTransformHistory& transformHistory = m_history.transforms[drawRecordIndex];
 		updateSubmittedTransformHistory(transformHistory, transform);
 
 		const glm::vec4 boundsSphere = computeTransformedBoundsSphere(*meshRecord, transform);
@@ -12068,9 +12069,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_drawIndexByDrawRecord[drawRecordIndex] = UINT32_MAX;
 		}
 		m_objectHandleByDrawRecord[drawRecordIndex] = kNullGPUSceneObjectHandle;
-		if (drawRecordIndex < m_transformHistoryByDrawRecord.size())
+		if (drawRecordIndex < m_history.transforms.size())
 		{
-			m_transformHistoryByDrawRecord[drawRecordIndex] = {};
+			m_history.transforms[drawRecordIndex] = {};
 		}
 		if (drawRecordIndex < m_sceneDrawRecords.size())
 		{
@@ -12738,7 +12739,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 	void GPUDrivenRenderer::commitSubmittedSceneTransformHistory()
 	{
 		bool committedTransformHistory = false;
-		for (SubmittedTransformHistory& history : m_transformHistoryByDrawRecord)
+		for (SubmittedTransformHistory& history : m_history.transforms)
 		{
 			if (!history.updatedSinceLastSubmit)
 			{
@@ -12807,11 +12808,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_objectHandleByDrawRecord.assign(m_sceneDrawRecords.size(), kNullGPUSceneObjectHandle);
 		m_drawIndexByDrawRecord.assign(m_sceneDrawRecords.size(), UINT32_MAX);
 		m_drawIndicesByDrawRecord.assign(m_sceneDrawRecords.size(), {});
-		m_transformHistoryByDrawRecord.clear();
-		m_transformHistoryByDrawRecord.reserve(m_sceneDrawRecords.size());
+		m_history.transforms.clear();
+		m_history.transforms.reserve(m_sceneDrawRecords.size());
 		for (const SceneUploadResult::SceneDrawRecord& drawRecord : m_sceneDrawRecords)
 		{
-			m_transformHistoryByDrawRecord.push_back(makeSubmittedTransformHistory(drawRecord.worldTransform));
+			m_history.transforms.push_back(makeSubmittedTransformHistory(drawRecord.worldTransform));
 		}
 
 		// Hardware-RT scene acceleration structure + unified GPU geometry/material DB.
@@ -13219,7 +13220,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_meshletIndicesCpu.clear();
 		m_meshletCullObjectsCpu.clear();
 		m_sceneDrawRecords.clear();
-		m_transformHistoryByDrawRecord.clear();
+		m_history.transforms.clear();
 		m_drawIdentityByDrawIndex.clear();
 		m_drawIndicesByDrawRecord.clear();
 		m_persistentDrawData.clear();
@@ -13257,17 +13258,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_persistentDrawDataDirty = false;
 		m_previousTransformResetPending = false;
 		m_dirtyPersistentDrawIndices.clear();
-		m_temporalCameraUniforms = {};
-		m_previousCameraUniforms = {};
-		m_previousJitteredViewProjection = glm::mat4(1.0f);
-		m_currentTAAJitterUv = glm::vec2(0.0f);
-		m_previousTAAJitterUv = glm::vec2(0.0f);
-		m_previousCameraValid = false;
-		m_taaHistoryValid = false;
-		m_taaHistoryWrittenThisFrame = false;
+		const auto reference = m_history.frame.reference;
+		const auto initializedImage = m_history.frame.initializedReferenceImage;
+		m_history.frame = {};
+		m_history.frame.reference = reference;
+		m_history.frame.initializedReferenceImage = initializedImage;
+		m_history.invalidateContent();
 		syncPostProcessTemporalBindings();
-		m_taaHistoryWriteIndex = 0u;
-		m_temporalFrameCounter = 0;
 	}
 
 	void GPUDrivenRenderer::flushPendingMeshletUpload()
@@ -13658,8 +13655,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				drawRecordIndex < drawRecords->size()
 					? &(*drawRecords)[drawRecordIndex] : nullptr;
 			const SubmittedTransformHistory* transformHistory =
-				drawRecordIndex < m_transformHistoryByDrawRecord.size()
-					? &m_transformHistoryByDrawRecord[drawRecordIndex]
+				drawRecordIndex < m_history.transforms.size()
+					? &m_history.transforms[drawRecordIndex]
 					: nullptr;
 			const MaterialHandle drawMaterialHandle =
 				drawRecord != nullptr ? drawRecord->materialHandle : kNullMaterialHandle;
@@ -13839,7 +13836,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		bool hasMotionPreviousTransforms =
 			!m_previousTransformByDrawIndex.empty() || !m_previousTransformByMeshHandle.empty();
-		for (const SubmittedTransformHistory& history : m_transformHistoryByDrawRecord)
+		for (const SubmittedTransformHistory& history : m_history.transforms)
 		{
 			hasMotionPreviousTransforms = hasMotionPreviousTransforms || history.updatedSinceLastSubmit;
 		}
@@ -14275,8 +14272,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			.nearRejectEpsilon = kGPUDrivenHiZNearRejectEpsilon,
 			.largeObjectFootprintThreshold = kGPUDrivenHiZLargeObjectFootprintThreshold,
 			.fastCameraFallbackDistance = kGPUDrivenHiZFastCameraFallbackDistance,
-			.cameraDeltaDistance = m_lastHiZCameraDeltaDistance,
-			.fastCameraFallbackTriggered = m_lastHiZFastCameraFallbackTriggered,
+			.cameraDeltaDistance = m_history.frame.lastHiZCameraDeltaDistance,
+			.fastCameraFallbackTriggered = m_history.frame.lastHiZFastCameraFallbackTriggered,
 		};
 	}
 
@@ -14299,6 +14296,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_visibilityFrame.debugPipeline = getGPUCullingDebugPipelineHandle();
 		m_visibilityFrame.indirectCommandStride = getGPUCullingIndirectCommandStride();
 		m_visibilityFrame.cullingObjectCount = getGPUCullingObjectCount(frameIndex);
+		if (!getRHIDevice().queryCapabilities().indirect.supports(m_visibilityFrame.cullingObjectCount, true))
+			throw std::runtime_error("Culling stream exceeds the indexed indirect draw limit");
 		m_visibilityFrame.objectCount = getSafePersistentObjectCount();
 		// Lifecycle observability (M02-107): republishing a slot whose previous submission
 		// already retired is a reuse; every publication ages the last readback by one frame.
@@ -14509,7 +14508,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				.count = 1,
 			});
 		}
-		m_lightingArgumentLayout = m_renderer.createArgumentLayout(
+		m_lightingArgumentLayout = m_lightingBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = backendLightingEntries.data(),
 				.entryCount = static_cast<uint32_t>(backendLightingEntries.size())
@@ -14535,7 +14534,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				},
 			}
 		};
-		m_lightingSceneArgumentLayout = m_renderer.createArgumentLayout(
+		m_lightingSceneArgumentLayout = m_lightingBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = sceneEntries.data(), .entryCount = static_cast<uint32_t>(sceneEntries.size())
 			});
@@ -14552,7 +14551,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					 rhi::BindlessResourceType::sampler, kGPUDrivenLightPassTextureCount},
 				}
 			};
-			m_finalColorInputArgumentLayout = m_renderer.createArgumentLayout(
+			m_finalColorInputArgumentLayout = m_lightingBindings.layout(getRHIDevice(),
 				ArgumentLayoutDesc{
 					.entries = finalColorEntries.data(),
 					.entryCount = static_cast<uint32_t>(finalColorEntries.size())
@@ -14560,7 +14559,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_finalColorInputArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 			for (uint32_t i = 0; i < frameCount; ++i)
 			{
-				m_finalColorInputArgumentTables[i] = m_renderer.createPersistentArgumentTable(
+				m_finalColorInputArgumentTables[i] = m_lightingBindings.persistent(getRHIDevice(),
 					m_finalColorInputArgumentLayout, "gpu-driven-final-color-dxc-input");
 			}
 		}
@@ -14605,7 +14604,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				},
 			}
 		};
-		m_lightCoarseCullingArgumentLayout = m_renderer.createArgumentLayout(
+		m_lightCoarseCullingArgumentLayout = m_lightingBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = cullingEntries.data(), .entryCount = static_cast<uint32_t>(cullingEntries.size())
 			});
@@ -14621,21 +14620,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_lightingInputArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout, "gpu-driven-lighting-input");
+				m_lightingBindings.persistent(getRHIDevice(), m_lightingArgumentLayout, "gpu-driven-lighting-input");
 			m_lightOpaqueInputArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+				m_lightingBindings.persistent(getRHIDevice(), m_lightingArgumentLayout,
 				                                        "gpu-driven-lighting-opaque-input");
 			m_taaResolveInputArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+				m_lightingBindings.persistent(getRHIDevice(), m_lightingArgumentLayout,
 				                                        "gpu-driven-taa-resolve-input");
 			m_bloomPrefilterArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+				m_lightingBindings.persistent(getRHIDevice(), m_lightingArgumentLayout,
                                         "gpu-driven-lighting-bloom-prefilter-input");
 
 			for (uint32_t step = 0; step < 4u; ++step)
 			{
 				m_bloomStepInputArgumentTables[i][step] =
-					m_renderer.createPersistentArgumentTable(m_lightingArgumentLayout,
+					m_lightingBindings.persistent(getRHIDevice(), m_lightingArgumentLayout,
 					                                        "gpu-driven-bloom-step-input");
 			}
 
@@ -14698,7 +14697,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_lightCoarseCullingArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightCoarseCullingArgumentLayout,
+				m_lightingBindings.persistent(getRHIDevice(), m_lightCoarseCullingArgumentLayout,
 				                                         "gpu-driven-light-coarse-culling");
 
 			const std::array<rhi::BufferHandle, 9> cullBuffers{
@@ -14750,7 +14749,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
 			m_lightingSceneArgumentTables[i] =
-				m_renderer.createPersistentArgumentTable(m_lightingSceneArgumentLayout, "gpu-driven-lighting-scene");
+				m_lightingBindings.persistent(getRHIDevice(), m_lightingSceneArgumentLayout, "gpu-driven-lighting-scene");
 
 			const rhi::BufferHandle transientHandle = m_renderer.getTransientBufferHandle(i);
 			const rhi::BufferHandle lightingHandle = m_lightResources.getLightingUniformBuffer(i);
@@ -14784,6 +14783,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::shutdownLightingResources()
 	{
+		if (m_renderer.hasRHIDevice()) m_lightingBindings.shutdown(getRHIDevice());
 		if (m_clusteredLightCullingPass != nullptr)
 		{
 			m_clusteredLightCullingPass->setBindings({});
@@ -15071,7 +15071,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
 			}
 		};
-		m_aoArgumentLayout = m_renderer.createArgumentLayout(
+		m_aoArgumentLayout = m_screenBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = aoLayoutEntries.data(), .entryCount = static_cast<uint32_t>(aoLayoutEntries.size())
 			});
@@ -15089,25 +15089,26 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, shaderio::LDepthPyramidMaxMips},
 			}
 		};
-		m_ssrLayoutHandle = m_renderer.createArgumentLayout(
+		m_ssrLayoutHandle = m_screenBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = ssrLayoutEntries.data(), .entryCount = static_cast<uint32_t>(ssrLayoutEntries.size())
 			});
 
 		// Per-frame owned ArgumentTables for AO trace + denoise (written in updatePhase7Descriptors).
 		// SSR denoise shares the same 2-sampled + 1-storage layout shape as the AO sets.
+		m_ssrTempArgumentTables.resize(frameCount);
 		m_aoArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_aoDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		m_ssrDenoiseArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		for (uint32_t i = 0; i < frameCount; ++i)
 		{
-			m_aoArgumentTables[i] = m_renderer.createPersistentArgumentTable(m_aoArgumentLayout, "gpu-driven-ao");
-			m_aoDenoiseArgumentTables[i] = m_renderer.createPersistentArgumentTable(
+			m_aoArgumentTables[i] = m_screenBindings.persistent(getRHIDevice(), m_aoArgumentLayout, "gpu-driven-ao");
+			m_aoDenoiseArgumentTables[i] = m_screenBindings.persistent(getRHIDevice(),
 				m_aoArgumentLayout, "gpu-driven-ao-denoise");
-			m_ssrDenoiseArgumentTables[i] = m_renderer.createPersistentArgumentTable(
+			m_ssrDenoiseArgumentTables[i] = m_screenBindings.persistent(getRHIDevice(),
 				m_aoArgumentLayout, "gpu-driven-ssr-denoise");
 		}
-		m_temporalSurfaceHistory.init(getRHIDevice(), frameCount);
+		m_history.surface.init(getRHIDevice(), frameCount);
 		m_radianceCache.initialize(getRHIDevice());
 		m_signalReconstruction.initialize(m_renderer);
 		m_rayScheduler.initialize(m_renderer);
@@ -15120,33 +15121,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::shutdownPhase7Resources()
 	{
-		const auto destroyTarget = [&](rhi::TextureHandle& image, rhi::TextureViewHandle& view)
-		{
-			if (!view.isNull()) getRHIDevice().destroyTextureView(view);
-			if (!image.isNull()) getRHIDevice().destroyTexture(image);
-			view = {};
-			image = {};
-		};
-		destroyTarget(m_aoRawImage, m_aoRawView);
-		destroyTarget(m_aoDenoisedImage, m_aoDenoisedView);
-		destroyTarget(m_ssrRawImage, m_ssrRawView);
-		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
-		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
-		destroyTarget(m_rtgiDiffuseRaw, m_rtgiDiffuseRawView);
-		destroyTarget(m_rtReflectionRaw, m_rtReflectionRawView);
-		for (uint32_t i = 0; i < 2u; ++i)
-		{
-			destroyTarget(m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i]);
-			destroyTarget(m_rtReflectionHistory[i], m_rtReflectionHistoryView[i]);
-		}
-		destroyTarget(m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView);
-		destroyTarget(m_rtReflectionResolved, m_rtReflectionResolvedView);
-		m_rtgiAppliedResolutionScale = 0.0f;
-		m_rtgiTraceExtent = {};
-
-		// Owned ArgumentTables + layouts are freed by RenderDevice::destroyArgumentTablesAndLayouts at device
-		// shutdown; just drop our handle references here.
-		m_temporalSurfaceHistory.shutdown();
+		if (m_renderer.hasRHIDevice()) m_screenBindings.shutdown(getRHIDevice());
+		m_ssrTempArgumentTables.clear();
+		m_ssrLayoutHandle = {};
+		if (m_renderer.hasRHIDevice()) m_targets.shutdown(getRHIDevice());
+		m_history.surface.shutdown();
 		m_signalReconstruction.shutdown(m_renderer);
 		m_rayScheduler.shutdown(m_renderer);
 		m_stochasticDirectLightFeature.shutdown(m_renderer);
@@ -15154,23 +15133,18 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		m_aoDenoiseArgumentTables.clear();
 		m_ssrDenoiseArgumentTables.clear();
 		m_aoArgumentLayout = {};
-		m_phase7HalfExtent = {};
 		m_shadowAtlasAllocatedTiles = 0u;
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 	}
 
-		void GPUDrivenRenderer::resizePhase7Resources()
+	void GPUDrivenRenderer::resizePhase7Resources()
 	{
 		if (!m_renderer.hasRHIDevice())
 		{
 			return;
 		}
 		const rhi::Extent2D sceneExtent = getSceneExtent();
-		const rhi::Extent2D halfExtent{
-			std::max(1u, (sceneExtent.width + 1u) / 2u),
-			std::max(1u, (sceneExtent.height + 1u) / 2u)
-		};
 		// RTGI trace + denoise targets scale with rtgiResolutionScale, which defaults to 1.0: at 0.5 a
 		// mirror's reflected structure cannot exist above half resolution (measured: 47% of the converged
 		// reference's detail, -26% peaks, +3.4% -> -8.7% ROI) no matter how the denoiser is tuned.
@@ -15184,173 +15158,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const float rtgiScale = isRTGIFurnaceEnabled()
 			? 1.0f
 			: std::clamp(rtgiScaleSetting, 0.5f, 1.0f);
-		const rhi::Extent2D rtgiExtent{
-			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.width) * rtgiScale)),
-			std::max(1u, static_cast<uint32_t>(static_cast<float>(sceneExtent.height) * rtgiScale))
-		};
-		const bool extentUnchanged =
-			m_phase7HalfExtent.width == halfExtent.width && m_phase7HalfExtent.height == halfExtent.height;
-		const bool scaleUnchanged = (m_rtgiAppliedResolutionScale == rtgiScale);
-		const bool targetsPresent = !m_aoRawImage.isNull() && !m_aoDenoisedImage.isNull()
-			&& !m_ssrRawImage.isNull() && !m_ssrDenoisedImage.isNull()
-			&& !m_shadowAtlasImage.isNull() && !m_rtgiDiffuseRaw.isNull();
-		if (extentUnchanged && scaleUnchanged && targetsPresent)
-		{
-			return;
-		}
-		const auto destroyTarget = [&](rhi::TextureHandle& image, rhi::TextureViewHandle& view)
-		{
-			if (!view.isNull()) getRHIDevice().destroyTextureView(view);
-			if (!image.isNull()) getRHIDevice().destroyTexture(image);
-			view = {};
-			image = {};
-		};
-		const auto createImageResource = [&](rhi::TextureFormat format, rhi::Extent2D extent,
-		                                     rhi::TextureUsageFlags usage, rhi::TextureAspect aspect,
-		                                     rhi::TextureHandle& outImage, rhi::TextureViewHandle& outView,
-		                                     const rhi::ClearColorValue* clearValue)
-		{
-			outImage = getRHIDevice().createTexture(rhi::TextureDesc{
-				.dimension = rhi::TextureDimension::e2D,
-				.format = format,
-				.usage = usage,
-				.extent = {extent.width, extent.height, 1},
-				.mipLevels = 1,
-				.arrayLayers = 1,
-			});
-			outView = getRHIDevice().createTextureView(rhi::TextureViewCreateDesc{
-				.image = outImage,
-				.format = format,
-				.viewType = rhi::ImageViewType::e2D,
-				.aspect = aspect,
-				.levelCount = 1,
-				.layerCount = 1,
-			});
-			executeUploadCommand([&](rhi::CommandBuffer& cmdBuffer)
-			{
-				const rhi::TextureSubresourceRange clearRange{
-					.aspect = aspect,
-					.baseMipLevel = 0,
-					.levelCount = 1,
-					.baseArrayLayer = 0,
-					.layerCount = 1,
-				};
-				const rhi::TextureBarrier barrier{
-					.texture = outImage,
-					.before = rhi::ResourceState::Undefined,
-					.after = rhi::ResourceState::General,
-					.range = clearRange,
-				};
-				cmdBuffer.resourceBarrier(std::span{&barrier, 1}, {});
-				if (clearValue != nullptr)
-				{
-					cmdBuffer.clearColorTexture(outImage, clearRange, *clearValue);
-					// WAW barrier: clear (transfer write) -> first shader read/write by passes.
-					const rhi::TextureBarrier wawBarrier{
-						.texture = outImage,
-						.before = rhi::ResourceState::General,
-						.after = rhi::ResourceState::General,
-						.range = clearRange,
-					};
-					cmdBuffer.resourceBarrier(std::span{&wawBarrier, 1}, {});
-				}
-			});
-		};
-
-		constexpr rhi::TextureUsageFlags kStorageColorUsage =
-			rhi::TextureUsageFlags::sampled | rhi::TextureUsageFlags::storage
-			| rhi::TextureUsageFlags::transferDst;
-		constexpr rhi::ClearColorValue kAOClearWhite{1.0f, 1.0f, 1.0f, 1.0f};
-		constexpr rhi::ClearColorValue kSSRClearBlack{0.0f, 0.0f, 0.0f, 0.0f};
-		// a=-1 marks "not traced" so the lighting pass falls back to prefiltered IBL
-		// when reflections are disabled or the pixel was never written (T5.1).
-		constexpr rhi::ClearColorValue kRTReflectionNoTrace{0.0f, 0.0f, 0.0f, -1.0f};
-		const auto destroyRtgiTargets = [&]()
-		{
-			destroyTarget(m_rtgiDiffuseRaw, m_rtgiDiffuseRawView);
-			destroyTarget(m_rtReflectionRaw, m_rtReflectionRawView);
-			for (uint32_t i = 0; i < 2u; ++i)
-			{
-				destroyTarget(m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i]);
-				destroyTarget(m_rtReflectionHistory[i], m_rtReflectionHistoryView[i]);
-			}
-			destroyTarget(m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView);
-			destroyTarget(m_rtReflectionResolved, m_rtReflectionResolvedView);
-		};
-		const auto createRtgiTargets = [&]()
-		{
-			// transferSrc additionally lets the denoise bypass blit raw -> resolved (T4.3).
-			const rhi::TextureUsageFlags rtgiUsage =
-				kStorageColorUsage | rhi::TextureUsageFlags::transferSrc;
-			// RTGI diffuse + RT reflection raw/history at trace resolution; resolved at full res.
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, m_rtgiDiffuseRaw, m_rtgiDiffuseRawView, &kSSRClearBlack);
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, m_rtReflectionRaw, m_rtReflectionRawView, &kRTReflectionNoTrace);
-			for (uint32_t i = 0; i < 2u; ++i)
-			{
-				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-				                    rhi::TextureAspect::color, m_rtgiDiffuseHistory[i], m_rtgiDiffuseHistoryView[i],
-				                    &kSSRClearBlack);
-				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-				                    rhi::TextureAspect::color, m_rtReflectionHistory[i], m_rtReflectionHistoryView[i],
-				                    &kSSRClearBlack);
-			}
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, m_rtgiDiffuseResolved, m_rtgiDiffuseResolvedView,
-			                    &kSSRClearBlack);
-			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, m_rtReflectionResolved, m_rtReflectionResolvedView,
-			                    &kRTReflectionNoTrace);
-			const auto executeUpload = [this](std::function<void(rhi::CommandBuffer&)> fn)
-			{
-				executeUploadCommand(std::move(fn));
-			};
-			m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent, rtgiExtent, executeUpload);
-			m_rayScheduler.ensureExtent(m_renderer, rtgiExtent);
-			m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent, executeUpload);
-		};
-
-		// Scale-only change (T1.2): rebuild just the RTGI targets. AO/SSR/shadow keep
-		// their extent, so recreating them here would invalidate barriers already
-		// recorded for the current frame.
-		if (extentUnchanged && !scaleUnchanged && targetsPresent)
-		{
-			// In-flight frames may still sample the old targets; drain before freeing.
-			getRHIDevice().waitIdle();
-			destroyRtgiTargets();
-			createRtgiTargets();
-			m_rtgiAppliedResolutionScale = rtgiScale;
-			m_rtgiTraceExtent = rtgiExtent;
-			return;
-		}
-
-		// Full rebuild: extent changed or first allocation.
-		destroyTarget(m_aoRawImage, m_aoRawView);
-		destroyTarget(m_aoDenoisedImage, m_aoDenoisedView);
-		destroyTarget(m_ssrRawImage, m_ssrRawView);
-		destroyTarget(m_ssrDenoisedImage, m_ssrDenoisedView);
-		destroyTarget(m_shadowAtlasImage, m_shadowAtlasView);
-		destroyRtgiTargets();
-		m_phase7HalfExtent = halfExtent;
-		m_rtgiAppliedResolutionScale = rtgiScale;
-		m_rtgiTraceExtent = rtgiExtent;
-		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, m_aoRawImage, m_aoRawView, &kAOClearWhite);
-		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, m_aoDenoisedImage, m_aoDenoisedView, &kAOClearWhite);
-		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, m_ssrRawImage, m_ssrRawView, &kSSRClearBlack);
-		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, m_ssrDenoisedImage, m_ssrDenoisedView, &kSSRClearBlack);
-		createRtgiTargets();
-		m_temporalSurfaceHistory.resize(sceneExtent, [&](std::function<void(rhi::CommandBuffer&)> fn)
+		const auto upload = [this](std::function<void(rhi::CommandBuffer&)> fn)
 		{
 			executeUploadCommand(std::move(fn));
-		});
-		createImageResource(rhi::TextureFormat::d32Sfloat, m_shadowAtlasExtent,
-		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
-		                    rhi::TextureAspect::depth, m_shadowAtlasImage, m_shadowAtlasView, nullptr);
+		};
+		const auto change = m_targets.resize(getRHIDevice(), sceneExtent, rtgiScale, upload);
+		if (change == PersistentRenderTargets::Change::none) return;
+		m_history.frame.denoise = {};
+		const auto traceExtent = m_targets.rtgiTraceExtent;
+		m_signalReconstruction.ensureScratchExtent(m_renderer, sceneExtent, traceExtent, upload);
+		m_rayScheduler.ensureExtent(m_renderer, traceExtent);
+		m_stochasticDirectLightFeature.ensureExtent(m_renderer, sceneExtent, upload);
+		if (change == PersistentRenderTargets::Change::traceOnly) return;
+		m_history.surface.resize(sceneExtent, upload);
 		syncScreenSpacePassBindings(getCurrentFrameIndexHint());
 		syncShadowAtlasPassBindings(getCurrentFrameIndexHint());
 	}
@@ -15383,7 +15203,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Fall back to the DDGI path when there is no usable RT pipeline/view or the
 		// scene TLAS has not been built (no-RT backend, empty scene).
 		return (getDDGIConfig().rtgiEnabled || isRTGIFurnaceEnabled())
-			&& !m_rtgiPipeline.isNull() && !m_rtgiDiffuseRawView.isNull()
+			&& !m_rtgiPipeline.isNull() && !m_targets.rtgiDiffuseRawView.isNull()
 			&& m_asManager.isValid();
 	}
 
@@ -15544,11 +15364,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::maybeRecordRTGIFurnaceReadback(rhi::CommandBuffer& cmd, uint64_t frameNumber)
 	{
-		if (!isRTGIFurnaceEnabled() || m_rtgiFurnaceDone || m_rtgiDiffuseRaw.isNull())
+		if (!isRTGIFurnaceEnabled() || m_rtgiFurnaceDone || m_targets.rtgiDiffuseRaw.isNull())
 		{
 			return;
 		}
-		const rhi::Extent2D extent = m_rtgiTraceExtent;
+		const rhi::Extent2D extent = m_targets.rtgiTraceExtent;
 		if (extent.width == 0u || extent.height == 0u)
 		{
 			return;
@@ -15580,13 +15400,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			rhi::ComputeEncoder* copy = cmd.beginComputePass();
 			rhi::BufferTextureCopyDesc copyDesc{};
 			copyDesc.buffer = m_rtgiFurnaceReadbackBuffer;
-			copyDesc.texture = m_rtgiDiffuseRaw;
+			copyDesc.texture = m_targets.rtgiDiffuseRaw;
 			copyDesc.width = extent.width;
 			copyDesc.height = extent.height;
 			copy->copyTextureToBuffer(copyDesc);
 			// Always read back the reflection target: normal mode confirms the kernel actually traces
 			// (a >= 0), and the white furnace turns it into an exact check (traced radiance must be 1.0).
-			if (!m_rtReflectionRaw.isNull())
+			if (!m_targets.rtReflectionRaw.isNull())
 			{
 				if (m_rtgiFurnaceReflReadbackBuffer.isNull())
 				{
@@ -15601,7 +15421,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				{
 					rhi::BufferTextureCopyDesc reflCopy{};
 					reflCopy.buffer = m_rtgiFurnaceReflReadbackBuffer;
-					reflCopy.texture = m_rtReflectionRaw;
+					reflCopy.texture = m_targets.rtReflectionRaw;
 					reflCopy.width = extent.width;
 					reflCopy.height = extent.height;
 					copy->copyTextureToBuffer(reflCopy);
@@ -15834,41 +15654,41 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// The AO/SSR denoised images are written by their compute passes (leaving them in General)
 		// and then sampled through the lighting texture array. Registering them here is what lets
 		// PassExecutor emit the General -> ShaderRead transition the array binding requires.
-		if (!m_aoDenoisedImage.isNull())
+		if (!m_targets.aoDenoisedImage.isNull())
 		{
 			m_passExecutor.bindTexture({
 				.handle = kPassAODenoisedHandle,
-				.rhiTexture = m_aoDenoisedImage,
+				.rhiTexture = m_targets.aoDenoisedImage,
 				.aspect = rhi::TextureAspect::color,
 				.initialState = rhi::ResourceState::Undefined,
 				.isSwapchain = false,
 			});
 		}
-		if (!m_ssrRawImage.isNull())
+		if (!m_targets.ssrRawImage.isNull())
 		{
 			m_passExecutor.bindTexture({
 				.handle = kPassSSRRawHandle,
-				.rhiTexture = m_ssrRawImage,
+				.rhiTexture = m_targets.ssrRawImage,
 				.aspect = rhi::TextureAspect::color,
 				.initialState = rhi::ResourceState::Undefined,
 				.isSwapchain = false,
 			});
 		}
-		if (!m_ssrDenoisedImage.isNull())
+		if (!m_targets.ssrDenoisedImage.isNull())
 		{
 			m_passExecutor.bindTexture({
 				.handle = kPassSSRDenoisedHandle,
-				.rhiTexture = m_ssrDenoisedImage,
+				.rhiTexture = m_targets.ssrDenoisedImage,
 				.aspect = rhi::TextureAspect::color,
 				.initialState = rhi::ResourceState::Undefined,
 				.isSwapchain = false,
 			});
 		}
-		if (!m_shadowAtlasImage.isNull())
+		if (!m_targets.shadowAtlasImage.isNull())
 		{
 			m_passExecutor.bindTexture({
 				.handle = kPassGPUDrivenShadowAtlasHandle,
-				.rhiTexture = m_shadowAtlasImage,
+				.rhiTexture = m_targets.shadowAtlasImage,
 				.aspect = rhi::TextureAspect::depth,
 				.initialState = rhi::ResourceState::Undefined,
 				.isSwapchain = false,
@@ -15901,11 +15721,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		static_assert(std::tuple_size_v<decltype(bloomHandles)> == std::tuple_size_v<decltype(bloomImages)>);
 		for (size_t bloomIndex = 0; bloomIndex < bloomHandles.size(); ++bloomIndex)
 		{
+			m_history.bloomResourceStates[bloomIndex].track(bloomImages[bloomIndex]);
 			m_passExecutor.bindTexture({
 				.handle = bloomHandles[bloomIndex],
 				.rhiTexture = bloomImages[bloomIndex],
 				.aspect = rhi::TextureAspect::color,
-				.initialState = m_bloomResourceStates[bloomIndex],
+				.initialState = m_history.bloomResourceStates[bloomIndex].state,
 				.isSwapchain = false,
 			});
 		}
@@ -16019,10 +15840,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{
 				for (uint32_t v = 0; v < 2u; ++v)
 				{
-					m_rtgiSrvTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiSrvLayout, "rtgi-trace-srv");
-					m_rtgiUavTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiUavLayout, "rtgi-trace-uav");
-					m_rtgiSamplerTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiSamplerLayout, "rtgi-trace-smp");
-					m_rtgiCbvTables[f][v] = m_renderer.createPersistentArgumentTable(m_rtgiCbvLayout, "rtgi-trace-cbv");
+					m_rtgiSrvTables[f][v] = createOwnedTable(getRHIDevice(), m_rtgiSrvLayout, "rtgi-trace-srv");
+					m_rtgiUavTables[f][v] = createOwnedTable(getRHIDevice(), m_rtgiUavLayout, "rtgi-trace-uav");
+					m_rtgiSamplerTables[f][v] = createOwnedTable(getRHIDevice(), m_rtgiSamplerLayout, "rtgi-trace-smp");
+					m_rtgiCbvTables[f][v] = createOwnedTable(getRHIDevice(), m_rtgiCbvLayout, "rtgi-trace-cbv");
 				}
 			}
 
@@ -16106,7 +15927,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{
 				const auto destroyTbl = [&](rhi::ArgumentTableHandle& t)
 				{
-					if (!t.isNull()) m_renderer.destroyArgumentTable(t);
+					if (!t.isNull()) getRHIDevice().destroyArgumentTable(t);
 					t = {};
 				};
 				destroyTbl(m_rtgiSrvTables[f][v]);
@@ -16162,13 +15983,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			return;
 		}
 		if (m_frameTargets.surface.sceneDepthView.isNull() || m_frameTargets.surface.gbufferViews[1].isNull()
-			|| m_aoRawView.isNull() || m_aoDenoisedView.isNull())
+			|| m_targets.aoRawView.isNull() || m_targets.aoDenoisedView.isNull())
 		{
 			return;
 		}
 
-		const rhi::TextureViewHandle aoRawView = m_aoRawView;
-		const rhi::TextureViewHandle aoDenoisedView = m_aoDenoisedView;
+		const rhi::TextureViewHandle aoRawView = m_targets.aoRawView;
+		const rhi::TextureViewHandle aoDenoisedView = m_targets.aoDenoisedView;
 
 		// AO trace set: depth + normals sampled, aoRaw storage out.
 		const std::array<rhi::ArgumentWrite, 3> aoWrites{
@@ -16208,19 +16029,19 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// written by the trace dispatch via a storage binding and has no graph dependency, so
 		// it stays in GENERAL layout -- declare readWrite intent like the AO denoiser's aoRaw.
 		if (frameIndex < m_ssrDenoiseArgumentTables.size()
-			&& !m_ssrRawView.isNull() && !m_ssrDenoisedView.isNull())
+			&& !m_targets.ssrRawView.isNull() && !m_targets.ssrDenoisedView.isNull())
 		{
 			const std::array<rhi::ArgumentWrite, 3> ssrDenoiseWrites{
 				{
 					rhi::ArgumentWrite{
-						.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = m_ssrRawView,
+						.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = m_targets.ssrRawView,
 						.accessIntent = rhi::ArgumentAccessIntent::readWrite
 					},
 					rhi::ArgumentWrite{
 						.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.sceneDepthView
 					},
 					rhi::ArgumentWrite{
-						.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = m_ssrDenoisedView
+						.binding = 2, .type = rhi::ArgumentType::storageTexture, .textureView = m_targets.ssrDenoisedView
 					},
 				}
 			};
@@ -16228,7 +16049,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                               static_cast<uint32_t>(ssrDenoiseWrites.size()));
 		}
 
-		m_temporalSurfaceHistory.updateDescriptors(
+		m_history.surface.updateDescriptors(
 			frameIndex, m_frameTargets.surface.sceneDepthView, m_frameTargets.surface.gbufferViews[1]);
 	}
 
@@ -16251,7 +16072,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			                                           : m_frameTargets.surface.sceneColorHdrView;
 		if (historyView.isNull() || m_frameTargets.surface.sceneDepthView.isNull()
 			|| m_frameTargets.surface.gbufferViews[0].isNull() || m_frameTargets.surface.gbufferViews[1].isNull()
-			|| m_ssrRawView.isNull())
+			|| m_targets.ssrRawView.isNull())
 		{
 			return rhi::ArgumentTableHandle{};
 		}
@@ -16269,7 +16090,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					.binding = 3, .type = rhi::ArgumentType::sampledTexture, .textureView = m_frameTargets.surface.gbufferViews[0]
 				},
 				rhi::ArgumentWrite{
-					.binding = 4, .type = rhi::ArgumentType::storageTexture, .textureView = m_ssrRawView
+					.binding = 4, .type = rhi::ArgumentType::storageTexture, .textureView = m_targets.ssrRawView
 				},
 				rhi::ArgumentWrite{
 					.binding = 5, .type = rhi::ArgumentType::uniformBuffer, .buffer = cameraBuffer,
@@ -16310,7 +16131,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& cache.depthView == m_frameTargets.surface.sceneDepthView
 			&& cache.gbufferView0 == m_frameTargets.surface.gbufferViews[0]
 			&& cache.gbufferView1 == m_frameTargets.surface.gbufferViews[1]
-			&& cache.rawView == m_ssrRawView
+			&& cache.rawView == m_targets.ssrRawView
 			&& cache.cameraBuffer == cameraBuffer
 			&& cache.cameraOffset == cameraOffset;
 		if (sameSignature)
@@ -16320,14 +16141,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 		if (!cache.table.isNull())
 		{
-			// The table outlives individual frames (it is persistent and owned by RenderDevice),
+			// The table outlives individual frames (it is persistent and owned by the screen-space module),
 			// so only its descriptors are rewritten. The slot's previous submission has retired,
 			// which is what makes in-place descriptor replacement safe here.
 			m_renderer.updateArgumentTable(cache.table, writes.data(), static_cast<uint32_t>(writes.size()));
 		}
 		else
 		{
-			cache.table = m_renderer.createPersistentArgumentTable(m_ssrLayoutHandle, "gpu-driven-ssr-temp");
+			cache.table = m_screenBindings.persistent(getRHIDevice(), m_ssrLayoutHandle, "gpu-driven-ssr-temp");
 			if (cache.table.isNull())
 			{
 				cache = SsrTempArgumentTable{};
@@ -16339,7 +16160,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		cache.depthView = m_frameTargets.surface.sceneDepthView;
 		cache.gbufferView0 = m_frameTargets.surface.gbufferViews[0];
 		cache.gbufferView1 = m_frameTargets.surface.gbufferViews[1];
-		cache.rawView = m_ssrRawView;
+		cache.rawView = m_targets.ssrRawView;
 		cache.cameraBuffer = cameraBuffer;
 		cache.cameraOffset = cameraOffset;
 		return cache.table;
@@ -16568,7 +16389,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			{
 				requestedScale = std::strtof(scaleEnv, nullptr);
 			}
-			if (m_rtgiAppliedResolutionScale != std::clamp(requestedScale, 0.5f, 1.0f))
+			if (m_targets.rtgiAppliedResolutionScale != std::clamp(requestedScale, 0.5f, 1.0f))
 			{
 				resizePhase7Resources();
 			}
@@ -16723,11 +16544,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// phase7Info.z: RTGI debug view selector.
 		// phase7Info.w: 2.B Stochastic RT Direct Lighting active (bypasses CSM + point-light loop).
 		const bool gtaoActive = !isRTGIEnabled() && !isRTAOActive()
-			&& params.debugOptions.enableAO && !m_aoDenoisedView.isNull()
+			&& params.debugOptions.enableAO && !m_targets.aoDenoisedView.isNull()
 			&& !m_gtaoPipelineHandle.isNull() && !m_aoDenoisePipelineHandle.isNull();
 		const bool aoActive = isRTAOActive() || gtaoActive;
 		const bool ssrActive = !isRTGIEnabled()
-			&& params.debugOptions.enableSSR && !m_ssrRawView.isNull()
+			&& params.debugOptions.enableSSR && !m_targets.ssrRawView.isNull()
 			&& !m_ssrTracePipelineHandle.isNull() && !m_ssrDenoisePipelineHandle.isNull();
 		lightingUniforms.light.phase7Info =
 			glm::vec4(aoActive ? 1.0f : 0.0f,
@@ -16757,7 +16578,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		const float rtgiFlag = isRTGIEnabled() ? 1.0f : 0.0f;
 		lightingUniforms.light.ddgiParams2 = glm::vec4(0.0f, flaxGIDebugMode, flaxGIDebugScale, rtgiFlag);
 		const FlaxGIOutputSnapshot flaxOutput = m_flaxDDGIPass != nullptr
-			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions, m_temporalFrameCounter)
+			? m_flaxDDGIPass->getLightingOutputSnapshot(params.debugOptions, m_history.frame.temporalFrameCounter)
 			: FlaxGIOutputSnapshot{};
 		const bool flaxTexturesReady = isDDGIProbeDataPathEnabled() && m_flaxDDGIPass != nullptr
 			&& m_flaxDDGIPass->isReady() && flaxOutput.isValid()
@@ -16895,16 +16716,16 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		texViews[kGPUDrivenLightPassIBLEnvironmentIndex] = viewOr(m_iblEnvironmentView, fallbackColor);
 		texViews[kGPUDrivenLightPassAOIndex] = isRTAOActive()
 			? viewOr(m_stochasticDirectLightFeature.getRTAOResolvedView(), fallbackDepth)
-			: viewOr(m_aoDenoisedView, fallbackDepth);
-		texViews[kGPUDrivenLightPassSSRIndex] = viewOr(m_ssrDenoisedView, fallbackColor);
+			: viewOr(m_targets.aoDenoisedView, fallbackDepth);
+		texViews[kGPUDrivenLightPassSSRIndex] = viewOr(m_targets.ssrDenoisedView, fallbackColor);
 		// T5.1: lighting samples the batch-6 denoised resolved targets.
-		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_rtgiDiffuseResolvedView, fallbackColor);
-		texViews[kGPUDrivenLightPassRTReflectionIndex] = viewOr(m_rtReflectionResolvedView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTGIIrradianceIndex] = viewOr(m_targets.rtgiDiffuseResolvedView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTReflectionIndex] = viewOr(m_targets.rtReflectionResolvedView, fallbackColor);
 		// T6.3 debug views: raw diffuse / raw reflection / latest temporal history.
-		texViews[kGPUDrivenLightPassRTGIDiffuseRawIndex] = viewOr(m_rtgiDiffuseRawView, fallbackColor);
-		texViews[kGPUDrivenLightPassRTReflectionRawIndex] = viewOr(m_rtReflectionRawView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTGIDiffuseRawIndex] = viewOr(m_targets.rtgiDiffuseRawView, fallbackColor);
+		texViews[kGPUDrivenLightPassRTReflectionRawIndex] = viewOr(m_targets.rtReflectionRawView, fallbackColor);
 		texViews[kGPUDrivenLightPassRTGIHistoryIndex] = viewOr(
-			m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)],
+			m_targets.rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)],
 			fallbackColor);
 		// Phase 3C: 2.B Stochastic RT Direct Lighting resolved targets.
 		texViews[kGPUDrivenLightPassRTDirectDiffuseIndex] = viewOr(
@@ -16986,23 +16807,23 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		{
 			writes[kGPUDrivenLightPassFlaxProbesIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtgiDiffuseResolvedView.isNull())
+		if (!m_targets.rtgiDiffuseResolvedView.isNull())
 		{
 			writes[kGPUDrivenLightPassRTGIIrradianceIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtReflectionResolvedView.isNull())
+		if (!m_targets.rtReflectionResolvedView.isNull())
 		{
 			writes[kGPUDrivenLightPassRTReflectionIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtgiDiffuseRawView.isNull())
+		if (!m_targets.rtgiDiffuseRawView.isNull())
 		{
 			writes[kGPUDrivenLightPassRTGIDiffuseRawIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtReflectionRawView.isNull())
+		if (!m_targets.rtReflectionRawView.isNull())
 		{
 			writes[kGPUDrivenLightPassRTReflectionRawIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
-		if (!m_rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)].isNull())
+		if (!m_targets.rtgiDiffuseHistoryView[static_cast<uint32_t>((getTemporalFrameCounter() & 1u) ^ 1u)].isNull())
 		{
 			writes[kGPUDrivenLightPassRTGIHistoryIndex].accessIntent = rhi::ArgumentAccessIntent::readWrite;
 		}
@@ -17487,7 +17308,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 
 	void GPUDrivenRenderer::markTAAResolveHistoryWrittenThisFrame()
 	{
-		m_taaHistoryWrittenThisFrame = true;
+		m_history.frame.taaHistoryWrittenThisFrame = true;
 		syncPostProcessTemporalBindings();
 	}
 
@@ -17696,8 +17517,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			.signalReconstruction = &m_signalReconstruction,
 			.renderDevice = &m_renderer,
 			.traceExtent = getRTGITraceExtent(),
-			.prevDepthView = m_temporalSurfaceHistory.getPrevDepthView(),
-			.prevNormalView = m_temporalSurfaceHistory.getPrevNormalView(),
+			.prevDepthView = m_history.surface.getPrevDepthView(),
+			.prevNormalView = m_history.surface.getPrevNormalView(),
 			.diffuseRawView = getRTGIView(),
 			.diffuseRawImage = getRTGIDiffuseRawImage(),
 			.diffuseHistoryViews = {getRTGIHistoryView(0), getRTGIHistoryView(1)},
@@ -17711,6 +17532,8 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			.reflectionResolvedView = getRTReflectionResolvedView(),
 			.reflectionResolvedImage = getRTReflectionResolvedImage(),
 			.lightContentKey = getLightContentKey(),
+			.previous = m_history.frame.denoise,
+			.recorded = &m_history.recordedDenoise,
 		});
 	}
 
@@ -17774,7 +17597,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_passBindings.sceneExtent = getSceneExtent();
 		m_passBindings.displayExtent = getDisplayExtent();
 		m_passBindings.screenColorDepthTargets = getScreenColorDepthTargets();
-		m_passBindings.temporalFrameCounter = m_temporalFrameCounter;
+		m_passBindings.temporalFrameCounter = m_history.frame.temporalFrameCounter;
 		syncDepthPrepassBindings(frameIndex);
 		syncVisibilitySortPassBindings(frameIndex);
 		syncGBufferPassBindings(frameIndex);
@@ -18223,7 +18046,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				{1, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageBuffer, 1},
 			}
 		};
-		m_visibilitySortArgumentLayout = m_renderer.createArgumentLayout(
+		m_visibilitySortArgumentLayout = m_sortBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{.entries = sortEntries.data(), .entryCount = static_cast<uint32_t>(sortEntries.size())});
 
 #ifdef USE_SLANG
@@ -18261,7 +18084,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				{2, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageBuffer, 1},
 			}
 		};
-		m_visibilitySortKeygenArgumentLayout = m_renderer.createArgumentLayout(
+		m_visibilitySortKeygenArgumentLayout = m_sortBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = keygenEntries.data(), .entryCount = static_cast<uint32_t>(keygenEntries.size())
 			});
@@ -18298,13 +18121,13 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 #endif
 
 		m_visibilitySortFrames.resize(frameCount);
-		m_ssrTempArgumentTables.resize(frameCount);
+
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
 			m_visibilitySortFrames[frameIndex].argumentTable =
-				m_renderer.createPersistentArgumentTable(m_visibilitySortArgumentLayout, "gpu-driven-visibility-sort");
+				m_sortBindings.persistent(getRHIDevice(), m_visibilitySortArgumentLayout, "gpu-driven-visibility-sort");
 			m_visibilitySortFrames[frameIndex].keygenArgumentTable =
-				m_renderer.createPersistentArgumentTable(m_visibilitySortKeygenArgumentLayout,
+				m_sortBindings.persistent(getRHIDevice(), m_visibilitySortKeygenArgumentLayout,
 				                                         "gpu-driven-visibility-sort-keygen");
 		}
 		syncVisibilitySortPassBindings(getCurrentFrameIndexHint());
@@ -18320,7 +18143,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				getRHIDevice().destroyBuffer(frameResources.uploadValueBuffer);
 			if (!frameResources.keyBuffer.isNull()) getRHIDevice().destroyBuffer(frameResources.keyBuffer);
 			if (!frameResources.valueBuffer.isNull()) getRHIDevice().destroyBuffer(frameResources.valueBuffer);
-			frameResources = {}; // owned ArgumentTable freed by RenderDevice::destroyArgumentTablesAndLayouts
+			frameResources = {};
 		}
 		m_visibilitySortFrames.clear();
 
@@ -18329,6 +18152,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		m_visibilitySortArgumentLayout = {};
 		getRHIDevice().destroyPipeline(m_visibilitySortKeygenPipelineHandle);
 		m_visibilitySortKeygenPipelineHandle = {};
+		m_sortBindings.shutdown(getRHIDevice());
 		m_visibilitySortKeygenArgumentLayout = {};
 		syncVisibilitySortPassBindings(getCurrentFrameIndexHint());
 	}
@@ -18353,7 +18177,7 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 				{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageBuffer, 1},
 			}
 		};
-		m_transparentVisibilityPatchArgumentLayout = m_renderer.createArgumentLayout(
+		m_transparentVisibilityPatchArgumentLayout = m_patchBindings.layout(getRHIDevice(),
 			ArgumentLayoutDesc{
 				.entries = patchEntries.data(), .entryCount = static_cast<uint32_t>(patchEntries.size())
 			});
@@ -18390,10 +18214,10 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
 			m_transparentVisibilityPatchFrames[frameIndex].argumentTables[0] =
-				m_renderer.createPersistentArgumentTable(m_transparentVisibilityPatchArgumentLayout,
+				m_patchBindings.persistent(getRHIDevice(), m_transparentVisibilityPatchArgumentLayout,
 				                                         "transparent-visibility-patch-gbuffer");
 			m_transparentVisibilityPatchFrames[frameIndex].argumentTables[1] =
-				m_renderer.createPersistentArgumentTable(m_transparentVisibilityPatchArgumentLayout,
+				m_patchBindings.persistent(getRHIDevice(), m_transparentVisibilityPatchArgumentLayout,
 				                                         "transparent-visibility-patch-forward");
 		}
 	}
@@ -18407,12 +18231,12 @@ const shaderio::LightCoarseCullingUniforms coarseUniforms{
 			if (!frameResources.prefixBuffers[1].isNull())
 				getRHIDevice().destroyBuffer(frameResources.prefixBuffers[1]);
 			frameResources = {};
-			// owned ArgumentTables/layout are freed by RenderDevice::destroyArgumentTablesAndLayouts
 		}
 		m_transparentVisibilityPatchFrames.clear();
 
 		getRHIDevice().destroyPipeline(m_transparentVisibilityPatchPipelineHandle);
 		m_transparentVisibilityPatchPipelineHandle = {};
+		m_patchBindings.shutdown(getRHIDevice());
 
 		m_transparentVisibilityPatchArgumentLayout = {};
 	}

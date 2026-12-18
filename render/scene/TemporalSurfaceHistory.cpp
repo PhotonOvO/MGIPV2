@@ -118,7 +118,7 @@ namespace demo
 			m_prevNormalImage = {};
 		}
 		m_extent = {};
-		m_valid = false;
+		invalidate();
 	}
 
 	void TemporalSurfaceHistory::shutdown()
@@ -260,7 +260,7 @@ namespace demo
 				cmd.resourceBarrier(waw, {});
 			});
 		}
-		m_valid = false;
+		invalidate();
 	}
 
 	void TemporalSurfaceHistory::updateDescriptors(uint32_t frameIndex,
@@ -324,6 +324,6 @@ namespace demo
 		cmd.barrier(rhi::StageFlags::compute,
 		            rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
 		            rhi::HazardFlags::textureWrites);
-		m_valid = true;
+		m_recorded = true;
 	}
 } // namespace demo

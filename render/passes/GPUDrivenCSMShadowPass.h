@@ -10,6 +10,16 @@ namespace demo
 {
 	class GPUDrivenCSMShadowPass final : public RenderPassNode
 	{
+	private:
+		const VisibilityFrameData* m_visibility{};
+		const FeatureSchedule* m_rtSchedule{};
+	public:
+		void setFrameInputs(const VisibilityFrameData* visibility, const FeatureSchedule* rtSchedule) noexcept
+		{
+			m_visibility = visibility;
+			m_rtSchedule = rtSchedule;
+		}
+
 	public:
 		using Bindings = CSMShadowPassView;
 

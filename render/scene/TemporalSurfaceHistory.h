@@ -27,7 +27,9 @@ namespace demo
 
 		void resize(rhi::Extent2D extent,
 		            const std::function<void(std::function<void(rhi::CommandBuffer&)>)>& executeUpload);
-		void invalidate() noexcept { m_valid = false; }
+		void invalidate() noexcept { m_valid = false; m_recorded = false; }
+		void abandonCapture() noexcept { m_recorded = false; }
+		void commitCapture() noexcept { m_valid = m_recorded; m_recorded = false; }
 
 		void updateDescriptors(uint32_t frameIndex,
 		                       rhi::TextureViewHandle currDepthView,
@@ -64,5 +66,6 @@ namespace demo
 		rhi::PipelineHandle m_capturePipeline{};
 		rhi::ShaderLibraryHandle m_captureShaderLibrary{};
 		bool m_valid{false};
+		bool m_recorded{false};
 	};
 } // namespace demo

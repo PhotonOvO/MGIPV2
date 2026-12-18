@@ -1,9 +1,10 @@
 #pragma once
+#include "../rhi/RHICapabilities.h"
 
 #include "../common/Handles.h"
-#include "PipelineResources.h"
+#include "RendererPipelines.h"
 #include "../common/AtomicSharedPtr.h"
-#include "ArgumentTables.h"
+#include "ArgumentTableOwner.h"
 #include "scene/MeshRecord.h"
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
@@ -167,7 +168,7 @@ namespace demo
 
 		// Read-only borrowed CSM shadow snapshot supplied by the renderer (GPUDrivenRenderer)
 		// for LightParams packing, shadow pipeline depth format, and static pass texture binding.
-		// Validity: populated during renderer init before buildPipelineResources() and refreshed
+		// Validity: populated during renderer init before prepareRasterBindings() and refreshed
 		// on every frame-slot preparation; cleared before CSM teardown and device shutdown.
 		struct ShadowLightingSnapshot
 		{
@@ -187,9 +188,7 @@ namespace demo
 			m_shadowLightingSnapshot = {};
 		}
 
-		// A109: construct externalized pipeline handles and borrowed argument layouts into
-		// caller-owned PipelineResources (caller destroys them before RenderDevice::shutdown).
-		void buildPipelineResources(PipelineResources& outPipelines);
+		[[nodiscard]] RasterPipelineInputs prepareRasterBindings();
 
 		void updateGPUCullingDepthPyramidArgumentTable(uint32_t frameIndex,
 		                                               const rhi::TextureViewHandle* mipViews,
@@ -230,14 +229,7 @@ namespace demo
 		[[nodiscard]] uint32_t getPreviousGPUCullingObjectCount(uint32_t currentFrameIndex,
 		                                                        const SceneUploadResult* gltfModel) const;
 
-		[[nodiscard]] uint32_t getGPUCullingIndirectCommandStride() const
-		{
-			const uint32_t drawArgumentSize =
-				static_cast<uint32_t>(sizeof(shaderio::GPUCullIndirectCommand));
-			return m_backend == rhi::BackendType::d3d12
-				       ? drawArgumentSize + static_cast<uint32_t>(sizeof(uint32_t))
-				       : drawArgumentSize;
-		}
+		[[nodiscard]] uint32_t getGPUCullingIndirectCommandStride() const;
 
 		[[nodiscard]] uint32_t getCurrentFrameIndexHint() const;
 		[[nodiscard]] const shaderio::GPUCullStats& getLastGPUCullingStats() const
@@ -333,10 +325,6 @@ namespace demo
 		void uploadDepthMDIDrawDataRange(uint32_t frameIndex, uint32_t firstDrawIndex,
 		                                 std::span<const shaderio::DrawUniforms> drawData);
 
-		// Argument table creation.
-		rhi::ArgumentLayoutHandle createArgumentLayout(const ArgumentLayoutDesc& desc);
-		void destroyArgumentTable(rhi::ArgumentTableHandle handle);
-		rhi::ArgumentTableHandle createPersistentArgumentTable(rhi::ArgumentLayoutHandle layout, const char* debugName);
 		void updateArgumentTable(rhi::ArgumentTableHandle handle,
 		                         const rhi::ArgumentWrite* writes,
 		                         uint32_t writeCount) const;
@@ -664,8 +652,6 @@ namespace demo
 		struct DeviceLifetimeResources
 		{
 			// All device-created argument tables, including non-material passes.
-			std::vector<rhi::ArgumentTableHandle> ownedArgumentTables;
-			std::vector<rhi::ArgumentLayoutHandle> ownedArgumentLayouts;
 			TextureHandle viewportTextureHandle{};
 			std::vector<rhi::BufferHandle> rhiStagingBuffers;
 			upload::StaticBufferUploadPolicy staticBufferUploadPolicy{};
@@ -678,14 +664,6 @@ namespace demo
 			rhi::BufferHandle pointsBuffer;
 			// descriptorPool removed (D-05): ArgumentTable backend lazy-pool now handles all
 			// descriptor set allocation; renderer main path no longer holds backend descriptor pool.
-			rhi::TextureFormat iblEnvironmentFormat{rhi::TextureFormat::undefined};
-			rhi::Extent2D iblEnvironmentExtent{};
-			uint32_t iblEnvironmentMipCount{0};
-			uint64_t iblEnvironmentEstimatedBytes{0};
-			bool iblEnvironmentLoaded{false};
-			bool iblUsingFallback{true};
-			std::string iblEnvironmentPath;
-			std::string iblEnvironmentStatus{"Not initialized"};
 			std::vector<rhi::ArgumentTableHandle> gpuCullingArgumentTables;
 			std::vector<rhi::ArgumentTableHandle> shadowCullingArgumentTables;
 		};
@@ -773,7 +751,7 @@ namespace demo
 				// Argument tables created via createTemporaryArgumentTable during this frame index's
 				// recording. Recycled (destroyed) the next time this frame index comes around,
 				// after its fence has been waited on, so the descriptor sets are safely idle.
-				std::vector<rhi::ArgumentTableHandle> transientArgumentTables;
+				ArgumentTableOwner temporaryBindings;
 			};
 
 			std::vector<FrameUserData> frameUserData;
@@ -838,7 +816,6 @@ namespace demo
 		AtomicSharedPtr<SceneTransactionResources> m_sceneTransactionResources;
 		std::atomic<uint64_t> m_sceneTransactionPublishedGeneration{0u};
 		AtomicSharedPtr<SceneTransactionResources> m_sceneTransactionFrameResources;
-		rhi::SubmissionToken m_lastSubmittedFrameToken{};
 		[[nodiscard]] std::shared_ptr<SceneTransactionResources>
 			loadPublishedSceneTransactionResources() const noexcept;
 		void acquireSceneTransactionFrameResources(
@@ -858,6 +835,7 @@ namespace demo
 		[[nodiscard]] PreparedFrameRecording prepareFrameRecording(const FrameContext& frame,
 		                                                           const RenderParams& params);
 		void endFrame(FrameContext& frame);
+		void presentFrame();
 		void resetRecordingStats(uint32_t slot, uint64_t frameNumber) noexcept
 		{
 			m_recordingStats = {.slot = slot, .frameNumber = frameNumber};
@@ -880,8 +858,6 @@ namespace demo
 		void updateLightingUniformBuffer(const FrameContext& frame, const shaderio::LightingUniforms& lightingUniforms);
 		void updateLightCullingUniformBuffer(const FrameContext& frame,
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
-		void createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines);
-		void createPrebuiltComputePipelineVariant(PipelineResources& outPipelines);
 		void createSceneTargets(rhi::CommandBuffer& cmd);
 		void updateSceneTargets(rhi::CommandBuffer& cmd, rhi::Extent2D size, float renderScale);
 		void publishSceneTargets();
@@ -890,7 +866,6 @@ namespace demo
 		void destroySceneLightBuffers();
 		void createGPUCullingResources();
 		void updateGPUCullingArgumentTable(uint32_t frameIndex);
-		void createGPUCullingPipeline(PipelineResources& outPipelines);
 		void waitForAllFrameSlots();
 		void ensureGPUCullingBuffers(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredMeshCount);
 		void updateGPUCullingBuffers(const FrameContext& frame, const RenderParams& params);
@@ -900,7 +875,6 @@ namespace demo
 		void updateMdiDrawDataArgumentTable(uint32_t frameIndex);
 		void updateGBufferMdiDrawDataArgumentTable(uint32_t frameIndex);
 		void updateDepthMdiDrawDataArgumentTable(uint32_t frameIndex);
-		void createShadowCullingPipeline(PipelineResources& outPipelines);
 		void ensureShadowCullingBuffers(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredMeshCount);
 		void ensureMdiDrawDataBuffer(PerFrameResources::FrameUserData& frameUserData, uint32_t requiredDrawCount);
 		void ensureGBufferMdiDrawDataBuffer(PerFrameResources::FrameUserData& frameUserData,
@@ -914,8 +888,6 @@ namespace demo
 		void updateGraphicsArgumentTables();
 		void syncMaterialArgumentTable(const FrameContext& frame);
 		void flushPendingUploadCommands(bool waitForCompletion);
-		void createIBLResources(rhi::CommandBuffer& cmd);
-		void destroyIBLResources();
 		void destroyArgumentTablesAndLayouts();
 		// Owning RHI handle pair produced by uploadRawRgba8Image.
 		struct UploadedImageHandles
@@ -930,11 +902,6 @@ namespace demo
 		                                        uint32_t width,
 		                                        uint32_t height,
 		                                        const char* debugName);
-		// Build an ArgumentTable from a layout, track it for teardown, and return the handle.
-		rhi::ArgumentTableHandle createArgumentTable(ArgumentTableDesc desc);
-		rhi::ArgumentLayoutHandle createArgumentLayoutFromBindings(std::span<const rhi::ArgumentBinding> bindings,
-		                                                           const char* debugName);
-		// destroyArgumentTable is provided by public RHI interface
 		static std::optional<uint32_t> mapSetSlotToLegacyShaderSet(ArgumentSlot slot);
 		[[nodiscard]] Aabb computeSceneBounds(const SceneUploadResult* gltfModel,
 		                                      const GPUDrivenSceneView* gpuDrivenSceneView) const;
@@ -963,6 +930,7 @@ namespace demo
 		};
 
 		GPURuntime m_runtime; // Must outlive presentation and renderer resources.
+		rhi::IndirectExecution m_indirectExecution{};
 		DeviceLifetimeResources m_device;
 		rhi::BackendType m_backend{rhi::defaultBackend()};
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
@@ -975,6 +943,8 @@ namespace demo
 		// True when initHeadless() ran: no Surface, Swapchain or ImGui exists.
 		bool m_headless{false};
 		float m_sceneRenderScale{1.0f};
+		ArgumentTableOwner m_cullingBindings;
+		ArgumentTableOwner m_rasterBindings;
 		PerFrameResources m_perFrame;
 		PerDrawData m_perDraw;
 		std::unique_ptr<SceneAssetResources> m_sceneAssets;

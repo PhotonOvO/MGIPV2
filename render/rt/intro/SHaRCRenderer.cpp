@@ -142,9 +142,9 @@ namespace demo
 
 		for (uint32_t i = 0u; i < kFrameSlots; ++i)
 		{
-			m_updateSrvTables[i] = renderDevice.createPersistentArgumentTable(m_updateSrvLayout, "sharc-upd-srv");
-			m_updateUavTables[i] = renderDevice.createPersistentArgumentTable(m_updateUavLayout, "sharc-upd-uav");
-			m_updateSmpTables[i] = renderDevice.createPersistentArgumentTable(m_updateSmpLayout, "sharc-upd-smp");
+			m_updateSrvTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_updateSrvLayout, "sharc-upd-srv");
+			m_updateUavTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_updateUavLayout, "sharc-upd-uav");
+			m_updateSmpTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_updateSmpLayout, "sharc-upd-smp");
 			if (m_updateSrvTables[i].isNull() || m_updateUavTables[i].isNull()
 			    || m_updateSmpTables[i].isNull())
 			{
@@ -212,7 +212,7 @@ namespace demo
 			shutdown(renderDevice);
 			return false;
 		}
-		m_resolveTable = renderDevice.createPersistentArgumentTable(m_resolveLayout, "sharc-resolve");
+		m_resolveTable = createOwnedTable(renderDevice.getRHIDevice(), m_resolveLayout, "sharc-resolve");
 		if (m_resolveTable.isNull())
 		{
 			shutdown(renderDevice);
@@ -297,7 +297,7 @@ namespace demo
 		auto destroyBuf = [&](rhi::BufferHandle& h) { if (!h.isNull()) { device.destroyBuffer(h); h = {}; } };
 		auto destroyPipe = [&](rhi::PipelineHandle& h) { if (!h.isNull()) { device.destroyPipeline(h); h = {}; } };
 		auto destroyLayout = [&](rhi::ArgumentLayoutHandle& h) { if (!h.isNull()) { device.destroyArgumentLayout(h); h = {}; } };
-		auto destroyTable = [&](rhi::ArgumentTableHandle& h) { if (!h.isNull()) { renderDevice.destroyArgumentTable(h); h = {}; } };
+		auto destroyTable = [&](rhi::ArgumentTableHandle& h) { if (!h.isNull()) { renderDevice.getRHIDevice().destroyArgumentTable(h); h = {}; } };
 
 		destroyPipe(m_updatePipeline);
 		destroyPipe(m_resolvePipeline);

@@ -221,16 +221,16 @@ namespace demo
 
 		for (uint32_t i = 0; i < kFrameSlots; ++i)
 		{
-			m_directSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rt-direct-srv");
-			m_directUavTables[i] = renderDevice.createPersistentArgumentTable(m_directUavLayout, "rt-direct-uav");
-			m_directSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rt-direct-smp");
-			m_directCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rt-direct-cbv");
-			m_restirUavTables[i] = renderDevice.createPersistentArgumentTable(m_restirUavLayout, "rt-restir-uav");
-			m_restirSpatialUavTables[i] = renderDevice.createPersistentArgumentTable(m_restirUavLayout, "rt-restir-spatial-uav");
-			m_rtaoSrvTables[i] = renderDevice.createPersistentArgumentTable(m_srvLayout, "rtao-srv");
-			m_rtaoUavTables[i] = renderDevice.createPersistentArgumentTable(m_rtaoUavLayout, "rtao-uav");
-			m_rtaoSmpTables[i] = renderDevice.createPersistentArgumentTable(m_samplerLayout, "rtao-smp");
-			m_rtaoCbvTables[i] = renderDevice.createPersistentArgumentTable(m_cbvLayout, "rtao-cbv");
+			m_directSrvTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_srvLayout, "rt-direct-srv");
+			m_directUavTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_directUavLayout, "rt-direct-uav");
+			m_directSmpTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_samplerLayout, "rt-direct-smp");
+			m_directCbvTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_cbvLayout, "rt-direct-cbv");
+			m_restirUavTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_restirUavLayout, "rt-restir-uav");
+			m_restirSpatialUavTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_restirUavLayout, "rt-restir-spatial-uav");
+			m_rtaoSrvTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_srvLayout, "rtao-srv");
+			m_rtaoUavTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_rtaoUavLayout, "rtao-uav");
+			m_rtaoSmpTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_samplerLayout, "rtao-smp");
+			m_rtaoCbvTables[i] = createOwnedTable(renderDevice.getRHIDevice(), m_cbvLayout, "rtao-cbv");
 		}
 
 #if defined(DEMO_HAS_RT_DIRECT_LIGHT_KERNEL) && DEMO_HAS_RT_DIRECT_LIGHT_KERNEL
@@ -479,7 +479,7 @@ namespace demo
 		{
 			const auto destroyTbl = [&](rhi::ArgumentTableHandle& t)
 			{
-				if (!t.isNull()) renderDevice.destroyArgumentTable(t);
+				if (!t.isNull()) renderDevice.getRHIDevice().destroyArgumentTable(t);
 				t = {};
 			};
 			destroyTbl(m_directSrvTables[i]);
@@ -986,14 +986,14 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> StochasticDirectLightPass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 4> deps = {
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 		};
 		return {deps.data(), static_cast<uint32_t>(deps.size())};
 	}
@@ -1007,14 +1007,14 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> RTAOPass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 4> deps = {
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 		};
 		return {deps.data(), static_cast<uint32_t>(deps.size())};
 	}

@@ -288,6 +288,9 @@ void MetalDevice::init(const DeviceCreateInfo& createInfo)
       .explicitResidency = ExplicitResidencyLevel::managed,
       .pipelineCompiler = true,
       .multiQueue = true,
+      .indirect = (m_indexedIndirectUInt32Pipeline && m_indexedIndirectUInt16Pipeline)
+        ? IndirectExecution{IndexedIndirectLayout::indexed, true, true, ~0u}
+        : IndirectExecution{},
     };
     const RHICapabilityError capabilityError =
       evaluateCapabilityRequirements(m_capabilities,

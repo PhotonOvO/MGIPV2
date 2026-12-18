@@ -775,6 +775,7 @@ public:
           glm::clamp(direction.y, -1.0f, 1.0f)));
       camera.setYawPitch(yaw, pitch);
       camera.update();
+      ++m_cameraCutSerial;
       m_moveSpeed = static_cast<float>(effect.navigationSpeed);
       m_editorViewRevision = effect.nextViewRevision;
       m_editorLastViewMatrix = camera.getViewMatrix();
@@ -2405,6 +2406,7 @@ private:
         // publication. Legacy GltfUploadResult ownership is Android-only.
         frameParams.gltfModel      = nullptr;
         frameParams.cameraUniforms = &m_cameraUniforms;
+        frameParams.cameraCutSerial = m_cameraCutSerial;
         if(const char* smoke = std::getenv("MGIP_DEBUG_DRAW_SMOKE");
            isAutomationEnabled() && smoke != nullptr)
         {
@@ -2971,6 +2973,7 @@ private:
       m_camera.update();
       refreshActiveCameraUniforms();
       m_observerCameraActive = false;
+      ++m_cameraCutSerial;
       LOGI("[DEBUG] Observer Camera DETACHED (restored main camera)");
     }
   }
@@ -2979,6 +2982,7 @@ private:
     if(m_observerCameraActive)
     {
       m_observerCameraActive = false;
+      ++m_cameraCutSerial;
       LOGI("[DEBUG] Main camera snapped to observer position");
     }
   }
@@ -3060,6 +3064,7 @@ private:
   float m_rotateSpeed{0.1f};     // Mouse sensitivity
   bool m_cursorCaptured{false};  // Mouse capture state
   glm::vec2 m_lastMousePos{0.0f};
+  uint64_t m_cameraCutSerial{0};
   shaderio::CameraUniforms m_cameraUniforms;  // Camera data for rendering
 
   // Fullscreen state
@@ -8116,6 +8121,7 @@ inline demo::editor::ui::RuntimeActionResult MinimalLatestApp::handleEditorCamer
           false, ProjectionRefresh::none, "The document camera is not in the active projection"};
     }
 
+    ++m_cameraCutSerial;
     m_editorDocumentCameraIndex = cameraIndex;
     m_editorForceFreeCamera = false;
     resetSceneCameraNavigation();

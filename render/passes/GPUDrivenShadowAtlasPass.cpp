@@ -25,8 +25,8 @@ namespace demo
 		static const std::array<PassResourceDependency, 1> dependencies = {
 			PassResourceDependency::texture(kPassGPUDrivenShadowAtlasHandle,
 			                                ResourceAccess::write,
-			                                rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::DepthStencilAttachment),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::DepthStencilAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -43,7 +43,7 @@ namespace demo
 		};
 
 		// Schedule-driven substitute suppression (T022).
-		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
+		if (m_rtSchedule != nullptr && m_rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
 			setAllocatedTiles(0u);
 			if (view.substituteCounters != nullptr)
@@ -200,6 +200,7 @@ namespace demo
 
 		context.commandBuffer->endEncoding();
 		setAllocatedTiles(cascadeCount);
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

@@ -18,16 +18,23 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> RTGIDenoisePass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 4> dependencies = {
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
+	}
+
+	bool RTGIDenoisePass::shouldRecord(const PassContext& context) const
+	{
+		return context.commandBuffer && context.params && context.params->frameTargets
+			&& context.passBindings && context.transientAllocator && m_rtSchedule
+			&& m_rtSchedule->contains(RTFeatureId::GlobalIllumination);
 	}
 
 	void RTGIDenoisePass::execute(const PassContext& context) const
@@ -36,14 +43,14 @@ namespace demo
 		if (view.config == nullptr || view.signalReconstruction == nullptr || view.renderDevice == nullptr
 			|| context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
-			|| context.rtSchedule == nullptr
-			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination)
+			|| m_rtSchedule == nullptr
+			|| !m_rtSchedule->contains(RTFeatureId::GlobalIllumination)
 			|| context.passBindings == nullptr)
 		{
 			return;
 		}
 
-		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
+		const bool furnaceEnabled = m_rtSchedule->furnaceMode != RTFurnaceMode::Off;
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		if (frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull())
 		{
@@ -82,8 +89,8 @@ namespace demo
 		// (measured: +50% over the converged off state 44 frames after switch-off; see
 		// verification.md, RTGI quality item 1 bullet 4).
 		const uint64_t lightKey = view.lightContentKey;
-		base.resetHistory = (lightKey != m_previousLightKey);
-		m_previousLightKey = lightKey;
+		base.resetHistory = lightKey != view.previous.lightKey;
+		DenoiseHistoryWrites writes{.lightKey = lightKey};
 
 		// 1. Diffuse RTGI (ReBLUR fast/slow dual-history anti-lag + variance-guided tangent-plane A-Trous;
 		// furnace mode disables variance clamp & anti-lag so white-furnace integration stays exact).
@@ -91,6 +98,7 @@ namespace demo
 			const bool furnaceActive = furnaceEnabled;
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::DiffuseGI;
+			req.resetHistory |= !view.previous.diffuse;
 			req.rawView = view.diffuseRawView;
 			req.rawImage = view.diffuseRawImage;
 			req.historyReadView = view.diffuseHistoryViews[readIdx];
@@ -104,7 +112,7 @@ namespace demo
 			req.variancePhiL = furnaceActive ? 0.0f : 4.0f;
 			req.hitDistAdaptiveStrength = furnaceActive ? 0.0f : 1.0f;
 			req.roughnessEdgeWeight = 0.0f;
-			view.signalReconstruction->execute(*view.renderDevice, context, req);
+			writes.diffuse = view.signalReconstruction->execute(*view.renderDevice, context, req);
 		}
 
 		// 2. Specular RT Reflection (parallax-aware reprojection + fast/slow anti-lag +
@@ -113,6 +121,7 @@ namespace demo
 		{
 			SignalReconstruction::DenoiseRequest req = base;
 			req.kind = SignalReconstruction::SignalKind::SpecularReflection;
+			req.resetHistory |= !view.previous.reflection;
 			req.rawView = view.reflectionRawView;
 			req.rawImage = view.reflectionRawImage;
 			req.historyReadView = view.reflectionHistoryViews[readIdx];
@@ -141,9 +150,11 @@ namespace demo
 			if (const char* v = std::getenv("MGIP_REFL_ANTILAG")) req.antiLagStrength = static_cast<float>(std::atof(v));
 			if (const char* v = std::getenv("MGIP_REFL_HITDIST")) req.hitDistAdaptiveStrength = static_cast<float>(std::atof(v));
 			if (const char* v = std::getenv("MGIP_REFL_ROUGH")) req.roughnessEdgeWeight = static_cast<float>(std::atof(v));
-			view.signalReconstruction->execute(*view.renderDevice, context, req);
+			writes.reflection = view.signalReconstruction->execute(*view.renderDevice, context, req);
 		}
 
+		if (writes.diffuse || writes.reflection) context.produced();
+		if (view.recorded) *view.recorded = writes;
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

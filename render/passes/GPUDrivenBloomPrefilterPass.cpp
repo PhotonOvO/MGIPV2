@@ -20,12 +20,12 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenBloomPrefilterPass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 3> dependencies = {
-			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassSceneColorHistoryWriteHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomHalfHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassBloomHalfHandle, ResourceAccess::write, rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -126,6 +126,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

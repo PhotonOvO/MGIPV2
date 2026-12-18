@@ -22,25 +22,17 @@ namespace demo
 		// PassExecutor cannot see the substeps inside this pass. Declare the entire
 		// private bloom chain at its stable inter-pass sampled state; each destination
 		// is transitioned to ColorAttachment only for its draw, then published back.
-		static const std::array<PassResourceDependency, 9> dependencies = {
+		static const std::array<PassResourceDependency, 5> dependencies = {
 			PassResourceDependency::texture(kPassBloomHalfHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomQuarterHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomEighthHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomSixteenthHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomThirtySecondHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomUpsampleSixteenthHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomUpsampleEighthHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomUpsampleQuarterHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomOutputHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassBloomQuarterHandle, ResourceAccess::write,
+			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassBloomEighthHandle, ResourceAccess::write,
+			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassBloomUpsampleQuarterHandle, ResourceAccess::write,
+			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassBloomOutputHandle, ResourceAccess::write,
+			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -210,6 +202,7 @@ namespace demo
 		{
 			renderStep(stepIndex);
 		}
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

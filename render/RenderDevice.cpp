@@ -6,28 +6,12 @@
 #include "../rhi/RHIFactory.h"
 #include "ClipSpaceConvention.h"
 #include "BatchUploadContext.h"
-#include "EmbeddedShaderLibrary.h"
 #include "../common/ProfilerMarkers.h"
 // PNG writer for --dump-frame. tinygltf already compiles STB_IMAGE_WRITE_IMPLEMENTATION into
 // its translation unit, so only the declarations are included here; defining the implementation
 // again would collide at link time (LNK2005 on stbi_write_*).
 #include "stb_image_write.h"
 
-#ifdef USE_SLANG
-#include "_autogen/shader.comp.slang.h"
-#include "_autogen/shader.debug.slang.h"
-#include "_autogen/shader.depth_prepass.slang.h"
-#include "_autogen/shader.forward.slang.h"
-#include "_autogen/shader.gbuffer.slang.h"
-#include "_autogen/shader.gpu_culling.slang.h"
-#include "_autogen/shader.rast.slang.h"
-#include "_autogen/shader.shadow.slang.h"
-#include "_autogen/shader.shadow_culling.slang.h"
-#else
-#include "_autogen/shader.comp.glsl.h"
-#include "_autogen/shader.frag.glsl.h"
-#include "_autogen/shader.vert.glsl.h"
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -71,7 +55,6 @@ namespace demo
 			{{0.05F, 0.0F}, {-0.05F, 0.0F}, {0.0F, -0.05F}, {0.0F, 0.05F}});
 
 		constexpr uint32_t kPerFrameTransientAllocatorSize = 4u << 20;
-		constexpr uint32_t kGBufferColorTargetCount = 3u;
 		constexpr uint32_t kLightCoarseCullingThreadCount = 64;
 		constexpr uint32_t kTestPointLightCount = 128;
 
@@ -206,12 +189,6 @@ namespace demo
 
 	} // namespace
 
-	rhi::ArgumentBinding makeArgumentBinding(uint32_t logicalIndex,
-	                                         rhi::BindlessResourceType resourceType,
-	                                         uint32_t descriptorCount,
-	                                         rhi::ResourceVisibility visibility,
-	                                         bool bindless = false);
-
 	static bool isValidExtent(rhi::Extent2D extent)
 	{
 		return extent.width > 0 && extent.height > 0;
@@ -277,50 +254,6 @@ namespace demo
 		stagingBuffers.clear();
 	}
 
-	static rhi::ShaderReflectionData buildRasterShaderReflection()
-	{
-		rhi::ShaderReflectionData reflection{};
-		reflection.name = "shader.rast";
-		reflection.entryPoints = {
-			rhi::ShaderEntryPoint{"vertexMain", rhi::ShaderStageFlagBits::vertex},
-			rhi::ShaderEntryPoint{"fragmentMain", rhi::ShaderStageFlagBits::fragment},
-		};
-		reflection.resourceBindings = {
-			rhi::ShaderResourceBinding{
-				"textures", rhi::ShaderResourceType::sampler, rhi::DescriptorType::combinedImageSampler,
-				rhi::ShaderStageFlagBits::fragment, static_cast<uint32_t>(shaderio::LSetTextures),
-				static_cast<uint32_t>(shaderio::LBindTextures), RenderDevice::kDemoMaterialSlotCount, 0
-			},
-			rhi::ShaderResourceBinding{
-				"sceneInfo", rhi::ShaderResourceType::uniformBuffer, rhi::DescriptorType::uniformBufferDynamic,
-				rhi::ShaderStageFlagBits::vertex | rhi::ShaderStageFlagBits::fragment,
-				static_cast<uint32_t>(shaderio::LSetScene), static_cast<uint32_t>(shaderio::LBindSceneInfo), 1, 0
-			},
-		};
-		reflection.pushConstantRanges = {
-			rhi::PushConstantRange{rhi::ShaderStageFlagBits::fragment, 0, sizeof(shaderio::PushConstant)},
-		};
-		reflection.pushConstantSize = sizeof(shaderio::PushConstant);
-		reflection.specializationConstants = {
-			rhi::SpecializationConstant{
-				0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean},
-		};
-		return reflection;
-	}
-
-	static rhi::ShaderReflectionData buildComputeShaderReflection()
-	{
-		rhi::ShaderReflectionData reflection{};
-		reflection.name = "shader.comp";
-		reflection.entryPoints = {
-			rhi::ShaderEntryPoint{"computeMain", rhi::ShaderStageFlagBits::compute},
-		};
-		reflection.pushConstantRanges = {
-			rhi::PushConstantRange{rhi::ShaderStageFlagBits::compute, 0, sizeof(shaderio::PushConstantCompute)},
-		};
-		reflection.pushConstantSize = sizeof(shaderio::PushConstantCompute);
-		return reflection;
-	}
 
 	RenderDevice::RenderDevice(rhi::BackendType backend)
 		: m_backend(backend), m_sceneAssets(std::make_unique<SceneAssetResources>(*this))
@@ -366,6 +299,7 @@ namespace demo
 #endif
 		m_runtime.initDevice(rhi::createDevice(m_backend), deviceCreateInfo);
 		const rhi::CapabilityReport capabilityReport = m_runtime.device().queryCapabilities();
+		m_indirectExecution = capabilityReport.indirect;
 		ASSERT(m_runtime.device().supports(rhi::CapabilityTier::Core),
 		       "RenderDevice::init requires RHI Core capability tier");
 		ASSERT(capabilityReport.coreGraphics && capabilityReport.coreCompute && capabilityReport.coreBindless,
@@ -430,14 +364,12 @@ namespace demo
 			.debugName = "SceneLinearSampler",
 		});
 
+		m_sceneAssets->refreshEnvironment();
 		m_runtime.uploadManager.execute([&](rhi::CommandBuffer& rhiCmd)
 		{
 			LOGI("RenderDevice::init: scene resources begin");
 			createSceneTargets(rhiCmd);
 			LOGI("RenderDevice::init: scene resources completed");
-			LOGI("RenderDevice::init: IBL resources begin");
-			createIBLResources(rhiCmd);
-			LOGI("RenderDevice::init: IBL resources completed");
 			LOGI("RenderDevice::init: GPU culling resources begin");
 			createGPUCullingResources();
 			LOGI("RenderDevice::init: GPU culling resources completed");
@@ -490,6 +422,7 @@ namespace demo
 		VKDEMO_CPU_SCOPE("Renderer.Device.Shutdown");
 		m_runtime.device().waitIdle();
 
+		destroyArgumentTablesAndLayouts();
 		m_presentation.shutdown();
 		if (m_runtime.devicePtr())
 		{
@@ -500,14 +433,11 @@ namespace demo
 			m_device.gbufferLinearSamplerHandle = {};
 		}
 
-		// Destroy bind groups FIRST (they use descriptor pools)
-		destroyArgumentTablesAndLayouts();
-
 		// Destroy Vulkan objects that are not managed by smart pointers
 		m_device.gpuCullingArgumentTables.clear();
 		m_device.shadowCullingArgumentTables.clear();
 		destroySceneLightBuffers();
-		destroyIBLResources();
+		m_sceneAssets->resetEnvironment();
 		// Per-frame argument tables already destroyed by destroyArgumentTablesAndLayouts() above
 		// Just cleanup the transient allocators
 		for (auto& frameUserData : m_perFrame.frameUserData)
@@ -602,6 +532,16 @@ namespace demo
 		writeCullingDepthPyramidBinding(m_runtime.device(), m_device.gpuCullingArgumentTables[frameIndex],
 		                                mipViews, mipCount);
 	}
+	uint32_t RenderDevice::getGPUCullingIndirectCommandStride() const
+	{
+		static_assert(sizeof(shaderio::GPUCullIndirectCommand) == 20);
+		static_assert(offsetof(shaderio::GPUCullIndirectCommand, firstInstance) == 16);
+		const auto& indirect = m_indirectExecution;
+		if (!indirect.supports(1, true))
+			throw std::runtime_error("GPU culling requires counted indexed indirect execution");
+		return indirect.stride();
+	}
+
 	uint32_t RenderDevice::getShadowCullingMeshCapacity(uint32_t frameIndex) const
 	{
 		if (frameIndex >= m_perFrame.frameUserData.size())
@@ -722,11 +662,7 @@ namespace demo
 			// The frame slot's transient allocator was reset in FrameScheduler::beginFrame
 			// after waiting this slot's submission token. Only recycle this slot's
 			// temporary bind groups here.
-			for (const rhi::ArgumentTableHandle handle : frameUserData.transientArgumentTables)
-			{
-				destroyArgumentTable(handle);
-			}
-			frameUserData.transientArgumentTables.clear();
+			frameUserData.temporaryBindings.shutdown(m_runtime.device());
 		}
 		m_presentation.hasAcquiredImage = false;
 
@@ -1902,18 +1838,12 @@ namespace demo
 			makeArgumentBinding(7, rhi::BindlessResourceType::storageBuffer, 1, rhi::ResourceVisibility::compute),
 			makeArgumentBinding(8, rhi::BindlessResourceType::storageBuffer, 1, rhi::ResourceVisibility::compute),
 		};
-		const rhi::ArgumentLayoutHandle cullingLayout = createArgumentLayoutFromBindings(layoutEntries, "gpu-culling");
+		const rhi::ArgumentLayoutHandle cullingLayout = m_cullingBindings.layout(m_runtime.device(), layoutEntries, "gpu-culling");
 
 		m_device.gpuCullingArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
-			m_device.gpuCullingArgumentTables[frameIndex] = createArgumentTable(ArgumentTableDesc{
-				.slot = ArgumentSlot::shaderSpecific,
-				.layout = cullingLayout,
-				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cullingLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-				.primaryLogicalIndex = 0,
-				.debugName = "gpu-culling",
-			});
+			m_device.gpuCullingArgumentTables[frameIndex] = m_cullingBindings.persistent(m_runtime.device(), cullingLayout, "gpu-culling");
 		}
 
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
@@ -1934,18 +1864,12 @@ namespace demo
 			makeArgumentBinding(1, rhi::BindlessResourceType::storageBuffer, 1, rhi::ResourceVisibility::compute),
 		};
 		const rhi::ArgumentLayoutHandle shadowLayout =
-			createArgumentLayoutFromBindings(layoutEntries, "shadow-culling");
+			m_cullingBindings.layout(m_runtime.device(), layoutEntries, "shadow-culling");
 
 		m_device.shadowCullingArgumentTables.assign(frameCount, rhi::ArgumentTableHandle{});
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
-			m_device.shadowCullingArgumentTables[frameIndex] = createArgumentTable(ArgumentTableDesc{
-				.slot = ArgumentSlot::shaderSpecific,
-				.layout = shadowLayout,
-				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = shadowLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-				.primaryLogicalIndex = 0,
-				.debugName = "shadow-culling",
-			});
+			m_device.shadowCullingArgumentTables[frameIndex] = m_cullingBindings.persistent(m_runtime.device(), shadowLayout, "shadow-culling");
 		}
 
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
@@ -2321,15 +2245,6 @@ namespace demo
 		ASSERT(m_runtime.frameScheduler.ownsRecording(*frame.commandBuffer),
 		       "RenderDevice::endFrame requires the active recording FrameContext");
 
-		// Update swapchain image state after rendering if this frame actually wrote a
-		// presentable image. Late-acquire frames that skipped presentation leave the
-		// swapchain ring untouched.
-		if (m_presentation.hasAcquiredImage
-			&& m_presentation.currentImageIndex < m_presentation.imageStates.size())
-		{
-			m_presentation.imageStates[m_presentation.currentImageIndex] = rhi::ResourceState::Present;
-		}
-
 		{
 			demo::profiling::ScopedCpuRange encodePresentRange("EncodePresent");
 			m_presentation.encodePresent(*frame.commandBuffer);
@@ -2350,12 +2265,24 @@ namespace demo
 					m_recordingStatsToken = submitted;
 			}
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-			m_lastSubmittedFrameToken = submitted;
 			releaseSceneTransactionFrameResources(submitted);
 #endif
 			m_perFrame.activeCommandBuffer = nullptr;
 		}
+		// Update swapchain image state after rendering if this frame actually wrote a
+		// presentable image. Late-acquire frames that skipped presentation leave the
+		// swapchain ring untouched.
+		if (m_presentation.hasAcquiredImage
+			&& m_presentation.currentImageIndex < m_presentation.imageStates.size())
+		{
+			m_presentation.imageStates[m_presentation.currentImageIndex] = rhi::ResourceState::Present;
+		}
 
+		m_perFrame.frameCounter++;
+	}
+
+	void RenderDevice::presentFrame()
+	{
 		{
 			demo::profiling::ScopedCpuRange presentRange("Present");
 			// The submit above is already queued. A failed present (suboptimal or
@@ -2364,7 +2291,6 @@ namespace demo
 			// that the swapchain needs a rebuild.
 			(void)m_presentation.present();
 		}
-		m_perFrame.frameCounter++;
 	}
 	void RenderDevice::DebugDrawList::addLine(const glm::vec3& a, const glm::vec3& b, const glm::vec4& color)
 	{
@@ -3075,11 +3001,12 @@ namespace demo
 			params.lightSettings.depthBias,
 			params.lightSettings.normalBias,
 			static_cast<float>(m_shadowLightingSnapshot.cascadeCount));
+		const auto& environment = m_sceneAssets->environment();
 		state.lightParams.iblParams = glm::vec4(
 			params.debugOptions.enableIBL ? 1.0f : 0.0f,
 			params.debugOptions.iblIntensity,
-			static_cast<float>(m_device.iblEnvironmentMipCount > 0 ? m_device.iblEnvironmentMipCount - 1u : 0u),
-			m_device.iblEnvironmentLoaded ? 1.0f : 0.0f);
+			static_cast<float>(environment.mipLevels > 0 ? environment.mipLevels - 1u : 0u),
+			environment.usable ? 1.0f : 0.0f);
 		state.lightParams.iblDebugInfo = glm::vec4(static_cast<float>(params.debugOptions.iblDebugMode), 0.0f, 0.0f,
 		                                           0.0f);
 		state.lightParams.phase7Info = glm::vec4(0.0f);
@@ -3140,1068 +3067,181 @@ namespace demo
 		}
 	}
 
-	void RenderDevice::buildPipelineResources(PipelineResources& outPipelines)
+	RasterPipelineInputs RenderDevice::prepareRasterBindings()
 	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.BuildPipelineResources");
-		outPipelines.destroy(m_runtime.device());
-		createPrebuiltGraphicsPipelineVariants(outPipelines);
-		if (m_backend != rhi::BackendType::d3d12)
+		ASSERT(!m_perFrame.frameUserData.empty(), "Raster bindings require frame slots");
+		// Set 1: Camera uniform buffer layout (dynamic)
+		std::vector<rhi::ArgumentBinding> cameraLayoutEntries{
+			makeArgumentBinding(shaderio::LBindCamera, rhi::BindlessResourceType::uniformBufferDynamic, 1,
+			                    rhi::ResourceVisibility::allGraphics),
+			makeArgumentBinding(shaderio::LBindLighting, rhi::BindlessResourceType::uniformBuffer, 1,
+			                    rhi::ResourceVisibility::fragment),
+			makeArgumentBinding(shaderio::LBindLightCulling, rhi::BindlessResourceType::uniformBuffer, 1,
+			                    rhi::ResourceVisibility::compute),
+			makeArgumentBinding(shaderio::LBindPostProcess, rhi::BindlessResourceType::uniformBufferDynamic, 1,
+			                    rhi::ResourceVisibility::fragment),
+		};
+
+		// One shared camera ArgumentLayout, a per-frame ArgumentTable. Dynamic-ness of the
+		// camera/post-process UBOs comes from the layout (dynamicBindings), so the writes use
+		// the plain uniformBuffer type and updateArgumentTable emits the *_DYNAMIC descriptor.
+		const rhi::ArgumentLayoutHandle cameraLayout = m_rasterBindings.layout(m_runtime.device(),
+			cameraLayoutEntries, "gbuffer-camera");
+		const std::array<rhi::ArgumentBinding, 1> geometryCameraLayoutEntries{{
+			makeArgumentBinding(shaderio::LBindCamera,
+			                    rhi::BindlessResourceType::uniformBufferDynamic, 1,
+			                    rhi::ResourceVisibility::allGraphics),
+		}};
+		const rhi::ArgumentLayoutHandle geometryCameraLayout =
+			m_backend == rhi::BackendType::metal
+				? m_rasterBindings.layout(m_runtime.device(),
+					geometryCameraLayoutEntries, "metal-geometry-camera")
+				: cameraLayout;
+		for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
 		{
-			createPrebuiltComputePipelineVariant(outPipelines);
-		}
-		createGPUCullingPipeline(outPipelines);
-		createShadowCullingPipeline(outPipelines);
-	}
+			PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
+			const auto cameraTable = m_rasterBindings.persistent(m_runtime.device(), cameraLayout, "gbuffer-camera");
+			fud.cameraArgumentTable = cameraTable;
 
-	void RenderDevice::createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines)
-	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.CreateGraphicsPipelines");
-		if (m_backend != rhi::BackendType::d3d12)
-		{
-#ifdef USE_SLANG
-		const char* vertEntryName = "vertexMain";
-		const char* fragEntryName = "fragmentMain";
-		const uint32_t* vertSpirvCode = shader_rast_slang;
-		const size_t vertSpirvSize = std::size(shader_rast_slang) * sizeof(uint32_t);
-		const uint32_t* fragSpirvCode = shader_rast_slang;
-		const size_t fragSpirvSize = std::size(shader_rast_slang) * sizeof(uint32_t);
-#else
-		const char* vertEntryName = "main";
-		const char* fragEntryName = "main";
-		const uint32_t* vertSpirvCode = shader_vert_glsl;
-		const size_t vertSpirvSize = std::size(shader_vert_glsl) * sizeof(uint32_t);
-		const uint32_t* fragSpirvCode = shader_frag_glsl;
-		const size_t fragSpirvSize = std::size(shader_frag_glsl) * sizeof(uint32_t);
-#endif
-
-		const rhi::ShaderLibraryHandle vertLibrary = loadEmbeddedSpirvLibrary(
-			m_runtime.device(), vertSpirvCode, vertSpirvSize, "prebuilt-raster-vertex");
-		const rhi::ShaderLibraryHandle fragLibrary =
-			vertSpirvCode == fragSpirvCode && vertSpirvSize == fragSpirvSize
-				? vertLibrary
-				: loadEmbeddedSpirvLibrary(
-					m_runtime.device(), fragSpirvCode, fragSpirvSize, "prebuilt-raster-fragment");
-
-		ASSERT(!m_perFrame.frameUserData.empty(), "Per-frame resources must exist before graphics pipeline creation");
-		const rhi::ArgumentLayoutHandle materialLayout =
-            m_runtime.device().getArgumentTableLayout(m_sceneAssets->defaultTable());
-        const rhi::ArgumentLayoutHandle sceneLayout = m_runtime.device().getArgumentTableLayout(
-            m_perFrame.frameUserData.front().sceneArgumentTable);
-        ASSERT(materialLayout.isValid() && sceneLayout.isValid(),
-		       "Prebuilt graphics pipelines require argument tables");
-
-		const rhi::ShaderReflectionData rasterReflection = buildRasterShaderReflection();
-		const std::vector<rhi::RootBindingDesc> rootBindings =
-			rhi::derivePipelineRootBindings(rasterReflection);
-		const std::array<rhi::ArgumentLayoutHandle, 2> graphicsArgumentLayouts{
-			{
-				materialLayout,
-				sceneLayout,
-			}
-		};
-		outPipelines.rasterArgumentLayouts = graphicsArgumentLayouts;
-		const rhi::PipelineBindingSchemaStorage graphicsBindingSchema{
-			graphicsArgumentLayouts, rootBindings};
-
-		const std::array<rhi::VertexBindingDesc, 1> vertexBindings{
-			{
-				rhi::VertexBindingDesc{
-					.binding = 0,
-					.stride = sizeof(shaderio::Vertex),
-					.inputRate = rhi::VertexInputRate::perVertex,
-				},
-			}
-		};
-		const std::array<rhi::VertexAttributeDesc, 3> vertexAttributes{
-			{
-				rhi::VertexAttributeDesc{
-					.location = shaderio::LVPosition,
-					.binding = 0,
-					.format = rhi::VertexFormat::r32g32b32Sfloat,
-					.offset = static_cast<uint32_t>(offsetof(shaderio::Vertex, position)),
-				},
-				rhi::VertexAttributeDesc{
-					.location = shaderio::LVColor,
-					.binding = 0,
-					.format = rhi::VertexFormat::r32g32b32Sfloat,
-					.offset = static_cast<uint32_t>(offsetof(shaderio::Vertex, color)),
-				},
-				rhi::VertexAttributeDesc{
-					.location = shaderio::LVTexCoord,
-					.binding = 0,
-					.format = rhi::VertexFormat::r32g32Sfloat,
-					.offset = static_cast<uint32_t>(offsetof(shaderio::Vertex, texCoord)),
-				},
-			}
-		};
-		const rhi::VertexInputLayoutDesc vertexInput{
-			.bindings = vertexBindings,
-			.attributes = vertexAttributes,
-		};
-
-		const std::array<rhi::DynamicState, 2> dynamicStates{
-			{
-				rhi::DynamicState::viewport,
-				rhi::DynamicState::scissor,
-			}
-		};
-		const std::array<rhi::BlendAttachmentState, 1> blendStates{
-			{
-				rhi::BlendAttachmentState{
-					.blendEnable = true,
-					.srcColorBlendFactor = rhi::BlendFactor::srcAlpha,
-					.dstColorBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-					.colorBlendOp = rhi::BlendOp::add,
-					.srcAlphaBlendFactor = rhi::BlendFactor::srcAlpha,
-					.dstAlphaBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-					.alphaBlendOp = rhi::BlendOp::add,
-					.colorWriteMask = rhi::ColorComponentFlags::all,
-				},
-			}
-		};
-
-		std::array<rhi::ShaderEntry, 2> shaderStages{
-			{
-				rhi::ShaderEntry{
-					.stage = rhi::ShaderStage::vertex,
-					.library = vertLibrary,
-
-					.entryPoint = vertEntryName,
-				},
-				rhi::ShaderEntry{
-					.stage = rhi::ShaderStage::fragment,
-					.library = fragLibrary,
-
-					.entryPoint = fragEntryName,
-					.specializationVariant = 1,
-				},
-			}
-		};
-
-		// Specialization constants for useTexture (constant_id = 0)
-		// Textured variant: useTexture = true (uint32_t = 4 bytes; Specialization constant)
-		uint32_t useTextureTrue = uint32_t{1};
-		rhi::SpecializationConstant specConstantTrue(
-			0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean);
-		rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&useTextureTrue, 1})};
-		shaderStages[1].specializationData = specDataTrue;
-		shaderStages[1].specializationConstants = std::span{&specConstantTrue, 1};
-
-		const std::array<rhi::TextureFormat, 1> colorFormats{
-			{
-				(m_swapchainDependent.sceneTargets.getColorFormat(0)),
-			}
-		};
-
-		rhi::GraphicsPipelineDesc graphicsDesc{
-			.shaderStages = shaderStages,
-			.vertexInput = vertexInput,
-			.rasterState = rhi::RasterState{},
-			.depthState = rhi::DepthState{true, true, rhi::CompareOp::greaterOrEqual},
-			.blendStates = blendStates,
-			.dynamicStates = dynamicStates,
-			.renderingInfo =
-			{
-				.colorFormats = colorFormats,
-				.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
-			},
-			.bindingSchema = graphicsBindingSchema.view(),
-		};
-		graphicsDesc.rasterState.topology = rhi::PrimitiveTopology::triangleList;
-		graphicsDesc.rasterState.cullMode = rhi::CullMode::none;
-		graphicsDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-		graphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-		graphicsDesc.specializationVariant = 1;
-		const PipelineHandle graphicsPipelineWithTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
-		outPipelines.prebuiltPipelines.graphicsTextured = graphicsPipelineWithTexture;
-
-		graphicsDesc.specializationVariant = 0;
-		shaderStages[1].specializationVariant = 0;
-		// Non-textured variant: useTexture = false (uint32_t = 4 bytes; Specialization constant)
-		uint32_t useTextureFalse = uint32_t{0};
-		rhi::SpecializationConstant specConstantFalse(
-			0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean);
-		rhi::SpecializationData specDataFalse{std::as_bytes(std::span{&useTextureFalse, 1})};
-		shaderStages[1].specializationData = specDataFalse;
-		shaderStages[1].specializationConstants = std::span{&specConstantFalse, 1};
-		const PipelineHandle graphicsPipelineWithoutTexture = m_runtime.device().createGraphicsPipeline(graphicsDesc);
-		outPipelines.prebuiltPipelines.graphicsNonTextured = graphicsPipelineWithoutTexture;
-		}
-
-		// Create GBuffer pipeline layout with uniform buffer bindings
-		{
-			// Set 1: Camera uniform buffer layout (dynamic)
-			std::vector<rhi::ArgumentBinding> cameraLayoutEntries{
-				makeArgumentBinding(shaderio::LBindCamera, rhi::BindlessResourceType::uniformBufferDynamic, 1,
-				                    rhi::ResourceVisibility::allGraphics),
-				makeArgumentBinding(shaderio::LBindLighting, rhi::BindlessResourceType::uniformBuffer, 1,
-				                    rhi::ResourceVisibility::fragment),
-				makeArgumentBinding(shaderio::LBindLightCulling, rhi::BindlessResourceType::uniformBuffer, 1,
-				                    rhi::ResourceVisibility::compute),
-				makeArgumentBinding(shaderio::LBindPostProcess, rhi::BindlessResourceType::uniformBufferDynamic, 1,
-				                    rhi::ResourceVisibility::fragment),
-			};
-
-			// One shared camera ArgumentLayout, a per-frame ArgumentTable. Dynamic-ness of the
-			// camera/post-process UBOs comes from the layout (dynamicBindings), so the writes use
-			// the plain uniformBuffer type and updateArgumentTable emits the *_DYNAMIC descriptor.
-			const rhi::ArgumentLayoutHandle cameraLayout = createArgumentLayoutFromBindings(
-				cameraLayoutEntries, "gbuffer-camera");
-			const std::array<rhi::ArgumentBinding, 1> geometryCameraLayoutEntries{{
-				makeArgumentBinding(shaderio::LBindCamera,
-				                    rhi::BindlessResourceType::uniformBufferDynamic, 1,
-				                    rhi::ResourceVisibility::allGraphics),
-			}};
-			const rhi::ArgumentLayoutHandle geometryCameraLayout =
-				m_backend == rhi::BackendType::metal
-					? createArgumentLayoutFromBindings(
-						geometryCameraLayoutEntries, "metal-geometry-camera")
-					: cameraLayout;
-			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
-			{
-				PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
-				const rhi::ArgumentTableHandle cameraTable = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = cameraLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
-				fud.cameraArgumentTable = createArgumentTable(ArgumentTableDesc{
-					.slot = ArgumentSlot::shaderSpecific,
-					.layout = cameraLayout,
-					.table = cameraTable,
-					.primaryLogicalIndex = shaderio::LBindCamera,
-					.debugName = "gbuffer-camera",
-				});
-
-				const std::array<rhi::ArgumentWrite, 4> cameraWrites{
-					{
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindCamera, .type = rhi::ArgumentType::uniformBuffer,
-							.buffer = fud.transientBufferRHI, .offset = 0, .size = sizeof(shaderio::CameraUniforms)
-						},
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindLighting, .type = rhi::ArgumentType::uniformBuffer,
-							.buffer = fud.lightingBufferRHI, .offset = 0, .size = sizeof(shaderio::LightingUniforms)
-						},
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindLightCulling, .type = rhi::ArgumentType::uniformBuffer,
-							.buffer = fud.lightCullingBufferRHI, .offset = 0,
-							.size = sizeof(shaderio::LightCullingUniforms)
-						},
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindPostProcess, .type = rhi::ArgumentType::uniformBuffer,
-							.buffer = fud.transientBufferRHI, .offset = 0, .size = sizeof(shaderio::PostProcessUniforms)
-						},
-					}
-				};
-				m_runtime.device().updateArgumentTable(cameraTable, cameraWrites);
-			}
-
-			// Set 2: Draw uniform buffer (dynamic). One shared ArgumentLayout, per-frame table.
-			std::vector<rhi::ArgumentBinding> drawLayoutEntries{
-				makeArgumentBinding(shaderio::LBindDrawModel, rhi::BindlessResourceType::uniformBufferDynamic, 1,
-				                    rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment),
-			};
-			if (m_backend == rhi::BackendType::metal)
-			{
-				drawLayoutEntries.push_back(makeArgumentBinding(
-					shaderio::LBindDrawModelMdi, rhi::BindlessResourceType::storageBuffer, 1,
-					rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment));
-			}
-			const rhi::ArgumentLayoutHandle drawLayout = createArgumentLayoutFromBindings(
-				drawLayoutEntries, "gbuffer-draw");
-			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
-			{
-				PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
-				const rhi::ArgumentTableHandle drawTable = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = drawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent});
-				fud.drawArgumentTable = createArgumentTable(ArgumentTableDesc{
-					.slot = ArgumentSlot::shaderSpecific,
-					.layout = drawLayout,
-					.table = drawTable,
-					.primaryLogicalIndex = shaderio::LBindDrawModel,
-					.debugName = "gbuffer-draw",
-				});
-				const std::array<rhi::ArgumentWrite, 2> drawWrites{{
+			const std::array<rhi::ArgumentWrite, 4> cameraWrites{
+				{
 					rhi::ArgumentWrite{
-						.binding = shaderio::LBindDrawModel, .type = rhi::ArgumentType::uniformBuffer,
-						.buffer = fud.transientBufferRHI, .offset = 0,
-						.size = sizeof(shaderio::DrawUniforms)
+						.binding = shaderio::LBindCamera, .type = rhi::ArgumentType::uniformBuffer,
+						.buffer = fud.transientBufferRHI, .offset = 0, .size = sizeof(shaderio::CameraUniforms)
 					},
 					rhi::ArgumentWrite{
-						.binding = shaderio::LBindDrawModelMdi, .type = rhi::ArgumentType::storageBuffer,
-						.buffer = fud.transientBufferRHI, .offset = 0,
-						.size = sizeof(shaderio::DrawUniforms)
+						.binding = shaderio::LBindLighting, .type = rhi::ArgumentType::uniformBuffer,
+						.buffer = fud.lightingBufferRHI, .offset = 0, .size = sizeof(shaderio::LightingUniforms)
 					},
-				}};
-				const uint32_t drawWriteCount = m_backend == rhi::BackendType::metal ? 2u : 1u;
-				m_runtime.device().updateArgumentTable(
-					drawTable, rhi::ArgumentWriteBatch{drawWrites.data(), drawWriteCount});
-			}
+					rhi::ArgumentWrite{
+						.binding = shaderio::LBindLightCulling, .type = rhi::ArgumentType::uniformBuffer,
+						.buffer = fud.lightCullingBufferRHI, .offset = 0,
+						.size = sizeof(shaderio::LightCullingUniforms)
+					},
+					rhi::ArgumentWrite{
+						.binding = shaderio::LBindPostProcess, .type = rhi::ArgumentType::uniformBuffer,
+						.buffer = fud.transientBufferRHI, .offset = 0, .size = sizeof(shaderio::PostProcessUniforms)
+					},
+				}
+			};
+			m_runtime.device().updateArgumentTable(cameraTable, cameraWrites);
+		}
 
-			// MDI draw-data: one shared storage-buffer ArgumentLayout for the three per-frame MDI
-			// variants and all CSM cascades. Descriptor sets are written lazily by the
-			// ensure*MdiDrawDataBuffer / updateShadowCullingDrawDataArgumentTable paths.
-			std::vector<rhi::ArgumentBinding> shadowMdiDrawLayoutEntries;
-			if (m_backend == rhi::BackendType::metal)
-			{
-				// Slang assigns draw and drawData to Metal buffer indices 1 and 2 for this
-				// shader module. Keep the unused draw binding in MDI pipelines so drawData
-				// retains the module ABI; the table below supplies a harmless dummy address.
-				shadowMdiDrawLayoutEntries.push_back(makeArgumentBinding(
-					shaderio::LBindDrawModel, rhi::BindlessResourceType::uniformBufferDynamic, 1,
-					rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment));
-			}
-			shadowMdiDrawLayoutEntries.push_back(makeArgumentBinding(
+		// Set 2: Draw uniform buffer (dynamic). One shared ArgumentLayout, per-frame table.
+		std::vector<rhi::ArgumentBinding> drawLayoutEntries{
+			makeArgumentBinding(shaderio::LBindDrawModel, rhi::BindlessResourceType::uniformBufferDynamic, 1,
+			                    rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment),
+		};
+		if (m_backend == rhi::BackendType::metal)
+		{
+			drawLayoutEntries.push_back(makeArgumentBinding(
 				shaderio::LBindDrawModelMdi, rhi::BindlessResourceType::storageBuffer, 1,
 				rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment));
-			const rhi::ArgumentLayoutHandle mdiDrawLayout = createArgumentLayoutFromBindings(
-				shadowMdiDrawLayoutEntries, "mdi-draw");
-			const auto makeMdiTable = [&](const char* name, rhi::BufferHandle dummyBuffer)
-			{
-				const rhi::ArgumentTableHandle table = createArgumentTable(ArgumentTableDesc{
-					.slot = ArgumentSlot::shaderSpecific,
-					.layout = mdiDrawLayout,
-					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = mdiDrawLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-					.primaryLogicalIndex = shaderio::LBindDrawModelMdi,
-					.debugName = name,
-				});
-				if (m_backend == rhi::BackendType::metal)
-				{
-					const std::array<rhi::ArgumentWrite, 2> dummyWrites{{
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindDrawModel,
-							.type = rhi::ArgumentType::uniformBuffer,
-							.buffer = dummyBuffer,
-							.size = sizeof(shaderio::DrawUniforms),
-						},
-						rhi::ArgumentWrite{
-							.binding = shaderio::LBindDrawModelMdi,
-							.type = rhi::ArgumentType::storageBuffer,
-							.buffer = dummyBuffer,
-							.size = sizeof(shaderio::DrawUniforms),
-						},
-					}};
-					m_runtime.device().updateArgumentTable(table, dummyWrites);
-				}
-				return table;
-			};
-			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
-			{
-				PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
-				fud.mdiDrawArgumentTable = makeMdiTable("mdi-draw", fud.transientBufferRHI);
-				fud.gbufferMdiDrawArgumentTable = makeMdiTable("gbuffer-mdi-draw", fud.transientBufferRHI);
-				fud.depthMdiDrawArgumentTable = makeMdiTable("depth-mdi-draw", fud.transientBufferRHI);
-				for (uint32_t cascadeIndex = 0; cascadeIndex < shaderio::LCascadeCount; ++cascadeIndex)
-				{
-					fud.csmShadowMdiDrawArgumentTables[cascadeIndex] =
-						makeMdiTable("csm-shadow-mdi-draw", fud.transientBufferRHI);
-				}
-
-				updateMdiDrawDataArgumentTable(i);
-				updateGBufferMdiDrawDataArgumentTable(i);
-				updateDepthMdiDrawDataArgumentTable(i);
-				updateShadowCullingDrawDataArgumentTable(i);
-			}
-
-			const rhi::ArgumentLayoutHandle materialLayout =
-                m_runtime.device().getArgumentTableLayout(m_sceneAssets->defaultTable());
-            ASSERT(materialLayout.isValid(), "Material argument table must exist before graphics pipelines");
-			outPipelines.gbufferArgumentLayouts = {materialLayout, geometryCameraLayout, drawLayout};
-			outPipelines.mdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
-			outPipelines.csmShadowMdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
-			outPipelines.debugArgumentLayouts = {materialLayout, geometryCameraLayout};
-			outPipelines.fullscreenArgumentLayouts = {materialLayout, cameraLayout};
 		}
-
-		const std::array<rhi::RootBindingDesc, 1> d3d12MdiDrawIndexRootBinding{
-			{
-				rhi::RootBindingDesc{
-					.slot = 0,
-					.kind = rhi::RootBindingKind::constants,
-					.visibility = rhi::ShaderStage::vertex,
-					.size = sizeof(shaderio::MdiDrawIndexPushConstants),
-					.alignment = alignof(shaderio::MdiDrawIndexPushConstants),
-					.debugName = "d3d12-mdi-draw-index",
-				},
-			}
-		};
-		const std::span<const rhi::RootBindingDesc> mdiDrawIndexRootBindings =
-			m_backend == rhi::BackendType::d3d12
-				? std::span<const rhi::RootBindingDesc>{d3d12MdiDrawIndexRootBinding}
-				: std::span<const rhi::RootBindingDesc>{};
-
-		// Create depth prepass pipelines (Opaque + AlphaTest variants)
+		const rhi::ArgumentLayoutHandle drawLayout = m_rasterBindings.layout(m_runtime.device(),
+			drawLayoutEntries, "gbuffer-draw");
+		for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
 		{
-			const uint32_t* depthPrepassSpirvCode = shader_depth_prepass_slang;
-			const size_t depthPrepassSpirvSize = std::size(shader_depth_prepass_slang) * sizeof(uint32_t);
-			const rhi::ShaderLibraryHandle depthPrepassLibrary = loadEmbeddedSpirvLibrary(
-				m_runtime.device(), depthPrepassSpirvCode, depthPrepassSpirvSize, "depth-prepass");
-
-			const std::array<rhi::VertexBindingDesc, 1> depthBindings{
-				{
-					{.binding = 0, .stride = 48, .inputRate = rhi::VertexInputRate::perVertex}
-				}
-			};
-			const std::array<rhi::VertexAttributeDesc, 4> depthAttributes{
-				{
-					{
-						.location = shaderio::LVGltfPosition, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32Sfloat, .offset = 0
-					},
-					{
-						.location = shaderio::LVGltfNormal, .binding = 0, .format = rhi::VertexFormat::r32g32b32Sfloat,
-						.offset = 12
-					},
-					{
-						.location = shaderio::LVGltfTexCoord, .binding = 0, .format = rhi::VertexFormat::r32g32Sfloat,
-						.offset = 24
-					},
-					{
-						.location = shaderio::LVGltfTangent, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32a32Sfloat, .offset = 32
-					},
-				}
-			};
-			const rhi::VertexInputLayoutDesc depthVertexInput{
-				.bindings = depthBindings,
-				.attributes = depthAttributes,
-			};
-
-			const std::array<rhi::DynamicState, 2> depthDynamicStates{
-				{
-					rhi::DynamicState::viewport,
-					rhi::DynamicState::scissor,
-				}
-			};
-			const std::array<rhi::ShaderEntry, 2> depthStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = depthPrepassLibrary,
-						 .entryPoint = "vertexMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = depthPrepassLibrary,
-						 .entryPoint = "fragmentMain"
-					},
-				}
-			};
-			const std::array<rhi::ShaderEntry, 2> depthMdiStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = depthPrepassLibrary,
-						 .entryPoint = "vertexMdiMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = depthPrepassLibrary,
-						 .entryPoint = "fragmentMdiMain"
-					},
-				}
-			};
-
-			const rhi::PipelineBindingSchemaStorage depthBindingSchema{outPipelines.gbufferArgumentLayouts};
-			rhi::GraphicsPipelineDesc depthDesc{
-				.shaderStages = depthStages,
-				.vertexInput = depthVertexInput,
-				.rasterState = rhi::RasterState{},
-				.depthState = rhi::DepthState{true, true, rhi::CompareOp::greater},
-				.blendStates = {},
-				.dynamicStates = depthDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = {},
-					.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
+			PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
+			const auto drawTable = m_rasterBindings.persistent(m_runtime.device(), drawLayout, "gbuffer-draw");
+			fud.drawArgumentTable = drawTable;
+			const std::array<rhi::ArgumentWrite, 2> drawWrites{{
+				rhi::ArgumentWrite{
+					.binding = shaderio::LBindDrawModel, .type = rhi::ArgumentType::uniformBuffer,
+					.buffer = fud.transientBufferRHI, .offset = 0,
+					.size = sizeof(shaderio::DrawUniforms)
 				},
-				.bindingSchema = depthBindingSchema.view(),
-			};
-			depthDesc.rasterState.topology = rhi::PrimitiveTopology::triangleList;
-			depthDesc.rasterState.cullMode = rhi::CullMode::back;
-			depthDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			depthDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			rhi::SpecializationConstant specConstantAlphaTest(
-				0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean);
-			std::array<rhi::ShaderEntry, 2> depthShaderStages = depthStages;
-			depthDesc.shaderStages = depthShaderStages;
-
-			uint32_t alphaTestFalse = uint32_t{0};
-			rhi::SpecializationData specDataFalse{std::as_bytes(std::span{&alphaTestFalse, 1})};
-			depthShaderStages[1].specializationData = specDataFalse;
-			depthShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
-
-			depthDesc.specializationVariant = 10;
-			outPipelines.depthPrepassOpaque = m_runtime.device().createGraphicsPipeline(depthDesc);
-
-			uint32_t alphaTestTrue = uint32_t{1};
-			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
-			depthShaderStages[1].specializationData = specDataTrue;
-			depthDesc.specializationVariant = 11;
-			outPipelines.depthPrepassAlphaTest = m_runtime.device().createGraphicsPipeline(depthDesc);
-
-			if (!outPipelines.mdiArgumentLayouts[0].isNull())
-			{
-				const rhi::PipelineBindingSchemaStorage depthMdiBindingSchema{
-					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
-				rhi::GraphicsPipelineDesc depthMdiDesc = depthDesc;
-				std::array<rhi::ShaderEntry, 2> depthMdiShaderStages = depthMdiStages;
-				depthMdiDesc.shaderStages = depthMdiShaderStages;
-				depthMdiDesc.bindingSchema = depthMdiBindingSchema.view();
-				depthMdiDesc.supportsGpuGeneratedCommands = true;
-
-				depthMdiShaderStages[1].specializationData = specDataFalse;
-				depthMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
-				depthMdiDesc.specializationVariant = 13;
-				outPipelines.depthPrepassOpaqueMDI = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
-
-				depthMdiShaderStages[1].specializationData = specDataTrue;
-				depthMdiDesc.specializationVariant = 14;
-				outPipelines.depthPrepassAlphaTestMDI = m_runtime.device().createGraphicsPipeline(depthMdiDesc);
-			}
-		}
-
-		// Create GBuffer pipelines (Opaque + AlphaTest variants)
-		{
-			const uint32_t* gbufferSpirvCode = shader_gbuffer_slang;
-			const size_t gbufferSpirvSize = std::size(shader_gbuffer_slang) * sizeof(uint32_t);
-			const rhi::ShaderLibraryHandle gbufferLibrary = loadEmbeddedSpirvLibrary(
-				m_runtime.device(), gbufferSpirvCode, gbufferSpirvSize, "gbuffer");
-
-			// GBuffer vertex input: Position(12) + Normal(12) + TexCoord(8) + Tangent(16) = 48 bytes
-			const std::array<rhi::VertexBindingDesc, 1> gbufferBindings{
-				{
-					{.binding = 0, .stride = 48, .inputRate = rhi::VertexInputRate::perVertex}
-				}
-			};
-
-			const std::array<rhi::VertexAttributeDesc, 4> gbufferAttributes{
-				{
-					{
-						.location = shaderio::LVGltfPosition, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32Sfloat, .offset = 0
-					}, // Position
-					{
-						.location = shaderio::LVGltfNormal, .binding = 0, .format = rhi::VertexFormat::r32g32b32Sfloat,
-						.offset = 12
-					}, // Normal
-					{
-						.location = shaderio::LVGltfTexCoord, .binding = 0, .format = rhi::VertexFormat::r32g32Sfloat,
-						.offset = 24
-					}, // TexCoord
-					{
-						.location = shaderio::LVGltfTangent, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32a32Sfloat, .offset = 32
-					}, // Tangent
-				}
-			};
-
-			const rhi::VertexInputLayoutDesc gbufferVertexInput{
-				.bindings = gbufferBindings,
-				.attributes = gbufferAttributes,
-			};
-
-			const std::array<rhi::DynamicState, 2> gbufferDynamicStates{
-				{
-					rhi::DynamicState::viewport,
-					rhi::DynamicState::scissor,
-				}
-			};
-
-			// No blending for GBuffer
-			const std::array<rhi::BlendAttachmentState, kGBufferColorTargetCount> gbufferBlendStates{
-				{
-					rhi::BlendAttachmentState{.blendEnable = false, .colorWriteMask = rhi::ColorComponentFlags::all},
-					rhi::BlendAttachmentState{.blendEnable = false, .colorWriteMask = rhi::ColorComponentFlags::all},
-					rhi::BlendAttachmentState{.blendEnable = false, .colorWriteMask = rhi::ColorComponentFlags::all},
-				}
-			};
-
-			// Packed GBuffer formats: 3 color attachments + depth
-			const std::array<rhi::TextureFormat, kGBufferColorTargetCount> gbufferColorFormats{
-				m_swapchainDependent.sceneTargets.getColorFormat(0),
-				m_swapchainDependent.sceneTargets.getColorFormat(1),
-				m_swapchainDependent.sceneTargets.getColorFormat(2),
-			};
-
-			// Specialization constant for alpha test (uint32_t = 4 bytes)
-			rhi::SpecializationConstant specConstantAlphaTest(
-				0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean);
-
-			std::array<rhi::ShaderEntry, 2> gbufferShaderStages{
-				{
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::vertex,
-						.library = gbufferLibrary,
-
-						.entryPoint = "vertexMain",
-					},
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::fragment,
-						.library = gbufferLibrary,
-
-						.entryPoint = "fragmentMain",
-					},
-				}
-			};
-			std::array<rhi::ShaderEntry, 2> gbufferMdiShaderStages{
-				{
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::vertex,
-						.library = gbufferLibrary,
-
-						.entryPoint = "vertexMdiMain",
-					},
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::fragment,
-						.library = gbufferLibrary,
-
-						.entryPoint = "fragmentMdiMain",
-					},
-				}
-			};
-
-			const rhi::PipelineBindingSchemaStorage gbufferBindingSchema{outPipelines.gbufferArgumentLayouts};
-			rhi::GraphicsPipelineDesc gbufferGraphicsDesc{
-				.shaderStages = gbufferShaderStages,
-				.vertexInput = gbufferVertexInput,
-				.rasterState = rhi::RasterState{},
-				// GBuffer rebuilds canonical current-visible depth after the previous-visible
-				// bootstrap has served Hi-Z culling. Reverse-Z GREATER_OR_EQUAL preserves
-				// equal-depth prepass matches while allowing nearer current-visible surfaces
-				// to replace any farther draw written earlier in this pass.
-				.depthState = rhi::DepthState{true, true, rhi::CompareOp::greaterOrEqual},
-				.blendStates = gbufferBlendStates,
-				.dynamicStates = gbufferDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = gbufferColorFormats,
-					.depthFormat = (m_swapchainDependent.sceneTargets.depthFormat),
-				},
-				.bindingSchema = gbufferBindingSchema.view(),
-			};
-			gbufferGraphicsDesc.rasterState.topology = rhi::PrimitiveTopology::triangleList;
-			gbufferGraphicsDesc.rasterState.cullMode = rhi::CullMode::back;
-			gbufferGraphicsDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			gbufferGraphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			// Variant 0: Opaque (alphaTestEnabled = false)
-			uint32_t alphaTestFalse = uint32_t{0};
-			rhi::SpecializationData specDataFalse{std::as_bytes(std::span{&alphaTestFalse, 1})};
-			gbufferShaderStages[1].specializationData = specDataFalse;
-			gbufferShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
-
-			gbufferGraphicsDesc.specializationVariant = 3; // GBuffer Opaque variant
-			outPipelines.gbufferOpaque = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
-
-			// Variant 1: AlphaTest (alphaTestEnabled = true)
-			uint32_t alphaTestTrue = uint32_t{1};
-			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
-			gbufferShaderStages[1].specializationData = specDataTrue;
-			gbufferGraphicsDesc.specializationVariant = 4; // GBuffer AlphaTest variant
-			outPipelines.gbufferAlphaTest = m_runtime.device().createGraphicsPipeline(gbufferGraphicsDesc);
-
-			if (!outPipelines.mdiArgumentLayouts[0].isNull())
-			{
-				const rhi::PipelineBindingSchemaStorage gbufferMdiBindingSchema{
-					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
-				rhi::GraphicsPipelineDesc gbufferMdiGraphicsDesc = gbufferGraphicsDesc;
-				gbufferMdiGraphicsDesc.shaderStages = gbufferMdiShaderStages;
-				gbufferMdiGraphicsDesc.bindingSchema = gbufferMdiBindingSchema.view();
-				gbufferMdiGraphicsDesc.supportsGpuGeneratedCommands = true;
-
-				gbufferMdiShaderStages[1].specializationData = specDataFalse;
-				gbufferMdiShaderStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
-				gbufferMdiGraphicsDesc.specializationVariant = 15;
-				outPipelines.gbufferOpaqueMDI = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
-
-				gbufferMdiShaderStages[1].specializationData = specDataTrue;
-				gbufferMdiGraphicsDesc.specializationVariant = 16;
-				outPipelines.gbufferAlphaTestMDI = m_runtime.device().createGraphicsPipeline(gbufferMdiGraphicsDesc);
-			}
-		}
-
-		// Create Shadow pipeline
-		{
-			const uint32_t* shadowSpirvCode = shader_shadow_slang;
-			const size_t shadowSpirvSize = std::size(shader_shadow_slang) * sizeof(uint32_t);
-			const rhi::ShaderLibraryHandle shadowLibrary = loadEmbeddedSpirvLibrary(
-				m_runtime.device(), shadowSpirvCode, shadowSpirvSize, "shadow");
-
-			const std::array<rhi::VertexBindingDesc, 1> shadowBindings{
-				{
-					{.binding = 0, .stride = 48, .inputRate = rhi::VertexInputRate::perVertex}
-				}
-			};
-			const std::array<rhi::VertexAttributeDesc, 4> shadowAttributes{
-				{
-					{
-						.location = shaderio::LVGltfPosition, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32Sfloat, .offset = 0
-					},
-					{
-						.location = shaderio::LVGltfNormal, .binding = 0, .format = rhi::VertexFormat::r32g32b32Sfloat,
-						.offset = 12
-					},
-					{
-						.location = shaderio::LVGltfTexCoord, .binding = 0, .format = rhi::VertexFormat::r32g32Sfloat,
-						.offset = 24
-					},
-					{
-						.location = shaderio::LVGltfTangent, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32a32Sfloat, .offset = 32
-					},
-				}
-			};
-			const rhi::VertexInputLayoutDesc shadowVertexInput{
-				.bindings = shadowBindings,
-				.attributes = shadowAttributes,
-			};
-			const std::array<rhi::DynamicState, 2> shadowDynamicStates{
-				{
-					rhi::DynamicState::viewport,
-					rhi::DynamicState::scissor,
-				}
-			};
-			const std::array<rhi::ShaderEntry, 2> shadowStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = shadowLibrary,
-						.entryPoint = "vertexMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = shadowLibrary,
-						.entryPoint = "fragmentMain"
-					},
-				}
-			};
-			const rhi::PipelineBindingSchemaStorage shadowBindingSchema{outPipelines.gbufferArgumentLayouts};
-			rhi::GraphicsPipelineDesc shadowDesc{
-				.shaderStages = shadowStages,
-				.vertexInput = shadowVertexInput,
-				.rasterState = rhi::RasterState{},
-				.depthState = rhi::DepthState{true, true, rhi::CompareOp::greaterOrEqual},
-				.blendStates = {},
-				.dynamicStates = shadowDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = {},
-					.depthFormat = m_shadowLightingSnapshot.shadowFormat,
-				},
-				.bindingSchema = shadowBindingSchema.view(),
-			};
-			shadowDesc.rasterState.topology = rhi::PrimitiveTopology::triangleList;
-			shadowDesc.rasterState.cullMode = rhi::CullMode::none;
-			shadowDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			shadowDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			shadowDesc.specializationVariant = 6;
-			outPipelines.shadow = m_runtime.device().createGraphicsPipeline(shadowDesc);
-
-			std::array<rhi::ShaderEntry, 2> shadowMdiStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = shadowLibrary,
-						.entryPoint = "vertexMdiMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = shadowLibrary,
-						.entryPoint = "fragmentMdiMain"
-					},
-				}
-			};
-			const rhi::PipelineBindingSchemaStorage shadowMdiBindingSchema{
-				outPipelines.csmShadowMdiArgumentLayouts, mdiDrawIndexRootBindings};
-			rhi::GraphicsPipelineDesc shadowMdiDesc = shadowDesc;
-			shadowMdiDesc.shaderStages = shadowMdiStages;
-			shadowMdiDesc.bindingSchema = shadowMdiBindingSchema.view();
-			shadowMdiDesc.supportsGpuGeneratedCommands = true;
-
-			rhi::SpecializationConstant specConstantAlphaTest(
-				0, 0, sizeof(uint32_t), rhi::SpecializationConstantType::boolean);
-			uint32_t alphaTestFalse = uint32_t{0};
-			rhi::SpecializationData specDataFalse{std::as_bytes(std::span{&alphaTestFalse, 1})};
-			shadowMdiStages[1].specializationData = specDataFalse;
-			shadowMdiStages[1].specializationConstants = std::span{&specConstantAlphaTest, 1};
-			shadowMdiDesc.specializationVariant = 18;
-			outPipelines.csmShadowOpaque = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
-
-			uint32_t alphaTestTrue = uint32_t{1};
-			rhi::SpecializationData specDataTrue{std::as_bytes(std::span{&alphaTestTrue, 1})};
-			shadowMdiStages[1].specializationData = specDataTrue;
-			shadowMdiDesc.specializationVariant = 7;
-			outPipelines.csmShadow = m_runtime.device().createGraphicsPipeline(shadowMdiDesc);
-		}
-
-		// Create Forward pipeline for transparent objects
-		{
-			const uint32_t* forwardSpirvCode = shader_forward_slang;
-			const size_t forwardSpirvSize = std::size(shader_forward_slang) * sizeof(uint32_t);
-			const rhi::ShaderLibraryHandle forwardLibrary = loadEmbeddedSpirvLibrary(
-				m_runtime.device(), forwardSpirvCode, forwardSpirvSize, "forward");
-
-			// Same vertex input as GBuffer
-			const std::array<rhi::VertexBindingDesc, 1> forwardBindings{
-				{
-					{.binding = 0, .stride = 48, .inputRate = rhi::VertexInputRate::perVertex}
-				}
-			};
-
-			const std::array<rhi::VertexAttributeDesc, 4> forwardAttributes{
-				{
-					{
-						.location = shaderio::LVGltfPosition, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32Sfloat, .offset = 0
-					},
-					{
-						.location = shaderio::LVGltfNormal, .binding = 0, .format = rhi::VertexFormat::r32g32b32Sfloat,
-						.offset = 12
-					},
-					{
-						.location = shaderio::LVGltfTexCoord, .binding = 0, .format = rhi::VertexFormat::r32g32Sfloat,
-						.offset = 24
-					},
-					{
-						.location = shaderio::LVGltfTangent, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32a32Sfloat, .offset = 32
-					},
-				}
-			};
-
-			const rhi::VertexInputLayoutDesc forwardVertexInput{
-				.bindings = forwardBindings,
-				.attributes = forwardAttributes,
-			};
-
-			const std::array<rhi::DynamicState, 2> forwardDynamicStates{
-				{
-					rhi::DynamicState::viewport,
-					rhi::DynamicState::scissor,
-				}
-			};
-
-			// Preserve SceneColorHDR.a from Light/Skybox as the shadow-reactive signal.
-			// Transparent materials keep their existing alpha-weighted RGB blend only.
-			const rhi::BlendAttachmentState forwardBlend{
-				.blendEnable = true,
-				.srcColorBlendFactor = rhi::BlendFactor::srcAlpha,
-				.dstColorBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-				.colorBlendOp = rhi::BlendOp::add,
-				.srcAlphaBlendFactor = rhi::BlendFactor::one,
-				.dstAlphaBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-				.alphaBlendOp = rhi::BlendOp::add,
-				.colorWriteMask = rhi::ColorComponentFlags::r
-				                | rhi::ColorComponentFlags::g
-				                | rhi::ColorComponentFlags::b,
-			};
-
-			std::array<rhi::ShaderEntry, 2> forwardShaderStages{
-				{
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::vertex,
-						.library = forwardLibrary,
-
-						.entryPoint = "vertexMain",
-					},
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::fragment,
-						.library = forwardLibrary,
-
-						.entryPoint = "fragmentMain",
-					},
-				}
-			};
-			std::array<rhi::ShaderEntry, 2> forwardMdiShaderStages{
-				{
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::vertex,
-						.library = forwardLibrary,
-
-						.entryPoint = "vertexMdiMain",
-					},
-					rhi::ShaderEntry{
-						.stage = rhi::ShaderStage::fragment,
-						.library = forwardLibrary,
-
-						.entryPoint = "fragmentMdiMain",
-					},
-				}
-			};
-
-			// Render to swapchain format
-			const rhi::TextureFormat swapchainFormat = m_swapchainDependent.swapchainImageFormat;
-			const rhi::TextureFormat hdrSceneColorFormat =
-				(m_swapchainDependent.sceneTargets.sceneColorHdrFormat);
-			const rhi::TextureFormat depthFormat = (
-				m_swapchainDependent.sceneTargets.depthFormat);
-
-			const rhi::PipelineBindingSchemaStorage forwardBindingSchema{outPipelines.gbufferArgumentLayouts};
-			rhi::GraphicsPipelineDesc forwardGraphicsDesc{
-				.shaderStages = forwardShaderStages,
-				.vertexInput = forwardVertexInput,
-				.rasterState = rhi::RasterState{},
-				.depthState = rhi::DepthState{true, false, rhi::CompareOp::greaterOrEqual},
-				// Test enabled, write disabled
-				.blendStates = std::span{&forwardBlend, 1},
-				.dynamicStates = forwardDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = std::span{&swapchainFormat, 1},
-					.depthFormat = depthFormat,
-				},
-				.bindingSchema = forwardBindingSchema.view(),
-			};
-			forwardGraphicsDesc.rasterState.topology = rhi::PrimitiveTopology::triangleList;
-			forwardGraphicsDesc.rasterState.cullMode = rhi::CullMode::back;
-			forwardGraphicsDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			forwardGraphicsDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			forwardGraphicsDesc.specializationVariant = 5; // Forward variant
-			outPipelines.forward = m_runtime.device().createGraphicsPipeline(forwardGraphicsDesc);
-
-			if (!outPipelines.mdiArgumentLayouts[0].isNull())
-			{
-				const rhi::PipelineBindingSchemaStorage forwardMdiBindingSchema{
-					outPipelines.mdiArgumentLayouts, mdiDrawIndexRootBindings};
-				rhi::GraphicsPipelineDesc forwardMdiGraphicsDesc = forwardGraphicsDesc;
-				forwardMdiGraphicsDesc.shaderStages = forwardMdiShaderStages;
-				forwardMdiGraphicsDesc.renderingInfo.colorFormats = std::span{&hdrSceneColorFormat, 1};
-				forwardMdiGraphicsDesc.bindingSchema = forwardMdiBindingSchema.view();
-				forwardMdiGraphicsDesc.supportsGpuGeneratedCommands = true;
-
-				forwardMdiGraphicsDesc.specializationVariant = 17;
-				outPipelines.forwardMDI = m_runtime.device().createGraphicsPipeline(forwardMdiGraphicsDesc);
-			}
-		}
-
-		// Create Debug line pipeline
-		{
-			const uint32_t* debugSpirvCode = shader_debug_slang;
-			const size_t debugSpirvSize = std::size(shader_debug_slang) * sizeof(uint32_t);
-			const rhi::ShaderLibraryHandle debugLibrary = loadEmbeddedSpirvLibrary(
-				m_runtime.device(), debugSpirvCode, debugSpirvSize, "debug");
-
-			const std::array<rhi::VertexBindingDesc, 1> debugBindings{
-				{
-					{
-						.binding = 0, .stride = sizeof(shaderio::DebugLineVertex),
-						.inputRate = rhi::VertexInputRate::perVertex
-					}
-				}
-			};
-			const std::array<rhi::VertexAttributeDesc, 2> debugAttributes{
-				{
-					{
-						.location = shaderio::LVDebugPosition, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32Sfloat,
-						.offset = static_cast<uint32_t>(offsetof(shaderio::DebugLineVertex, position))
-					},
-					{
-						.location = shaderio::LVDebugColor, .binding = 0,
-						.format = rhi::VertexFormat::r32g32b32a32Sfloat,
-						.offset = static_cast<uint32_t>(offsetof(shaderio::DebugLineVertex, color))
-					},
-				}
-			};
-			const rhi::VertexInputLayoutDesc debugVertexInput{
-				.bindings = debugBindings,
-				.attributes = debugAttributes,
-			};
-			const std::array<rhi::DynamicState, 2> debugDynamicStates{
-				{
-					rhi::DynamicState::viewport,
-					rhi::DynamicState::scissor,
-				}
-			};
-			const rhi::BlendAttachmentState debugBlend{
-				.blendEnable = true,
-				.srcColorBlendFactor = rhi::BlendFactor::srcAlpha,
-				.dstColorBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-				.colorBlendOp = rhi::BlendOp::add,
-				.srcAlphaBlendFactor = rhi::BlendFactor::one,
-				.dstAlphaBlendFactor = rhi::BlendFactor::oneMinusSrcAlpha,
-				.alphaBlendOp = rhi::BlendOp::add,
-				.colorWriteMask = rhi::ColorComponentFlags::all,
-			};
-			const std::array<rhi::ShaderEntry, 2> debugStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = debugLibrary,
-						.entryPoint = "vertexMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = debugLibrary,
-						.entryPoint = "fragmentMain"
-					},
-				}
-			};
-			const std::array<rhi::RootBindingDesc, 1> debugRootBindings{{
-				rhi::RootBindingDesc{
-					.slot = kPrimaryRootConstantsSlot,
-					.kind = rhi::RootBindingKind::constants,
-					.visibility = rhi::ShaderStage::vertex,
-					.size = sizeof(shaderio::PushConstantGPUCullDebug),
-					.alignment = alignof(shaderio::PushConstantGPUCullDebug),
+				rhi::ArgumentWrite{
+					.binding = shaderio::LBindDrawModelMdi, .type = rhi::ArgumentType::storageBuffer,
+					.buffer = fud.transientBufferRHI, .offset = 0,
+					.size = sizeof(shaderio::DrawUniforms)
 				},
 			}};
-			const rhi::PipelineBindingSchemaStorage debugBindingSchema{
-				outPipelines.debugArgumentLayouts, debugRootBindings};
-			const rhi::PipelineBindingSchemaStorage debugCullBindingSchema{
-				outPipelines.debugArgumentLayouts, debugRootBindings};
-			const rhi::TextureFormat outputFormat = rhi::TextureFormat::bgra8Unorm;
-			rhi::GraphicsPipelineDesc debugDesc{
-				.shaderStages = debugStages,
-				.vertexInput = debugVertexInput,
-				.rasterState = rhi::RasterState{},
-				.depthState = rhi::DepthState{false, false, rhi::CompareOp::always},
-				.blendStates = std::span{&debugBlend, 1},
-				.dynamicStates = debugDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = std::span{&outputFormat, 1},
-					.depthFormat = rhi::TextureFormat::undefined,
-				},
-				.bindingSchema = debugBindingSchema.view(),
-			};
-			debugDesc.rasterState.topology = rhi::PrimitiveTopology::lineList;
-			debugDesc.rasterState.cullMode = rhi::CullMode::none;
-			debugDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			debugDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			debugDesc.specializationVariant = 7;
-			outPipelines.debug = m_runtime.device().createGraphicsPipeline(debugDesc);
-
-			const std::array<rhi::ShaderEntry, 2> debugCullStages{
-				{
-					{
-						.stage = rhi::ShaderStage::vertex, .library = debugLibrary,
-						.entryPoint = "vertexCullMain"
-					},
-					{
-						.stage = rhi::ShaderStage::fragment, .library = debugLibrary,
-						.entryPoint = "fragmentMain"
-					},
-				}
-			};
-			rhi::GraphicsPipelineDesc debugCullDesc{
-				.shaderStages = debugCullStages,
-				.vertexInput = {},
-				.rasterState = rhi::RasterState{},
-				.depthState = rhi::DepthState{false, false, rhi::CompareOp::always},
-				.blendStates = std::span{&debugBlend, 1},
-				.dynamicStates = debugDynamicStates,
-				.renderingInfo =
-				{
-					.colorFormats = std::span{&outputFormat, 1},
-					.depthFormat = rhi::TextureFormat::undefined,
-				},
-				.bindingSchema = debugCullBindingSchema.view(),
-			};
-			debugCullDesc.rasterState.topology = rhi::PrimitiveTopology::lineList;
-			debugCullDesc.rasterState.cullMode = rhi::CullMode::none;
-			debugCullDesc.rasterState.frontFace = rhi::FrontFace::counterClockwise;
-			debugCullDesc.rasterState.sampleCount = rhi::SampleCount::count1;
-
-			debugCullDesc.specializationVariant = 8;
-			if (m_backend != rhi::BackendType::d3d12)
-			{
-				outPipelines.gpuCullingDebug = m_runtime.device().createGraphicsPipeline(debugCullDesc);
-			}
+			const uint32_t drawWriteCount = m_backend == rhi::BackendType::metal ? 2u : 1u;
+			m_runtime.device().updateArgumentTable(
+				drawTable, rhi::ArgumentWriteBatch{drawWrites.data(), drawWriteCount});
 		}
+
+		// MDI draw-data: one shared storage-buffer ArgumentLayout for the three per-frame MDI
+		// variants and all CSM cascades. Descriptor sets are written lazily by the
+		// ensure*MdiDrawDataBuffer / updateShadowCullingDrawDataArgumentTable paths.
+		std::vector<rhi::ArgumentBinding> shadowMdiDrawLayoutEntries;
+		if (m_backend == rhi::BackendType::metal)
+		{
+			// Slang assigns draw and drawData to Metal buffer indices 1 and 2 for this
+			// shader module. Keep the unused draw binding in MDI pipelines so drawData
+			// retains the module ABI; the table below supplies a harmless dummy address.
+			shadowMdiDrawLayoutEntries.push_back(makeArgumentBinding(
+				shaderio::LBindDrawModel, rhi::BindlessResourceType::uniformBufferDynamic, 1,
+				rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment));
+		}
+		shadowMdiDrawLayoutEntries.push_back(makeArgumentBinding(
+			shaderio::LBindDrawModelMdi, rhi::BindlessResourceType::storageBuffer, 1,
+			rhi::ResourceVisibility::vertex | rhi::ResourceVisibility::fragment));
+		const rhi::ArgumentLayoutHandle mdiDrawLayout = m_rasterBindings.layout(m_runtime.device(),
+			shadowMdiDrawLayoutEntries, "mdi-draw");
+		const auto makeMdiTable = [&](const char* name, rhi::BufferHandle dummyBuffer)
+		{
+			const rhi::ArgumentTableHandle table = m_rasterBindings.persistent(m_runtime.device(), mdiDrawLayout, name);
+			if (m_backend == rhi::BackendType::metal)
+			{
+				const std::array<rhi::ArgumentWrite, 2> dummyWrites{{
+					rhi::ArgumentWrite{
+						.binding = shaderio::LBindDrawModel,
+						.type = rhi::ArgumentType::uniformBuffer,
+						.buffer = dummyBuffer,
+						.size = sizeof(shaderio::DrawUniforms),
+					},
+					rhi::ArgumentWrite{
+						.binding = shaderio::LBindDrawModelMdi,
+						.type = rhi::ArgumentType::storageBuffer,
+						.buffer = dummyBuffer,
+						.size = sizeof(shaderio::DrawUniforms),
+					},
+				}};
+				m_runtime.device().updateArgumentTable(table, dummyWrites);
+			}
+			return table;
+		};
+		for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
+		{
+			PerFrameResources::FrameUserData& fud = m_perFrame.frameUserData[i];
+			fud.mdiDrawArgumentTable = makeMdiTable("mdi-draw", fud.transientBufferRHI);
+			fud.gbufferMdiDrawArgumentTable = makeMdiTable("gbuffer-mdi-draw", fud.transientBufferRHI);
+			fud.depthMdiDrawArgumentTable = makeMdiTable("depth-mdi-draw", fud.transientBufferRHI);
+			for (uint32_t cascadeIndex = 0; cascadeIndex < shaderio::LCascadeCount; ++cascadeIndex)
+			{
+				fud.csmShadowMdiDrawArgumentTables[cascadeIndex] =
+					makeMdiTable("csm-shadow-mdi-draw", fud.transientBufferRHI);
+			}
+
+			updateMdiDrawDataArgumentTable(i);
+			updateGBufferMdiDrawDataArgumentTable(i);
+			updateDepthMdiDrawDataArgumentTable(i);
+			updateShadowCullingDrawDataArgumentTable(i);
+		}
+
+
+		const auto& targets = m_swapchainDependent.sceneTargets;
+		auto& device = m_runtime.device();
+		const auto material = device.getArgumentTableLayout(m_sceneAssets->defaultTable());
+		ASSERT(material.isValid(), "Raster pipelines require material bindings");
+		return {
+			.backend = m_backend,
+			.materialSlotCount = kDemoMaterialSlotCount,
+			.material = material,
+			.scene = m_backend == rhi::BackendType::d3d12 ? rhi::ArgumentLayoutHandle{}
+				: device.getArgumentTableLayout(m_perFrame.frameUserData.front().sceneArgumentTable),
+			.camera = cameraLayout,
+			.geometryCamera = geometryCameraLayout,
+			.draw = drawLayout,
+			.mdiDraw = mdiDrawLayout,
+			.colorFormats = {targets.getColorFormat(0), targets.getColorFormat(1), targets.getColorFormat(2)},
+			.depth = targets.depthFormat,
+			.shadow = m_shadowLightingSnapshot.shadowFormat,
+			.output = m_swapchainDependent.swapchainImageFormat,
+			.hdr = targets.sceneColorHdrFormat,
+		};
 	}
 
 	// createDescriptorPool() removed (D-05, plan 04-04): backend descriptor pool was only used for
@@ -4255,17 +3295,11 @@ namespace demo
 				                    rhi::ResourceVisibility::allGraphics)
 			};
 
-			const rhi::ArgumentLayoutHandle sceneLayout = createArgumentLayoutFromBindings(
+			const rhi::ArgumentLayoutHandle sceneLayout = m_rasterBindings.layout(m_runtime.device(),
 				layoutEntries, "scene-dynamic-bind-group");
 			for (uint32_t i = 0; i < m_perFrame.frameUserData.size(); ++i)
 			{
-				m_perFrame.frameUserData[i].sceneArgumentTable = createArgumentTable(ArgumentTableDesc{
-					.slot = ArgumentSlot::drawDynamic,
-					.layout = sceneLayout,
-					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = sceneLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-					.primaryLogicalIndex = kSceneBindlessInfoIndex,
-					.debugName = "scene-dynamic-bind-group",
-				});
+				m_perFrame.frameUserData[i].sceneArgumentTable = m_rasterBindings.persistent(m_runtime.device(), sceneLayout, "scene-dynamic-bind-group");
 			}
 		}
 	}
@@ -4312,102 +3346,6 @@ namespace demo
 		assets.markUpdated(frameIndex);
 	}
 
-	// Maps a legacy BindlessResourceType to the new ArgumentType + dynamic-offset flag.
-	// Note: BindlessResourceType::sampledTexture is a COMBINED_IMAGE_SAMPLER (shaders sample
-	// via sampler2D), so it maps to ArgumentType::combinedImageSampler, not sampledTexture.
-	static std::pair<rhi::ArgumentType, bool> toArgumentType(rhi::BindlessResourceType type)
-	{
-		using BR = rhi::BindlessResourceType;
-		using AT = rhi::ArgumentType;
-		switch (type)
-		{
-		case BR::sampler: return {AT::sampler, false};
-		case BR::sampledTexture: return {AT::combinedImageSampler, false};
-		case BR::sampledImage: return {AT::sampledTexture, false};
-		case BR::storageTexture: return {AT::storageTexture, false};
-		case BR::uniformBuffer: return {AT::uniformBuffer, false};
-		case BR::storageBuffer: return {AT::storageBuffer, false};
-		case BR::uniformBufferDynamic: return {AT::uniformBuffer, true};
-		case BR::storageBufferDynamic: return {AT::storageBuffer, true};
-		default: return {AT::storageBuffer, false};
-		}
-	}
-
-	rhi::ArgumentBinding makeArgumentBinding(uint32_t logicalIndex,
-	                                         rhi::BindlessResourceType resourceType,
-	                                         uint32_t descriptorCount,
-	                                         rhi::ResourceVisibility visibility,
-	                                         bool bindless)
-	{
-		const std::pair<rhi::ArgumentType, bool> mapped = toArgumentType(resourceType);
-		return rhi::ArgumentBinding{
-			.binding = logicalIndex,
-			.type = mapped.first,
-			.visibility = static_cast<rhi::ShaderStage>(static_cast<uint32_t>(visibility)),
-			.arrayCount = descriptorCount,
-			.bindless = bindless,
-			.dynamicOffset = mapped.second,
-		};
-	}
-
-	rhi::ArgumentLayoutHandle RenderDevice::createArgumentLayoutFromBindings(
-		std::span<const rhi::ArgumentBinding> bindings,
-		const char* debugName)
-	{
-		const rhi::ArgumentLayoutDesc layoutDesc{
-			.bindings = bindings,
-			.debugName = debugName,
-		};
-		const rhi::ArgumentLayoutHandle layout = m_runtime.device().createArgumentLayout(layoutDesc);
-		m_device.ownedArgumentLayouts.push_back(layout);
-		return layout;
-	}
-
-	rhi::ArgumentLayoutHandle RenderDevice::createArgumentLayout(const ArgumentLayoutDesc& desc)
-	{
-		std::vector<rhi::ArgumentBinding> bindings;
-		bindings.reserve(desc.entryCount);
-		for (uint32_t i = 0; i < desc.entryCount; ++i)
-		{
-			bindings.push_back(makeArgumentBinding(desc.entries[i].binding,
-			                                       desc.entries[i].type,
-			                                       desc.entries[i].count,
-			                                       static_cast<rhi::ResourceVisibility>(desc.entries[i].visibility)));
-		}
-		return createArgumentLayoutFromBindings(bindings, "argument-layout");
-	}
-
-	void RenderDevice::destroyArgumentTable(rhi::ArgumentTableHandle handle)
-	{
-		if (handle.isNull())
-		{
-			return;
-		}
-		// The source layout is owned separately and released during renderer teardown.
-		m_runtime.device().destroyArgumentTable(handle);
-	}
-
-	rhi::ArgumentTableHandle RenderDevice::createArgumentTable(ArgumentTableDesc desc)
-	{
-		ASSERT(isStableArgumentSlot(desc.slot), "ArgumentTableDesc slot must be one of stable set slots 0..3");
-		ASSERT(desc.table.isValid(), "ArgumentTableDesc table must be a valid ArgumentTable handle");
-		m_device.ownedArgumentTables.push_back(desc.table);
-		return desc.table;
-	}
-
-	rhi::ArgumentTableHandle RenderDevice::createPersistentArgumentTable(
-		rhi::ArgumentLayoutHandle layout, const char* debugName)
-	{
-		ASSERT(!layout.isNull(), "createPersistentArgumentTable requires a valid argument layout handle");
-		return createArgumentTable(ArgumentTableDesc{
-			.slot = ArgumentSlot::shaderSpecific,
-			.layout = layout,
-			.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
-			.primaryLogicalIndex = 0,
-			.debugName = debugName,
-		});
-	}
-
 	rhi::ArgumentTableHandle RenderDevice::createTemporaryArgumentTable(rhi::ArgumentLayoutHandle layoutHandle,
 	                                                                    const rhi::ArgumentWrite* writes,
 	                                                                    uint32_t writeCount,
@@ -4415,22 +3353,14 @@ namespace demo
 	                                                                    const char* debugName)
 	{
 		ASSERT(!layoutHandle.isNull(), "createTemporaryArgumentTable requires a valid argument layout handle");
-		(void)slot;
-		(void)debugName;
-
-		// Allocate a fresh ArgumentTable from the shared layout and write it now. The handle is
-		// recycled (destroyArgumentTable) when this frame index is recorded again.
-		const rhi::ArgumentTableHandle table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = layoutHandle, .lifetime = rhi::ArgumentTableLifetime::frameLocal, .debugName = debugName});
-		if (writeCount > 0)
-		{
+		const uint32_t index = getCurrentFrameIndexHint();
+		if (index >= m_perFrame.frameUserData.size() || !isStableArgumentSlot(slot))
+			throw std::logic_error("Temporary argument table requires an active frame slot and valid binding");
+		auto& owner = m_perFrame.frameUserData[index].temporaryBindings;
+		const auto table = owner.adopt(m_runtime.device().createArgumentTable({
+			.layout = layoutHandle, .lifetime = rhi::ArgumentTableLifetime::frameLocal, .debugName = debugName}));
+		if (writeCount > 0 && !table.isNull())
 			m_runtime.device().updateArgumentTable(table, rhi::ArgumentWriteBatch{writes, writeCount});
-		}
-
-		const uint32_t frameIndex = getCurrentFrameIndexHint();
-		if (frameIndex < m_perFrame.frameUserData.size())
-		{
-			m_perFrame.frameUserData[frameIndex].transientArgumentTables.push_back(table);
-		}
 		return table;
 	}
 
@@ -4447,17 +3377,10 @@ namespace demo
 
 	void RenderDevice::destroyArgumentTablesAndLayouts()
 	{
-		for (const rhi::ArgumentTableHandle table : m_device.ownedArgumentTables)
-		{
-			m_runtime.device().destroyArgumentTable(table);
-		}
-		m_device.ownedArgumentTables.clear();
-		for (const rhi::ArgumentLayoutHandle layout : m_device.ownedArgumentLayouts)
-		{
-			m_runtime.device().destroyArgumentLayout(layout);
-		}
-		m_device.ownedArgumentLayouts.clear();
-
+		for (auto& frame : m_perFrame.frameUserData)
+			frame.temporaryBindings.shutdown(m_runtime.device());
+		m_cullingBindings.shutdown(m_runtime.device());
+		m_rasterBindings.shutdown(m_runtime.device());
 		m_sceneAssets->resetBindings();
 		for (auto& frameUserData : m_perFrame.frameUserData)
 		{
@@ -4569,116 +3492,6 @@ namespace demo
 		};
 	}
 
-	void RenderDevice::createPrebuiltComputePipelineVariant(PipelineResources& outPipelines)
-	{
-		VKDEMO_CPU_SCOPE("Renderer.Device.CreateComputePipelines");
-#ifdef USE_SLANG
-		const uint32_t* computeSpirvCode = shader_comp_slang;
-		const size_t computeSpirvSize = std::size(shader_comp_slang) * sizeof(uint32_t);
-		const char* computeEntryPoint = "computeMain";
-#else
-		const uint32_t* computeSpirvCode = shader_comp_glsl;
-		const size_t computeSpirvSize = std::size(shader_comp_glsl) * sizeof(uint32_t);
-		const char* computeEntryPoint = "main";
-#endif
-		const rhi::ShaderLibraryHandle computeLibrary = loadEmbeddedSpirvLibrary(
-			m_runtime.device(), computeSpirvCode, computeSpirvSize, "prebuilt-compute");
-
-		const std::array<rhi::RootBindingDesc, 1> computeRootBindings{{
-			rhi::RootBindingDesc{
-				.slot = kPrimaryRootConstantsSlot,
-				.kind = rhi::RootBindingKind::constants,
-				.visibility = rhi::ShaderStage::compute,
-				.size = sizeof(shaderio::PushConstantCompute),
-				.alignment = alignof(shaderio::PushConstantCompute),
-			},
-		}};
-		const rhi::PipelineBindingSchemaStorage computeBindingSchema{
-			std::span<const rhi::ArgumentLayoutHandle>{}, computeRootBindings};
-		const rhi::ComputePipelineDesc computeDesc{
-			.shaderStage =
-			{
-				.stage = rhi::ShaderStage::compute,
-				.library = computeLibrary,
-
-				.entryPoint = computeEntryPoint,
-				},
-				.bindingSchema = computeBindingSchema.view(),
-				.threadgroupSize = {256, 1, 1},
-			};
-		outPipelines.prebuiltPipelines.compute = m_runtime.device().createComputePipeline(computeDesc);
-	}
-
-
-	void RenderDevice::createGPUCullingPipeline(PipelineResources& outPipelines)
-	{
-		if (m_device.gpuCullingArgumentTables.empty() || m_device.gpuCullingArgumentTables.front().isNull())
-		{
-			return;
-		}
-
-#ifdef USE_SLANG
-		const rhi::ArgumentLayoutHandle tableLayout =
-            m_runtime.device().getArgumentTableLayout(m_device.gpuCullingArgumentTables.front());
-        ASSERT(tableLayout.isValid(), "GPU culling pipeline requires an argument layout");
-        const std::array<rhi::ArgumentLayoutHandle, 1> argumentLayouts{{tableLayout}};
-		const rhi::PipelineBindingSchemaStorage bindingSchema{argumentLayouts};
-
-		const rhi::ComputePipelineDesc computeDesc{
-			.shaderStage =
-			{
-				.stage = rhi::ShaderStage::compute,
-				.library = loadEmbeddedSpirvLibrary(
-					m_runtime.device(), shader_gpu_culling_slang, "gpu-culling"),
-				.entryPoint = "gpuCullingMain",
-				},
-				.bindingSchema = bindingSchema.view(),
-				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
-				.specializationVariant = 13,
-			};
-		outPipelines.gpuCulling = m_runtime.device().createComputePipeline(computeDesc);
-#endif
-	}
-
-	void RenderDevice::createShadowCullingPipeline(PipelineResources& outPipelines)
-	{
-		if (m_device.shadowCullingArgumentTables.empty() || m_device.shadowCullingArgumentTables.front().isNull())
-		{
-			return;
-		}
-
-#ifdef USE_SLANG
-		const rhi::ArgumentLayoutHandle tableLayout =
-            m_runtime.device().getArgumentTableLayout(m_device.shadowCullingArgumentTables.front());
-        ASSERT(tableLayout.isValid(), "Shadow culling pipeline requires an argument layout");
-        const std::array<rhi::ArgumentLayoutHandle, 1> argumentLayouts{{tableLayout}};
-		const std::array<rhi::RootBindingDesc, 1> rootBindings{{
-			rhi::RootBindingDesc{
-				.slot = kPrimaryRootConstantsSlot,
-				.kind = rhi::RootBindingKind::constants,
-				.visibility = rhi::ShaderStage::compute,
-				.size = sizeof(shaderio::ShadowCullPushConstants),
-				.alignment = alignof(shaderio::ShadowCullPushConstants),
-			},
-		}};
-		const rhi::PipelineBindingSchemaStorage bindingSchema{argumentLayouts, rootBindings};
-
-		const rhi::ComputePipelineDesc computeDesc{
-			.shaderStage =
-			{
-				.stage = rhi::ShaderStage::compute,
-				.library = loadEmbeddedSpirvLibrary(
-					m_runtime.device(), shader_shadow_culling_slang, "shadow-culling"),
-				.entryPoint = "shadowCullingMain",
-				},
-				.bindingSchema = bindingSchema.view(),
-				.threadgroupSize = {shaderio::LGPUCullingThreadCount, 1, 1},
-				.specializationVariant = 14,
-			};
-		outPipelines.shadowCulling = m_runtime.device().createComputePipeline(computeDesc);
-#endif
-	}
-
 	// Texture-view lifetime now lives on rhi::Device (VulkanDevice). These remain as thin
 	// forwards so existing RenderDevice-based callers (CSM, swapchain) keep working.
 	rhi::TextureViewHandle RenderDevice::createTextureView(const rhi::TextureViewCreateDesc& desc)
@@ -4755,42 +3568,43 @@ namespace demo
 
 	bool RenderDevice::getIBLEnvironmentLoaded() const
 	{
-		return m_device.iblEnvironmentLoaded;
+		return m_sceneAssets->environment().usable;
 	}
 
 	bool RenderDevice::getIBLUsingFallback() const
 	{
-		return m_device.iblUsingFallback;
+		return !m_sceneAssets->environment().usable;
 	}
 
 	rhi::TextureFormat RenderDevice::getIBLEnvironmentFormat() const
 	{
-		return m_device.iblEnvironmentFormat;
+		return m_sceneAssets->environment().format;
 	}
 
 	rhi::Extent2D RenderDevice::getIBLEnvironmentExtent() const
 	{
-		return m_device.iblEnvironmentExtent;
+		const auto& environment = m_sceneAssets->environment();
+		return {environment.width, environment.height};
 	}
 
 	uint32_t RenderDevice::getIBLEnvironmentMipCount() const
 	{
-		return m_device.iblEnvironmentMipCount;
+		return m_sceneAssets->environment().mipLevels;
 	}
 
 	uint64_t RenderDevice::getIBLEnvironmentEstimatedBytes() const
 	{
-		return m_device.iblEnvironmentEstimatedBytes;
+		return m_sceneAssets->environment().estimatedBytes;
 	}
 
 	const std::string& RenderDevice::getIBLEnvironmentPath() const
 	{
-		return m_device.iblEnvironmentPath;
+		return m_sceneAssets->environmentPath();
 	}
 
 	const std::string& RenderDevice::getIBLEnvironmentStatus() const
 	{
-		return m_device.iblEnvironmentStatus;
+		return m_sceneAssets->environment().status;
 	}
 
 	void RenderDevice::updateLightCoarseCullingResources(uint32_t frameIndex,

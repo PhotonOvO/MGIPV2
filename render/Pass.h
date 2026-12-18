@@ -14,8 +14,6 @@ namespace demo
 	// hard dependency on the full RenderParams type from RenderDevice.
 	struct RenderParams;
 	struct FeatureSchedule;
-	// Forward declared for the same reason as FeatureSchedule: PassContext carries a pointer and must
-	// not pull the whole intro pipeline header into every pass translation unit.
 	struct IntroFrameSchedule;
 	// A314/A319: explicit per-frame binding environment (argument tables,
 	// extents, temporal counter). Passes read it here instead of calling back
@@ -48,31 +46,22 @@ namespace demo
 		uint32_t passIndex{0};
 		// Optional rendering parameters shared across the frame.
 		const RenderParams* params{nullptr};
-		// CPU reference stream. A published stream can be empty. Null means unpublished.
-		std::vector<StreamEntry>* drawStream{nullptr};
 		// Shared camera uniform allocation (set once per frame by RenderDevice)
 		TransientAllocator::Allocation cameraAlloc{};
 		bool cameraAllocValid{false};
 		// One-shot recording facade for the frame.
 		rhi::CommandBuffer* commandBuffer{nullptr};
-		// Hybrid RT schedule for this frame (feature 001-hybrid-rt-gi, T022). A pass consults this
-		// instead of asking the renderer whether its effect is active. Null when no hybrid RT
-		// pipeline is present, which reads as "no ray-traced feature runs".
-		const FeatureSchedule* rtSchedule{nullptr};
-		// Feature 002 intro schedule. Separate from rtSchedule on purpose: rtSchedule answers "which
-		// hybrid features are on this frame" (feature 001, extracted from renderer predicates), while
-		// this answers "which RTXPT IntroSample step is active and therefore which passes must run".
-		// Merging them would put two different ownership models behind one pointer.
-		const IntroFrameSchedule* introSchedule{nullptr};
 		// A314: binding environment for this frame. Null only for callers that do
 		// not own the frame (unit tests / contract checks); a pass that needs it
 		// must treat null as "no bindings provided" rather than reaching for a
 		// renderer singleton.
 		const PassBindings* passBindings{nullptr};
-		// A301: visibility module inputs for this frame. Null means the frame owner
-		// did not publish them; the culling pass then records nothing.
-		const VisibilityFrameData* visibility{nullptr};
 		PassRecordingStats* recordingStats{nullptr};
+		// Reset on the executor's local copy. A callback may record no commands.
+		enum class Recording : uint8_t { invoked, skipped, produced };
+		mutable Recording recording{Recording::invoked};
+		void skip() const noexcept { recording = Recording::skipped; }
+		void produced() const noexcept { recording = Recording::produced; }
 	};
 
 	enum class ResourceAccess : uint8_t
@@ -92,35 +81,28 @@ namespace demo
 	{
 		PassResourceType type{PassResourceType::buffer};
 		ResourceAccess access{ResourceAccess::read};
-		rhi::ShaderStage stageMask{rhi::ShaderStage::none};
 		rhi::StageFlags stages{rhi::StageFlags::none};
 		rhi::HazardFlags hazards{rhi::HazardFlags::none};
 		rhi::ResourceState requiredState{rhi::ResourceState::Undefined};
 		TextureHandle textureHandle{};
 		BufferHandle bufferHandle{};
-
-		static PassResourceDependency texture(TextureHandle handle, ResourceAccess accessMode, rhi::ShaderStage stages,
-		                                      rhi::ResourceState textureState = rhi::ResourceState::Undefined)
+		enum class Requirement : uint8_t { required, optional };
+		Requirement requirement{Requirement::required};
+		bool requiresContent{false};
+		bool discardAfter{false};
+		[[nodiscard]] constexpr PassResourceDependency required(bool validInput = true) const
 		{
-			PassResourceDependency dependency{};
-			dependency.type = PassResourceType::texture;
-			dependency.access = accessMode;
-			dependency.stageMask = stages;
-			dependency.hazards = rhi::HazardFlags::textureWrites;
-			dependency.requiredState = textureState;
-			dependency.textureHandle = handle;
-			return dependency;
+			auto copy = *this;
+			copy.requirement = Requirement::required;
+			copy.requiresContent = validInput && access != ResourceAccess::write;
+			return copy;
 		}
-
-		static PassResourceDependency buffer(BufferHandle handle, ResourceAccess accessMode, rhi::ShaderStage stages)
+		[[nodiscard]] constexpr PassResourceDependency optional() const
 		{
-			PassResourceDependency dependency{};
-			dependency.type = PassResourceType::buffer;
-			dependency.access = accessMode;
-			dependency.stageMask = stages;
-			dependency.hazards = rhi::HazardFlags::bufferWrites;
-			dependency.bufferHandle = handle;
-			return dependency;
+			auto copy = *this;
+			copy.requirement = Requirement::optional;
+			copy.requiresContent = false;
+			return copy;
 		}
 
 		static PassResourceDependency texture(TextureHandle handle, ResourceAccess accessMode,
@@ -128,7 +110,12 @@ namespace demo
 		                                      rhi::HazardFlags dependencyHazards,
 		                                      rhi::ResourceState textureState = rhi::ResourceState::Undefined)
 		{
-			PassResourceDependency dependency = texture(handle, accessMode, rhi::ShaderStage::none, textureState);
+			PassResourceDependency dependency{};
+			dependency.type = PassResourceType::texture;
+			dependency.textureHandle = handle;
+			dependency.access = accessMode;
+			dependency.requiresContent = accessMode != ResourceAccess::write;
+			dependency.requiredState = textureState;
 			dependency.stages = dependencyStages;
 			dependency.hazards = dependencyHazards;
 			return dependency;
@@ -138,7 +125,11 @@ namespace demo
 		                                     rhi::StageFlags dependencyStages,
 		                                     rhi::HazardFlags dependencyHazards)
 		{
-			PassResourceDependency dependency = buffer(handle, accessMode, rhi::ShaderStage::none);
+			PassResourceDependency dependency{};
+			dependency.type = PassResourceType::buffer;
+			dependency.bufferHandle = handle;
+			dependency.access = accessMode;
+			dependency.requiresContent = accessMode != ResourceAccess::write;
 			dependency.stages = dependencyStages;
 			dependency.hazards = dependencyHazards;
 			return dependency;
@@ -162,6 +153,7 @@ namespace demo
 	inline constexpr BufferHandle kPassClusterLightIndicesHandle{0xF00Fu, 1u};
 	inline constexpr BufferHandle kPassClusterLightStatsHandle{0xF010u, 1u};
 	inline constexpr BufferHandle kPassClusteredLightUniformHandle{0xF011u, 1u};
+	inline constexpr BufferHandle kPassGPUCullDrawCountHandle{0xF012u, 1u};
 	inline constexpr uint32_t kPackedGBufferTargetCount = 3u;
 	inline constexpr TextureHandle kPassGBuffer0Handle{0xF101u, 1u};
 	inline constexpr TextureHandle kPassGBuffer1Handle{0xF102u, 1u};
@@ -227,6 +219,7 @@ namespace demo
 		kPassLightCoarseCullingUniformHandle,
 		kPassGPUCullObjectBufferHandle,
 		kPassGPUCullIndirectBufferHandle,
+		kPassGPUCullDrawCountHandle,
 		kPassGPUCullStatsBufferHandle,
 		kPassGPUCullUniformBufferHandle,
 		kPassGPUCullResultBufferHandle,
@@ -285,6 +278,8 @@ namespace demo
 
 		[[nodiscard]] virtual const char* getName() const = 0;
 		[[nodiscard]] virtual HandleSlice<PassResourceDependency> getDependencies() const = 0;
+		// Pure preflight, called before dependency processing.
+		[[nodiscard]] virtual bool shouldRecord(const PassContext&) const { return true; }
 		virtual void execute(const PassContext& context) const = 0;
 	};
 

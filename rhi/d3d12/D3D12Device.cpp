@@ -2742,6 +2742,8 @@ void D3D12Device::detectD3D12Capabilities()
   m_featureInfo.dynamicRendering = true;
 
   m_capabilities.coreGraphics = m_graphicsQueue.commandQueue != nullptr;
+  if(m_capabilities.coreGraphics)
+    m_capabilities.indirect = {IndexedIndirectLayout::drawIndexThenIndexed, true, false, ~0u};
   m_capabilities.coreCompute = m_computeQueue.commandQueue != nullptr;
   m_capabilities.coreBindless = bindlessHardware;
   m_capabilities.extensionAsyncCompute = m_computeQueue.dedicated;

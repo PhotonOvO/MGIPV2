@@ -18,22 +18,22 @@ namespace demo
 	{
 		static const std::array<PassResourceDependency, 9> dependencies = {
 			PassResourceDependency::buffer(kPassPointLightBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
-			PassResourceDependency::buffer(kPassSpotLightBufferHandle, ResourceAccess::read, rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
+			PassResourceDependency::buffer(kPassSpotLightBufferHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassPointLightCoarseBoundsHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassSpotLightCoarseBoundsHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassLightCoarseCullingUniformHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassClusteredLightUniformHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(false),
 			PassResourceDependency::buffer(kPassClusterLightCountsHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(),
 			PassResourceDependency::buffer(kPassClusterLightIndicesHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(),
 			PassResourceDependency::buffer(kPassClusterLightStatsHandle, ResourceAccess::write,
-			                               rhi::ShaderStage::compute),
+			                               rhi::StageFlags::compute, rhi::HazardFlags::bufferWrites).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -73,6 +73,7 @@ namespace demo
 			enc->dispatch(rhi::DispatchDesc{(shaderio::LClusterCount + 63u) / 64u, 1u, 1u});
 			context.commandBuffer->endEncoding();
 
+			context.produced();
 			// Local output barrier: transfer-cleared stats and compute-written light-list/stats
 			// buffers feed fragment lighting, while stats also feed the transfer readback below.
 			context.commandBuffer->barrier(rhi::StageFlags::transfer | rhi::StageFlags::compute,

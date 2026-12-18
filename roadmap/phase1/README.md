@@ -35,7 +35,7 @@
 | A105–A106 | `sm01_upload_retirement` `A105 words=32`；`sm01_transient_slots` `A106 capacity=4096`；事务门禁核对了 registry 上传字节（initial 704 / transform 176 / disjoint 352 / swap 176 / growth 11440 / retry 352）与 `[SceneResources] mesh_bytes=336 retired=6` | 跨队列上传 |
 | A107 | `sm01_presentation_optional` `A107 headless=1 rebuild=1`；`Presentation::rebuild()` 已加 headless 守卫；`runtime.bound.resize` 在隐藏窗口上把 1280×720→1264×681、1600×900→1584×861 两次 client 尺寸变更驱动出两次真实 swapchain 重建，validation 层静默 | 最小化（零尺寸路径） |
 | A108 | `sm01_frame_context` `A108 ROTATION_OK`（槽轮转与提交身份） | Legacy 消费方迁移到 FrameContext |
-| A109–A110 | ImGui pass 已与 `GPUDrivenRenderer` 解耦（`architecture.imgui` 通过） | `RenderDevice` 仍持有管线资源与 ImGui；缺独立链接验收 |
+| A109–A110 | 管线创建已迁至 `RendererPipelines`，IBL 元数据由 `SceneAssetResources` 持有。ImGui pass 已独立 | 帧绑定和目标格式仍由 `RenderDevice` 提供，待独立链接和运行验证 |
 | A111–A112 | `A111 pairs=128 rounds=2`、`A112 pixels=256`、`A110 HEADLESS_OK` | 专项析构顺序断言；其他后端已移出本阶段 |
 
 ## 剩余工作（按可验证性排序）
@@ -45,7 +45,13 @@
 2. **A105–A106 跨队列上传**：用 transfer 队列提交一次上传，断言 graphics 侧读到数据且退休按同队列令牌判定。
 3. **A107 最小化**：resize 已由 `runtime.bound.resize` 覆盖；仍需驱动零尺寸（最小化）路径并断言不创建 0×0 swapchain、恢复后能继续出帧。
 5. **A108 Legacy 消费方**：把逐个仍传原始帧索引/槽位的调用点改为 `FrameContext`，以 `architecture.runtime_boundary` 与编译为准。
-6. **A109–A110 收尾**：把管线资源与 ImGui 从 `RenderDevice` 拆出，并新增独立链接验收（候选不得通过 `RenderDevice` 传递持有后端内部类型）。
+6. **A109–A110 收尾**：帧绑定已按作用域拆分，待补充独立链接验收。
+
+### A109 / A315 代码迁移记录（待验证）
+
+`GPUDrivenRenderer::initRendererPipelines` 选择深度、GBuffer、阴影、前向、调试及计算管线，持有并销毁 `PipelineResources`。`RenderDevice::prepareRasterBindings` 创建逐帧参数表并返回布局与格式。布局为借用句柄，必须覆盖管线使用期。IBL 文件元数据在上传录制前加载，GPU 贴图仍由渲染器管理。
+
+集中验证时覆盖窗口与无窗口初始化、各后端管线布局、缺失环境贴图、重建和关闭。此记录不代表构建或运行通过。
 7. **A111–A112 生命周期**：补一组析构顺序断言（先排空上传与帧槽，再释放外部 Surface，最后销毁 Device）。
 
 已移出本阶段（Phase 3 记录）：macOS Metal 4 运行、D3D12 运行。后者在本机仍卡在 `D3D12 sampler descriptor heap exhausted`，属实机缺陷而非配置问题。
@@ -53,3 +59,24 @@
 ## 历史记录
 
 `533d55d` 基底上的 macOS Metal Release 结果是本阶段早期证据，按原口径保留但不再作为 Gate 条件。`out/p01/…` 等目录属于那次运行，不能记到当前提交上。
+
+## A316–A318 资源所有权迁移（代码已实施，尚未验证）
+
+| 资源 | 所有者 | 回收与发布 |
+| --- | --- | --- |
+| 材质参数表和布局 | `SceneAssetResources` | 关闭时先表后布局，再释放采样器 |
+| 场景、相机、绘制和剔除绑定 | `RenderDevice` 组合的光栅和剔除 `ArgumentTableOwner` | 按帧槽持有表，布局跨槽共享，管线释放后统一清理 |
+| 临时参数表 | 每个帧槽的 `temporaryBindings` | FrameScheduler 确认该槽提交完成后回收，关闭时清理最后一批 |
+| 光照、屏幕空间、排序、透明可见性 | 各模块的 `ArgumentTableOwner` | 模块负责清理，SSR 按槽缓存并在槽可复用后更新 |
+| RT、SHaRC、参考渲染 | 各自模块直接持有 | 创建方显式释放，不进入设备级重复清理清单 |
+| AO、SSR、阴影图集、RTGI 和反射目标 | `PersistentRenderTargets` | 首次分配、完整尺寸变化、仅追踪比例变化、关闭。仅比例变化沿用原有设备等待 |
+| 场景颜色、速度、Bloom 和 GBuffer 实体 | `SceneResources` | `FrameHistory` 仅跟踪物理句柄及布局，不销毁这些图像 |
+| 上一帧深度和法线 | `TemporalSurfaceHistory` | 录制产生待提交标记，提交后发布，放弃录制撤销标记 |
+
+`FrameHistory::Attempt` 保留相机、抖动、Hi-Z、TAA、MetalFX 和参考累积的 CPU 快照。帧未提交时恢复快照。提交成功后按实际写入决定历史有效性和 TAA 奇偶性。漫反射和反射分别记录降噪写入，使用已提交的光照键。相机跳变由 `RenderParams::cameraCutSerial` 标识，调用方在离散切换时递增，连续运动时保持。内容失效保留物理布局。更换纹理代际时按新建图像的 General 状态开始，设备关闭时清空代际记录。
+
+### 待集中验证
+
+- 使用 `DEMO_RUNTIME_REGRESSION_TESTS` 构建 `frame_history_tests`，覆盖放弃、跳过、成功提交、换代和设备重建。运行 GPU-driven Python 契约、RHI 与 Pass 边界检查。
+- 在 Vulkan validation、D3D12 Debug Layer 和 Apple Metal 环境分别核对多帧重叠、提交失败、Present 失败、窗口与无窗口关闭、同一帧槽重用和描述符释放顺序。
+- 对照固定相机与跳切序列，覆盖 TAA / MetalFX 切换、RTGI 比例变化、奇偶尺寸调整、反射启停、光照变化和参考累积。记录各平台实际覆盖范围。

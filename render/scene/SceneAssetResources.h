@@ -13,6 +13,7 @@ namespace demo
 	class SceneAssetResources
 	{
 		RenderDevice& m_owner;
+		ArgumentTableOwner m_materialBindings;
 		std::unique_ptr<MaterialResources> m_materials;
 
 		const auto* tryGetTextureHot(TextureHandle handle) const;
@@ -86,13 +87,21 @@ namespace demo
 		struct IblEnvironmentSource
 		{
 			bool usable = false;
-			std::string status;
+			std::string status{"Not initialized"};
 			rhi::TextureFormat format = rhi::TextureFormat::undefined;
 			uint32_t width = 0;
 			uint32_t height = 0;
-			uint32_t mipLevels = 1;
+			uint32_t mipLevels = 0;
 			uint64_t estimatedBytes = 0;
 		};
+		void refreshEnvironment();
+		void resetEnvironment() { m_environment = {}; }
+		[[nodiscard]] const IblEnvironmentSource& environment() const noexcept { return m_environment; }
+		[[nodiscard]] const std::string& environmentPath() const noexcept { return m_environmentPath; }
+
+	private:
+		IblEnvironmentSource m_environment{};
+		std::string m_environmentPath;
 		IblEnvironmentSource loadIblEnvironment(const std::filesystem::path& environmentPath) const;
 	};
 } // namespace demo

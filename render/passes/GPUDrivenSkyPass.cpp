@@ -22,12 +22,12 @@ namespace demo
 			// the write side is a plain colour attachment. Declaring readWrite/General here made
 			// the graph emit its own TransferSrc -> General transition for a target that
 			// PresentPass had already left in General (VUID-VkImageMemoryBarrier2-oldLayout-01197).
-			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -95,6 +95,7 @@ namespace demo
 		enc->draw(rhi::DrawDesc{.vertexCount = 3, .instanceCount = 1, .firstVertex = 0, .firstInstance = 0});
 		context.commandBuffer->endEncoding();
 
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

@@ -90,7 +90,8 @@ namespace demo
 		                             executeUpload);
 		void shutdown(RenderDevice& renderDevice);
 
-		void execute(RenderDevice& renderDevice, const PassContext& context,
+		// Returns true only when the temporal dispatch wrote the requested history image.
+		bool execute(RenderDevice& renderDevice, const PassContext& context,
 		             const DenoiseRequest& req) const;
 
 		[[nodiscard]] bool isReady() const

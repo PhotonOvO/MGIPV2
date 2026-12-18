@@ -238,7 +238,7 @@ namespace demo
 	};
 	// A109: externalized graphics/compute pipeline handles and borrowed argument-layout
 	// tables previously owned directly by RenderDevice. Constructed via
-	// RenderDevice::buildPipelineResources() and destroyed before RenderDevice::shutdown().
+	// RendererPipelines and destroyed before RenderDevice::shutdown().
 	struct PipelineResources
 	{
 		struct PrebuiltPipelineVariants

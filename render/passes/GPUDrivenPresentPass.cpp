@@ -18,12 +18,12 @@ namespace demo
 	{
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			// The pass blits out of this target, so the read side is a transfer source.
-			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::TransferSrc),
+			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::read, rhi::StageFlags::transfer, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::TransferSrc).required(),
 			// The blit writes here, so the write side lands in TransferDst; the pass then
 			// transitions the swapchain to its presentation layout explicitly.
-			PassResourceDependency::texture(kPassSwapchainHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::TransferDst),
+			PassResourceDependency::texture(kPassSwapchainHandle, ResourceAccess::write, rhi::StageFlags::transfer, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::TransferDst).optional(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -125,6 +125,7 @@ namespace demo
 			.dstOffsets = {{dstX0, dstY0, 0}, {dstX1, dstY1, 1}},
 		});
 		context.commandBuffer->endEncoding();
+		context.produced();
 
 		// Leave the swapchain in General only when ImGui will consume it. Headless
 		// automation can transition directly to Present in this existing barrier.

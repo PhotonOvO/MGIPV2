@@ -26,13 +26,13 @@ namespace demo
 			{3, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageBuffer, 1},
 			{4, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
 		}};
-		m_classifyLayout = renderDevice.createArgumentLayout(ArgumentLayoutDesc{
+		m_classifyLayout = createOwnedLayout(renderDevice.getRHIDevice(), ArgumentLayoutDesc{
 			.entries = entries.data(),
 			.entryCount = static_cast<uint32_t>(entries.size()),
 		});
 		for (uint32_t i = 0; i < 3u; ++i)
 		{
-			m_classifyTables[i] = renderDevice.createPersistentArgumentTable(
+			m_classifyTables[i] = createOwnedTable(renderDevice.getRHIDevice(),
 				m_classifyLayout, "ray-scheduler-refl-classify");
 		}
 
@@ -137,10 +137,10 @@ namespace demo
 		if (!m_classifyShaderLib.isNull()) device.destroyShaderLibrary(m_classifyShaderLib);
 		for (uint32_t i = 0; i < 3u; ++i)
 		{
-			if (!m_classifyTables[i].isNull()) renderDevice.destroyArgumentTable(m_classifyTables[i]);
+			if (!m_classifyTables[i].isNull()) renderDevice.getRHIDevice().destroyArgumentTable(m_classifyTables[i]);
 			m_classifyTables[i] = {};
 		}
-		if (!m_classifyLayout.isNull()) device.destroyArgumentLayout(m_classifyLayout);
+		if (!m_classifyLayout.isNull()) renderDevice.getRHIDevice().destroyArgumentLayout(m_classifyLayout);
 		m_classifyPipeline = {};
 		m_classifyShaderLib = {};
 		m_classifyLayout = {};

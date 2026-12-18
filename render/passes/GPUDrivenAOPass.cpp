@@ -21,11 +21,13 @@ namespace demo
 
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenAOPass::getDependencies() const
 	{
-		static const std::array<PassResourceDependency, 2> dependencies = {
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+		static const std::array<PassResourceDependency, 3> dependencies = {
+			PassResourceDependency::texture(kPassAODenoisedHandle, ResourceAccess::write,
+				rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::General).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -43,7 +45,7 @@ namespace demo
 		if (!context.params->debugOptions.enableAO)
 			return;
 		// RTAO replaces the raster AO; the schedule says so, not the renderer (T022).
-		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::GroundTruthAO))
+		if (m_rtSchedule != nullptr && m_rtSchedule->suppresses(RTSubstitute::GroundTruthAO))
 		{
 			if (m_bindings.substituteCounters != nullptr)
 			{
@@ -134,24 +136,6 @@ namespace demo
 		denoise->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
 		denoise->dispatch(rhi::DispatchDesc{groupsX, groupsY, 1u});
 		context.commandBuffer->endEncoding();
-		// Local output barrier: AO denoise writes a renderer-private texture sampled by
-		// later lighting; it has no PassResourceDependency handle in the graph yet.
-		context.commandBuffer->barrier(rhi::StageFlags::compute,
-		                               rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
-		                               rhi::HazardFlags::textureWrites);
-
-		// The denoise wrote through a storage descriptor, which leaves the image in General. The
-		// lighting texture array binds it as a combinedImageSampler and requires
-		// SHADER_READ_ONLY_OPTIMAL; stage barriers do not change layout, so declare it here.
-		const rhi::TextureHandle denoised = getAODenoisedImageHandle();
-		if (!denoised.isNull())
-		{
-			const rhi::TextureBarrier toRead{
-				.texture = denoised,
-				.before = rhi::ResourceState::General,
-				.after = rhi::ResourceState::ShaderRead,
-			};
-			context.commandBuffer->resourceBarrier(std::span{&toRead, 1}, {});
-		}
+		context.produced();
 	}
 } // namespace demo

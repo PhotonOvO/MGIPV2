@@ -7,6 +7,14 @@ namespace demo
 {
 	class GPUDrivenAOPass final : public ComputePassNode
 	{
+	private:
+		const FeatureSchedule* m_rtSchedule{};
+	public:
+		void setFrameInputs(const FeatureSchedule* rtSchedule) noexcept
+		{
+			m_rtSchedule = rtSchedule;
+		}
+
 	public:
 		using Bindings = ScreenSpaceEffectView;
 

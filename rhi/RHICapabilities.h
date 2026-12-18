@@ -25,6 +25,28 @@ enum class CapabilityTier : uint8_t
   MultiQueue,
 };
 
+// Layout of GPU-produced indexed command records. The optional prefix is a
+// draw index consumed by the command signature before the five draw arguments.
+enum class IndexedIndirectLayout : uint8_t { unsupported, indexed, drawIndexThenIndexed };
+
+struct IndirectExecution
+{
+  IndexedIndirectLayout layout{IndexedIndirectLayout::unsupported};
+  bool counted{false};
+  bool requiresPreparation{false};
+  uint32_t maxDrawCount{0};
+
+  [[nodiscard]] constexpr uint32_t stride() const noexcept
+  {
+    return layout == IndexedIndirectLayout::indexed ? 20u :
+           layout == IndexedIndirectLayout::drawIndexThenIndexed ? 24u : 0u;
+  }
+  [[nodiscard]] constexpr bool supports(uint32_t count, bool usesCounter) const noexcept
+  {
+    return stride() != 0 && count <= maxDrawCount && (!usesCounter || counted);
+  }
+};
+
 // Device capability report expressed in portable vocabulary.
 // Fields are intentionally independent from backend-native feature structs.
 struct CapabilityReport
@@ -45,6 +67,10 @@ struct CapabilityReport
   ExplicitResidencyLevel explicitResidency{ExplicitResidencyLevel::unsupported};
   bool pipelineCompiler{false};
   bool multiQueue{false};
+  // True only for an actual same-pixel attachment read inside one native scope.
+  // A sampled texture fallback or a shared encoder alone does not qualify.
+  bool tileLocalRead{false};
+  IndirectExecution indirect{};
 };
 
 // Requirements requested at device creation.

@@ -25,24 +25,31 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenDepthPrepass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 2> dependencies = {
-			PassResourceDependency::buffer(kPassVertexBufferHandle, ResourceAccess::read, rhi::ShaderStage::vertex),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::DepthStencilAttachment),
+			PassResourceDependency::buffer(kPassVertexBufferHandle, ResourceAccess::read, rhi::StageFlags::vertexShader, rhi::HazardFlags::bufferWrites).optional(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::write, rhi::StageFlags::rasterDepthOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::DepthStencilAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
+	}
+
+	bool GPUDrivenDepthPrepass::shouldRecord(const PassContext& context) const
+	{
+		return context.commandBuffer && context.transientAllocator && context.passBindings && m_visibility
+			&& context.params && context.params->frameTargets
+			&& !context.params->frameTargets->surface.sceneDepthView.isNull();
 	}
 
 	void GPUDrivenDepthPrepass::execute(const PassContext& context) const
 	{
 		if (context.params == nullptr || context.transientAllocator == nullptr
 			|| context.commandBuffer == nullptr
-			|| context.passBindings == nullptr || context.visibility == nullptr)
+			|| context.passBindings == nullptr || m_visibility == nullptr)
 		{
 			return;
 		}
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
-		const VisibilityFrameData& visibility = *context.visibility;
+		const VisibilityFrameData& visibility = *m_visibility;
 		const DepthPrepassView& view = m_bindings.view;
 
 		context.commandBuffer->beginEvent("GPUDrivenDepthPrepass");
@@ -79,7 +86,7 @@ namespace demo
 		rhi::ArgumentTableHandle drawTable{};
 		rhi::DrawIndirectCountDesc opaqueDraw{};
 		rhi::DrawIndirectCountDesc alphaDraw{};
-		if (context.drawStream != nullptr && context.cameraAllocValid)
+		if (context.cameraAllocValid)
 		{
 			cameraTable = bindings.cameraArgumentTable;
 			drawTable = bindings.drawArgumentTable;
@@ -301,6 +308,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

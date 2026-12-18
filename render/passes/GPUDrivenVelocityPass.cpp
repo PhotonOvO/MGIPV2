@@ -23,16 +23,16 @@ namespace demo
 	{
 		// Velocity binds the lighting opaque input table, which references all 3 GBuffer color attachments.
 		static const std::array<PassResourceDependency, 5> dependencies = {
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer2Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer2Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::write, rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -89,6 +89,15 @@ namespace demo
 			sumAbs/double(texels), maxAbs, 100.0*double(nonZero)/double(texels), double(ext.width));
 		device.unmapBuffer(m_velBuf);
 		m_velDone = true;
+	}
+
+	bool GPUDrivenVelocityPass::shouldRecord(const PassContext& context) const
+	{
+		if (!context.commandBuffer || !context.params || !context.params->frameTargets
+			|| !context.cameraAllocValid || !context.passBindings) return false;
+		const auto& target = context.params->frameTargets->temporal;
+		return !target.velocityImage.isNull() && !target.velocityView.isNull()
+			&& context.passBindings->sceneExtent.width && context.passBindings->sceneExtent.height;
 	}
 
 	void GPUDrivenVelocityPass::execute(const PassContext& context) const
@@ -160,6 +169,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		maybeReadbackVelocity(context, frameTargets->temporal.velocityImage, extent);
 		context.commandBuffer->endEvent();
 	}

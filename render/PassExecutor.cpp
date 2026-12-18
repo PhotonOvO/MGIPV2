@@ -3,6 +3,7 @@
 #include "../rhi/RHIDevice.h"
 
 #include <cassert>
+#include <stdexcept>
 
 namespace demo
 {
@@ -35,24 +36,9 @@ namespace demo
 			rhi::CommandBuffer* m_commandBuffer{nullptr};
 		};
 
-		// Wave 7: map the declarative ShaderStage mask to the StageFlags used by the
-		// stage-barrier main path (CommandBuffer::barrier -> backend memory barrier).
-		rhi::StageFlags toStageFlags(demo::rhi::ShaderStage stageMask)
-		{
-			const uint32_t mask = static_cast<uint32_t>(stageMask);
-			rhi::StageFlags result = rhi::StageFlags::none;
-			if ((mask & static_cast<uint32_t>(demo::rhi::ShaderStage::vertex)) != 0) result = result |
-				rhi::StageFlags::vertexShader;
-			if ((mask & static_cast<uint32_t>(demo::rhi::ShaderStage::fragment)) != 0) result = result |
-				rhi::StageFlags::fragmentShader;
-			if ((mask & static_cast<uint32_t>(demo::rhi::ShaderStage::compute)) != 0) result = result |
-				rhi::StageFlags::compute;
-			return result == rhi::StageFlags::none ? rhi::StageFlags::all : result;
-		}
-
 		[[nodiscard]] rhi::StageFlags dependencyStages(const PassResourceDependency& dependency)
 		{
-			return dependency.stages == rhi::StageFlags::none ? toStageFlags(dependency.stageMask) : dependency.stages;
+			return dependency.stages;
 		}
 
 		[[nodiscard]] rhi::HazardFlags dependencyHazards(const PassResourceDependency& dependency)
@@ -115,18 +101,22 @@ namespace demo
 
 	void PassExecutor::clear()
 	{
+		clearResourceBindings();
 		m_passes.clear();
 		m_terminalStates.clear();
 		m_lastTerminalState = TerminalState{};
 	}
 
 	void PassExecutor::addPass(
-		const PassNode& pass, MissingBindingPolicy missingBindingPolicy)
+		const PassNode& pass)
 	{
+		if (m_execution.status == Status::recording || m_execution.status == Status::recorded)
+			throw std::logic_error("Pass list is frozen until submission or abandonment");
+		m_plan.reserve(m_passes.size() + 1);
+		m_dependencies.reserve((m_passes.size() + 1) * 8);
 		m_passes.push_back(PassEntry{
 			.pass = &pass,
 			.enabled = true,
-			.missingBindingPolicy = missingBindingPolicy,
 		});
 		m_terminalStates.push_back(TerminalState{
 			.passIndex = static_cast<uint32_t>(m_passes.size() - 1),
@@ -175,25 +165,6 @@ namespace demo
 		return entry != nullptr && entry->enabled;
 	}
 
-	bool PassExecutor::setMissingBindingPolicy(
-		const PassNode& pass, MissingBindingPolicy policy)
-	{
-		PassEntry* entry = findPassEntry(pass);
-		if (entry == nullptr)
-		{
-			return false;
-		}
-		entry->missingBindingPolicy = policy;
-		return true;
-	}
-
-	PassExecutor::MissingBindingPolicy PassExecutor::getMissingBindingPolicy(
-		const PassNode& pass) const
-	{
-		const PassEntry* entry = findPassEntry(pass);
-		return entry != nullptr ? entry->missingBindingPolicy : MissingBindingPolicy::ignore;
-	}
-
 	void PassExecutor::setResourceTable(rhi::Device* device)
 	{
 		m_device = device;
@@ -207,6 +178,11 @@ namespace demo
 
 	void PassExecutor::clearResourceBindings()
 	{
+		if (m_execution.status == Status::recording || m_execution.status == Status::recorded)
+			throw std::logic_error("Pass resource bindings are frozen during recording");
+		abandonRecording();
+		m_nextLocalIndex = 1;
+		if (++m_localGeneration == 0) ++m_localGeneration;
 		m_textureBindings.clear();
 		m_bufferBindings.clear();
 		m_executionTextureStates.clear();
@@ -215,6 +191,8 @@ namespace demo
 
 	void PassExecutor::bindTexture(TextureBinding binding)
 	{
+		if (m_execution.status == Status::recording || m_execution.status == Status::recorded)
+			throw std::logic_error("Pass resource bindings are frozen during recording");
 		for (TextureBinding& existing : m_textureBindings)
 		{
 			if (existing.handle == binding.handle)
@@ -229,6 +207,8 @@ namespace demo
 
 	void PassExecutor::bindBuffer(BufferBinding binding)
 	{
+		if (m_execution.status == Status::recording || m_execution.status == Status::recorded)
+			throw std::logic_error("Pass resource bindings are frozen during recording");
 		// Update existing binding if handle already bound, otherwise add new
 		for (BufferBinding& existing : m_bufferBindings)
 		{
@@ -260,6 +240,7 @@ namespace demo
 		for (uint32_t index = 0; index < dependencies.count; ++index)
 		{
 			const PassResourceDependency& dependency = dependencies.data[index];
+			if (dependency.requirement == PassResourceDependency::Requirement::optional) continue;
 			if (dependency.type == PassResourceType::texture)
 			{
 				const TextureBinding* binding = findTextureBinding(dependency.textureHandle);
@@ -361,7 +342,9 @@ namespace demo
 
 	std::optional<rhi::ResourceState> PassExecutor::terminalTextureState(TextureHandle handle) const
 	{
-		const TextureUsageState* usage = findTextureExecutionState(toHandleKey(handle));
+		const auto* binding = findTextureBinding(handle);
+		if (!binding || binding->rhiTexture.isNull()) return std::nullopt;
+		const TextureUsageState* usage = findTextureExecutionState(textureKey(*binding));
 		return usage != nullptr ? std::optional<rhi::ResourceState>{usage->state} : std::nullopt;
 	}
 
@@ -378,61 +361,233 @@ namespace demo
 		state.pass = pass;
 	}
 
-	void PassExecutor::execute(const PassContext& context, const ExecutionHooks* hooks) const
+	TextureHandle PassExecutor::importTexture(TextureBinding binding)
 	{
-		VKDEMO_CPU_SCOPE("Renderer.PassExecutor.Execute");
-		m_executionBufferStates.clear();
-		m_executionTextureStates.clear();
-		m_lastTerminalState = TerminalState{};
+		if (m_nextLocalIndex >= 0xF000u) throw std::length_error("Pass resource ID space exhausted");
+		while (findTextureBinding(TextureHandle{m_nextLocalIndex, m_localGeneration}))
+			if (++m_nextLocalIndex >= 0xF000u) throw std::length_error("Pass resource ID space exhausted");
+		binding.handle = TextureHandle{m_nextLocalIndex++, m_localGeneration};
+		bindTexture(binding);
+		return binding.handle;
+	}
+
+	BufferHandle PassExecutor::importBuffer(BufferBinding binding)
+	{
+		if (m_nextLocalIndex >= 0xF000u) throw std::length_error("Pass resource ID space exhausted");
+		while (findBufferBinding(BufferHandle{m_nextLocalIndex, m_localGeneration}))
+			if (++m_nextLocalIndex >= 0xF000u) throw std::length_error("Pass resource ID space exhausted");
+		binding.handle = BufferHandle{m_nextLocalIndex++, m_localGeneration};
+		bindBuffer(binding);
+		return binding.handle;
+	}
+
+	uint64_t PassExecutor::textureKey(const TextureBinding& view) const
+	{
+		// Exact aliases share a state. Disjoint ranges are independent. A partial
+		// overlap requires the caller to split views before importing them.
+		for (const auto& candidate : m_textureBindings)
+		{
+			if (candidate.rhiTexture != view.rhiTexture) continue;
+			if (candidate.baseMipLevel == view.baseMipLevel && candidate.levelCount == view.levelCount
+				&& candidate.baseArrayLayer == view.baseArrayLayer && candidate.layerCount == view.layerCount
+				&& candidate.aspect == view.aspect) return toHandleKey(candidate.handle);
+		}
+		return toHandleKey(view.handle);
+	}
+
+	bool PassExecutor::textureContentValid(TextureHandle handle) const
+	{
+		const auto* binding = findTextureBinding(handle);
+		if (!binding || binding->rhiTexture.isNull()) return false;
+		const auto* state = findTextureExecutionState(textureKey(*binding));
+		return state && state->valid;
+	}
+
+	bool PassExecutor::bufferContentValid(BufferHandle handle) const
+	{
+		const auto* binding = findBufferBinding(handle);
+		if (!binding || binding->rhiBuffer.isNull()) return false;
+		const auto* state = findBufferExecutionState(toHandleKey(binding->rhiBuffer));
+		return state && state->valid;
+	}
+
+	void PassExecutor::plan(const PassContext& context)
+	{
+		m_plan.clear();
+		m_dependencies.clear();
 		m_terminalStates.resize(m_passes.size());
-		for (uint32_t passIndex = 0; passIndex < m_passes.size(); ++passIndex)
+		m_lastTerminalState = {};
+		for (uint32_t i = 0; i < m_passes.size(); ++i)
 		{
-			m_terminalStates[passIndex] = TerminalState{
-				.passIndex = passIndex,
-				.pass = m_passes[passIndex].pass,
-			};
-		}
-
-		for (const TextureBinding& binding : m_textureBindings)
-		{
-			m_executionTextureStates.push_back(TextureExecutionState{
-				.key = toHandleKey(binding.handle),
-				.state = TextureUsageState{
-					.stages = rhi::StageFlags::none,
-					.hazards = rhi::HazardFlags::none,
-					.access = ResourceAccess::read,
-					.state = binding.initialState,
-				},
-			});
-		}
-
-		for (uint32_t passIndex = 0; passIndex < m_passes.size(); ++passIndex)
-		{
-			const PassEntry& passEntry = m_passes[passIndex];
-			const PassNode* pass = passEntry.pass;
-			assert(pass != nullptr);
-			if (!passEntry.enabled)
+			const auto& entry = m_passes[i];
+			const auto* pass = entry.pass;
+			auto& terminal = m_terminalStates[i];
+			terminal = {.passIndex = i, .pass = pass};
+			m_plan.push_back({pass, m_dependencies.size(), 0});
+			if (!entry.enabled)
 			{
-				recordTerminalState(passIndex, pass, TerminalState::Outcome::skippedDisabled);
+				terminal.outcome = TerminalState::Outcome::skippedDisabled;
 				continue;
 			}
-			if (passEntry.missingBindingPolicy == MissingBindingPolicy::skipPass &&
-				!hasBoundDependencies(*pass))
+			auto local = context;
+			local.passIndex = i;
+			local.recording = PassContext::Recording::invoked;
+			if (!pass->shouldRecord(local))
 			{
-				recordTerminalState(
-					passIndex, pass, TerminalState::Outcome::skippedMissingBindings);
+				terminal.outcome = TerminalState::Outcome::skippedPredicate;
+				continue;
+			}
+			const auto dependencies = pass->getDependencies();
+			for (uint32_t j = 0; j < dependencies.count; ++j)
+			{
+				const auto& dep = dependencies.data[j];
+				if (dep.requirement == PassResourceDependency::Requirement::required)
+				{
+					const auto* buffer = dep.type == PassResourceType::buffer ? findBufferBinding(dep.bufferHandle) : nullptr;
+					const auto* texture = dep.type == PassResourceType::texture ? findTextureBinding(dep.textureHandle) : nullptr;
+					if ((!buffer || buffer->rhiBuffer.isNull()) && (!texture || texture->rhiTexture.isNull()))
+					{
+						terminal.outcome = TerminalState::Outcome::skippedMissingBindings;
+						break;
+					}
+				}
+				m_dependencies.push_back(dep);
+				++m_plan.back().count;
+			}
+		}
+	}
+
+	bool PassExecutor::inputsValid(const PlannedPass& pass) const
+	{
+		for (uint32_t i = 0; i < pass.count; ++i)
+		{
+			const auto& dep = m_dependencies[pass.first + i];
+			if (!dep.requiresContent) continue;
+			if (dep.type == PassResourceType::texture ? !textureContentValid(dep.textureHandle)
+			                                          : !bufferContentValid(dep.bufferHandle)) return false;
+		}
+		return true;
+	}
+
+	void PassExecutor::publishWrites(const PlannedPass& pass, bool produced)
+	{
+		for (uint32_t i = 0; i < pass.count; ++i)
+		{
+			const auto& dep = m_dependencies[pass.first + i];
+			if (dep.access == ResourceAccess::read && !dep.discardAfter) continue;
+			const bool valid = produced && !dep.discardAfter;
+			if (dep.type == PassResourceType::texture)
+			{
+				const auto* binding = findTextureBinding(dep.textureHandle);
+				if (binding && !binding->rhiTexture.isNull())
+					if (auto* usage = findTextureExecutionState(textureKey(*binding))) usage->valid = valid;
+			}
+			else if (const auto* binding = findBufferBinding(dep.bufferHandle); binding && !binding->rhiBuffer.isNull())
+			{
+				if (auto* usage = findBufferExecutionState(toHandleKey(binding->rhiBuffer))) usage->valid = valid;
+			}
+		}
+	}
+
+	void PassExecutor::abandonRecording() noexcept
+	{
+		m_executionTextureStates.clear();
+		m_executionBufferStates.clear();
+		m_execution.status = Status::abandoned;
+		m_execution.submission = {};
+		m_lastTerminalState = {};
+		m_terminalStates.clear();
+	}
+
+	void PassExecutor::commitSubmission(uint64_t serial, rhi::SubmissionToken token)
+	{
+		if (m_execution.status != Status::recorded || serial != m_execution.serial || !token.isValid()
+			|| (m_execution.queue.isValid() && token.queue != m_execution.queue))
+			throw std::logic_error("Pass submission does not match a recorded execution");
+		m_execution.queue = token.queue;
+		m_execution.submission = token;
+		m_execution.status = Status::submitted;
+	}
+
+	uint64_t PassExecutor::execute(const PassContext& context, const ExecutionHooks* hooks, rhi::QueueIdentity queue)
+	{
+		VKDEMO_CPU_SCOPE("Renderer.PassExecutor.Execute");
+		if (m_execution.status == Status::recording || m_execution.status == Status::recorded)
+			throw std::logic_error("Commit or abandon the preceding pass recording first");
+		m_execution = {Status::recording, m_execution.serial + 1, context.frameNumber, context.frameIndex, {}, queue};
+		try
+		{
+			plan(context);
+			record(context, hooks);
+			m_execution.status = Status::recorded;
+			return m_execution.serial;
+		}
+		catch (...)
+		{
+			abandonRecording();
+			throw;
+		}
+	}
+
+	void PassExecutor::record(const PassContext& context, const ExecutionHooks* hooks)
+	{
+		m_executionBufferStates.clear();
+		m_executionTextureStates.clear();
+		const auto overlaps = [](uint32_t a, uint32_t countA, uint32_t b, uint32_t countB)
+		{
+			return uint64_t(a) < uint64_t(b) + countB && uint64_t(b) < uint64_t(a) + countA;
+		};
+		for (const auto& binding : m_textureBindings)
+		{
+			if (binding.rhiTexture.isNull()) continue;
+			if (binding.contentValid && binding.initialState == rhi::ResourceState::Undefined)
+				throw std::invalid_argument("Undefined images cannot import valid content");
+			if (!binding.levelCount || !binding.layerCount) throw std::invalid_argument("Empty pass texture range");
+			for (const auto& prior : m_textureBindings)
+			{
+				if (&prior == &binding) break;
+				if (prior.rhiTexture != binding.rhiTexture) continue;
+				if (overlaps(prior.baseMipLevel, prior.levelCount, binding.baseMipLevel, binding.levelCount)
+					&& overlaps(prior.baseArrayLayer, prior.layerCount, binding.baseArrayLayer, binding.layerCount)
+					&& (prior.aspect != binding.aspect || prior.baseMipLevel != binding.baseMipLevel ||
+						prior.levelCount != binding.levelCount || prior.baseArrayLayer != binding.baseArrayLayer ||
+						prior.layerCount != binding.layerCount || prior.initialState != binding.initialState))
+					throw std::invalid_argument("Overlapping pass texture imports must agree on range and initial state");
+			}
+			const auto key = textureKey(binding);
+			if (auto* previous = findTextureExecutionState(key))
+				previous->valid |= binding.contentValid;
+			else
+				m_executionTextureStates.push_back({key, {.valid = binding.contentValid, .state = binding.initialState}});
+		}
+		for (const auto& binding : m_bufferBindings)
+		{
+			if (binding.rhiBuffer.isNull()) continue;
+			const auto key = toHandleKey(binding.rhiBuffer);
+			if (auto* previous = findBufferExecutionState(key)) previous->valid |= binding.contentValid;
+			else m_executionBufferStates.push_back({key, {.valid = binding.contentValid}});
+		}
+		for (uint32_t passIndex = 0; passIndex < m_plan.size(); ++passIndex)
+		{
+			const auto& planned = m_plan[passIndex];
+			const auto* pass = planned.pass;
+			if (m_terminalStates[passIndex].outcome != TerminalState::Outcome::notRun) continue;
+			if (!inputsValid(planned))
+			{
+				recordTerminalState(passIndex, pass, TerminalState::Outcome::skippedInvalidContent);
 				continue;
 			}
 
 			if (hooks != nullptr)
 			{
-				hooks->beforePass(context, *pass, passIndex);
+				auto local = context;
+				local.passIndex = passIndex;
+				hooks->beforePass(local, *pass, passIndex);
 			}
 
-			const PassNode::HandleSlice<PassResourceDependency> dependencies = pass->getDependencies();
-			for (uint32_t i = 0; i < dependencies.count; ++i)
+			for (uint32_t i = 0; i < planned.count; ++i)
 			{
-				const PassResourceDependency& dependency = dependencies.data[i];
+				const PassResourceDependency& dependency = m_dependencies[planned.first + i];
 				if (dependency.type == PassResourceType::buffer)
 				{
 					const BufferBinding* binding = findBufferBinding(dependency.bufferHandle);
@@ -441,9 +596,9 @@ namespace demo
 						continue;
 					}
 
-					const uint64_t key = toHandleKey(dependency.bufferHandle);
+					const uint64_t key = toHandleKey(binding->rhiBuffer);
 					BufferUsageState* previousState = findBufferExecutionState(key);
-					if (previousState != nullptr && requiresBarrier(previousState->access, dependency.access) && context
+					if (previousState != nullptr && previousState->stages != rhi::StageFlags::none && requiresBarrier(previousState->access, dependency.access) && context
 						.commandBuffer != nullptr)
 					{
 						// Wave 7 dual-barrier model: buffer producer->consumer sync goes through the
@@ -460,8 +615,9 @@ namespace demo
 						m_executionBufferStates.push_back(BufferExecutionState{.key = key});
 						previousState = &m_executionBufferStates.back().state;
 					}
-					previousState->stages = dependencyStages(dependency);
-					previousState->hazards = dependencyHazards(dependency);
+					const bool accumulate = previousState->access == ResourceAccess::read && dependency.access == ResourceAccess::read;
+					previousState->stages = accumulate ? previousState->stages | dependencyStages(dependency) : dependencyStages(dependency);
+					previousState->hazards = accumulate ? previousState->hazards | dependencyHazards(dependency) : dependencyHazards(dependency);
 					previousState->access = dependency.access;
 					continue;
 				}
@@ -472,7 +628,7 @@ namespace demo
 					continue;
 				}
 
-				const uint64_t key = toHandleKey(dependency.textureHandle);
+				const uint64_t key = textureKey(*binding);
 				TextureUsageState* textureState = findTextureExecutionState(key);
 				if (textureState == nullptr)
 				{
@@ -491,7 +647,7 @@ namespace demo
 				const rhi::ResourceState requiredState = resolveRequiredTextureState(*binding, dependency);
 				const rhi::ResourceState currentState = textureState->state;
 
-				const bool needsMemoryBarrier = requiresBarrier(textureState->access, dependency.access);
+				const bool needsMemoryBarrier = textureState->stages != rhi::StageFlags::none && requiresBarrier(textureState->access, dependency.access);
 				if (needsMemoryBarrier && context.commandBuffer != nullptr)
 				{
 					context.commandBuffer->barrier(textureState->stages,
@@ -509,10 +665,10 @@ namespace demo
 							.after = requiredState,
 							.range = {
 								.aspect = binding->aspect,
-								.baseMipLevel = 0,
-								.levelCount = ~0u,
-								.baseArrayLayer = 0,
-								.layerCount = ~0u
+								.baseMipLevel = binding->baseMipLevel,
+								.levelCount = binding->levelCount,
+								.baseArrayLayer = binding->baseArrayLayer,
+								.layerCount = binding->layerCount
 							},
 						};
 						context.commandBuffer->resourceBarrier(std::span{&textureBarrier, 1}, {});
@@ -526,8 +682,9 @@ namespace demo
 					}
 				}
 
-				textureState->stages = dependencyStages(dependency);
-				textureState->hazards = dependencyHazards(dependency);
+				const bool accumulate = textureState->access == ResourceAccess::read && dependency.access == ResourceAccess::read;
+				textureState->stages = accumulate ? textureState->stages | dependencyStages(dependency) : dependencyStages(dependency);
+				textureState->hazards = accumulate ? textureState->hazards | dependencyHazards(dependency) : dependencyHazards(dependency);
 				textureState->access = dependency.access;
 				textureState->state = requiredState;
 			}
@@ -537,11 +694,15 @@ namespace demo
 
 			demo::profiling::ScopedCpuRange passCpuRange(pass->getName());
 			ScopedCommandEvent passCommandEvent(context.commandBuffer, pass->getName());
-			std::fflush(stderr);
+			scopedContext.recording = PassContext::Recording::invoked;
 			pass->execute(scopedContext);
-			std::fflush(stderr);
-			recordTerminalState(passIndex, pass, TerminalState::Outcome::executed);
-			m_lastTerminalState = m_terminalStates[passIndex];
+			const auto result = scopedContext.recording;
+			const bool produced = result == PassContext::Recording::produced;
+			if (result != PassContext::Recording::skipped) publishWrites(planned, produced);
+			recordTerminalState(passIndex, pass, produced ? TerminalState::Outcome::executed :
+				result == PassContext::Recording::skipped ? TerminalState::Outcome::skippedRecording :
+				TerminalState::Outcome::invoked);
+			if (produced) m_lastTerminalState = m_terminalStates[passIndex];
 
 			if (hooks != nullptr)
 			{

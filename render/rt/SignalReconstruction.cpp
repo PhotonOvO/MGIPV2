@@ -145,7 +145,7 @@ namespace demo
 			{10, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			{11, rhi::ShaderStage::compute, rhi::BindlessResourceType::storageTexture, 1},
 		}};
-		m_temporalLayout = renderDevice.createArgumentLayout(ArgumentLayoutDesc{
+		m_temporalLayout = createOwnedLayout(renderDevice.getRHIDevice(), ArgumentLayoutDesc{
 			.entries = temporalEntries.data(),
 			.entryCount = static_cast<uint32_t>(temporalEntries.size()),
 		});
@@ -159,7 +159,7 @@ namespace demo
 			{5, rhi::ShaderStage::compute, rhi::BindlessResourceType::sampledImage, 1},
 			{6, rhi::ShaderStage::compute, rhi::BindlessResourceType::uniformBuffer, 1},
 		}};
-		m_spatialLayout = renderDevice.createArgumentLayout(ArgumentLayoutDesc{
+		m_spatialLayout = createOwnedLayout(renderDevice.getRHIDevice(), ArgumentLayoutDesc{
 			.entries = spatialEntries.data(),
 			.entryCount = static_cast<uint32_t>(spatialEntries.size()),
 		});
@@ -168,12 +168,12 @@ namespace demo
 		{
 			for (uint32_t i = 0; i < kTemporalPoolPerFrame; ++i)
 			{
-				m_temporalTables[f][i] = renderDevice.createPersistentArgumentTable(
+				m_temporalTables[f][i] = createOwnedTable(renderDevice.getRHIDevice(),
 					m_temporalLayout, "signal-recon-temporal");
 			}
 			for (uint32_t i = 0; i < kSpatialPoolPerFrame; ++i)
 			{
-				m_spatialTables[f][i] = renderDevice.createPersistentArgumentTable(
+				m_spatialTables[f][i] = createOwnedTable(renderDevice.getRHIDevice(),
 					m_spatialLayout, "signal-recon-spatial");
 			}
 		}
@@ -295,22 +295,22 @@ namespace demo
 		{
 			for (uint32_t i = 0; i < kTemporalPoolPerFrame; ++i)
 			{
-				if (!m_temporalTables[f][i].isNull()) renderDevice.destroyArgumentTable(m_temporalTables[f][i]);
+				if (!m_temporalTables[f][i].isNull()) renderDevice.getRHIDevice().destroyArgumentTable(m_temporalTables[f][i]);
 				m_temporalTables[f][i] = {};
 			}
 			for (uint32_t i = 0; i < kSpatialPoolPerFrame; ++i)
 			{
-				if (!m_spatialTables[f][i].isNull()) renderDevice.destroyArgumentTable(m_spatialTables[f][i]);
+				if (!m_spatialTables[f][i].isNull()) renderDevice.getRHIDevice().destroyArgumentTable(m_spatialTables[f][i]);
 				m_spatialTables[f][i] = {};
 			}
 		}
-		if (!m_temporalLayout.isNull()) device.destroyArgumentLayout(m_temporalLayout);
-		if (!m_spatialLayout.isNull()) device.destroyArgumentLayout(m_spatialLayout);
+		if (!m_temporalLayout.isNull()) renderDevice.getRHIDevice().destroyArgumentLayout(m_temporalLayout);
+		if (!m_spatialLayout.isNull()) renderDevice.getRHIDevice().destroyArgumentLayout(m_spatialLayout);
 		m_temporalLayout = {};
 		m_spatialLayout = {};
 	}
 
-	void SignalReconstruction::execute(RenderDevice& renderDevice, const PassContext& context,
+	bool SignalReconstruction::execute(RenderDevice& renderDevice, const PassContext& context,
 	                                   const DenoiseRequest& req) const
 	{
 		const uint32_t kindIdx = static_cast<uint32_t>(req.kind);
@@ -319,8 +319,9 @@ namespace demo
 			|| req.rawView.isNull() || req.resolvedView.isNull()
 			|| req.depthView.isNull() || req.gbuffer0View.isNull() || req.gbuffer1View.isNull())
 		{
-			return;
+			return false;
 		}
+		bool historyWritten = false;
 		const uint32_t gx = (req.extent.width + 7u) / 8u;
 		const uint32_t gy = (req.extent.height + 7u) / 8u;
 		if (m_lastPoolFrameNumber != context.frameNumber)
@@ -392,6 +393,7 @@ namespace demo
 				context.commandBuffer->endEncoding();
 				context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 				                               rhi::HazardFlags::textureWrites);
+				historyWritten = true;
 				spatialSource = req.historyWriteView;
 				spatialSourceImage = req.historyWriteImage;
 				static const bool traceHistory = std::getenv("MGIP_RTGI_HISTORY_TRACE") != nullptr;
@@ -474,5 +476,6 @@ namespace demo
 			context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 			                               rhi::HazardFlags::textureWrites);
 		}
+		return historyWritten;
 	}
 } // namespace demo

@@ -95,7 +95,7 @@ namespace demo
 		static const std::array<PassResourceDependency, 1> dependencies = {
 			PassResourceDependency::texture(kPassCSMShadowHandle, ResourceAccess::write,
 			                                rhi::StageFlags::rasterDepthOut, rhi::HazardFlags::depthStencil,
-			                                rhi::ResourceState::DepthStencilAttachment),
+			                                rhi::ResourceState::DepthStencilAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -103,16 +103,16 @@ namespace demo
 	void GPUDrivenCSMShadowPass::execute(const PassContext& context) const
 	{
 		if (m_bindings.csmResources == nullptr || context.commandBuffer == nullptr
-			|| context.passBindings == nullptr || context.visibility == nullptr)
+			|| context.passBindings == nullptr || m_visibility == nullptr)
 		{
 			return;
 		}
 		// A314: binding environment comes from the frame, not from renderer getters.
 		const PassBindings& bindings = *context.passBindings;
-		const VisibilityFrameData& visibility = *context.visibility;
+		const VisibilityFrameData& visibility = *m_visibility;
 		// The schedule, not the renderer, decides whether the ray-traced direct-light substitute is
 		// active (T022): a pass either appears in FeatureSchedule or it does not run.
-		if (context.rtSchedule != nullptr && context.rtSchedule->suppresses(RTSubstitute::ShadowMap))
+		if (m_rtSchedule != nullptr && m_rtSchedule->suppresses(RTSubstitute::ShadowMap))
 		{
 			if (m_bindings.substituteCounters != nullptr)
 			{
@@ -397,6 +397,7 @@ namespace demo
 		{
 			context.commandBuffer->endEvent();
 		}
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

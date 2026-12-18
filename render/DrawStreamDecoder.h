@@ -123,10 +123,12 @@ namespace demo
 						pendingDirtyMask = 0;
 					}
 					break;
+				default:
+					return false;
 				}
 			}
 
-			return true;
+			return pendingDirtyMask == 0;
 		}
 	};
 } // namespace demo

@@ -56,12 +56,18 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> RTGITracePass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 2> dependencies = {
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
+	}
+
+	bool RTGITracePass::shouldRecord(const PassContext& context) const
+	{
+		return context.commandBuffer && context.params && context.params->frameTargets
+			&& context.params->cameraUniforms && m_rtSchedule && m_rtSchedule->contains(RTFeatureId::GlobalIllumination);
 	}
 
 	void RTGITracePass::execute(const PassContext& context) const
@@ -73,14 +79,14 @@ namespace demo
 			|| view.renderDevice == nullptr
 			|| context.commandBuffer == nullptr || context.params == nullptr
 			|| context.transientAllocator == nullptr
-			|| context.rtSchedule == nullptr
-			|| !context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
+			|| m_rtSchedule == nullptr
+			|| !m_rtSchedule->contains(RTFeatureId::GlobalIllumination))
 		{
 			return;
 		}
 
 		// Furnace mode comes from the schedule, not from a renderer predicate (contract C-F-2).
-		const bool furnaceEnabled = context.rtSchedule->furnaceMode != RTFurnaceMode::Off;
+		const bool furnaceEnabled = m_rtSchedule->furnaceMode != RTFurnaceMode::Off;
 
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		const AccelerationStructureManager& asManager = *view.asManager;
@@ -437,9 +443,9 @@ namespace demo
 		// Step 6: one pass traces both lobes (T027). The legacy two-dispatch path stays for every
 		// other step so a regression in the unified kernel cannot silently change Steps 1-5.
 		const bool unifiedIndirect =
-			context.introSchedule != nullptr
-			&& context.introSchedule->mode == IntroMode::Realtime
-			&& context.introSchedule->runs(IntroPass::UnifiedIndirect)
+			m_introSchedule != nullptr
+			&& m_introSchedule->mode == IntroMode::Realtime
+			&& m_introSchedule->runs(IntroPass::UnifiedIndirect)
 			&& !view.introIndirectPipeline.isNull()
 			&& !view.reflectionRawView.isNull();
 		if (unifiedIndirect)

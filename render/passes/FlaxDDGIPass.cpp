@@ -1340,8 +1340,8 @@ void FlaxDDGIPass::execute(const PassContext& context) const
     return;
 
   // RTGI and Reference PT fully replace Flax DDGI; skip the pass when either is active.
-  if ((context.rtSchedule != nullptr && context.rtSchedule->entryCount > 0u)
-      || (context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference))
+  if ((m_rtSchedule != nullptr && m_rtSchedule->entryCount > 0u)
+      || (m_introSchedule != nullptr && m_introSchedule->mode == IntroMode::Reference))
   {
     if (m_bindings.noteSubstituteSuppressed)
       m_bindings.noteSubstituteSuppressed();

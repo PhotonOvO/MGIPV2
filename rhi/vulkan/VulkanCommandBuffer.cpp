@@ -283,10 +283,8 @@ namespace demo::rhi::vulkan
 	}
 
 	void VulkanRenderEncoder::readInputAttachment(uint32_t)
-	{
-		requireActive();
-		// Fallback path: input attachments are read via a sampled image binding today.
-		// Real local-read maps to VK_KHR_dynamic_rendering_local_read in a later milestone.
+{
+		throw std::logic_error("Vulkan tile-local attachment reads are unsupported");
 	}
 
 	void VulkanRenderEncoder::draw(const DrawDesc& desc)
@@ -821,6 +819,8 @@ namespace demo::rhi::vulkan
 	}
 	RenderEncoder* VulkanCommandBuffer::beginRenderPass(const RenderPassDesc& desc)
 	{
+		if (desc.enableLocalRead)
+		  throw std::invalid_argument("Vulkan tile-local attachment reads are unsupported");
 		requireRecording("VulkanCommandBuffer::beginRenderPass");
 		requireQueueOperation(QueueOperation::render, "VulkanCommandBuffer::beginRenderPass");
 		if (m_active != EncoderKind::none)

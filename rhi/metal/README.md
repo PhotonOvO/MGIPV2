@@ -406,3 +406,12 @@ rebuild the artifacts on the macOS 26 machine and run:
 ctest --test-dir projects/build-macos-xcode27 -R 'metal4_(source_contract|validation_smoke)' \
   --output-on-failure
 ```
+
+### Render scope attachment reads
+
+This backend does not advertise `tileLocalRead`. Requesting `enableLocalRead`
+or calling `readInputAttachment` is unsupported. Use an explicit sampled
+texture in a separate scope for a sampling algorithm. See the
+[A408 capability and evidence requirements](../../roadmap/slices/A319-A408.md).
+
+See [A409 and A410](../../roadmap/slices/A409-A410.md) for the GPU culling command layout, preparation and synchronization contract.

@@ -29,24 +29,24 @@ namespace demo
 		// unspecified on purpose -- the default General matches its readWrite descriptor intent.
 		static const std::array<PassResourceDependency, 7> dependencies = {
 			PassResourceDependency::texture(kPassSceneColorHistoryReadHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 			// hiz-depth-pyramid is a storage image written by compute, so Vulkan requires it to
 			// stay in GENERAL for both the write and the sampled read.
-			PassResourceDependency::texture(kPassDepthPyramidHandle, ResourceAccess::read, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::General),
+			PassResourceDependency::texture(kPassDepthPyramidHandle, ResourceAccess::read, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::General).optional(),
 			// Both SSR outputs are storage-written by this pass (trace then denoise). Declaring them
 			// is what lets the graph insert General -> ShaderRead before the lighting pass samples
 			// them through its texture array.
-			PassResourceDependency::texture(kPassSSRRawHandle, ResourceAccess::write, rhi::ShaderStage::compute,
-			                                rhi::ResourceState::General),
+			PassResourceDependency::texture(kPassSSRRawHandle, ResourceAccess::write, rhi::StageFlags::compute, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::General).required(),
 			PassResourceDependency::texture(kPassSSRDenoisedHandle, ResourceAccess::write,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::General),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::General).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -62,8 +62,8 @@ namespace demo
 		const rhi::BufferHandle cameraBuffer = context.transientAllocator->getBufferHandle();
 		const uint32_t cameraOffset = context.cameraAlloc.offset;
 		// Ray-traced reflection replaces SSR specular; the schedule says so, not the renderer (T022).
-		if (context.rtSchedule != nullptr
-			&& context.rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
+		if (m_rtSchedule != nullptr
+			&& m_rtSchedule->suppresses(RTSubstitute::ScreenSpaceReflection))
 		{
 			if (m_bindings.effect.substituteCounters != nullptr)
 			{
@@ -138,24 +138,7 @@ namespace demo
 		denoise->setRootConstants(kPrimaryRootConstantsSlot, std::as_bytes(std::span{&push, 1}));
 		denoise->dispatch(rhi::DispatchDesc{groupsX, groupsY, 1u});
 		context.commandBuffer->endEncoding();
-		// Local output barrier: SSR denoise writes a renderer-private texture sampled by
-		// later lighting.
-		context.commandBuffer->barrier(rhi::StageFlags::compute,
-		                               rhi::StageFlags::compute | rhi::StageFlags::fragmentShader,
-		                               rhi::HazardFlags::textureWrites);
-
-		// The denoise wrote through a storage descriptor, which leaves the image in General. The
-		// lighting texture array binds it as a combinedImageSampler, and that descriptor requires
-		// SHADER_READ_ONLY_OPTIMAL. Stage barriers do not change layout, so the transition has to be
-		// declared here; without it validation rejects the lighting draw.
-		if (!denoised.isNull())
-		{
-			const rhi::TextureBarrier toRead{
-				.texture = denoised,
-				.before = rhi::ResourceState::General,
-				.after = rhi::ResourceState::ShaderRead,
-			};
-			context.commandBuffer->resourceBarrier(std::span{&toRead, 1}, {});
-		}
+		// The next sampled consumer declares the transition from General.
+		context.produced();
 	}
 } // namespace demo

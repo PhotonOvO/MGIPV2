@@ -25,11 +25,11 @@ namespace demo
 	{
 		static const std::array<PassResourceDependency, 3> dependencies = {
 			PassResourceDependency::buffer(kPassGPUCullObjectBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::vertex),
+			                               rhi::StageFlags::vertexShader, rhi::HazardFlags::bufferWrites).required(false),
 			PassResourceDependency::buffer(kPassGPUCullResultBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::vertex),
-			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
+			                               rhi::StageFlags::vertexShader, rhi::HazardFlags::bufferWrites).optional(),
+			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -45,13 +45,13 @@ namespace demo
 	void GPUDrivenDebugPass::renderDebugOverlay(const PassContext& context) const
 	{
 		if (context.params == nullptr || context.transientAllocator == nullptr || !context.params->debugOptions.enabled
-			|| context.passBindings == nullptr || context.visibility == nullptr
+			|| context.passBindings == nullptr || m_visibility == nullptr
 			|| context.params->visibilityInputs == nullptr)
 		{
 			return;
 		}
 
-		const uint32_t safeObjectCount = context.visibility->objectCount;
+		const uint32_t safeObjectCount = m_visibility->objectCount;
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		if (frameTargets == nullptr)
 		{
@@ -63,9 +63,9 @@ namespace demo
 		const bool hasLineDebug = !debugVertices.empty();
 		const bool hasGPUCullingDebug =
 			context.params->debugOptions.showGPUCullingOverlay && safeObjectCount > 0u
-			&& !context.visibility->debugPipeline.isNull()
+			&& !m_visibility->debugPipeline.isNull()
 			&& context.params->visibilityInputs->gpuCullObjectBufferAddress.isValid()
-			&& context.visibility->resultBufferAddress.isValid();
+			&& m_visibility->resultBufferAddress.isValid();
 		if (!hasLineDebug && !hasGPUCullingDebug)
 		{
 			return;
@@ -98,7 +98,7 @@ namespace demo
 		enc->setScissor(rhi::Rect2D{{0, 0}, extent});
 
 		const PipelineHandle debugPipeline = m_bindings.debugPipeline;
-		const PipelineHandle gpuCullingDebugPipeline = context.visibility->debugPipeline;
+		const PipelineHandle gpuCullingDebugPipeline = m_visibility->debugPipeline;
 		if ((hasLineDebug && debugPipeline.isNull()) || (hasGPUCullingDebug && gpuCullingDebugPipeline.isNull()))
 		{
 			context.commandBuffer->endEncoding();
@@ -165,7 +165,7 @@ namespace demo
 
 			const shaderio::PushConstantGPUCullDebug pushValues{
 				.objectBufferAddress = context.params->visibilityInputs->gpuCullObjectBufferAddress.value,
-				.resultBufferAddress = context.visibility->resultBufferAddress.value,
+				.resultBufferAddress = m_visibility->resultBufferAddress.value,
 				.objectCount = safeObjectCount,
 				.segmentCount = kDebugCullSegmentCount,
 				._padding0 = 0u,
@@ -179,6 +179,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

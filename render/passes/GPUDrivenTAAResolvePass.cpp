@@ -23,17 +23,17 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenTAAResolvePass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 5> dependencies = {
-			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassSceneColorHistoryReadHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(false),
 			PassResourceDependency::texture(kPassSceneColorHistoryWriteHandle, ResourceAccess::write,
-			                                rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
+			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -111,6 +111,17 @@ namespace demo
 		m_diffStage = 3u;
 	}
 
+	bool GPUDrivenTAAResolvePass::shouldRecord(const PassContext& context) const
+	{
+		if (!context.commandBuffer || !context.params || !context.cameraAllocValid
+			|| !context.transientAllocator || !context.passBindings || !context.params->frameTargets) return false;
+		const auto& options = context.params->debugOptions;
+		const auto& taa = m_bindings.view;
+		if (taa.metalFxTemporalActive) return taa.device && !taa.sceneDepthImage.isNull();
+		return options.enablePostProcessing && options.enableTAA && !taa.pipeline.isNull()
+			&& !taa.inputArgumentTable.isNull() && !context.passBindings->lightingSceneArgumentTable.isNull();
+	}
+
 	void GPUDrivenTAAResolvePass::execute(const PassContext& context) const
 	{
 		if (context.commandBuffer == nullptr || context.params == nullptr
@@ -164,6 +175,7 @@ namespace demo
 				context.commandBuffer->endEvent();
 				if (!upscaled.isNull())
 				{
+					context.produced();
 					if (m_bindings.onHistoryWritten)
 					{
 						m_bindings.onHistoryWritten();
@@ -174,6 +186,7 @@ namespace demo
 					}
 				}
 			}
+			if (context.recording != PassContext::Recording::produced) context.skip();
 			maybeRecordTemporalDiff(context, frameTargets != nullptr ? frameTargets->temporal.sceneColorHistoryWriteImage : rhi::TextureHandle{});
 			return;
 		}
@@ -194,6 +207,7 @@ namespace demo
 			&& !pipelineHandle.isNull() && !inputTable.isNull() && !sceneTable.isNull();
 		if (!taaWritesHistoryThisFrame)
 		{
+			context.skip();
 			return;
 		}
 
@@ -260,6 +274,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

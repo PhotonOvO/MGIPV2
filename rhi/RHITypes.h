@@ -588,9 +588,8 @@ struct DepthTargetDesc
   ClearDepthStencilValue clearValue{};
 };
 
-// Reserved for tile-resident deferred (input attachment / local read). The
-// Vulkan backend maps this to VK_KHR_dynamic_rendering_local_read when
-// available and falls back to separate-pass sampling otherwise.
+// enableLocalRead requires CapabilityReport::tileLocalRead. Unsupported requests
+// must fail before an encoder starts. Sampled textures use ordinary argument tables.
 struct InputAttachmentDesc
 {
   TextureViewHandle view{};

@@ -220,7 +220,7 @@ void D3D12RenderEncoder::bindIndexBuffer(BufferHandle buffer, uint64_t offset, I
 
 void D3D12RenderEncoder::readInputAttachment(uint32_t)
 {
-  requireActive();
+  throw std::logic_error("D3D12 tile-local attachment reads are unsupported");
 }
 
 void D3D12RenderEncoder::draw(const DrawDesc& desc)
@@ -1151,6 +1151,8 @@ void D3D12CommandBuffer::setTarget(void* nativeCommandList, D3D12Device* device)
 
 RenderEncoder* D3D12CommandBuffer::beginRenderPass(const RenderPassDesc& desc)
 {
+  if (desc.enableLocalRead)
+    throw std::invalid_argument("D3D12 tile-local attachment reads are unsupported");
   requireRecording("D3D12CommandBuffer::beginRenderPass");
   requireQueueOperation(QueueOperation::render, "D3D12CommandBuffer::beginRenderPass");
   if(m_active != EncoderKind::none)

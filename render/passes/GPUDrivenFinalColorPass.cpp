@@ -21,20 +21,20 @@ namespace demo
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenFinalColorPass::getDependencies() const
 	{
 		static const std::array<PassResourceDependency, 7> dependencies = {
-			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
+			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassSceneColorHistoryWriteHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomOutputHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomHalfHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassBloomQuarterHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ColorAttachment),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassBloomOutputHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassBloomHalfHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassBloomQuarterHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
+			PassResourceDependency::texture(kPassOutputHandle, ResourceAccess::write, rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -94,7 +94,7 @@ namespace demo
 			// TAAResolve and Bloom have already run on the raster frame; sample sceneColorHdr directly
 			// and bypass raster bloom so both the window and --dump-frame display the reference image.
 			const bool introReferenceActive =
-				context.introSchedule != nullptr && context.introSchedule->mode == IntroMode::Reference;
+				m_introSchedule != nullptr && m_introSchedule->mode == IntroMode::Reference;
 			const bool useResolvedHistory =
 				m_bindings.temporal.hasResolvedHistory(context.params->debugOptions.enableTAA);
 			const float exposure = context.params->debugOptions.enablePostProcessing
@@ -174,6 +174,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo

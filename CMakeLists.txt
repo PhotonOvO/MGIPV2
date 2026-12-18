@@ -2428,6 +2428,14 @@ add_library(demo_core STATIC
   rhi/RHIPipeline.h
   render/DebugDraw.cpp
   render/RenderDevice.cpp
+  render/RendererPipelines.cpp
+  render/FrameHistory.cpp
+  render/FrameHistory.h
+  render/PersistentRenderTargets.cpp
+  render/PersistentRenderTargets.h
+  render/ArgumentTableOwner.cpp
+  render/ArgumentTableOwner.h
+  render/RendererPipelines.h
   render/RenderDevice.h
   render/ImGuiRhiTypes.h
   render/ImGuiRhiRenderer.h
@@ -2527,6 +2535,7 @@ add_library(demo_core STATIC
   render/TransientAllocator.cpp
   render/TransientAllocator.h
   render/PassExecutor.cpp
+  render/RenderScope.h
   render/PassExecutor.h
   render/FrameScheduler.h
   render/FrameScheduler.cpp
@@ -2946,6 +2955,14 @@ else()
 endif()
 # Keep the registry model runnable on desktop checkouts without the full editor test suite.
 if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
+  add_executable(pass_execution_tests tests/render/pass_execution.cpp)
+  target_link_libraries(pass_execution_tests PRIVATE demo_core)
+  add_executable(frame_history_tests tests/render/frame_history.cpp)
+  target_link_libraries(frame_history_tests PRIVATE demo_core)
+  if(BUILD_TESTING)
+    add_test(NAME pass_execution COMMAND pass_execution_tests)
+    add_test(NAME frame_history COMMAND frame_history_tests)
+  endif()
   add_executable(sm01_frame_context_tests tests/render/sm01_frame_context.cpp)
   target_link_libraries(sm01_frame_context_tests PRIVATE demo_core)
   add_executable(sm01_headless_compute_tests tests/render/sm01_headless_compute.cpp)
@@ -2963,6 +2980,8 @@ if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
   add_executable(sm01_upload_retirement_tests tests/render/sm01_upload_retirement.cpp)
   target_link_libraries(sm01_upload_retirement_tests PRIVATE demo_core)
   add_custom_target(runtime_regression_tests DEPENDS
+    pass_execution_tests
+    frame_history_tests
     sm01_frame_context_tests
     sm01_headless_compute_tests
     sm01_offscreen_graphics_tests

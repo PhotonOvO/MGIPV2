@@ -13,6 +13,14 @@ namespace demo
 
 	class GPUDrivenDepthPrepass : public ComputePassNode
 	{
+	private:
+		const VisibilityFrameData* m_visibility{};
+	public:
+		void setFrameInputs(const VisibilityFrameData* visibility) noexcept
+		{
+			m_visibility = visibility;
+		}
+
 	public:
 		struct Bindings
 		{
@@ -33,6 +41,7 @@ namespace demo
 
 		[[nodiscard]] const char* getName() const override { return "GPUDrivenDepthPrepass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		[[nodiscard]] bool shouldRecord(const PassContext& context) const override;
 		void execute(const PassContext& context) const override;
 
 	private:

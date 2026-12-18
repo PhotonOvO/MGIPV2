@@ -183,7 +183,7 @@ namespace demo
 			// General, which validation reported as VUID-VkImageMemoryBarrier2-oldLayout-01197.
 			PassResourceDependency::texture(
 				kPassOutputHandle, ResourceAccess::read,
-				rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+				rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}

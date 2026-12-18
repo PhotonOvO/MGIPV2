@@ -17,34 +17,46 @@ namespace demo
 
 	PassNode::HandleSlice<PassResourceDependency> GPUDrivenLightPass::getDependencies() const
 	{
-		static const std::array<PassResourceDependency, 11> dependencies = {
-			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassGBuffer2Handle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
-			PassResourceDependency::texture(kPassCSMShadowHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::ShaderRead),
+		static const std::array<PassResourceDependency, 14> dependencies = {
+			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassGBuffer2Handle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).required(),
+			PassResourceDependency::texture(kPassCSMShadowHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::ShaderRead).optional(),
 			PassResourceDependency::buffer(kPassPointLightBufferHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::fragment),
+			                               rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassPointLightCoarseBoundsHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::fragment),
+			                               rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::buffer(kPassLightCoarseCullingUniformHandle, ResourceAccess::read,
-			                               rhi::ShaderStage::fragment),
+			                               rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
 			// Screen-space AO/SSR outputs arrive here from their compute passes in General; the
 			// lighting texture array binds them as sampled images, which requires ShaderRead.
+			PassResourceDependency::buffer(kPassClusteredLightUniformHandle, ResourceAccess::read,
+				rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
+			PassResourceDependency::buffer(kPassClusterLightCountsHandle, ResourceAccess::read,
+				rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
+			PassResourceDependency::buffer(kPassClusterLightIndicesHandle, ResourceAccess::read,
+				rhi::StageFlags::fragmentShader, rhi::HazardFlags::bufferWrites).optional(),
 			PassResourceDependency::texture(kPassAODenoisedHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).optional(),
 			PassResourceDependency::texture(kPassSSRDenoisedHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::fragment, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).optional(),
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::write,
 			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
-			                                rhi::ResourceState::ColorAttachment),
+			                                rhi::ResourceState::ColorAttachment).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
+	}
+
+	bool GPUDrivenLightPass::shouldRecord(const PassContext& context) const
+	{
+		return context.commandBuffer && context.transientAllocator && context.passBindings && context.params
+			&& context.params->frameTargets && !context.params->frameTargets->surface.sceneColorHdrView.isNull();
 	}
 
 	void GPUDrivenLightPass::execute(const PassContext& context) const
@@ -91,6 +103,7 @@ namespace demo
 		if (lightPipeline.isNull())
 		{
 			context.commandBuffer->endEncoding();
+			context.produced();
 			context.commandBuffer->endEvent();
 			return;
 		}
@@ -105,6 +118,7 @@ namespace demo
 		if (!context.cameraAllocValid)
 		{
 			context.commandBuffer->endEncoding();
+			context.produced();
 			context.commandBuffer->endEvent();
 			return;
 		}
@@ -122,6 +136,7 @@ namespace demo
 
 		enc->draw(rhi::DrawDesc{.vertexCount = 3, .instanceCount = 1, .firstVertex = 0, .firstInstance = 0});
 		context.commandBuffer->endEncoding();
+		context.produced();
 
 		context.commandBuffer->endEvent();
 	}

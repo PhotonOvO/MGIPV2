@@ -11,6 +11,14 @@ namespace demo
 {
 	class GPUDrivenShadowAtlasPass final : public RenderPassNode
 	{
+	private:
+		const FeatureSchedule* m_rtSchedule{};
+	public:
+		void setFrameInputs(const FeatureSchedule* rtSchedule) noexcept
+		{
+			m_rtSchedule = rtSchedule;
+		}
+
 	public:
 		struct Bindings
 		{

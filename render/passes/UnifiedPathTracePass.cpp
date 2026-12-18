@@ -17,13 +17,13 @@ namespace demo
 		// layout-valid on Vulkan/D3D12/Metal whenever the PT Debug View window is open.
 		static const std::array<PassResourceDependency, 4> dependencies = {
 			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassGBuffer0Handle, ResourceAccess::read,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassGBuffer1Handle, ResourceAccess::read,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 			PassResourceDependency::texture(kPassVelocityHandle, ResourceAccess::read,
-			                                rhi::ShaderStage::compute, rhi::ResourceState::ShaderRead),
+			                                rhi::StageFlags::compute, rhi::HazardFlags::textureWrites, rhi::ResourceState::ShaderRead).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}

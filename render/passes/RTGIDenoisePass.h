@@ -14,6 +14,14 @@ namespace demo
 	// snapshots the current depth into prev-depth for the next frame's reprojection.
 	class RTGIDenoisePass final : public ComputePassNode
 	{
+	private:
+		const FeatureSchedule* m_rtSchedule{};
+	public:
+		void setFrameInputs(const FeatureSchedule* rtSchedule) noexcept
+		{
+			m_rtSchedule = rtSchedule;
+		}
+
 	public:
 		struct Bindings
 		{
@@ -27,11 +35,11 @@ namespace demo
 
 		[[nodiscard]] const char* getName() const override { return "RTGIDenoisePass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
+		[[nodiscard]] bool shouldRecord(const PassContext& context) const override;
 		void execute(const PassContext& context) const override;
 
 	private:
 		Bindings m_bindings{};
-		// Mutable because execute() is const: this is the only state the pass keeps.
-		mutable uint64_t m_previousLightKey{0u};
+
 	};
 } // namespace demo

@@ -272,9 +272,9 @@ namespace demo
 		static const std::array<PassResourceDependency, 2> dependencies = {
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::readWrite,
 			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
-			                                rhi::ResourceState::General),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::ShaderStage::fragment,
-			                                rhi::ResourceState::DepthStencilReadOnly),
+			                                rhi::ResourceState::ColorAttachment).required(),
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			                                rhi::ResourceState::DepthStencilReadOnly).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
 	}
@@ -330,19 +330,22 @@ namespace demo
 	{
 		if (context.commandBuffer == nullptr || context.params == nullptr || context.passBindings == nullptr)
 		{
+			context.skip();
 			return;
 		}
 		const DDGIDebugDataView& data = m_bindings.data;
 		if (!data.ddgiProbeDataPathEnabled || !context.params->debugOptions.ddgiDebugVisualize)
 		{
+			context.skip();
 			return;
 		}
 		// The DDGI probe overlay is a view of the probe-grid signal, which does not exist as a
 		// light source when ray tracing (RTGI) or the furnace inspection is driving the GI.
 		if (context.params->debugOptions.flaxGIDebugMode <= 0
-			&& context.rtSchedule != nullptr
-			&& context.rtSchedule->contains(RTFeatureId::GlobalIllumination))
+			&& m_rtSchedule != nullptr
+			&& m_rtSchedule->contains(RTFeatureId::GlobalIllumination))
 		{
+			context.skip();
 			return;
 		}
 		const bool flaxReady = m_usesFlaxResources
@@ -356,14 +359,16 @@ namespace demo
 			|| !m_bindings.getPublishedOutputSelection
 			|| context.params->cameraUniforms == nullptr)
 		{
+			context.skip();
 			return;
 		}
 		const FlaxGIOutputSelection output = m_bindings.getPublishedOutputSelection();
-		if (!output.valid) return;
+		if (!output.valid) { context.skip(); return; }
 		const uint32_t parity = output.parity;
 		const uint32_t frameIndex = context.frameIndex;
 		if (frameIndex >= m_frameCount)
 		{
+			context.skip();
 			return;
 		}
 
@@ -372,6 +377,7 @@ namespace demo
 			: 0u;
 		if (availableCascadeCount == 0u)
 		{
+			context.skip();
 			return;
 		}
 		const int requestedCascade =
@@ -383,6 +389,7 @@ namespace demo
 		const ScreenPassTargets targets = context.passBindings->screenColorDepthTargets;
 		if (!targets.valid)
 		{
+			context.skip();
 			return;
 		}
 
@@ -456,6 +463,7 @@ namespace demo
 		}
 
 		context.commandBuffer->endEncoding();
+		context.produced();
 		context.commandBuffer->endEvent();
 	}
 } // namespace demo
