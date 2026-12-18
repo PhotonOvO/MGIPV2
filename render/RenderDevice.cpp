@@ -1,4 +1,9 @@
 #include "RenderDevice.h"
+#include "scene/RenderDeviceSceneResources.h"
+#include "../loader/GltfLoader.h"
+#include "../scene/SceneAsset.h"
+#include "../scene/SceneUploadPlan.h"
+#include <utility>
 
 #include <cstdlib>
 #include "../rhi/RHIFactory.h"
@@ -736,6 +741,100 @@ namespace demo
 		return reflection;
 	}
 
+	RenderDevice::RenderDevice(rhi::BackendType backend)
+		: m_backend(backend), m_materials(std::make_unique<MaterialResources>())
+	{
+	}
+	RenderDevice::RenderDevice(std::unique_ptr<rhi::Device> sceneTransactionDevice)
+		: m_backend(sceneTransactionDevice != nullptr
+			? sceneTransactionDevice->getBackendInfo().type
+			: rhi::defaultBackend()),
+		  m_materials(std::make_unique<MaterialResources>())
+	{
+		if (sceneTransactionDevice)
+			m_runtime.adoptDevice(std::move(sceneTransactionDevice));
+	}
+
+	RenderDevice::~RenderDevice() = default;
+
+	const auto* RenderDevice::tryGetTextureHot(TextureHandle handle) const
+	{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		const std::shared_ptr<SceneTransactionResources> transaction =
+			loadPublishedSceneTransactionResources();
+		if (transaction != nullptr)
+		{
+			for (const auto& entry : transaction->textures)
+			{
+				if (entry.handle == handle)
+				{
+					return &entry.record.hot;
+				}
+			}
+		}
+#endif
+		const MaterialResources::TextureRecord* textureRecord = m_materials->texturePool.tryGet(handle);
+		return textureRecord != nullptr ? &textureRecord->hot : nullptr;
+	}
+
+	const auto* RenderDevice::tryGetMaterial(MaterialHandle handle) const
+	{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		const std::shared_ptr<SceneTransactionResources> transaction =
+			loadPublishedSceneTransactionResources();
+		if (transaction != nullptr)
+		{
+			for (const auto& entry : transaction->materials)
+			{
+				if (entry.handle == handle)
+				{
+					return &entry.record;
+				}
+			}
+		}
+#endif
+		return std::as_const(*m_materials).materialPool.tryGet(handle);
+	}
+
+	auto* RenderDevice::tryGetMaterial(MaterialHandle handle)
+	{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		const std::shared_ptr<SceneTransactionResources> transaction =
+			loadPublishedSceneTransactionResources();
+		if (transaction != nullptr)
+		{
+			for (auto& entry : transaction->materials)
+			{
+				if (entry.handle == handle)
+				{
+					return &entry.record;
+				}
+			}
+		}
+#endif
+		return m_materials->materialPool.tryGet(handle);
+	}
+
+	const auto* RenderDevice::tryGetTextureCold(TextureHandle handle) const
+	{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		const std::shared_ptr<SceneTransactionResources> transaction =
+			loadPublishedSceneTransactionResources();
+		if (transaction != nullptr)
+		{
+			for (const auto& entry : transaction->textures)
+			{
+				if (entry.handle == handle)
+				{
+					return &entry.record.cold;
+				}
+			}
+		}
+#endif
+		const MaterialResources::TextureRecord* textureRecord = m_materials->texturePool.tryGet(handle);
+		return textureRecord != nullptr ? &textureRecord->cold : nullptr;
+	}
+
 	std::optional<uint32_t> RenderDevice::mapSetSlotToLegacyShaderSet(ArgumentSlot slot)
 	{
 		switch (slot)
@@ -751,7 +850,7 @@ namespace demo
 
 	void RenderDevice::initDeviceBackend()
 	{
-		m_materials = MaterialResources{};
+		*m_materials = MaterialResources{};
 		if (m_backend == rhi::BackendType::d3d12)
 		{
 			// Frame-local tables and overlapping scene-transaction generations share
@@ -759,13 +858,13 @@ namespace demo
 			// range the shader declares, because CreateGraphicsPipelineState rejects a root
 			// signature whose descriptor range is shorter than the shader's array
 			// (id 690 / E_INVALIDARG). Use the same capacity the shaders compile against.
-			m_materials.maxTextures = shaderio::LMaterialTextureCapacity;
+			m_materials->maxTextures = shaderio::LMaterialTextureCapacity;
 		}
 		else if (m_backend == rhi::BackendType::metal)
 		{
 			// Metal shader functions expose at most 128 read-only texture arguments.
 			// A single shared sampler keeps this table below the independent sampler limit.
-			m_materials.maxTextures = shaderio::LMetalMaterialTextureCapacity;
+			m_materials->maxTextures = shaderio::LMetalMaterialTextureCapacity;
 		}
 
 		// Backend-neutral device creation (RDEV-06): the Vulkan loader bootstrap, WSI /
@@ -880,7 +979,7 @@ namespace demo
 			constexpr std::array<uint8_t, 4> defaultNormalPixel{128, 128, 255, 255};
 			const UploadedImageHandles whiteFallbackImage = uploadRawRgba8Image(
 				rhiCmd, defaultWhitePixel, 1, 1, "DefaultWhiteMaterialTexture");
-			const TextureHandle whiteFallbackTexture = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
+			const TextureHandle whiteFallbackTexture = m_materials->texturePool.emplace(MaterialResources::TextureRecord{
 				.hot =
 				{
 					.runtimeKind = MaterialResources::TextureRuntimeKind::materialSampled,
@@ -896,7 +995,7 @@ namespace demo
 
 			const UploadedImageHandles normalFallbackImage = uploadRawRgba8Image(
 				rhiCmd, defaultNormalPixel, 1, 1, "DefaultNormalMaterialTexture");
-			const TextureHandle normalFallbackTexture = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
+			const TextureHandle normalFallbackTexture = m_materials->texturePool.emplace(MaterialResources::TextureRecord{
 				.hot =
 				{
 					.runtimeKind = MaterialResources::TextureRuntimeKind::materialSampled,
@@ -910,17 +1009,17 @@ namespace demo
 				},
 			});
 
-			m_materials.sampleMaterials[0] = m_materials.materialPool.emplace(MaterialResources::MaterialRecord{
+			m_materials->sampleMaterials[0] = m_materials->materialPool.emplace(MaterialResources::MaterialRecord{
 				.sampledTexture = whiteFallbackTexture,
 				.descriptorIndex = 0,
 				.debugName = "default-white-material",
 			});
-			m_materials.sampleMaterials[1] = m_materials.materialPool.emplace(MaterialResources::MaterialRecord{
+			m_materials->sampleMaterials[1] = m_materials->materialPool.emplace(MaterialResources::MaterialRecord{
 				.sampledTexture = normalFallbackTexture,
 				.descriptorIndex = 1,
 				.debugName = "default-normal-material",
 			});
-			m_device.viewportTextureHandle = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
+			m_device.viewportTextureHandle = m_materials->texturePool.emplace(MaterialResources::TextureRecord{
 				.hot =
 				{
 					.runtimeKind = MaterialResources::TextureRuntimeKind::outputTexture,
@@ -959,10 +1058,10 @@ namespace demo
 		{
 			m_runtime.device().destroySampler(m_device.sceneLinearSamplerHandle);
 			m_runtime.device().destroySampler(m_device.gbufferLinearSamplerHandle);
-			m_runtime.device().destroySampler(m_materials.materialSamplerHandle);
+			m_runtime.device().destroySampler(m_materials->materialSamplerHandle);
 			m_device.sceneLinearSamplerHandle = {};
 			m_device.gbufferLinearSamplerHandle = {};
-			m_materials.materialSamplerHandle = {};
+			m_materials->materialSamplerHandle = {};
 		}
 
 		// Destroy bind groups FIRST (they use descriptor pools)
@@ -1003,7 +1102,7 @@ namespace demo
 		if (!m_device.pointsBuffer.isNull())
 			m_runtime.device().destroyBuffer(m_device.pointsBuffer);
 		std::vector<TextureHandle> texturesToDestroy;
-		m_materials.texturePool.forEachActive(
+		m_materials->texturePool.forEachActive(
 			[&](TextureHandle handle, const MaterialResources::TextureRecord&)
 			{
 				texturesToDestroy.push_back(handle);
@@ -1022,18 +1121,18 @@ namespace demo
 					m_runtime.device().destroyTexture(textureCold->ownedTexture);
 				}
 			}
-			m_materials.texturePool.destroy(handle);
+			m_materials->texturePool.destroy(handle);
 		}
 
 		std::vector<MaterialHandle> materialsToDestroy;
-		m_materials.materialPool.forEachActive(
+		m_materials->materialPool.forEachActive(
 			[&](MaterialHandle handle, const MaterialResources::MaterialRecord&)
 			{
 				materialsToDestroy.push_back(handle);
 			});
 		for (const MaterialHandle handle : materialsToDestroy)
 		{
-			m_materials.materialPool.destroy(handle);
+			m_materials->materialPool.destroy(handle);
 		}
 
 		m_shadowLightingSnapshot = {};
@@ -1112,7 +1211,7 @@ namespace demo
 	{
 		if (slot < kDemoMaterialSlotCount)
 		{
-			return m_materials.sampleMaterials[slot];
+			return m_materials->sampleMaterials[slot];
 		}
 		return kNullMaterialHandle;
 	}
@@ -3802,7 +3901,7 @@ namespace demo
 
 		ASSERT(!m_perFrame.frameUserData.empty(), "Per-frame resources must exist before graphics pipeline creation");
 		const rhi::ArgumentLayoutHandle materialLayout =
-            m_runtime.device().getArgumentTableLayout(m_materials.materialArgumentTable);
+            m_runtime.device().getArgumentTableLayout(m_materials->materialArgumentTable);
         const rhi::ArgumentLayoutHandle sceneLayout = m_runtime.device().getArgumentTableLayout(
             m_perFrame.frameUserData.front().sceneArgumentTable);
         ASSERT(materialLayout.isValid() && sceneLayout.isValid(),
@@ -4119,7 +4218,7 @@ namespace demo
 			}
 
 			const rhi::ArgumentLayoutHandle materialLayout =
-                m_runtime.device().getArgumentTableLayout(m_materials.materialArgumentTable);
+                m_runtime.device().getArgumentTableLayout(m_materials->materialArgumentTable);
             ASSERT(materialLayout.isValid(), "Material argument table must exist before graphics pipelines");
 			outPipelines.gbufferArgumentLayouts = {materialLayout, geometryCameraLayout, drawLayout};
 			outPipelines.mdiArgumentLayouts = {materialLayout, geometryCameraLayout, mdiDrawLayout};
@@ -4865,15 +4964,15 @@ namespace demo
 	void RenderDevice::createMaterialArgumentTable()
 	{
 		// Create per-frame material bind groups early - needed for pipeline layout creation
-		const auto layoutEntries = m_materials.buildLayout(m_backend == rhi::BackendType::metal);
+		const auto layoutEntries = m_materials->buildLayout(m_backend == rhi::BackendType::metal);
 		const uint32_t frameCount = std::max<uint32_t>(1u, static_cast<uint32_t>(m_perFrame.frameUserData.size()));
-		m_materials.resetBindings(frameCount);
+		m_materials->resetBindings(frameCount);
 
 		const rhi::ArgumentLayoutHandle materialLayout = createArgumentLayoutFromBindings(
 			layoutEntries, "material-texture-bind-group");
 		for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
 		{
-			m_materials.materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
+			m_materials->materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
 				.slot = ArgumentSlot::material,
 				.layout = materialLayout,
 				.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
@@ -4882,24 +4981,24 @@ namespace demo
 			}));
 		}
 
-		m_materials.materialArgumentTable =
-			m_materials.materialArgumentTables.empty()
+		m_materials->materialArgumentTable =
+			m_materials->materialArgumentTables.empty()
 				? rhi::ArgumentTableHandle{}
-				: m_materials.materialArgumentTables.front();
+				: m_materials->materialArgumentTables.front();
 	}
 
 	void RenderDevice::createGraphicsArgumentTables()
 	{
-		if (m_materials.materialArgumentTables.size() < m_perFrame.frameUserData.size())
+		if (m_materials->materialArgumentTables.size() < m_perFrame.frameUserData.size())
 		{
-			const auto layoutEntries = m_materials.buildLayout(m_backend == rhi::BackendType::metal);
-			const size_t existingCount = m_materials.materialArgumentTables.size();
-			m_materials.reserveTables(m_perFrame.frameUserData.size());
+			const auto layoutEntries = m_materials->buildLayout(m_backend == rhi::BackendType::metal);
+			const size_t existingCount = m_materials->materialArgumentTables.size();
+			m_materials->reserveTables(m_perFrame.frameUserData.size());
 			const rhi::ArgumentLayoutHandle materialLayout = createArgumentLayoutFromBindings(
 				layoutEntries, "material-texture-bind-group");
 			for (size_t frameIndex = existingCount; frameIndex < m_perFrame.frameUserData.size(); ++frameIndex)
 			{
-				m_materials.materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
+				m_materials->materialArgumentTables.push_back(createArgumentTable(ArgumentTableDesc{
 					.slot = ArgumentSlot::material,
 					.layout = materialLayout,
 					.table = m_runtime.device().createArgumentTable(rhi::ArgumentTableCreateDesc{.layout = materialLayout, .lifetime = rhi::ArgumentTableLifetime::persistent}),
@@ -4935,9 +5034,9 @@ namespace demo
 	{
 		// Wave 8: shared material sampler for combinedImageSampler ArgumentWrites, created once
 		// through the RHI (linear mag/min/mip, repeat, full LOD range).
-		if (m_materials.materialSamplerHandle.isNull())
+		if (m_materials->materialSamplerHandle.isNull())
 		{
-			m_materials.materialSamplerHandle = m_runtime.device().createSampler(rhi::SamplerDesc{
+			m_materials->materialSamplerHandle = m_runtime.device().createSampler(rhi::SamplerDesc{
 				.magFilter = rhi::Filter::linear,
 				.minFilter = rhi::Filter::linear,
 				.mipmapMode = rhi::MipmapMode::linear,
@@ -4954,7 +5053,7 @@ namespace demo
 		const bool useSeparateSamplerBinding = m_backend == rhi::BackendType::metal;
 		for (uint32_t slot = 0; slot < kDemoMaterialSlotCount; ++slot)
 		{
-			const MaterialHandle materialHandle = m_materials.sampleMaterials[slot];
+			const MaterialHandle materialHandle = m_materials->sampleMaterials[slot];
 			const MaterialResources::MaterialRecord* material = tryGetMaterial(materialHandle);
 			ASSERT(material != nullptr, "Sample material handle must resolve to an active pool entry");
 			ASSERT(material->descriptorIndex < kDemoMaterialSlotCount,
@@ -4965,14 +5064,14 @@ namespace demo
 			ASSERT(textureHot->runtimeKind == MaterialResources::TextureRuntimeKind::materialSampled,
 			       "Material descriptor writes require material-sampled textures");
 
-			m_materials.setTexture(material->descriptorIndex, textureHot->sampledViewHandle);
+			m_materials->setTexture(material->descriptorIndex, textureHot->sampledViewHandle);
 		}
-		const auto materialWrites = m_materials.buildWrites({}, useSeparateSamplerBinding);
-		for (uint32_t frameIndex = 0; frameIndex < m_materials.materialArgumentTables.size(); ++frameIndex)
+		const auto materialWrites = m_materials->buildWrites({}, useSeparateSamplerBinding);
+		for (uint32_t frameIndex = 0; frameIndex < m_materials->materialArgumentTables.size(); ++frameIndex)
 		{
-			updateArgumentTable(m_materials.materialArgumentTables[frameIndex], materialWrites.data(),
+			updateArgumentTable(m_materials->materialArgumentTables[frameIndex], materialWrites.data(),
 			                    static_cast<uint32_t>(materialWrites.size()));
-			m_materials.markUpdated(frameIndex);
+			m_materials->markUpdated(frameIndex);
 		}
 
 		for (auto& frameUserData : m_perFrame.frameUserData)
@@ -5083,14 +5182,14 @@ namespace demo
 			return;
 		}
 #endif
-		if (!m_materials.needsUpdate(frameIndex))
+		if (!m_materials->needsUpdate(frameIndex))
 			return;
 
 		// Resolve a safe placeholder view for invalid/stale slots so the GPU never samples a
 		// destroyed view after scene switches or partial uploads.
 		rhi::TextureViewHandle placeholderViewHandle{};
 		if (const MaterialResources::MaterialRecord* placeholderMaterial = tryGetMaterial(
-			m_materials.sampleMaterials[0]))
+			m_materials->sampleMaterials[0]))
 		{
 			if (const MaterialResources::TextureHotData* placeholderTexture = tryGetTextureHot(
 				placeholderMaterial->sampledTexture))
@@ -5099,14 +5198,14 @@ namespace demo
 			}
 		}
 
-		const auto writes = m_materials.buildWrites(placeholderViewHandle, m_backend == rhi::BackendType::metal);
+		const auto writes = m_materials->buildWrites(placeholderViewHandle, m_backend == rhi::BackendType::metal);
 		if (!writes.empty())
 		{
-			updateArgumentTable(m_materials.materialArgumentTables[frameIndex], writes.data(),
+			updateArgumentTable(m_materials->materialArgumentTables[frameIndex], writes.data(),
 			                    static_cast<uint32_t>(writes.size()));
 		}
 
-		m_materials.markUpdated(frameIndex);
+		m_materials->markUpdated(frameIndex);
 	}
 
 	rhi::ArgumentTableHandle RenderDevice::getCurrentMaterialArgumentTable() const
@@ -5119,9 +5218,9 @@ namespace demo
 			return transaction->descriptorTable;
 		}
 #endif
-		if (m_materials.materialArgumentTables.empty())
+		if (m_materials->materialArgumentTables.empty())
 		{
-			return m_materials.materialArgumentTable;
+			return m_materials->materialArgumentTable;
 		}
 
 		uint32_t frameIndex = 0;
@@ -5129,11 +5228,11 @@ namespace demo
 		{
 			frameIndex = m_runtime.frameScheduler.currentFrameIndex();
 		}
-		if (frameIndex >= m_materials.materialArgumentTables.size())
+		if (frameIndex >= m_materials->materialArgumentTables.size())
 		{
-			return m_materials.materialArgumentTables.front();
+			return m_materials->materialArgumentTables.front();
 		}
-		return m_materials.materialArgumentTables[frameIndex];
+		return m_materials->materialArgumentTables[frameIndex];
 	}
 
 	// Maps a legacy BindlessResourceType to the new ArgumentType + dynamic-offset flag.
@@ -5282,7 +5381,7 @@ namespace demo
 		}
 		m_device.ownedArgumentLayouts.clear();
 
-		m_materials.resetBindings(0);
+		m_materials->resetBindings(0);
 		for (auto& frameUserData : m_perFrame.frameUserData)
 		{
 			frameUserData.sceneArgumentTable = rhi::ArgumentTableHandle{};
@@ -5515,64 +5614,6 @@ namespace demo
 		m_runtime.device().destroyTextureView(handle);
 	}
 
-	const MaterialResources::TextureHotData* RenderDevice::tryGetTextureHot(TextureHandle handle) const
-	{
-#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-		const std::shared_ptr<SceneTransactionResources> transaction =
-			loadPublishedSceneTransactionResources();
-		if (transaction != nullptr)
-		{
-			for (const auto& entry : transaction->textures)
-			{
-				if (entry.handle == handle)
-				{
-					return &entry.record.hot;
-				}
-			}
-		}
-#endif
-		const MaterialResources::TextureRecord* textureRecord = m_materials.texturePool.tryGet(handle);
-		return textureRecord != nullptr ? &textureRecord->hot : nullptr;
-	}
-
-	const MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle) const
-	{
-#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-		const std::shared_ptr<SceneTransactionResources> transaction =
-			loadPublishedSceneTransactionResources();
-		if (transaction != nullptr)
-		{
-			for (const auto& entry : transaction->materials)
-			{
-				if (entry.handle == handle)
-				{
-					return &entry.record;
-				}
-			}
-		}
-#endif
-		return m_materials.materialPool.tryGet(handle);
-	}
-
-	MaterialResources::MaterialRecord* RenderDevice::tryGetMaterial(MaterialHandle handle)
-	{
-#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-		const std::shared_ptr<SceneTransactionResources> transaction =
-			loadPublishedSceneTransactionResources();
-		if (transaction != nullptr)
-		{
-			for (auto& entry : transaction->materials)
-			{
-				if (entry.handle == handle)
-				{
-					return &entry.record;
-				}
-			}
-		}
-#endif
-		return m_materials.materialPool.tryGet(handle);
-	}
-
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 	bool RenderDevice::isMaterialHandleLive(MaterialHandle handle) const noexcept
 	{
@@ -5662,7 +5703,7 @@ namespace demo
 		}
 		else
 		{
-			m_materials.markDescriptorsDirty();
+			m_materials->markDescriptorsDirty();
 		}
 		return true;
 	}
@@ -5677,26 +5718,6 @@ namespace demo
 		waitForIdle();
 	}
 #endif
-
-	const MaterialResources::TextureColdData* RenderDevice::tryGetTextureCold(TextureHandle handle) const
-	{
-#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-		const std::shared_ptr<SceneTransactionResources> transaction =
-			loadPublishedSceneTransactionResources();
-		if (transaction != nullptr)
-		{
-			for (const auto& entry : transaction->textures)
-			{
-				if (entry.handle == handle)
-				{
-					return &entry.record.cold;
-				}
-			}
-		}
-#endif
-		const MaterialResources::TextureRecord* textureRecord = m_materials.texturePool.tryGet(handle);
-		return textureRecord != nullptr ? &textureRecord->cold : nullptr;
-	}
 
 	void RenderDevice::waitForIdle()
 	{
@@ -6011,7 +6032,7 @@ namespace demo
 				.layerCount = 1,
 			});
 
-			result.textures[texturePlan.textureIndex] = m_materials.texturePool.emplace(
+			result.textures[texturePlan.textureIndex] = m_materials->texturePool.emplace(
 				MaterialResources::TextureRecord{
 					.hot = {
 						.runtimeKind = MaterialResources::TextureRuntimeKind::materialSampled,
@@ -6076,7 +6097,7 @@ namespace demo
 				                   ? "scene-material"
 				                   : asset.materials[materialPlan.materialIndex].name.c_str();
 
-			result.materials[materialPlan.materialIndex] = m_materials.materialPool.emplace(std::move(record));
+			result.materials[materialPlan.materialIndex] = m_materials->materialPool.emplace(std::move(record));
 		}
 
 		for (const MeshUploadPlan& meshPlan : plan.meshes)
@@ -6672,7 +6693,7 @@ namespace demo
 				.layerCount = 1,
 			});
 
-			ioResult.textures[textureIndex] = m_materials.texturePool.emplace(MaterialResources::TextureRecord{
+			ioResult.textures[textureIndex] = m_materials->texturePool.emplace(MaterialResources::TextureRecord{
 				.hot =
 				{
 					.runtimeKind = MaterialResources::TextureRuntimeKind::materialSampled,
@@ -6734,7 +6755,7 @@ namespace demo
 			record.descriptorIndex = static_cast<rhi::ResourceIndex>(materialIndex);
 			record.debugName = matData.name.empty() ? "gltf-material" : matData.name.c_str();
 
-			ioResult.materials[materialIndex] = m_materials.materialPool.emplace(std::move(record));
+			ioResult.materials[materialIndex] = m_materials->materialPool.emplace(std::move(record));
 		}
 
 		for (const uint32_t meshIndex : meshIndices)
@@ -7193,7 +7214,7 @@ namespace demo
 		// Destroy materials
 		for (MaterialHandle handle : result.materials)
 		{
-			m_materials.materialPool.destroy(handle);
+			m_materials->materialPool.destroy(handle);
 		}
 
 		// Destroy textures
@@ -7213,7 +7234,7 @@ namespace demo
 					m_runtime.device().destroyTexture(cold->ownedTexture);
 				}
 			}
-			m_materials.texturePool.destroy(handle);
+			m_materials->texturePool.destroy(handle);
 		}
 	}
 
@@ -7774,11 +7795,11 @@ namespace demo
 			return;
 		}
 
-		m_materials.setTexture(index, textureHot->sampledViewHandle);
+		m_materials->setTexture(index, textureHot->sampledViewHandle);
 	}
 
 	void RenderDevice::invalidateBindlessTexture(uint32_t index)
 	{
-		m_materials.invalidateTexture(index);
+		m_materials->invalidateTexture(index);
 	}
 } // namespace demo

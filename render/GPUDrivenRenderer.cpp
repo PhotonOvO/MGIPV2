@@ -1,4 +1,6 @@
 #include "GPUDrivenRenderer.h"
+#include "scene/RenderDeviceSceneResources.h"
+#include "../loader/GltfLoader.h"
 #include "../common/ProfilerMarkers.h"
 #include "ArgumentTables.h"
 #include "BatchUploadContext.h"
@@ -4763,7 +4765,7 @@ namespace demo
 					// in that mode create equivalent private bindings and retire them with the
 					// candidate generation.
 					resources->deviceRecords->sampler =
-						m_owner.m_renderer.m_materials.materialSamplerHandle;
+						m_owner.m_renderer.m_materials->materialSamplerHandle;
 					if (resources->deviceRecords->sampler.isNull())
 					{
 						resources->deviceRecords->sampler = resources->device->createSampler(

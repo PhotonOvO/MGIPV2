@@ -2,13 +2,9 @@
 
 #include "../common/Handles.h"
 #include "PipelineResources.h"
-#include "scene/MaterialResources.h"
 #include "../common/AtomicSharedPtr.h"
 #include "ArgumentTables.h"
 #include "scene/MeshRecord.h"
-#include "../loader/GltfLoader.h"
-#include "../scene/SceneAsset.h"
-#include "../scene/SceneUploadPlan.h"
 #include "TransientAllocator.h"
 #include "UploadUtils.h"
 #include "RenderTypes.h"
@@ -30,11 +26,14 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace demo
 {
+	struct MaterialResources;
+	struct GltfModel;
+	struct SceneAsset;
+	struct SceneUploadPlan;
 	class GPUDrivenSceneTransactionBridge;
 	class RenderDevice
 	{
@@ -54,20 +53,11 @@ namespace demo
 		using FrameSlotReadyCallback = std::function<void(const FrameContext&)>;
 
 		// Bindless slots 0/1 are renderer-owned defaults; glTF textures start at slot 2.
-		static constexpr uint32_t kDemoMaterialSlotCount = MaterialResources::defaultSlotCount;
+		static constexpr uint32_t kDemoMaterialSlotCount = 2u;
 
-		explicit RenderDevice(rhi::BackendType backend = rhi::defaultBackend())
-			: m_backend(backend)
-		{
-		}
-		explicit RenderDevice(std::unique_ptr<rhi::Device> sceneTransactionDevice)
-			: m_backend(sceneTransactionDevice != nullptr
-				? sceneTransactionDevice->getBackendInfo().type
-				: rhi::defaultBackend())
-		{
-			if (sceneTransactionDevice)
-				m_runtime.adoptDevice(std::move(sceneTransactionDevice));
-		}
+		explicit RenderDevice(rhi::BackendType backend = rhi::defaultBackend());
+		explicit RenderDevice(std::unique_ptr<rhi::Device> sceneTransactionDevice);
+		~RenderDevice();
 
 		void init(void* window, rhi::Surface& surface, bool vSync);
 		// H04: initialize the full GPU pipeline set without a window, Surface,
@@ -842,49 +832,7 @@ namespace demo
 		};
 
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
-		// A complete resource generation constructed away from all legacy pools.
-		// The bridge publishes one shared pointer only after the immutable renderer
-		// generation has been accepted, so readers never observe partial tables.
-		struct SceneTransactionResources
-		{
-			struct FrameUseState
-			{
-				rhi::QueueIdentity queue{};
-				std::atomic<uint64_t> latestSubmissionValue{0u};
-				std::atomic<uint32_t> recordingCount{0u};
-			};
-
-			struct MeshEntry
-			{
-				MeshHandle handle{};
-				MeshRecord record{};
-			};
-			struct TextureEntry
-			{
-				TextureHandle handle{};
-				MaterialResources::TextureRecord record{};
-			};
-			struct MaterialEntry
-			{
-				MaterialHandle handle{};
-				MaterialResources::MaterialRecord record{};
-			};
-
-			std::vector<MeshEntry> meshes;
-			// O(1) lookup for the per-draw mesh resolve, keyed by packed handle
-			// (generation << 32 | index). The per-draw linear scan over `meshes` made
-			// the direct-draw recording O(draws * meshes).
-			std::unordered_map<uint64_t, size_t> meshIndexByHandle;
-			std::vector<TextureEntry> textures;
-			std::vector<MaterialEntry> materials;
-			rhi::ArgumentLayoutHandle descriptorLayout{};
-			rhi::ArgumentTableHandle descriptorTable{};
-			rhi::SamplerHandle sampler{};
-			uint64_t descriptorGeneration{0u};
-			uint64_t publicationGeneration{0u};
-			std::shared_ptr<FrameUseState> frameUse;
-		};
-
+		struct SceneTransactionResources;
 		AtomicSharedPtr<SceneTransactionResources> m_sceneTransactionResources;
 		std::atomic<uint64_t> m_sceneTransactionPublishedGeneration{0u};
 		AtomicSharedPtr<SceneTransactionResources> m_sceneTransactionFrameResources;
@@ -984,10 +932,10 @@ namespace demo
 		                                        uint32_t width,
 		                                        uint32_t height,
 		                                        const char* debugName);
-		const MaterialResources::MaterialRecord* tryGetMaterial(MaterialHandle handle) const;
-		MaterialResources::MaterialRecord* tryGetMaterial(MaterialHandle handle);
-		const MaterialResources::TextureHotData* tryGetTextureHot(TextureHandle handle) const;
-		const MaterialResources::TextureColdData* tryGetTextureCold(TextureHandle handle) const;
+		const auto* tryGetMaterial(MaterialHandle handle) const;
+		auto* tryGetMaterial(MaterialHandle handle);
+		const auto* tryGetTextureHot(TextureHandle handle) const;
+		const auto* tryGetTextureCold(TextureHandle handle) const;
 		// Build an ArgumentTable from a layout, track it for teardown, and return the handle.
 		rhi::ArgumentTableHandle createArgumentTable(ArgumentTableDesc desc);
 		rhi::ArgumentLayoutHandle createArgumentLayoutFromBindings(std::span<const rhi::ArgumentBinding> bindings,
@@ -1040,7 +988,7 @@ namespace demo
 		float m_sceneRenderScale{1.0f};
 		PerFrameResources m_perFrame;
 		PerDrawData m_perDraw;
-		MaterialResources m_materials;
+		std::unique_ptr<MaterialResources> m_materials;
 		RendererResourceBinding m_resourceBinding{};
 		std::vector<shaderio::LightData> m_testPointLights;
 		std::vector<TestPointLightMotion> m_testPointLightMotions;
