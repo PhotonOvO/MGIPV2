@@ -30,7 +30,7 @@
 
 namespace demo
 {
-	struct MaterialResources;
+	class SceneAssetResources;
 	struct GltfModel;
 	struct SceneAsset;
 	struct SceneUploadPlan;
@@ -656,6 +656,8 @@ namespace demo
 	private:
 		friend class GPUDrivenSceneTransactionBridge;
 		friend class GPUDrivenRenderer;
+		friend class SceneAssetResources;
+		rhi::SamplerHandle materialSampler() const;
 		// Created during RenderDevice::init() after feature negotiation.
 		// Destroyed during RenderDevice::shutdown() after the backend device is idle.
 		// Rebuild trigger: none while device is alive; recreated only on full renderer/device re-init.
@@ -880,8 +882,6 @@ namespace demo
 		                                     const shaderio::LightCullingUniforms& cullingUniforms);
 		void createPrebuiltGraphicsPipelineVariants(PipelineResources& outPipelines);
 		void createPrebuiltComputePipelineVariant(PipelineResources& outPipelines);
-		void initMeshBinding();
-		void destroyMeshBinding();
 		void createSceneTargets(rhi::CommandBuffer& cmd);
 		void updateSceneTargets(rhi::CommandBuffer& cmd, rhi::Extent2D size, float renderScale);
 		void publishSceneTargets();
@@ -910,11 +910,9 @@ namespace demo
 		                                                   uint32_t requiredDrawCount);
 		void updateShadowCullingBuffers(const FrameContext& frame, const RenderParams& params);
 		void cacheGPUCullingStats(const FrameContext& frame, bool readOverlayObjects);
-		void createMaterialArgumentTable(); // Create material argument table early for pipeline layout
 		void createGraphicsArgumentTables();
 		void updateGraphicsArgumentTables();
 		void syncMaterialArgumentTable(const FrameContext& frame);
-		rhi::ArgumentTableHandle getCurrentMaterialArgumentTable() const;
 		void flushPendingUploadCommands(bool waitForCompletion);
 		void createIBLResources(rhi::CommandBuffer& cmd);
 		void destroyIBLResources();
@@ -932,10 +930,6 @@ namespace demo
 		                                        uint32_t width,
 		                                        uint32_t height,
 		                                        const char* debugName);
-		const auto* tryGetMaterial(MaterialHandle handle) const;
-		auto* tryGetMaterial(MaterialHandle handle);
-		const auto* tryGetTextureHot(TextureHandle handle) const;
-		const auto* tryGetTextureCold(TextureHandle handle) const;
 		// Build an ArgumentTable from a layout, track it for teardown, and return the handle.
 		rhi::ArgumentTableHandle createArgumentTable(ArgumentTableDesc desc);
 		rhi::ArgumentLayoutHandle createArgumentLayoutFromBindings(std::span<const rhi::ArgumentBinding> bindings,
@@ -944,11 +938,6 @@ namespace demo
 		static std::optional<uint32_t> mapSetSlotToLegacyShaderSet(ArgumentSlot slot);
 		[[nodiscard]] Aabb computeSceneBounds(const SceneUploadResult* gltfModel,
 		                                      const GPUDrivenSceneView* gpuDrivenSceneView) const;
-		[[nodiscard]] UploadBufferRecord createShadowPackedUploadBuffer(rhi::CommandBuffer& cmd,
-		                                                                std::span<const std::byte> data,
-		                                                                rhi::BufferUsageFlags usage,
-		                                                                const char* debugName);
-		void rebuildShadowPackedBuffers(const GltfModel& model, GltfUploadResult& result, rhi::CommandBuffer& cmd);
 		void rebuildShadowPackedBuffers(const SceneAsset& asset, SceneUploadResult& result, rhi::CommandBuffer& cmd);
 		[[nodiscard]] FrameLightingState buildFrameLightingState(const RenderParams& params) const;
 		void ensureTestPointLights(const RenderParams& params);
@@ -988,7 +977,7 @@ namespace demo
 		float m_sceneRenderScale{1.0f};
 		PerFrameResources m_perFrame;
 		PerDrawData m_perDraw;
-		std::unique_ptr<MaterialResources> m_materials;
+		std::unique_ptr<SceneAssetResources> m_sceneAssets;
 		RendererResourceBinding m_resourceBinding{};
 		std::vector<shaderio::LightData> m_testPointLights;
 		std::vector<TestPointLightMotion> m_testPointLightMotions;
