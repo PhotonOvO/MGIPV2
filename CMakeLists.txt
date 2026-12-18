@@ -2433,8 +2433,6 @@ add_library(demo_core STATIC
   render/ImGuiRhiRenderer.h
   render/ImGuiRhiRenderer.cpp
   render/RenderTypes.h
-  render/RendererFacade.h
-  render/RendererFacade.cpp
   render/AsyncLoadingCoordinator.h  
   render/AsyncLoadingCoordinator.cpp
   render/GPUDrivenRenderer.h
