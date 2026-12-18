@@ -3527,6 +3527,49 @@ namespace demo
 		return m_materials->buildWrites(placeholderViewHandle, m_owner.m_backend == rhi::BackendType::metal);
 	}
 
+	SceneAssetResources::IblEnvironmentSource SceneAssetResources::loadIblEnvironment(
+		const std::filesystem::path& environmentPath) const
+	{
+		IblEnvironmentSource source;
+		Ktx2Loader loader;
+		Ktx2Loader::Ktx2Texture ktxTexture;
+		LOGI("SceneAssetResources::loadIblEnvironment: checking %s", environmentPath.string().c_str());
+		if (!std::filesystem::exists(environmentPath))
+		{
+			source.status = "KTX2 environment not found: " + environmentPath.string();
+			LOGW("%s", source.status.c_str());
+			return source;
+		}
+		if (!loader.load(environmentPath, ktxTexture))
+		{
+			source.status = "Failed to load KTX2 environment: " + loader.getLastError();
+			LOGW("%s", source.status.c_str());
+			return source;
+		}
+		if (!m_owner.m_runtime.device().isFormatSupported(ktxTexture.format,
+		                                                  rhi::FormatFeatureFlag::sampledImage))
+		{
+			source.status = "Unsupported IBL KTX2 format: " + std::string(
+				formatDisplayName(ktxTexture.format));
+			LOGW("%s", source.status.c_str());
+			return source;
+		}
+		if (ktxTexture.width == 0 || ktxTexture.height == 0 || ktxTexture.data.empty())
+		{
+			source.status = "Invalid IBL KTX2 payload";
+			LOGW("%s", source.status.c_str());
+			return source;
+		}
+		LOGI("SceneAssetResources::loadIblEnvironment: loaded KTX2 payload");
+		source.usable = true;
+		source.format = ktxTexture.format;
+		source.width = ktxTexture.width;
+		source.height = ktxTexture.height;
+		source.mipLevels = std::max(ktxTexture.mipLevels, 1u);
+		source.estimatedBytes = static_cast<uint64_t>(ktxTexture.data.size());
+		return source;
+	}
+
 	void RenderDevice::createIBLResources(rhi::CommandBuffer& cmd)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.CreateIBLResources");
@@ -3537,56 +3580,31 @@ namespace demo
 		m_device.iblEnvironmentStatus = "Using flat ambient fallback";
 
 		const std::filesystem::path environmentPath(kDefaultIBLEnvironmentPath);
-
-		Ktx2Loader loader;
-		Ktx2Loader::Ktx2Texture ktxTexture;
-		LOGI("RenderDevice::createIBLResources: checking %s", environmentPath.string().c_str());
-		if (!std::filesystem::exists(environmentPath))
+		const SceneAssetResources::IblEnvironmentSource source =
+			m_sceneAssets->loadIblEnvironment(environmentPath);
+		if (!source.usable)
 		{
-			m_device.iblEnvironmentStatus = "KTX2 environment not found: " + environmentPath.string();
-			LOGW("%s", m_device.iblEnvironmentStatus.c_str());
+			m_device.iblEnvironmentStatus = source.status;
 			return;
 		}
-		if (!loader.load(environmentPath, ktxTexture))
-		{
-			m_device.iblEnvironmentStatus = "Failed to load KTX2 environment: " + loader.getLastError();
-			LOGW("%s", m_device.iblEnvironmentStatus.c_str());
-			return;
-		}
-		if (!m_runtime.device().isFormatSupported(ktxTexture.format, rhi::FormatFeatureFlag::sampledImage))
-		{
-			m_device.iblEnvironmentStatus = "Unsupported IBL KTX2 format: " + std::string(
-				formatDisplayName(ktxTexture.format));
-			LOGW("%s", m_device.iblEnvironmentStatus.c_str());
-			return;
-		}
-		if (ktxTexture.width == 0 || ktxTexture.height == 0 || ktxTexture.data.empty())
-		{
-			m_device.iblEnvironmentStatus = "Invalid IBL KTX2 payload";
-			LOGW("%s", m_device.iblEnvironmentStatus.c_str());
-			return;
-		}
-		LOGI("RenderDevice::createIBLResources: loaded KTX2 payload");
-
-		const uint32_t mipLevels = std::max(ktxTexture.mipLevels, 1u);
 
 		// The equirect environment image itself is consumed by GPUDrivenRenderer's own IBL
-		// split-sum pipeline (m_iblResources); RenderDevice only needs the KTX2 metadata below
+		// split-sum pipeline (m_iblResources); RenderDevice only needs the metadata below
 		// for status reporting and the lighting mip-count uniform. No device-side image is kept.
-		m_device.iblEnvironmentFormat = ktxTexture.format; // already rhi::TextureFormat post-02-02
-		m_device.iblEnvironmentExtent = {ktxTexture.width, ktxTexture.height};
-		m_device.iblEnvironmentMipCount = mipLevels;
-		m_device.iblEnvironmentEstimatedBytes = static_cast<uint64_t>(ktxTexture.data.size());
+		m_device.iblEnvironmentFormat = source.format;
+		m_device.iblEnvironmentExtent = {source.width, source.height};
+		m_device.iblEnvironmentMipCount = source.mipLevels;
+		m_device.iblEnvironmentEstimatedBytes = source.estimatedBytes;
 		m_device.iblEnvironmentLoaded = true;
 		m_device.iblUsingFallback = false;
 		m_device.iblEnvironmentStatus = "Loaded equirect HDR KTX2";
 		LOGI("Loaded IBL environment %s (%ux%u, %u mips, %s, %.2f MiB)",
 		     environmentPath.string().c_str(),
-		     ktxTexture.width,
-		     ktxTexture.height,
-		     mipLevels,
-		     formatDisplayName(ktxTexture.format),
-		     static_cast<double>(ktxTexture.data.size()) / (1024.0 * 1024.0));
+		     source.width,
+		     source.height,
+		     source.mipLevels,
+		     formatDisplayName(source.format),
+		     static_cast<double>(source.estimatedBytes) / (1024.0 * 1024.0));
 	}
 
 	void RenderDevice::destroyIBLResources()

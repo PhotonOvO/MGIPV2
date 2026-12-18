@@ -2,6 +2,8 @@
 
 #include "../RenderDevice.h"
 
+#include <filesystem>
+
 namespace demo
 {
 	struct MaterialResources;
@@ -79,5 +81,18 @@ namespace demo
 		void updateBindlessTexture(uint32_t index, TextureHandle textureHandle);
 		void invalidateBindlessTexture(uint32_t index);
 		std::vector<rhi::ArgumentWrite> buildWrites() const;
+		// Loads the equirect HDR environment KTX2 that RenderDevice reports in its
+		// status and lighting uniforms; the renderer keeps no device-side image.
+		struct IblEnvironmentSource
+		{
+			bool usable = false;
+			std::string status;
+			rhi::TextureFormat format = rhi::TextureFormat::undefined;
+			uint32_t width = 0;
+			uint32_t height = 0;
+			uint32_t mipLevels = 1;
+			uint64_t estimatedBytes = 0;
+		};
+		IblEnvironmentSource loadIblEnvironment(const std::filesystem::path& environmentPath) const;
 	};
 } // namespace demo
