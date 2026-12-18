@@ -1402,6 +1402,9 @@ if(DEMO_ENABLE_D3D12 AND NOT WIN32)
 endif()
 if(MSVC)
     add_compile_options(/utf-8)
+    # Debug objects of the large render translation units exceed the default
+    # 65k section limit (C1128); /bigobj raises it without changing codegen.
+    add_compile_options(/bigobj)
 endif()
 
 set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}")

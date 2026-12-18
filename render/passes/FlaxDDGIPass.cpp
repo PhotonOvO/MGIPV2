@@ -8,6 +8,7 @@
 #include "../DDGIConfig.h"
 #include "../ShaderInterop.h"
 #include "../rt/AccelerationStructureManager.h"
+#include "../rt/intro/IntroHybridPipeline.h"
 #include "GlobalSDFPass.h"
 #include "GlobalSurfaceAtlasPass.h"
 #include "../../common/logger.h"
