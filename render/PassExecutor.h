@@ -122,6 +122,7 @@ namespace demo
 		[[nodiscard]] TerminalState lastTerminalState() const { return m_lastTerminalState; }
 		[[nodiscard]] TerminalState terminalState(const PassNode& pass) const;
 		[[nodiscard]] TerminalState terminalState(size_t passIndex) const;
+		[[nodiscard]] std::optional<rhi::ResourceState> terminalTextureState(TextureHandle handle) const;
 		// Resolvable RHI handle mirroring a bound pass attachment (null if unbound
 		// or no resource table was set). Used by present to blit through the registry.
 		[[nodiscard]] rhi::TextureHandle getTextureRHIHandle(TextureHandle handle) const;
@@ -182,8 +183,8 @@ namespace demo
 		rhi::Device* m_device{nullptr};
 		// owned=false native-image -> handle cache for pass-driven resourceBarrier. Small
 		// (a handful of attachments); linear scan avoids a hashmap on the recording path.
-		// Per-execute dependency records used only to translate pass declarations into
-		// barriers. These are not a legacy per-draw resource-state tracker.
+		// Per-execute dependency records for barriers and terminal texture queries.
+		// These are not a legacy per-draw resource-state tracker.
 		mutable std::vector<BufferExecutionState> m_executionBufferStates;
 		mutable std::vector<TextureExecutionState> m_executionTextureStates;
 		// Aligned with m_passes; reset at the start of each execute(). The last

@@ -11428,44 +11428,59 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 					  ->lastSubmittedToken()
 				: rhi::SubmissionToken{});
 #endif
-		// PassExecutor evaluates dependencies before each pass executes, including
-		// passes that early-out for scene suspension or disabled TAA/post options.
-		// Therefore every submitted graph has these physical terminal layouts:
-		// Light leaves GBuffer0-2 sampled, and FinalColor leaves SceneColorHDR and
-		// Velocity sampled. A prepare/acquire no-op returns above and publishes none.
+		// Publish the executor's recorded terminal texture states only after submission.
+		const auto terminalState = [this](TextureHandle handle)
+		{
+			return m_passExecutor.terminalTextureState(handle).value_or(rhi::ResourceState::ShaderRead);
+		};
+		constexpr std::array<TextureHandle, 3> gbufferHandles{
+			kPassGBuffer0Handle,
+			kPassGBuffer1Handle,
+			kPassGBuffer2Handle,
+		};
 		for (size_t gbufferIndex = 0; gbufferIndex < preparedGBufferImages.size(); ++gbufferIndex)
 		{
 			commitPersistentTextureState(
 				m_gbufferResourceStates[gbufferIndex],
 				preparedGBufferImages[gbufferIndex],
-				rhi::ResourceState::ShaderRead);
+				terminalState(gbufferHandles[gbufferIndex]));
 		}
 		commitPersistentTextureState(m_sceneColorHdrResourceState,
 		                             preparedSceneColorHdrImage,
-		                             rhi::ResourceState::ShaderRead);
+		                             terminalState(kPassSceneColorHdrHandle));
 		commitPersistentTextureState(m_velocityResourceState,
 		                             preparedVelocityImage,
-		                             rhi::ResourceState::ShaderRead);
+		                             terminalState(kPassVelocityHandle));
 		commitPersistentTextureState(m_csmResourceState,
 		                             preparedCSMImage,
-		                             rhi::ResourceState::ShaderRead);
-		// Pass dependencies still establish the physical ShaderRead terminal layout
-		// for every bound history image even when TAA itself no-ops. Track layout and
-		// content validity separately: only an actual resolve draw publishes history
-		// content and advances the logical ping-pong parity.
+		                             terminalState(kPassCSMShadowHandle));
+		// Only an actual resolve draw publishes history content and advances parity.
 		if (preparedHistoryReadBound)
 		{
-			m_sceneColorHistoryStates[preparedHistoryReadIndex] = rhi::ResourceState::ShaderRead;
+			m_sceneColorHistoryStates[preparedHistoryReadIndex] =
+				terminalState(kPassSceneColorHistoryReadHandle);
 		}
 		if (preparedHistoryWriteBound)
 		{
-			m_sceneColorHistoryStates[preparedHistoryWriteIndex] = rhi::ResourceState::ShaderRead;
+			m_sceneColorHistoryStates[preparedHistoryWriteIndex] =
+				terminalState(kPassSceneColorHistoryWriteHandle);
 		}
+		constexpr std::array<TextureHandle, 9> bloomHandles{
+			kPassBloomHalfHandle,
+			kPassBloomQuarterHandle,
+			kPassBloomEighthHandle,
+			kPassBloomSixteenthHandle,
+			kPassBloomThirtySecondHandle,
+			kPassBloomUpsampleSixteenthHandle,
+			kPassBloomUpsampleEighthHandle,
+			kPassBloomUpsampleQuarterHandle,
+			kPassBloomOutputHandle,
+		};
 		for (size_t bloomIndex = 0; bloomIndex < preparedBloomResourcesBound.size(); ++bloomIndex)
 		{
 			if (preparedBloomResourcesBound[bloomIndex])
 			{
-				m_bloomResourceStates[bloomIndex] = rhi::ResourceState::ShaderRead;
+				m_bloomResourceStates[bloomIndex] = terminalState(bloomHandles[bloomIndex]);
 			}
 		}
 		if (m_taaHistoryWrittenThisFrame)

@@ -359,6 +359,12 @@ namespace demo
 		return m_terminalStates[passIndex];
 	}
 
+	std::optional<rhi::ResourceState> PassExecutor::terminalTextureState(TextureHandle handle) const
+	{
+		const TextureUsageState* usage = findTextureExecutionState(toHandleKey(handle));
+		return usage != nullptr ? std::optional<rhi::ResourceState>{usage->state} : std::nullopt;
+	}
+
 	void PassExecutor::recordTerminalState(
 		uint32_t passIndex, const PassNode* pass, TerminalState::Outcome outcome) const
 	{
