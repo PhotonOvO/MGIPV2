@@ -116,6 +116,8 @@ namespace demo
 	void PassExecutor::clear()
 	{
 		m_passes.clear();
+		m_terminalStates.clear();
+		m_lastTerminalState = TerminalState{};
 	}
 
 	void PassExecutor::addPass(
@@ -125,6 +127,10 @@ namespace demo
 			.pass = &pass,
 			.enabled = true,
 			.missingBindingPolicy = missingBindingPolicy,
+		});
+		m_terminalStates.push_back(TerminalState{
+			.passIndex = static_cast<uint32_t>(m_passes.size() - 1),
+			.pass = &pass,
 		});
 	}
 
@@ -332,11 +338,54 @@ namespace demo
 		return index < m_passes.size() ? m_passes[index].pass : nullptr;
 	}
 
+	PassExecutor::TerminalState PassExecutor::terminalState(const PassNode& pass) const
+	{
+		for (size_t index = 0; index < m_passes.size(); ++index)
+		{
+			if (m_passes[index].pass == &pass)
+			{
+				return terminalState(index);
+			}
+		}
+		return TerminalState{};
+	}
+
+	PassExecutor::TerminalState PassExecutor::terminalState(size_t passIndex) const
+	{
+		if (passIndex >= m_terminalStates.size())
+		{
+			return TerminalState{};
+		}
+		return m_terminalStates[passIndex];
+	}
+
+	void PassExecutor::recordTerminalState(
+		uint32_t passIndex, const PassNode* pass, TerminalState::Outcome outcome) const
+	{
+		if (passIndex >= m_terminalStates.size())
+		{
+			return;
+		}
+		TerminalState& state = m_terminalStates[passIndex];
+		state.outcome = outcome;
+		state.passIndex = passIndex;
+		state.pass = pass;
+	}
+
 	void PassExecutor::execute(const PassContext& context, const ExecutionHooks* hooks) const
 	{
 		VKDEMO_CPU_SCOPE("Renderer.PassExecutor.Execute");
 		m_executionBufferStates.clear();
 		m_executionTextureStates.clear();
+		m_lastTerminalState = TerminalState{};
+		m_terminalStates.resize(m_passes.size());
+		for (uint32_t passIndex = 0; passIndex < m_passes.size(); ++passIndex)
+		{
+			m_terminalStates[passIndex] = TerminalState{
+				.passIndex = passIndex,
+				.pass = m_passes[passIndex].pass,
+			};
+		}
 
 		for (const TextureBinding& binding : m_textureBindings)
 		{
@@ -356,10 +405,16 @@ namespace demo
 			const PassEntry& passEntry = m_passes[passIndex];
 			const PassNode* pass = passEntry.pass;
 			assert(pass != nullptr);
-			if (!passEntry.enabled ||
-				(passEntry.missingBindingPolicy == MissingBindingPolicy::skipPass &&
-				 !hasBoundDependencies(*pass)))
+			if (!passEntry.enabled)
 			{
+				recordTerminalState(passIndex, pass, TerminalState::Outcome::skippedDisabled);
+				continue;
+			}
+			if (passEntry.missingBindingPolicy == MissingBindingPolicy::skipPass &&
+				!hasBoundDependencies(*pass))
+			{
+				recordTerminalState(
+					passIndex, pass, TerminalState::Outcome::skippedMissingBindings);
 				continue;
 			}
 
@@ -479,6 +534,8 @@ namespace demo
 			std::fflush(stderr);
 			pass->execute(scopedContext);
 			std::fflush(stderr);
+			recordTerminalState(passIndex, pass, TerminalState::Outcome::executed);
+			m_lastTerminalState = m_terminalStates[passIndex];
 
 			if (hooks != nullptr)
 			{
