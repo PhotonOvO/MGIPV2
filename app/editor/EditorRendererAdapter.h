@@ -2,7 +2,7 @@
 
 #include "EditorController.h"
 
-#include "../../render/RendererFacade.h"
+#include "../../render/ISceneTransactions.h"
 
 #include <array>
 #include <cstdint>
@@ -39,11 +39,11 @@ public:
   enqueue(const EditorController::ProjectionPublication &publication,
           std::string *error = nullptr,
           SceneApplyError *typedError = nullptr) noexcept;
-  [[nodiscard]] FlushResult flush(RendererFacade &renderer) noexcept;
+  [[nodiscard]] FlushResult flush(ISceneTransactions &renderer) noexcept;
 
   // A reset is a document/load lifecycle boundary. It may drain the device;
   // ordinary edits never call this path.
-  void reset(RendererFacade &renderer) noexcept;
+  void reset(ISceneTransactions &renderer) noexcept;
   void clearPending() noexcept;
 
   [[nodiscard]] bool initialized() const noexcept { return m_initialized; }
@@ -95,9 +95,9 @@ private:
       const SceneDigest &baseDocumentDigest,
       const SceneProjectionResult &target,
       FullRebuildReason reason) const;
-  [[nodiscard]] FlushResult bootstrap(RendererFacade &renderer,
+  [[nodiscard]] FlushResult bootstrap(ISceneTransactions &renderer,
                                       PendingPublication pending) noexcept;
-  [[nodiscard]] FlushResult apply(RendererFacade &renderer,
+  [[nodiscard]] FlushResult apply(ISceneTransactions &renderer,
                                   PendingPublication pending) noexcept;
 
   rhi::BackendType m_backend{rhi::BackendType::vulkan};

@@ -3,7 +3,7 @@
 #include "../render/AsyncLoadingCoordinator.h"
 #include "../render/Camera.h"
 #include "../render/SceneViewResolver.h"
-#include "../render/RendererFacade.h"
+#include "../render/RendererFactory.h"
 
 #include <android/asset_manager.h>
 #include <android_native_app_glue.h>
@@ -71,6 +71,7 @@ class AndroidDemoApp
 public:
   explicit AndroidDemoApp(android_app* app)
       : m_app(app)
+      , m_rendering(demo::RendererFactory::create(demo::RendererType::legacyGpuDriven))
   {
   }
 
@@ -83,13 +84,23 @@ public:
       return;
     }
 
-    m_surface = m_renderer.createSurface();
-    m_renderer.init(window, *m_surface, true);
+    if(!m_rendering)
+    {
+      LOGE("%s", m_rendering.diagnostic.c_str());
+      return;
+    }
+    m_surface = m_rendering.surfaceFactory->createSurface();
+    if(!m_surface || !m_rendering.renderer->initialize(window, *m_surface, true))
+    {
+      LOGE("Failed to initialize Android renderer");
+      m_surface.reset();
+      return;
+    }
 
     const int32_t width = std::max(1, ANativeWindow_getWidth(window));
     const int32_t height = std::max(1, ANativeWindow_getHeight(window));
     m_viewportSize = {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
-    m_renderer.resize(m_viewportSize);
+    m_rendering.renderer->resize(m_viewportSize);
 
     m_camera.setPerspective(45.0f,
                             static_cast<float>(m_viewportSize.width) / static_cast<float>(m_viewportSize.height),
@@ -111,8 +122,8 @@ public:
       return;
     }
     unloadModel();
-    m_renderer.waitForIdle();
-    m_renderer.shutdown(*m_surface);
+    m_rendering.sceneUpload->waitForIdle();
+    m_rendering.renderer->shutdown();
     m_surface.reset();
     m_initialized = false;
   }
@@ -132,7 +143,7 @@ public:
     if(requestedSize.width != m_viewportSize.width || requestedSize.height != m_viewportSize.height)
     {
       m_viewportSize = requestedSize;
-      m_renderer.resize(m_viewportSize);
+      m_rendering.renderer->resize(m_viewportSize);
       m_camera.setPerspective(45.0f,
                               static_cast<float>(m_viewportSize.width) / static_cast<float>(m_viewportSize.height),
                               0.1f,
@@ -140,7 +151,7 @@ public:
       updateCamera();
     }
 
-    m_renderer.beginUiFrame();
+    m_rendering.rendererUi->beginUiFrame();
     ImGui::Begin("VKDemo Android");
     ImGui::TextUnformatted("GPU Driven renderer");
     ImGui::Text("Viewport: %u x %u", m_viewportSize.width, m_viewportSize.height);
@@ -178,7 +189,8 @@ public:
       ImGui::Render();
     };
 
-    m_renderer.render(params);
+    demo::RenderOutput output{};
+    m_rendering.renderer->record({&params}, output);
   }
 
   int32_t handleInput(AInputEvent* event)
@@ -270,11 +282,11 @@ private:
     m_sceneModel = std::move(model);
     updateCamera();
     m_uploadResult.emplace();
-    m_renderer.initializeGltfUploadResult(*m_sceneModel, *m_uploadResult);
+    m_rendering.sceneUpload->initializeGltfUploadResult(*m_sceneModel, *m_uploadResult);
 
     m_asyncCoordinator.emplace();
     m_asyncCoordinator->beginOneShot(*m_sceneModel);
-    m_renderer.setSceneRenderingSuspended(true);
+    m_rendering.sceneUpload->setSceneRenderingSuspended(true);
   }
 
   void updateAsyncLoading()
@@ -290,8 +302,8 @@ private:
       if(!batch.meshIndices.empty() || !batch.materialIndices.empty() || !batch.textureIndices.empty())
       {
         m_loadStatus = "Uploading scene assets...";
-        m_renderer.executeUploadCommand([this, &batch](demo::rhi::CommandBuffer& cmd) {
-          m_renderer.uploadGltfModelBatch(*m_sceneModel,
+        m_rendering.sceneUpload->executeUploadCommand([this, &batch](demo::rhi::CommandBuffer& cmd) {
+          m_rendering.sceneUpload->uploadGltfModelBatch(*m_sceneModel,
                                           batch.textureIndices,
                                           batch.materialIndices,
                                           batch.meshIndices,
@@ -305,8 +317,8 @@ private:
     const demo::AsyncLoadingCoordinator::LoadProgress& progress = m_asyncCoordinator->getProgress();
     if(progress.isComplete)
     {
-      m_renderer.waitForIdle();
-      m_renderer.setSceneRenderingSuspended(false);
+      m_rendering.sceneUpload->waitForIdle();
+      m_rendering.sceneUpload->setSceneRenderingSuspended(false);
       m_modelLoaded = true;
       m_isLoading = false;
       m_loadStatus = "Done";
@@ -318,11 +330,11 @@ private:
   void unloadModel()
   {
     m_asyncCoordinator.reset();
-    m_renderer.setSceneRenderingSuspended(false);
+    m_rendering.sceneUpload->setSceneRenderingSuspended(false);
     if(m_uploadResult.has_value())
     {
-      m_renderer.waitForIdle();
-      m_renderer.destroyGltfResources(*m_uploadResult);
+      m_rendering.sceneUpload->waitForIdle();
+      m_rendering.sceneUpload->destroyGltfResources(*m_uploadResult);
       m_uploadResult.reset();
     }
     m_sceneModel.reset();
@@ -333,7 +345,7 @@ private:
   android_app* m_app{nullptr};
   bool m_initialized{false};
   std::unique_ptr<demo::rhi::Surface> m_surface;
-  demo::RendererFacade m_renderer;
+  demo::RendererCreateResult m_rendering;
   demo::Camera m_camera;
   demo::rhi::Extent2D m_viewportSize{1, 1};
   shaderio::CameraUniforms m_cameraUniforms{};

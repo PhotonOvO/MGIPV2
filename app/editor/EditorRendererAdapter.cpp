@@ -534,7 +534,7 @@ SceneCanonicalizationResult EditorRendererAdapter::makeFullSnapshot(
 }
 
 EditorRendererAdapter::FlushResult EditorRendererAdapter::bootstrap(
-    RendererFacade &renderer, PendingPublication pending) noexcept {
+    ISceneTransactions &renderer, PendingPublication pending) noexcept {
   FlushResult result;
   result.consumed = true;
   result.refresh = pending.refresh;
@@ -718,7 +718,7 @@ EditorRendererAdapter::FlushResult EditorRendererAdapter::bootstrap(
 }
 
 EditorRendererAdapter::FlushResult EditorRendererAdapter::apply(
-    RendererFacade &renderer, PendingPublication pending) noexcept {
+    ISceneTransactions &renderer, PendingPublication pending) noexcept {
   FlushResult result;
   result.consumed = true;
   result.refresh = pending.refresh;
@@ -856,7 +856,7 @@ EditorRendererAdapter::FlushResult EditorRendererAdapter::apply(
 }
 
 EditorRendererAdapter::FlushResult
-EditorRendererAdapter::flush(RendererFacade &renderer) noexcept {
+EditorRendererAdapter::flush(ISceneTransactions &renderer) noexcept {
   if (m_pending.empty()) {
     return {};
   }
@@ -886,7 +886,7 @@ EditorRendererAdapter::flush(RendererFacade &renderer) noexcept {
   return result;
 }
 
-void EditorRendererAdapter::reset(RendererFacade &renderer) noexcept {
+void EditorRendererAdapter::reset(ISceneTransactions &renderer) noexcept {
   m_pending.clear();
   if (m_initialized) {
     renderer.resetSceneTransactions();

@@ -10,6 +10,7 @@
 #include "UploadUtils.h"
 #include "../loader/Ktx2Loader.h"
 #include "../loader/SDFLoader.h"
+#include "../scene/SceneUploadPlan.h"
 
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 #include "../scene/SceneUploadPlanner.h"
@@ -9253,11 +9254,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
 			&& !m_asManager.isValid())
 		{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			if (m_sceneTransactionRendererStateLease != nullptr)
 			{
 				rebuildRayTracingScene(m_sceneTransactionRendererStateLease->upload, true, "TLAS");
 			}
-			else if (!m_sceneDrawRecords.empty())
+			else
+#endif
+			if (!m_sceneDrawRecords.empty())
 			{
 				rebuildRayTracingScene(
 					m_activeUploadResult != nullptr ? *m_activeUploadResult : m_activeUploadResultStorage,
@@ -9690,11 +9694,14 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		    && getRHIDevice().getBackendInfo().type == rhi::BackendType::metal
 		    && !m_asManager.isValid())
 		{
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			if (m_sceneTransactionRendererStateLease != nullptr)
 			{
 				rebuildRayTracingScene(m_sceneTransactionRendererStateLease->upload, true, "TLAS");
 			}
-			else if (!m_sceneDrawRecords.empty())
+			else
+#endif
+			if (!m_sceneDrawRecords.empty())
 			{
 				rebuildRayTracingScene(
 					m_activeUploadResult != nullptr ? *m_activeUploadResult : m_activeUploadResultStorage,
@@ -9914,7 +9921,12 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			mix(static_cast<float>(light.nodeIndex));
 		}
 		// Geometry / material publication generation: a re-published scene invalidates every sample.
-		mix(static_cast<float>(m_sceneTransactionAppliedRegistryGeneration & 0xFFFFFFu));
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
+		const uint64_t publicationGeneration = m_sceneTransactionAppliedRegistryGeneration;
+#else
+		constexpr uint64_t publicationGeneration = 0;
+#endif
+		mix(static_cast<float>(publicationGeneration & 0xFFFFFFu));
 		if (std::getenv("MGIP_REF_REVISION_TRACE") != nullptr)
 		{
 			static uint64_t logged = 0;
@@ -9924,7 +9936,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 				LOGI("[RefRevision] hash=%llu lights=%zu point=%u spot=%u generation=%llu",
 				     static_cast<unsigned long long>(revision), context.params->sceneLights.size(),
 				     getActivePointLightCount(), getActiveSpotLightCount(),
-				     static_cast<unsigned long long>(m_sceneTransactionAppliedRegistryGeneration));
+				     static_cast<unsigned long long>(publicationGeneration));
 			}
 		}
 
@@ -10233,7 +10245,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			     static_cast<unsigned long long>(context.frameNumber), context.params->automationDebugMarker.c_str(),
 			     context.params->timeSeconds, static_cast<unsigned long long>(revision),
 			     static_cast<unsigned long long>(getLightContentKey()),
-			     static_cast<unsigned long long>(m_sceneTransactionAppliedRegistryGeneration),
+			     static_cast<unsigned long long>(publicationGeneration),
 			     samplesBefore, m_introReferenceState.accumulatedSamples, m_introReferenceState.targetSamples,
 			     shouldTrace ? 1u : 0u, restartRequested ? 1u : 0u,
 			     shouldTrace ? m_introReferenceConstants.params0[0] : -1.0f,
@@ -10640,11 +10652,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& m_introReferenceState.accumulatedSamples > 0u;
 		const rhi::TextureViewHandle refView = refAccumValid
 			? m_introReferenceTarget.view() : fallbackColor;
-		const bool occurrenceValid = m_editorPickingTarget
-			&& !m_editorPickingTarget->tokenView.isNull()
-			&& m_editorPickingTarget->tokenState == rhi::ResourceState::ShaderRead;
-		const rhi::TextureViewHandle occurrenceView = occurrenceValid
-			? m_editorPickingTarget->tokenView : m_ptDebugUintFallbackView;
+		const auto tokenView = debugOccurrenceView();
+		const auto occurrenceView = tokenView.isNull() ? m_ptDebugUintFallbackView : tokenView;
 
 		// Local analytic light lists for DebugView modes 21..23 (T008/FR-003). When a list is empty the
 		// shader's own count guard keeps the mode inactive, so a null buffer never dereferences.
@@ -10881,7 +10890,9 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 						// renderWithPassExecutor after GPUDrivenRenderer::resize returned.
 						// Retire any editor target that was bound to the old device
 						// image generation before recording this frame.
+#if !defined(__ANDROID__)
 						invalidateEditorPickingPublication();
+#endif
 					}
 		}
 		const uint32_t safeObjectCount = getSafePersistentObjectCount();
@@ -12393,6 +12404,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// Scene-transaction uploads own a private texture table whose bindless indices
 		// start at 0, so the packed material records must resolve against that list.
 		std::vector<rhi::TextureViewHandle> txTextureViews;
+#if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		if (isSceneTransaction && m_sceneTransactionRendererStateLease != nullptr
 			&& m_sceneTransactionRendererStateLease->deviceResources != nullptr)
 		{
@@ -12418,6 +12430,7 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			}
 		}
 
+#endif
 		const SceneUploadResult* uploadRef = isSceneTransaction ? &upload : m_activeUploadResult;
 		const std::function<const MeshRecord*(MeshHandle)> meshLookup =
 			[this, isSceneTransaction](MeshHandle h) -> const MeshRecord*

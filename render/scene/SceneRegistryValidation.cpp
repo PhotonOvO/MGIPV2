@@ -1,4 +1,4 @@
-#include "../RendererFacade.h"
+#include "../GPUDrivenRenderer.h"
 #include "../UploadManager.h"
 #include "../MeshPool.h"
 #include "MaterialResources.h"
@@ -255,10 +255,10 @@ namespace demo
 		             "scene statistics: inconsistent cull and indirect counters");
 	}
 
-	void RendererFacade::validateSceneRegistry()
+	void GPUDrivenRenderer::validateSceneRegistry()
 	{
-		gpuDriven().reportSubmittedSceneStats();
-		auto& device = gpuDriven().getRHIDevice();
+		reportSubmittedSceneStats();
+		auto& device = getRHIDevice();
 		GPUSceneRegistry scene;
 		scene.init(&device, 2);
 		auto readback = device.createBuffer(rhi::BufferDesc{

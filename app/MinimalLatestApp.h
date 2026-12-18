@@ -31,7 +31,8 @@
 #include "editor/EditorUiOsReplayHost.h"
 #include <mgif/scene_editor/SceneChangeCanonicalizer.h>
 #endif
-#include "../render/RendererFacade.h"
+#include "../render/RendererFactory.h"
+#include <stdexcept>
 #include "../render/RenderThread.h"
 #include "../render/rt/ui/IntroHybridUI.h"
 #include "../rhi/RHISurface.h"
@@ -238,12 +239,14 @@ public:
   MinimalLatestApp(demo::rhi::Extent2D size, AutomationOptions automationOptions)
       : m_windowSize(size)
 	  , m_viewportSize(size)
-      , m_renderer(automationOptions.backend)
+      , m_rendering(demo::RendererFactory::create(demo::RendererType::legacyGpuDriven, automationOptions.backend))
       , m_editorRendererAdapter(automationOptions.backend)
       , m_automationOptions(automationOptions)
       , m_editorTransactionSmoke(
             !automationOptions.editorTransactionDirectory.empty())
   {
+    if(!m_rendering)
+      throw std::runtime_error(m_rendering.diagnostic);
     configureP6NativeInteraction();
     configureEditorVisualInteraction();
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
@@ -329,8 +332,9 @@ public:
                       static_cast<uint32_t>(framebufferHeight)};
       m_viewportSize = m_windowSize;
     }
-    m_surface = m_renderer.createSurface();
-    m_renderer.init(m_window, *m_surface, m_vSync);
+    m_surface = m_rendering.surfaceFactory->createSurface();
+    if(!m_surface || !m_rendering.renderer->initialize(m_window, *m_surface, m_vSync))
+      throw std::runtime_error("Failed to initialize desktop renderer");
     // Headless 3D viewer: record the 3D submission on a serial render thread so the
     // next frame's app logic overlaps the command recording. The editor path keeps
     // the inline submission because its ImGui/editor state is owned by the main thread.
@@ -363,8 +367,8 @@ public:
       ImGui::GetIO().IniFilename = nullptr;
     }
     m_editorRendererAdapter.bindRendererIdentity(
-        m_renderer.editorRendererIdentity(), m_renderer.editorDeviceIdentity());
-    m_selectedMaterial = m_renderer.getMaterialHandle(0);
+        m_rendering.sceneTransactions->editorRendererIdentity(), m_rendering.sceneTransactions->editorDeviceIdentity());
+    m_selectedMaterial = m_rendering.sceneUpload->getMaterialHandle(0);
     const demo::clipspace::BackendConvention projectionBackend =
         m_automationOptions.backend == demo::rhi::BackendType::d3d12
             ? demo::clipspace::BackendConvention::d3d12
@@ -398,7 +402,7 @@ public:
     }
     else if(m_automationOptions.mode == AutomationMode::none && !m_automationOptions.taa
             && !m_automationOptions.noPost && m_automationOptions.editorVisualCase.empty()
-            && m_automationOptions.metricsOutputPath.empty() && m_renderer.supportsTemporalUpscaling())
+            && m_automationOptions.metricsOutputPath.empty() && m_rendering.displayControl->supportsTemporalUpscaling())
     {
       // The editor presents a docked viewport inside ImGui. Use native-resolution
       // TAA for inspection; the viewer preset opts into half-resolution MetalFX and FG.
@@ -444,22 +448,22 @@ public:
               ? std::min(m_automationOptions.introStep, static_cast<int>(demo::kIntroCustomStep))
               : (m_automationOptions.rtgi ? demo::kIntroDefaultStep : demo::kIntroFallbackStep));
       introInputs.rayTracingAvailable =
-          m_renderer.supportsRayQueryInCompute();
+          m_rendering.giDebug->supportsRayQueryInCompute();
       introInputs.desktopTarget = true;
       const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
-      m_renderer.setIntroSchedule(introSchedule);
-      m_renderer.setIntroReferenceTargetSamples(m_automationOptions.ptRefSamples);
+      m_rendering.referenceControl->setIntroSchedule(introSchedule);
+      m_rendering.referenceControl->setIntroReferenceTargetSamples(m_automationOptions.ptRefSamples);
       if(m_automationOptions.ptDebugWindow)
       {
         m_showPTDebugWindow = true;
         m_ptDebugQuadConfig.enabled = true;
         applyAutomationPTDebugMode();
-        m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
+        m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
       }
       if(!m_automationOptions.ptReference && m_automationOptions.introStep >= 0)
       {
         const demo::IntroStepPreset& preset = demo::introPreset(introSchedule.activeStep);
-        demo::DDGIConfig stepConfig = m_renderer.getDDGIConfig();
+        demo::DDGIConfig stepConfig = m_rendering.giDebug->getDDGIConfig();
         demo::introApplyStepPresetToConfig(preset, stepConfig);
         if(m_automationOptions.noSharc)
         {
@@ -473,7 +477,7 @@ public:
         {
           stepConfig.rtDirectRestirEnabled = true;
         }
-        m_renderer.setDDGIConfig(stepConfig);
+        m_rendering.giDebug->setDDGIConfig(stepConfig);
       }
       LOGI("[IntroSchedule] mode=%s step=%u passes=%u suppressed=0x%02X clamped=%d ref_samples=%u",
            demo::introModeName(introSchedule.mode), static_cast<unsigned>(introSchedule.activeStep),
@@ -486,7 +490,7 @@ public:
     if(m_automationOptions.rtgi || m_automationOptions.rtDirect || m_automationOptions.rtao
        || std::getenv("MGIP_RTGI") != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       if(m_automationOptions.rtgi || std::getenv("MGIP_RTGI") != nullptr)
       {
         rtgiConfig.rtgiEnabled = true;
@@ -503,16 +507,16 @@ public:
       {
         rtgiConfig.rtaoEnabled = true;
       }
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     // MGIP_RTGI_SCALE=<0.5|1.0> overrides the RTGI trace resolution scale (T1.2)
     // so the half/full-res target resize can be exercised without the Settings UI.
     if(const char* rtgiScaleEnv = std::getenv("MGIP_RTGI_SCALE"); rtgiScaleEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiResolutionScale = std::strtof(rtgiScaleEnv, nullptr);
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     // MGIP_SUN_RADIUS=<degrees> overrides the sun's angular radius for BOTH the real-time direct path and
@@ -520,9 +524,9 @@ public:
     // of to the denoiser.
     if(const char* sunRadiusEnv = std::getenv("MGIP_SUN_RADIUS"); sunRadiusEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtSunAngularRadius = glm::radians(std::max(0.0f, std::strtof(sunRadiusEnv, nullptr)));
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
       LOGW("[RTGI] MGIP_SUN_RADIUS=%s deg -> %.5f rad", sunRadiusEnv, rtgiConfig.rtSunAngularRadius);
     }
 
@@ -531,10 +535,10 @@ public:
     // variance, so a systematic change with M exposes a weighting bias.
     if(const char* hitMEnv = std::getenv("MGIP_RTGI_HIT_M"); hitMEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiMaxLocalLights =
         static_cast<uint32_t>(std::clamp<long>(std::strtol(hitMEnv, nullptr, 10), 1, 8));
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
       LOGW("[RTGI] MGIP_RTGI_HIT_M=%s -> maxLocalLights=%u", hitMEnv, rtgiConfig.rtgiMaxLocalLights);
     }
 
@@ -542,20 +546,20 @@ public:
     // so the trace path can be exercised on rough scenes without the Settings UI.
     if(const char* reflCutoffEnv = std::getenv("MGIP_RTGI_REFL_CUTOFF"); reflCutoffEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiReflectionRoughnessCutoff = std::strtof(reflCutoffEnv, nullptr);
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     // MGIP_RTGI_DENOISE=0 disables the batch-6 temporal+spatial denoise (raw bypass),
     // for A/B comparison of the noise/ghosting the denoise removes.
     if(const char* denoiseEnv = std::getenv("MGIP_RTGI_DENOISE"); denoiseEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       const bool on = std::strtof(denoiseEnv, nullptr) != 0.0f;
       rtgiConfig.rtgiTemporalEnabled = on;
       rtgiConfig.rtgiSpatialEnabled = on;
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
       LOGW("[RTGI] MGIP_RTGI_DENOISE=%s overrides temporal=%d spatial=%d", denoiseEnv, on ? 1 : 0, on ? 1 : 0);
     }
 
@@ -564,16 +568,16 @@ public:
     // attributed to the temporal accumulation or to the A-Trous filter.
     if(const char* tEnv = std::getenv("MGIP_RTGI_TEMPORAL"); tEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiTemporalEnabled = std::strtof(tEnv, nullptr) != 0.0f;
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
       LOGW("[RTGI] MGIP_RTGI_TEMPORAL=%s overrides temporal=%d", tEnv, rtgiConfig.rtgiTemporalEnabled ? 1 : 0);
     }
     if(const char* sEnv = std::getenv("MGIP_RTGI_SPATIAL"); sEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiSpatialEnabled = std::strtof(sEnv, nullptr) != 0.0f;
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
       LOGW("[RTGI] MGIP_RTGI_SPATIAL=%s overrides spatial=%d", sEnv, rtgiConfig.rtgiSpatialEnabled ? 1 : 0);
     }
 
@@ -581,32 +585,32 @@ public:
     // uniformity cost of tracing at reduced resolution can be measured directly.
     if(const char* scaleEnv = std::getenv("MGIP_RTGI_SCALE"); scaleEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiResolutionScale = std::strtof(scaleEnv, nullptr);
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
-    LOGW("[RTGI] trace/denoise resolution scale = %.2f (%s)", m_renderer.getDDGIConfig().rtgiResolutionScale,
+    LOGW("[RTGI] trace/denoise resolution scale = %.2f (%s)", m_rendering.giDebug->getDDGIConfig().rtgiResolutionScale,
          std::getenv("MGIP_RTGI_SCALE") != nullptr ? "MGIP_RTGI_SCALE" : "default");
 
     // MGIP_RTGI_HIT=<mask> overrides the hit-shading flags (1 sun shadow, 2 local
     // lights, 4 emissive) so a blotchy indirect signal can be attributed to a term.
     if(const char* hitEnv = std::getenv("MGIP_RTGI_HIT"); hitEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       const long mask = std::strtol(hitEnv, nullptr, 10);
       rtgiConfig.rtgiSunShadow = (mask & 1) != 0;
       rtgiConfig.rtgiLocalLights = (mask & 2) != 0;
       rtgiConfig.rtgiEmissive = (mask & 4) != 0;
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     // MGIP_RTGI_BOUNCES=<1..4> sets the RTGI path-trace vertex count.
     if(const char* bEnv = std::getenv("MGIP_RTGI_BOUNCES"); bEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       const long bounces = std::strtol(bEnv, nullptr, 10);
       rtgiConfig.rtgiBounceCount = static_cast<uint32_t>(std::clamp<long>(bounces, 1, 8));
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     // MGIP_RTGI_DEBUG=<0..6> selects the RTGI debug view (T6.3) for automation:
@@ -614,19 +618,19 @@ public:
     // resolved, 5 history length, 6 hit distance.
     if(const char* rtgiDebugEnv = std::getenv("MGIP_RTGI_DEBUG"); rtgiDebugEnv != nullptr)
     {
-      demo::DDGIConfig rtgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig rtgiConfig = m_rendering.giDebug->getDDGIConfig();
       rtgiConfig.rtgiDebugView = static_cast<int32_t>(std::strtol(rtgiDebugEnv, nullptr, 10));
-      m_renderer.setDDGIConfig(rtgiConfig);
+      m_rendering.giDebug->setDDGIConfig(rtgiConfig);
     }
 
     if(m_automationOptions.ddgiHardwareRT || m_automationOptions.ddgiHardwareRTMatch || m_automationOptions.ddgiNoTemporal)
     {
-      demo::DDGIConfig ddgiConfig = m_renderer.getDDGIConfig();
+      demo::DDGIConfig ddgiConfig = m_rendering.giDebug->getDDGIConfig();
       ddgiConfig.flaxGIHardwareRayTracing = m_automationOptions.ddgiHardwareRT;
       ddgiConfig.flaxGIHardwareRTMatchSDF = m_automationOptions.ddgiHardwareRTMatch;
       if(m_automationOptions.ddgiNoTemporal)
         ddgiConfig.probeHistoryWeight = 0.0f; // immediate trace result, no accumulation
-      m_renderer.setDDGIConfig(ddgiConfig);
+      m_rendering.giDebug->setDDGIConfig(ddgiConfig);
     }
 
     if(m_automationOptions.ddgiDebugIrradiance)
@@ -784,12 +788,12 @@ public:
       return true;
     };
 	viewportCallbacks.pickPublication = [this]() {
-	  return m_renderer.editorPickPublication();
+	  return m_rendering.scenePicking->editorPickPublication();
     };
     viewportCallbacks.submitPick = [this](
         const demo::editor::EditorPickRequest& request) {
       const demo::editor::PickSubmitResult result =
-          m_renderer.enqueueEditorPick(request);
+          m_rendering.scenePicking->enqueueEditorPick(request);
       if(m_p6NativeEnabled && result.accepted())
       {
         ++m_p6NativeSubmitted;
@@ -800,7 +804,7 @@ public:
     viewportCallbacks.pollPickResults = [this](
         std::vector<demo::editor::EditorPickResult>& results) {
       const std::size_t before = results.size();
-      m_renderer.pollEditorPickResults(results);
+      m_rendering.scenePicking->pollEditorPickResults(results);
       if(m_p6NativeEnabled)
       {
         for(std::size_t index = before; index < results.size(); ++index)
@@ -810,7 +814,7 @@ public:
       }
     };
     viewportCallbacks.cancelPicks = [this]() {
-      m_renderer.cancelEditorPicks();
+      m_rendering.scenePicking->cancelEditorPicks();
     };
     viewportCallbacks.rendererBusy = [this]() {
       const bool awaitingInitialPublication =
@@ -819,26 +823,26 @@ public:
       return m_editorRendererAdapter.hasPending() ||
              m_editorRendererAdapter.requiresAuthoritativeRebuild() ||
              awaitingInitialPublication ||
-             m_renderer.editorPickingBusy();
+             m_rendering.scenePicking->editorPickingBusy();
     };
 	viewportCallbacks.resolveOccurrence = [this](
 		const demo::editor::EditorPickFence& fence,
 		std::uint64_t occurrenceGeneration,
 		demo::editor::RenderOccurrenceId occurrence) {
-	  return m_renderer.editorResolveOccurrence(
+	  return m_rendering.scenePicking->editorResolveOccurrence(
 		  fence, occurrenceGeneration, occurrence);
 	};
 	viewportCallbacks.resolveOccurrenceKey = [this](
 		const demo::editor::EditorPickFence& fence,
 		std::uint64_t occurrenceGeneration,
 		demo::editor::PrimitiveOccurrenceKey occurrence) {
-	  return m_renderer.editorResolveOccurrence(
+	  return m_rendering.scenePicking->editorResolveOccurrence(
 		  fence, occurrenceGeneration, occurrence);
 	};
 	viewportCallbacks.nodeHighlightEligible = [this](
 		const demo::editor::EditorPickFence& fence,
 		std::uint64_t occurrenceGeneration, demo::editor::NodeId node) {
-	  return m_renderer.editorNodeHighlightEligible(
+	  return m_rendering.scenePicking->editorNodeHighlightEligible(
 		  fence, occurrenceGeneration, node);
     };
     viewportCallbacks.bindSelectionOccurrences = [this](
@@ -963,7 +967,7 @@ public:
       {
         ++m_p6NativeHighlightUpdates;
       }
-      (void)m_renderer.setEditorHighlight(selection, revision);
+      (void)m_rendering.scenePicking->setEditorHighlight(selection, revision);
     };
     viewportCallbacks.getTransform = [this](demo::editor::NodeId node) {
       return m_editorController
@@ -1119,7 +1123,7 @@ public:
                                 ;
     if(m_automationOptions.noDdgi)
     {
-      m_renderer.setDDGIEnabled(false);
+      m_rendering.giDebug->setDDGIEnabled(false);
     }
     if(!path.empty())
     {
@@ -1156,7 +1160,7 @@ public:
     resetPublishedEditorScene();
     // Drain the render worker before any renderer teardown touches shared state.
     m_renderThread.stop();
-    m_renderer.shutdown(*m_surface);
+    m_rendering.renderer->shutdown();
     glfwDestroyWindow(m_window);
   }
 
@@ -1332,23 +1336,23 @@ private:
           char path[512];
           std::snprintf(path, sizeof(path), "%s/frame_%05llu.pfm", sequence.dumpDir.c_str(),
                         static_cast<unsigned long long>(frameIndex));
-          m_renderer.requestOutputTextureHdrDump(path);
-          const bool written = m_renderer.flushPendingOutputTextureHdrDump();
+          m_rendering.outputCapture->requestOutputTextureHdrDump(path);
+          const bool written = m_rendering.outputCapture->flushPendingOutputTextureHdrDump();
           LOGI("[SeqDump] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
                written ? "written" : "failed", path);
           if(sequence.dumpLdr)
           {
               std::snprintf(path, sizeof(path), "%s/frame_%05llu.png", sequence.dumpDir.c_str(),
                             static_cast<unsigned long long>(frameIndex));
-              m_renderer.requestOutputTextureDump(path);
-              const bool ldrWritten = m_renderer.flushPendingOutputTextureDump();
+              m_rendering.outputCapture->requestOutputTextureDump(path);
+              const bool ldrWritten = m_rendering.outputCapture->flushPendingOutputTextureDump();
               LOGI("[SeqLdr] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
                    ldrWritten ? "written" : "failed", path);
           }
           const glm::vec3 p = m_camera.getPosition();
           LOGI("[SeqState] sample=%llu config_at_top=1 step=%u rtgi=%d viewport=%ux%u camera=(%.6f,%.6f,%.6f)",
-               static_cast<unsigned long long>(frameIndex), m_renderer.getIntroSchedule().activeStep,
-               m_renderer.getDDGIConfig().rtgiEnabled ? 1 : 0, m_viewportSize.width, m_viewportSize.height,
+               static_cast<unsigned long long>(frameIndex), m_rendering.referenceControl->getIntroSchedule().activeStep,
+               m_rendering.giDebug->getDDGIConfig().rtgiEnabled ? 1 : 0, m_viewportSize.width, m_viewportSize.height,
                p.x, p.y, p.z);
       }
       // Events follow the dump: camera/window events first affect the next output; deferred GI mode
@@ -1356,13 +1360,13 @@ private:
       for(const std::uint64_t toggleFrame : sequence.toggleFrames)
       {
           if(toggleFrame != frameIndex) continue;
-          demo::DDGIConfig config = m_renderer.getDDGIConfig();
+          demo::DDGIConfig config = m_rendering.giDebug->getDDGIConfig();
           const uint8_t target = config.rtgiEnabled ? demo::kIntroFallbackStep : demo::kIntroDefaultStep;
           demo::introApplyStepPresetToConfig(demo::introPreset(target), config);
           demo::IntroScheduleInputs inputs{};
           inputs.mode = demo::IntroMode::Realtime;
           inputs.step = target;
-          inputs.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
+          inputs.rayTracingAvailable = m_rendering.giDebug->supportsRayQueryInCompute();
           inputs.desktopTarget = true;
           m_pendingDDGIConfig.defer(config);
           m_pendingIntroSchedule.defer(demo::introBuildSchedule(inputs));
@@ -1419,13 +1423,13 @@ private:
       {
         framePhase = "ApplyPendingDDGIConfig";
         waitForRenderThreadIdle();
-        m_renderer.setDDGIConfig(*pendingConfig);
+        m_rendering.giDebug->setDDGIConfig(*pendingConfig);
       }
       if(std::optional<demo::IntroFrameSchedule> pendingIntro = m_pendingIntroSchedule.consume())
       {
         framePhase = "ApplyPendingIntroSchedule";
         waitForRenderThreadIdle();
-        m_renderer.setIntroSchedule(*pendingIntro);
+        m_rendering.referenceControl->setIntroSchedule(*pendingIntro);
       }
 
       // Quality-iteration instrumentation (env gated, no interactive input needed).
@@ -1485,7 +1489,7 @@ private:
       framePhase = "ImGuiNewFrame";
       {
         demo::profiling::ScopedCpuRange imguiNewFrameRange("AppPreRecord.ImGuiNewFrame");
-        m_renderer.beginUiFrame();
+        m_rendering.rendererUi->beginUiFrame();
         if(isAutomationEnabled())
         {
           ImGui::GetIO().DeltaTime = m_automationOptions.fixedDeltaSeconds;
@@ -1672,7 +1676,7 @@ private:
         {
           m_viewportSize = requestedViewportSize;
           waitForRenderThreadIdle();
-          m_renderer.resize(m_viewportSize);
+          m_rendering.renderer->resize(m_viewportSize);
           m_camera.setPerspective(45.0f, static_cast<float>(m_viewportSize.width) / static_cast<float>(m_viewportSize.height), 0.1f, 100.0f);
           // Camera uniforms were populated before viewport handling. Refresh them
           // without reapplying or advancing the automation pose/history so every
@@ -1687,13 +1691,13 @@ private:
                                       viewportImageMax.x - viewportImageMin.x,
                                       viewportImageMax.y - viewportImageMin.y);
         const demo::TextureHandle viewportTexture =
-            m_renderer.getViewportTextureHandle();
+            m_rendering.rendererUi->getViewportTextureHandle();
         const ImTextureID viewportTextureId =
-            m_renderer.getViewportTextureID(viewportTexture);
+            m_rendering.rendererUi->getViewportTextureID(viewportTexture);
         m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
         applyAutomationPTDebugMode();
-        m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
-        if(m_showPTDebugWindow && m_renderer.getPTDebugQuadTextureId() != 0u)
+        m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
+        if(m_showPTDebugWindow && m_rendering.referenceControl->getPTDebugQuadTextureId() != 0u)
         {
           drawPTDebugSplitViewport(ImGui::GetBackgroundDrawList(editorMainViewport),
                                    viewportImageMin, viewportImageMax, viewportTextureId);
@@ -1714,7 +1718,7 @@ private:
         // same snapshot that the RHI overlay pass consumed.
         auto *visualViewportRuntime = m_editorViewportRuntime.get();
         if(visualViewportRuntime != nullptr && !m_editorVisualEnabled &&
-           !m_renderer.editorOverlayAvailable())
+           !m_rendering.scenePicking->editorOverlayAvailable())
         {
           visualViewportRuntime->drawImGuiOverlay(
               ImGui::GetBackgroundDrawList(editorMainViewport));
@@ -1780,13 +1784,13 @@ private:
         ImGui::Text("Global Illumination");
         {
           // Feature 002 T036: IntroSample-style GI / Hybrid Step / Reference PT / Telemetry / Debug UI.
-          demo::DDGIConfig giConfig = m_renderer.getDDGIConfig();
+          demo::DDGIConfig giConfig = m_rendering.giDebug->getDDGIConfig();
           demo::IntroHybridUIContext uiCtx{};
-          uiCtx.rayTracingAvailable = m_renderer.supportsRayQueryInCompute();
-          uiCtx.referenceAvailable = m_renderer.isIntroReferenceAvailable();
-          uiCtx.currentSchedule = m_renderer.getIntroSchedule();
-          uiCtx.referenceState = m_renderer.getIntroReferenceState();
-          uiCtx.telemetry = m_renderer.getHybridTelemetrySnapshot();
+          uiCtx.rayTracingAvailable = m_rendering.giDebug->supportsRayQueryInCompute();
+          uiCtx.referenceAvailable = m_rendering.referenceControl->isIntroReferenceAvailable();
+          uiCtx.currentSchedule = m_rendering.referenceControl->getIntroSchedule();
+          uiCtx.referenceState = m_rendering.referenceControl->getIntroReferenceState();
+          uiCtx.telemetry = m_rendering.telemetry->getHybridTelemetrySnapshot();
           uiCtx.observerCameraActive = m_observerCameraActive;
           uiCtx.drawAdvancedRTGIControls = [this](demo::DDGIConfig& cfg, bool& changed)
           {
@@ -1819,19 +1823,19 @@ private:
           }
           if(uiActions.referenceTargetSamplesChanged)
           {
-            m_renderer.setIntroReferenceTargetSamples(uiActions.newReferenceTargetSamples);
+            m_rendering.referenceControl->setIntroReferenceTargetSamples(uiActions.newReferenceTargetSamples);
           }
           if(uiActions.referenceMaxBouncesChanged)
           {
-            m_renderer.setIntroReferenceMaxBounces(uiActions.newReferenceMaxBounces);
+            m_rendering.referenceControl->setIntroReferenceMaxBounces(uiActions.newReferenceMaxBounces);
           }
           if(uiActions.restartReferenceAccumulation)
           {
-            m_renderer.resetIntroReferenceAccumulation();
+            m_rendering.referenceControl->resetIntroReferenceAccumulation();
           }
           m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
           applyAutomationPTDebugMode();
-          m_renderer.setPTDebugQuadConfig(m_ptDebugQuadConfig);
+          m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
         }
         ImGui::Separator();
         ImGui::SliderFloat("Shadow Distance", &m_lightSettings.shadowDistance, 10.0f, 250.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
@@ -1976,7 +1980,7 @@ private:
 
         ImGui::Separator();
         ImGui::Text("GPU Culling");
-        const shaderio::GPUCullStats& gpuCullStats = m_renderer.getLastGPUCullingStats();
+        const shaderio::GPUCullStats& gpuCullStats = m_rendering.telemetry->getLastGPUCullingStats();
         const uint32_t totalCullEvaluated = gpuCullStats.totalCount > 0 ? gpuCullStats.totalCount : 1u;
         if(ImGui::TreeNode("Controls"))
         {
@@ -1988,7 +1992,7 @@ private:
         }
         if(ImGui::TreeNode("Stats"))
         {
-          if(!m_renderer.isGPUCullingStatsValid())
+          if(!m_rendering.telemetry->isGPUCullingStatsValid())
           {
             ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "No data yet (staging readback pending)");
           }
@@ -2015,14 +2019,14 @@ private:
 
         // Swapchain diagnostics
         ImGui::Separator();
-        ImGui::Text("Renderer Backend: %s", m_renderer.getBackendName());
+        ImGui::Text("Renderer Backend: %s", m_rendering.telemetry->getBackendName());
         {
           demo::profiling::ScopedCpuRange runtimeProfilerPanelRange("AppPreRecord.RuntimeProfilerPanel");
           drawRuntimeProfilerPanel();
         }
-        if(m_renderer.getBackend() == demo::RendererBackend::gpuDriven)
+        if(m_rendering.telemetry != nullptr)
         {
-          const demo::GPUDrivenRuntimeStats gpuDrivenStats = m_renderer.getGPUDrivenRuntimeStats();
+          const demo::GPUDrivenRuntimeStats gpuDrivenStats = m_rendering.telemetry->getGPUDrivenRuntimeStats();
           const char* authorityName = "None";
           switch(gpuDrivenStats.authority)
           {
@@ -2049,10 +2053,10 @@ private:
                       totals.instances, totals.meshes, static_cast<unsigned long long>(totals.triangles), totals.materials);
           ImGui::Text("Persistent Objects: %u", gpuDrivenStats.objectCount);
           ImGui::Text("GPU Path: %s",
-                      m_renderer.isExperimentalMeshletPathEnabled() ? "Experimental Meshlet" : "Object-Level Shipping");
+                      m_rendering.telemetry->isExperimentalMeshletPathEnabled() ? "Experimental Meshlet" : "Object-Level Shipping");
           ImGui::Text("Scene Authority: %s", authorityName);
           ImGui::Text("Indirect Source: %s", indirectSourceName);
-          if(m_renderer.isGPUCullingStatsValid())
+          if(m_rendering.telemetry->isGPUCullingStatsValid())
           {
             ImGui::Text("Indirect Draws: %u", gpuDrivenStats.indirectDrawCount);
           }
@@ -2347,9 +2351,9 @@ private:
 
         ImGui::Separator();
         ImGui::Text("Swapchain");
-        ImGui::Text("VSync Requested: %s", m_renderer.getVSync() ? "On" : "Off");
-        ImGui::Text("Present Mode: %s", m_renderer.getSwapchainPresentModeName());
-        ImGui::Text("Swap Images: %u", m_renderer.getSwapchainImageCount());
+        ImGui::Text("VSync Requested: %s", m_rendering.displayControl->getVSync() ? "On" : "Off");
+        ImGui::Text("Present Mode: %s", m_rendering.displayControl->getSwapchainPresentModeName());
+        ImGui::Text("Swap Images: %u", m_rendering.displayControl->getSwapchainImageCount());
         ImGui::Text("Fullscreen: %s", m_fullscreen ? "Yes" : "No");
       }
       ImGui::End();
@@ -2375,7 +2379,7 @@ private:
         // optional Flax diagnostic atlas uses a separate read/write texture
         // contract and is intentionally excluded from this focused capture.
         if((!m_editorController || !m_editorController->hasDocument())
-           && m_renderer.getIntroSchedule().mode != demo::IntroMode::Reference)
+           && m_rendering.referenceControl->getIntroSchedule().mode != demo::IntroMode::Reference)
         {
           drawFlaxDebugUI();
         }
@@ -2705,10 +2709,11 @@ private:
   void submitSceneFrame(const demo::RenderParams& params)
   {
     // This is the single desktop render submission site for one runFrame call.
-    demo::profiling::ScopedCpuRange rendererFacadeRange("Render.3DSubmit");
+    demo::profiling::ScopedCpuRange rendererSubmitRange("Render.3DSubmit");
     if(!m_renderThreadEnabled)
     {
-      m_renderer.render(params);
+      demo::RenderOutput output{};
+      m_rendering.renderer->record({&params}, output);
       return;
     }
 
@@ -2746,12 +2751,13 @@ private:
     }
     m_renderThread.submit([this]() {
       const auto t0 = std::chrono::steady_clock::now();
-      m_renderer.render(m_renderThreadSlot.params);
+      demo::RenderOutput output{};
+      m_rendering.renderer->record({&m_renderThreadSlot.params}, output);
       m_lastRenderThreadMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
       // Publish the profile for the UI/profiler without making those readers
       // wait for the worker (they observe a one-frame-old snapshot instead).
-      demo::RuntimeProfileSnapshot snapshot = m_renderer.getRuntimeProfileSnapshot();
+      demo::RuntimeProfileSnapshot snapshot = m_rendering.telemetry->getRuntimeProfileSnapshot();
       std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
       m_renderThreadProfile = std::move(snapshot);
     });
@@ -2775,7 +2781,7 @@ private:
   {
     if(!m_renderThreadEnabled)
     {
-      return m_renderer.getRuntimeProfileSnapshot();
+      return m_rendering.telemetry->getRuntimeProfileSnapshot();
     }
     std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
     return m_renderThreadProfile;
@@ -2785,7 +2791,7 @@ private:
   void waitForRendererIdle()
   {
     waitForRenderThreadIdle();
-    m_renderer.waitForIdle();
+    m_rendering.sceneUpload->waitForIdle();
   }
 
   void toggleFullscreen()
@@ -2793,7 +2799,7 @@ private:
     if(m_fullscreen)
     {
       waitForRenderThreadIdle();
-      m_renderer.setFullscreen(false, nullptr);
+      m_rendering.displayControl->setFullscreen(false, nullptr);
       glfwSetWindowAttrib(m_window, GLFW_FLOATING, GLFW_FALSE);
       glfwSetWindowAttrib(m_window, GLFW_DECORATED, GLFW_TRUE);
       glfwSetWindowMonitor(m_window, nullptr, m_windowedX, m_windowedY, m_windowedWidth, m_windowedHeight, 0);
@@ -2816,10 +2822,10 @@ private:
 #ifdef _WIN32
       HMONITOR hmonitor = MonitorFromWindow(glfwGetWin32Window(m_window), MONITOR_DEFAULTTONEAREST);
       waitForRenderThreadIdle();
-      m_renderer.setFullscreen(true, static_cast<void*>(hmonitor));
+      m_rendering.displayControl->setFullscreen(true, static_cast<void*>(hmonitor));
 #else
       waitForRenderThreadIdle();
-      m_renderer.setFullscreen(true, nullptr);
+      m_rendering.displayControl->setFullscreen(true, nullptr);
 #endif
     }
   }
@@ -2828,7 +2834,7 @@ private:
   std::unique_ptr<demo::rhi::Surface>               m_surface;
   demo::rhi::Extent2D                               m_windowSize{1920, 1080};
   demo::rhi::Extent2D                               m_viewportSize{1920, 1080};
-  demo::RendererFacade                              m_renderer;
+  demo::RendererCreateResult                              m_rendering;
   // Optional game/render split: the 3D submission for a frame runs on this
   // serial worker so the next frame's app logic overlaps the recording. Only
   // enabled for the headless 3D viewer path (see renderThreadEnabled()).
@@ -4667,7 +4673,7 @@ inline bool MinimalLatestApp::editorOsReplayRendererSettled() const noexcept
   }
   const auto& projection = *m_editorController->projection();
   const auto& adapterFence = *m_editorRendererAdapter.activeFence();
-  const demo::RendererSceneStateSnapshot renderer = m_renderer.activeSceneState();
+  const demo::RendererSceneStateSnapshot renderer = m_rendering.sceneTransactions->activeSceneState();
   return renderer.initialized && renderer.fence &&
          *renderer.fence == adapterFence &&
          adapterFence.authority == projection.mapping.authority() &&
@@ -4716,7 +4722,7 @@ inline void MinimalLatestApp::advanceEditorOsReplayAfterRender()
     if((m_automationFrame % 120u) == 0u)
     {
       const auto authority = captureEditorOsReplayAuthority();
-      const auto rendererState = m_renderer.activeSceneState();
+      const auto rendererState = m_rendering.sceneTransactions->activeSceneState();
       LOGI("[EDITOR_OS_REPLAY] marker=pending step=%u phase=%llu authority=%d "
            "settled=%d adapter_init=%d adapter_pending=%d adapter_rebuild=%d "
            "adapter_fence=%d renderer_init=%d renderer_fence=%d focused=%d "
@@ -4869,10 +4875,10 @@ inline void MinimalLatestApp::advanceP6NativeInteraction(
   {
     return;
   }
-  const auto publication = m_renderer.editorPickPublication();
+  const auto publication = m_rendering.scenePicking->editorPickPublication();
   if(!publication) return;
   if(m_p6NativeStage == P6NativeInteractionStage::idle &&
-     (m_editorRendererAdapter.hasPending() || m_renderer.editorPickingBusy()))
+     (m_editorRendererAdapter.hasPending() || m_rendering.scenePicking->editorPickingBusy()))
   {
     return;
   }
@@ -4899,7 +4905,7 @@ inline void MinimalLatestApp::advanceP6NativeInteraction(
                    point, demo::editor::EditorPointerButton::primary,
                    demo::editor::EditorInputAction::release, false, true});
   };
-  const auto diagnostics = m_renderer.editorInteractionDiagnostics();
+  const auto diagnostics = m_rendering.scenePicking->editorInteractionDiagnostics();
   const auto terminalCount = m_p6NativeTerminals.size();
   switch(m_p6NativeStage)
   {
@@ -6307,8 +6313,8 @@ inline void MinimalLatestApp::beginAutomationMetricsWindow()
     return;
   }
 
-  m_renderer.resetRhiHotPathCounters();
-  m_renderer.resetSubstituteCounters();
+  m_rendering.telemetry->resetRhiHotPathCounters();
+  m_rendering.telemetry->resetSubstituteCounters();
   m_automationFrameIntervals.clear();
   m_automationCpuFrameMs.clear();
   m_automationGpuFrameMs.clear();
@@ -6405,9 +6411,9 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
   const MetricSummary cpu = summarize(m_automationCpuFrameMs);
   const MetricSummary gpu = summarize(m_automationGpuFrameMs);
   const demo::rhi::RHIHotPathCounters counters =
-    m_renderer.getRhiHotPathCounters();
+    m_rendering.telemetry->getRhiHotPathCounters();
   const demo::EditorGpuInteractionDiagnostics interactionDiagnostics =
-    m_renderer.editorInteractionDiagnostics();
+    m_rendering.scenePicking->editorInteractionDiagnostics();
   const char* backend = backendDisplayName(m_automationOptions.backend);
 
   std::error_code filesystemError;
@@ -6510,8 +6516,8 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
          << (counters.stableRecordingBudgetMet() ? "true" : "false") << ',' << std::endl;
   {
     // Feature 002 T035: hybrid RT telemetry, straight from the GPU counters (no CPU estimate).
-    const demo::IntroFrameSchedule introSchedule = m_renderer.getIntroSchedule();
-    const demo::HybridTelemetrySnapshot telemetry = m_renderer.getHybridTelemetrySnapshot();
+    const demo::IntroFrameSchedule introSchedule = m_rendering.referenceControl->getIntroSchedule();
+    const demo::HybridTelemetrySnapshot telemetry = m_rendering.telemetry->getHybridTelemetrySnapshot();
     output << "  " << std::quoted("intro_hybrid") << ": {" << std::endl
            << "    " << std::quoted("mode") << ": "
            << std::quoted(demo::introModeName(introSchedule.mode)) << ',' << std::endl
@@ -6544,7 +6550,7 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
            << "    " << std::quoted("descriptor_allocations") << ": "
            << counters.descriptorAllocations << ',' << std::endl
            << "    " << std::quoted("substitute_work") << ": {" << std::endl;
-    const demo::RTSubstituteCounters& substitutes = m_renderer.getSubstituteCounters();
+    const demo::RTSubstituteCounters& substitutes = m_rendering.telemetry->getSubstituteCounters();
     for(uint32_t i = 0u; i < static_cast<uint32_t>(demo::RTSubstituteWork::Count); ++i)
     {
       const auto substitute = static_cast<demo::RTSubstituteWork>(i);
@@ -6560,7 +6566,7 @@ inline void MinimalLatestApp::writeAutomationMetrics() const
        || m_automationOptions.ptDebugMode >= SHARC_PAIR_MODE_FIRST))
     {
       const auto path = m_automationOptions.metricsOutputPath.string() + ".sharc.csv";
-      LOGI("[SharcPair] %s %s", m_renderer.writeSharcPairs(path.c_str()) ? "written" : "unavailable", path.c_str());
+      LOGI("[SharcPair] %s %s", m_rendering.outputCapture->writeSharcPairs(path.c_str()) ? "written" : "unavailable", path.c_str());
     }
     LOGI("[IntroTelemetry] valid=%d traced_diffuse=%llu traced_specular=%llu "
          "sharc_queries=%llu sharc_hits=%llu sharc_hit_rate=%.3f sharc_evictions=%llu",
@@ -6702,7 +6708,7 @@ inline void MinimalLatestApp::writeEditorVisualState() const
           ? &*m_editorGizmoAdapter->snapshot()
           : nullptr;
 #ifndef __ANDROID__
-  const auto rhiOverlayDiagnostics = m_renderer.editorOverlayDiagnostics();
+  const auto rhiOverlayDiagnostics = m_rendering.scenePicking->editorOverlayDiagnostics();
 #endif
   int windowWidth = 0;
   int windowHeight = 0;
@@ -7312,7 +7318,7 @@ inline void MinimalLatestApp::writeEditorVisualState() const
          << m_editorVisualGpuIdleWaited << "\n  },\n"
 #ifndef __ANDROID__
          << "  \"rhi_overlay\": {\n"
-         << "    \"available\": " << m_renderer.editorOverlayAvailable() << ",\n"
+         << "    \"available\": " << m_rendering.scenePicking->editorOverlayAvailable() << ",\n"
          << "    \"prepare_calls\": " << rhiOverlayDiagnostics.prepareCalls << ",\n"
          << "    \"recorded_frames\": " << rhiOverlayDiagnostics.recordedFrames << ",\n"
          << "    \"submitted_frames\": " << rhiOverlayDiagnostics.submittedFrames << ",\n"
@@ -7617,8 +7623,8 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
     writeAutomationMetrics();
     if(!m_automationOptions.dumpFrameHdrPath.empty())
     {
-      m_renderer.requestOutputTextureHdrDump(m_automationOptions.dumpFrameHdrPath.string().c_str());
-      const bool hdrDumped = m_renderer.flushPendingOutputTextureHdrDump();
+      m_rendering.outputCapture->requestOutputTextureHdrDump(m_automationOptions.dumpFrameHdrPath.string().c_str());
+      const bool hdrDumped = m_rendering.outputCapture->flushPendingOutputTextureHdrDump();
       LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu (linear HDR)",
            hdrDumped ? "written" : "failed",
            m_automationOptions.dumpFrameHdrPath.string().c_str(),
@@ -7628,26 +7634,26 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
     {
       // The settled frame has already been submitted at this point, so the copy is issued as its
       // own upload-manager submission rather than appended to a frame command buffer.
-      m_renderer.requestOutputTextureDump(
+      m_rendering.outputCapture->requestOutputTextureDump(
           m_automationOptions.dumpFramePath.string().c_str());
-      const bool dumped = m_renderer.flushPendingOutputTextureDump();
+      const bool dumped = m_rendering.outputCapture->flushPendingOutputTextureDump();
       LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu",
            dumped ? "written" : "failed",
            m_automationOptions.dumpFramePath.string().c_str(),
            static_cast<unsigned long long>(m_automationFrame));
     }
-    if(m_renderer.getBackend() == demo::RendererBackend::gpuDriven)
+    if(m_rendering.telemetry != nullptr)
     {
-      const auto stats = m_renderer.getGPUDrivenRuntimeStats();
+      const auto stats = m_rendering.telemetry->getGPUDrivenRuntimeStats();
       const auto& totals = stats.logicalScene;
       LOGI("[SceneStats] topology=%llu instances=%u meshes=%u triangles=%llu materials=%u active_meshlets=%u indirect_valid=%d indirect_draws=%u",
            static_cast<unsigned long long>(stats.sceneTopologyVersion), totals.instances, totals.meshes,
            static_cast<unsigned long long>(totals.triangles), totals.materials, stats.meshletCount,
-           m_renderer.isGPUCullingStatsValid() ? 1 : 0, stats.indirectDrawCount);
+           m_rendering.telemetry->isGPUCullingStatsValid() ? 1 : 0, stats.indirectDrawCount);
     }
     if(const char* check = std::getenv("MGIP_VALIDATE_SCENE_REGISTRY"); check && std::string_view(check) == "1")
     {
-      m_renderer.validateSceneRegistry();
+      m_rendering.sceneValidation->validateSceneRegistry();
     }
     LOGI("[CSM_AUTOMATION] marker=complete mode=%s frames=%llu",
          automationModeName(),
@@ -7876,7 +7882,7 @@ inline void MinimalLatestApp::publishPendingEditorProjection()
   while(m_editorRendererAdapter.hasPending())
   {
     demo::editor::ui::EditorRendererAdapter::FlushResult published =
-        m_editorRendererAdapter.flush(m_renderer);
+        m_editorRendererAdapter.flush(*m_rendering.sceneTransactions);
     if(!published.consumed)
     {
       break;
@@ -8265,7 +8271,7 @@ inline demo::editor::ui::RuntimeActionResult MinimalLatestApp::handleEditorCamer
 
 inline void MinimalLatestApp::resetPublishedEditorScene() noexcept
 {
-  m_editorRendererAdapter.reset(m_renderer);
+  m_editorRendererAdapter.reset(*m_rendering.sceneTransactions);
   m_projectedSceneAsset.reset();
   m_editorNativeGizmoInput.discardPending();
   m_editorDeferredFocusReleaseCount = 0u;
@@ -8333,7 +8339,7 @@ inline void MinimalLatestApp::loadMeshSDFForDDGI()
 
   const std::filesystem::path sdfPath = resolveMeshSDFPathForLoad();
   std::string error;
-  if(m_renderer.loadDDGIMeshSDF(sdfPath, error))
+  if(m_rendering.giDebug->loadDDGIMeshSDF(sdfPath, error))
   {
     std::strncpy(m_meshSDFPathBuffer, sdfPath.string().c_str(), sizeof(m_meshSDFPathBuffer) - 1);
     m_meshSDFPathBuffer[sizeof(m_meshSDFPathBuffer) - 1] = '\0';
@@ -8351,12 +8357,12 @@ inline void MinimalLatestApp::drawFlaxDebugViewportOverlay(const ImVec2& viewpor
                                                             const ImVec2& viewportMax)
 {
   if(!m_debugOptions.flaxGIDebugOverlayEnabled
-     || m_renderer.getIntroSchedule().mode == demo::IntroMode::Reference
-     || m_renderer.getDDGIConfig().rtgiEnabled)
+     || m_rendering.referenceControl->getIntroSchedule().mode == demo::IntroMode::Reference
+     || m_rendering.giDebug->getDDGIConfig().rtgiEnabled)
   {
     return;
   }
-  const demo::FlaxGIDebugViewSet views = m_renderer.getFlaxGIDebugViewSet();
+  const demo::FlaxGIDebugViewSet views = m_rendering.giDebug->getFlaxGIDebugViewSet();
   if(!views.isValid())
   {
     return;
@@ -8541,7 +8547,7 @@ inline void MinimalLatestApp::updateEditorViewportRuntime(
      physicalExtent.height != m_viewportSize.height)
   {
     m_viewportSize = {physicalExtent.width, physicalExtent.height};
-    m_renderer.resize(m_viewportSize);
+    m_rendering.renderer->resize(m_viewportSize);
     m_camera.setPerspective(
         45.0f,
         static_cast<float>(m_viewportSize.width) /
@@ -9350,7 +9356,7 @@ inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& c
       changed = true;
     }
     changed |= ImGui::SliderFloat("Reflection Roughness Cutoff", &config.rtgiReflectionRoughnessCutoff, 0.0f, 1.0f, "%.2f");
-    const auto tileStats = m_renderer.getReflectionTileStats();
+    const auto tileStats = m_rendering.telemetry->getReflectionTileStats();
     if(tileStats.totalTiles > 0u)
     {
       const float activePct = 100.0f * static_cast<float>(tileStats.activeTiles)
@@ -9427,7 +9433,7 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
     return;
   }
 
-  demo::DDGIConfig config = m_renderer.getDDGIConfig();
+  demo::DDGIConfig config = m_rendering.giDebug->getDDGIConfig();
   bool configChanged = false;
   bool enabled = config.enabled;
   if(ImGui::Checkbox("Enable GI", &enabled))
@@ -9562,7 +9568,7 @@ inline void MinimalLatestApp::drawFlaxDebugUI()
   }
 
   ImGui::SeparatorText("Stage Validation");
-  const demo::FlaxGIDebugSnapshot snapshot = m_renderer.getFlaxGIDebugSnapshot();
+  const demo::FlaxGIDebugSnapshot snapshot = m_rendering.giDebug->getFlaxGIDebugSnapshot();
   ImGui::Text("Distance Moments: v%u, normalized E[d] / E[d^2]",
               snapshot.distanceMomentSchemaVersion);
   ImGui::Text("Spacing / Horizon: %.3f / %.3f", snapshot.probeSpacing,
@@ -9740,7 +9746,7 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
 
   const ImVec2 viewportMid((viewportMin.x + viewportMax.x) * 0.5f,
                            (viewportMin.y + viewportMax.y) * 0.5f);
-  const demo::rhi::Extent2D renderExt = m_renderer.getDisplayExtent();
+  const demo::rhi::Extent2D renderExt = m_rendering.displayControl->getDisplayExtent();
   const float renderAspect = (renderExt.width > 0u && renderExt.height > 0u)
       ? static_cast<float>(renderExt.width) / static_cast<float>(renderExt.height)
       : (viewportW / viewportH);
@@ -9776,7 +9782,7 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
     drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
   };
 
-  const uint32_t activeSignals = m_renderer.getActivePTDebugSignalMask();
+  const uint32_t activeSignals = m_rendering.referenceControl->getActivePTDebugSignalMask();
   const auto paneLabel = [&](uint32_t m) -> std::string
   {
     std::string label(demo::introDebugModeName(m));
@@ -9789,7 +9795,7 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
 
   drawList->AddRectFilled(viewportMin, viewportMax, IM_COL32(14, 14, 18, 255));
 
-  const demo::ImGuiRhiRenderer::TextureID quadTexId = m_renderer.getPTDebugQuadTextureId();
+  const demo::ImGuiRhiRenderer::TextureID quadTexId = m_rendering.referenceControl->getPTDebugQuadTextureId();
   const demo::DebugViewportLayout layout =
       m_ptDebugQuadConfig.layout == demo::DebugViewportLayout::Off
           ? demo::DebugViewportLayout::FiveWayInset
@@ -9905,11 +9911,11 @@ inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
   }
   drawList->AddRect(insetMin, insetMax, IM_COL32(255, 72, 82, 240), 4.0f, 0, 2.5f);
 
-  const demo::IntroFrameSchedule introSched = m_renderer.getIntroSchedule();
+  const demo::IntroFrameSchedule introSched = m_rendering.referenceControl->getIntroSchedule();
   std::string centerLabel;
   if(introSched.mode == demo::IntroMode::Reference)
   {
-    const demo::ReferenceAccumulatorState st = m_renderer.getIntroReferenceState();
+    const demo::ReferenceAccumulatorState st = m_rendering.referenceControl->getIntroReferenceState();
     centerLabel = "Reference PT (" + std::to_string(st.accumulatedSamples) + "/"
                 + (st.targetSamples == 0u ? std::string("inf") : std::to_string(st.targetSamples)) + ")";
   }
@@ -9947,7 +9953,7 @@ inline void MinimalLatestApp::drawCSMDebugPanel()
     }
 
     // Display split distances from shadow uniforms
-    shaderio::ShadowUniforms* shadowData = m_renderer.getShadowUniformsData();
+    const shaderio::ShadowUniforms* shadowData = m_rendering.shadowDebug->getShadowUniformsData();
     if(shadowData != nullptr)
     {
       ImGui::Separator();
@@ -9957,7 +9963,7 @@ inline void MinimalLatestApp::drawCSMDebugPanel()
       ImGui::Text("  C1: %.2f", splits.y);
       ImGui::Text("  C2: %.2f", splits.z);
       ImGui::Text("  C3: %.2f", splits.w);
-      ImGui::Text("  Resolution: %d", m_renderer.getCSMShadowResources().getCascadeResolution());
+      ImGui::Text("  Resolution: %d", m_rendering.shadowDebug->getCascadeResolution());
     }
 
     ImGui::Unindent();

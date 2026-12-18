@@ -636,6 +636,7 @@ namespace demo
 
 		// Capture only, after the measured window and before another frame can reuse its slot.
 		void reportSubmittedSceneStats() const;
+		void validateSceneRegistry();
 		[[nodiscard]] const GPUDrivenRuntimeStats& getRuntimeStats() const { return m_runtimeStats; }
 		[[nodiscard]] bool isTAAHistoryValid() const { return m_taaHistoryValid; }
 		[[nodiscard]] bool isMetalFxHistoryValid() const { return m_metalFxHistoryValid; }
@@ -1008,8 +1009,7 @@ namespace demo
 			{
 				mask |= 32u;
 			}
-			if (m_editorPickingTarget && !m_editorPickingTarget->tokenView.isNull()
-			    && m_editorPickingTarget->tokenState == rhi::ResourceState::ShaderRead)
+			if (!debugOccurrenceView().isNull())
 			{
 				mask |= 64u;
 			}
@@ -1839,6 +1839,15 @@ namespace demo
 			                                       uint32_t outputCapacity);
 
 	private:
+		[[nodiscard]] rhi::TextureViewHandle debugOccurrenceView() const
+		{
+#if !defined(__ANDROID__)
+			if (m_editorPickingTarget && m_editorPickingTarget->tokenState == rhi::ResourceState::ShaderRead)
+				return m_editorPickingTarget->tokenView;
+#endif
+			return {};
+		}
+
 		struct PassGpuProfileFrame
 		{
 			rhi::QueryPoolHandle queryPool{};
@@ -1905,7 +1914,9 @@ namespace demo
 			std::vector<uint32_t> opaqueDrawIndices;
 			std::vector<uint32_t> alphaTestDrawIndices;
 			std::vector<uint32_t> transparentDrawIndices;
+#if !defined(__ANDROID__)
 			editor::SceneRenderOccurrenceSnapshot occurrenceSnapshot;
+#endif
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 			std::shared_ptr<RenderDevice::SceneTransactionResources> deviceResources;
 			// Meshlet payloads travel with the snapshot: the GPU buffer is global, so the

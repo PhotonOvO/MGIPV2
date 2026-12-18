@@ -14,10 +14,10 @@
 #include "FlaxGIDebugModel.h"
 #include "Pass.h"
 #include "ShaderInterop.h"
+#include "DebugDraw.h"
 #if !defined(__ANDROID__)
 #include <mgif/scene_editor/SceneRenderOccurrenceMapping.h>
 #include "editor/EditorOverlayTypes.h"
-#include "DebugDraw.h"
 #include "editor/EditorViewportMetrics.h"
 #endif
 
@@ -348,7 +348,7 @@ namespace demo
 
 #if !defined(__ANDROID__)
 	// CPU-owned, revision-bound editor overlay input. The app retains this value
-	// for the synchronous RendererFacade::render() call; the RHI pass copies its
+	// for the synchronous IRenderer::record() call; the RHI pass copies its
 	// spans into the authoritative frame slot before recording begins.
 	struct EditorOverlayFrameSnapshot final
 	{
