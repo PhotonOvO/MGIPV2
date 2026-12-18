@@ -15,8 +15,8 @@ namespace demo
 	public:
 		struct OverlayCallbacks
 		{
-			std::function<shaderio::GPUCullStats()> getGPUCullingStats{};
-			std::function<RuntimeProfileSnapshot()> getRuntimeProfileSnapshot{};
+			std::function<shaderio::GPUCullStats()> getGPUCullingStats;
+			std::function<RuntimeProfileSnapshot()> getRuntimeProfileSnapshot;
 		};
 
 		GPUDrivenImguiPass(ImGuiOverlayHost* imguiHost,

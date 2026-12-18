@@ -2,6 +2,7 @@
 
 #include "IRenderer.h"
 #include "GPUDrivenRenderer.h"
+#include "../rhi/RHIFactory.h"
 
 namespace demo
 {
@@ -9,6 +10,13 @@ namespace demo
 	class LegacyRendererAdapter final : public IRenderer
 	{
 	public:
+		// GPUDrivenRenderer forwards this backend to RenderDevice. Device
+		// creation and runtime capability checks happen in initialize().
+		[[nodiscard]] static bool isBackendAvailable(rhi::BackendType backend)
+		{
+			return rhi::isBackendAvailable(backend);
+		}
+
 		explicit LegacyRendererAdapter(rhi::BackendType backend = rhi::defaultBackend())
 			: m_renderer(backend)
 		{

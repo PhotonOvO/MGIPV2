@@ -87,6 +87,8 @@
 
 namespace demo
 {
+	enum class SceneDrawBucket : uint32_t;
+
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 	class GPUDrivenSceneTransactionBridge;
 #endif
