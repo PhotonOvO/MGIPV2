@@ -8,27 +8,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <vector>
 #include <string>
 #include <string_view>
 
 namespace demo::editor {
-
-enum class GltfLoadError : std::uint8_t
-{
-	none = 0,
-	unsupportedFormat,
-	sourceUnavailable,
-	sourceTooLarge,
-	invalidContainer,
-	unsafeDependency,
-	dependencyUnavailable,
-	dependencyTooLarge,
-	parseFailed,
-	validationFailed,
-	injectedFailure,
-	allocationFailed,
-	internalError
-};
 
 enum class GltfSaveError : std::uint8_t
 {
@@ -45,12 +30,6 @@ enum class GltfSaveError : std::uint8_t
 	injectedFailure,
 	allocationFailed,
 	internalError
-};
-
-struct GltfLoadOptions final
-{
-	EditorLimits limits{kDefaultEditorLimits};
-	EditorFaultInjector* faultInjector{nullptr};
 };
 
 struct GltfSaveOptions final

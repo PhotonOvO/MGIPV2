@@ -265,8 +265,8 @@ namespace demo
 		if (albedoTrace)
 		{
 			std::fprintf(stderr,
-			             "[AlbedoTrace] rtgi frame=%u texViews=%zu materialBufferNull=%d params4.y=%.1f\n",
-			             context.frameNumber, bindlessTexViews.size(),
+			             "[AlbedoTrace] rtgi frame=%llu texViews=%zu materialBufferNull=%d params4.y=%.1f\n",
+			             static_cast<unsigned long long>(context.frameNumber), bindlessTexViews.size(),
 			             geomMatDB.getMaterialBuffer().isNull() ? 1 : 0, params.params4[1]);
 		}
 		// Radiance cache tag: an entry is valid only when written by the previous frame.

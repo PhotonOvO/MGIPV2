@@ -431,7 +431,6 @@ namespace demo
         framebufferWidth,
         framebufferHeight);
 
-      ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
       bool nearestSampler = false;
       int32_t globalVertexOffset = 0;
       uint32_t globalIndexOffset = 0;
@@ -441,7 +440,7 @@ namespace demo
         {
           if (command.UserCallback != nullptr)
           {
-            if (command.UserCallback == platformIo.DrawCallback_ResetRenderState)
+            if (command.UserCallback == drawCallbackResetRenderState)
             {
               setupRenderState(
                 encoder,
@@ -451,11 +450,11 @@ namespace demo
                 framebufferHeight);
               nearestSampler = false;
             }
-            else if (command.UserCallback == platformIo.DrawCallback_SetSamplerLinear)
+            else if (command.UserCallback == drawCallbackSetSamplerLinear)
             {
               nearestSampler = false;
             }
-            else if (command.UserCallback == platformIo.DrawCallback_SetSamplerNearest)
+            else if (command.UserCallback == drawCallbackSetSamplerNearest)
             {
               nearestSampler = true;
             }
@@ -815,7 +814,7 @@ namespace demo
     rhi::TextureHandle target,
     rhi::TextureViewHandle targetView,
     rhi::Extent2D targetExtent,
-    uint32_t frameIndex)
+    uint32_t frameIndex, ImDrawData* prepared)
   {
     Impl& impl = *m_impl;
     if (!impl.initialized || target.isNull() || targetView.isNull())
@@ -823,7 +822,7 @@ namespace demo
       return;
     }
 
-    ImDrawData* drawData = ImGui::GetDrawData();
+    ImDrawData* drawData = prepared ? prepared : ImGui::GetDrawData();
     if (drawData == nullptr)
     {
       return;

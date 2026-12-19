@@ -40,6 +40,7 @@ namespace demo
 		}
 		m_blases.clear();
 		m_instances.clear();
+		m_instanceByDraw.clear();
 		m_tlasUpdateScratchBytes = 0;
 	}
 
@@ -171,6 +172,7 @@ namespace demo
 		};
 		std::vector<PendingInstance> pendingInstances;
 		pendingInstances.reserve(drawRecords.size());
+		m_instanceByDraw.assign(drawRecords.size(), UINT32_MAX);
 
 		for (const auto& rec : drawRecords)
 		{
@@ -231,6 +233,7 @@ namespace demo
 			inst.transform = rec.worldTransform;
 			inst.customIndex = static_cast<uint32_t>(pendingInstances.size());
 			inst.opaque = (rec.alphaMode == 0u);
+			m_instanceByDraw[static_cast<size_t>(&rec - drawRecords.data())] = inst.customIndex;
 			pendingInstances.push_back(inst);
 		}
 
@@ -501,6 +504,42 @@ namespace demo
 			}
 		}
 
+		else return false;
+		encodeRefit(cmd);
+		return true;
+	}
+
+	bool AccelerationStructureManager::refitChanged(
+		rhi::Device& device, rhi::CommandBuffer& cmd, std::span<const TransformPatch> changes)
+	{
+		const size_t stride = device.getRTInstanceStride();
+		if (!isValid() || changes.empty() || !stride || m_instances.size() > m_instanceBufferCapacity / stride)
+			return false;
+		std::vector<rhi::RTInstanceDesc> records;
+		records.reserve(changes.size());
+		for (const auto& change : changes)
+		{
+			if (change.instance >= m_instances.size()) return false;
+			auto& record = records.emplace_back(m_instances[change.instance]);
+			std::memcpy(record.transform, glm::value_ptr(change.world), sizeof(record.transform));
+		}
+		std::vector<std::byte> packed(records.size() * stride);
+		if (!device.writeRTInstances(records, packed)) return false;
+		auto* dst = static_cast<std::byte*>(device.mapBuffer(m_instanceBuffer));
+		if (!dst) return false;
+		for (size_t i = 0; i < records.size(); ++i)
+		{
+			const auto index = changes[i].instance;
+			std::memcpy(dst + index * stride, packed.data() + i * stride, stride);
+			m_instances[index] = records[i];
+		}
+		device.unmapBuffer(m_instanceBuffer);
+		encodeRefit(cmd);
+		return true;
+	}
+
+	void AccelerationStructureManager::encodeRefit(rhi::CommandBuffer& cmd)
+	{
 		const rhi::AccelerationStructureBuildDesc tlasDesc{
 			.type = rhi::AccelerationStructureType::topLevel,
 			.buildFlags = rhi::AccelerationStructureBuildFlags::preferFastTrace
@@ -518,6 +557,5 @@ namespace demo
 		cmd.barrier(rhi::StageFlags::accelerationStructureBuild,
 		            rhi::StageFlags::compute,
 		            rhi::HazardFlags::accelerationStructure);
-		return true;
 	}
 } // namespace demo

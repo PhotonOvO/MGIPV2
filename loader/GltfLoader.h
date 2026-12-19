@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,9 +21,6 @@ class Model;
 
 namespace demo {
 
-namespace editor {
-class GltfDocument;
-}
 
 struct GltfVariantBinding {
     int materialIndex = -1;
@@ -73,7 +71,7 @@ struct GltfMaterialData {
     int baseColorTexture = -1;         // -1 = no texture
     glm::vec4 baseColorFactor = glm::vec4(1.0f);
 
-    // Metallic-Roughness (glTF convention: G=metallic, B=roughness)
+    // Metallic-Roughness (glTF convention: G=roughness, B=metallic)
     int metallicRoughnessTexture = -1;
     float metallicFactor = 1.0f;
     float roughnessFactor = 1.0f;
@@ -172,6 +170,18 @@ struct GltfNodeData {
     std::string extrasJson;
 };
 
+// Source provenance is refreshed from the parsed file even on a geometry cache hit.
+// Metallic-roughness uses linear G/B, occlusion linear R, tangent-space normals,
+// and sRGB base-color/emissive. Specular-glossiness is an approximation.
+struct GltfImportMetadata {
+    std::string generator;
+    std::string version;
+    std::string copyright;
+    std::vector<std::string> extensionsUsed;
+    std::vector<std::string> extensionsRequired;
+    std::vector<std::string> unsupportedMaterialExtensions;
+};
+
 struct GltfModel {
     std::vector<GltfMeshData> meshes;
     std::vector<GltfMaterialData> materials;
@@ -190,6 +200,7 @@ struct GltfModel {
     std::string sourcePath;
     std::string sourceDirectory;
     std::vector<GltfDependencyData> dependencies;
+    GltfImportMetadata metadata;
 };
 
 class GltfLoader {
@@ -199,10 +210,15 @@ public:
 
     bool load(const std::string& filepath, GltfModel& outModel);
 
-    // Decode an already parsed document authority. This is the canonical
-    // runtime path; it never reparses source bytes or creates another
-    // mutable TinyGLTF authority.
-    bool decode(const editor::GltfDocument& document, GltfModel& outModel);
+    // Only unmodified source files can use the path-based cache.
+    bool decodeSource(const tinygltf::Model& model, const std::filesystem::path& sourcePath,
+                      std::optional<int> selectedScene, std::span<const std::filesystem::path> dependencies,
+                      bool cacheable, GltfModel& outModel);
+    // Borrow a parsed glTF/GLB for this call only. Dependency paths are relative
+    // to the source directory. Runtime inputs bypass the document cache.
+    bool decodeRuntime(const tinygltf::Model& model, const std::filesystem::path& sourcePath,
+                       std::optional<int> selectedScene,
+                       std::span<const std::filesystem::path> dependencies, GltfModel& outModel);
     const std::string& getLastError() const { return m_lastError; }
 
 private:
@@ -210,11 +226,13 @@ private:
     std::vector<uint8_t> m_nodeVisitState;
     std::vector<SceneLight> m_lightDefinitions;
 
+    bool describeSource(const tinygltf::Model& model, GltfImportMetadata& metadata);
     bool loadCandidate(const std::string& filepath, GltfModel& candidate);
 
     bool decodeModel(const tinygltf::Model& model,
                      const std::filesystem::path& sourcePath,
-                     const editor::GltfDocument* document,
+                     std::optional<int> selectedScene,
+                     std::span<const std::filesystem::path> dependencies,
                      GltfModel& outModel);
     void processAnimations(const tinygltf::Model& model, GltfModel& outModel);
 

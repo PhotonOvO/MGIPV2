@@ -37,7 +37,7 @@ namespace demo
 			, giDebug(instance ? &instance->m_giDebug : nullptr)
 			, referenceControl(instance ? &instance->m_referenceControl : nullptr)
 			, shadowDebug(instance ? &instance->m_shadowDebug : nullptr)
-			, outputCapture(instance ? &instance->m_outputCapture : nullptr)
+			, debugResources(instance ? &instance->m_debugResources : nullptr)
 			, telemetry(instance ? &instance->m_telemetry : nullptr)
 			, sceneValidation(instance ? &instance->m_sceneValidation : nullptr)
 #endif
@@ -60,7 +60,7 @@ namespace demo
 		IGiDebug* const giDebug;
 		IReferenceControl* const referenceControl;
 		IShadowDebug* const shadowDebug;
-		IOutputCapture* const outputCapture;
+		DebugResourceRegistry* const debugResources;
 		ITelemetry* const telemetry;
 		ISceneValidation* const sceneValidation;
 #endif

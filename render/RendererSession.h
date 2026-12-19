@@ -23,12 +23,12 @@ namespace demo
 	public:
 		[[nodiscard]] const RendererSupport& support() const noexcept override { return m_support; }
 
-		[[nodiscard]] bool initialize(void* window, rhi::Surface& surface, bool vSync) override
+		[[nodiscard]] bool initialize(void* window, rhi::Surface& surface, bool vSync, std::unique_ptr<ScreenOverlay> overlay = {}) override
 		{
 			if (m_support.initialized)
 				return false;
 
-			m_renderer.init(window, surface, vSync);
+			m_renderer.init(window, surface, vSync, std::move(overlay));
 			m_surface = &surface;
 			m_support = m_renderer.rendererSupport();
 			return true;
@@ -152,7 +152,7 @@ namespace demo
 		legacy::LegacyGiDebug m_giDebug{m_renderer};
 		legacy::LegacyReferenceControl m_referenceControl{m_renderer};
 		legacy::LegacyShadowDebug m_shadowDebug{m_renderer};
-		legacy::LegacyOutputCapture m_outputCapture{m_renderer};
+		legacy::SessionDebugResources m_debugResources{m_renderer};
 		legacy::LegacyTelemetry m_telemetry{m_renderer};
 		legacy::LegacySceneValidation m_sceneValidation{m_renderer};
 #endif

@@ -974,7 +974,17 @@ SceneProjection::project(const GltfDocument &document,
 
     GltfLoader decoder;
     GltfModel model;
-    if (!decoder.decode(document, model)) {
+    const auto dependencies = dependencyPaths(document.sourcePath(), document.dependencies());
+    std::optional<int> selectedScene;
+    if (const auto index = document.currentSceneIndex()) {
+      if (*index > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        result.error = "active scene index exceeds the glTF decoder range";
+        return result;
+      }
+      selectedScene = static_cast<int>(*index);
+    }
+    if (!decoder.decodeSource(document.authorityModel(), document.sourcePath(),
+                              selectedScene, dependencies, !document.dirty(), model)) {
       result.error = decoder.getLastError();
       if (result.error.empty()) {
         result.error = "failed to decode the document authority";

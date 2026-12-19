@@ -1,6 +1,6 @@
 #include <mgif/scene_editor/GltfValidator.h>
 
-#include <mgif/scene_editor/GltfDocument.h>
+#include <mgif/scene_editor/GltfSource.h>
 #include <mgif/scene_editor/detail/BitwiseCast.h>
 
 #include <tiny_gltf.h>
@@ -2822,25 +2822,6 @@ bool GltfValidationReport::valid() const noexcept
 const std::vector<GltfValidationIssue>& GltfValidationReport::issues() const noexcept
 {
 	return m_issues;
-}
-
-GltfValidationReport GltfValidator::validate(const GltfDocument& document, const EditorLimits& limits)
-{
-	GltfValidationReport report = validateModel(document.authorityModel(), limits);
-	if(!report.valid())
-	{
-		return report;
-	}
-	if(document.dependencies().size() > limits.maxDependencies)
-	{
-		report.m_valid = false;
-		report.m_issues.push_back(GltfValidationIssue{
-			GltfValidationErrorCode::limitExceeded,
-			"dependencies",
-			"dependency count exceeds configured limit",
-		});
-	}
-	return report;
 }
 
 GltfValidationReport GltfValidator::validateModel(const tinygltf::Model& model, const EditorLimits& limits)

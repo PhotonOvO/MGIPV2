@@ -4,6 +4,7 @@
 
 #include <exception>
 #include <utility>
+#include <stdexcept>
 
 namespace demo {
 
@@ -17,11 +18,14 @@ void RenderThread::start(const char* name)
   std::lock_guard<std::mutex> lock(m_mutex);
   if(m_started)
     return;
+  if(m_error)
+    std::rethrow_exception(std::exchange(m_error, nullptr));
   m_stop = false;
   m_busy = false;
   m_completedJobs = 0;
-  m_started = true;
   m_thread = std::thread([this]() { run(); });
+  m_workerId = m_thread.get_id();
+  m_started = true;
   (void)name;
 }
 
@@ -31,6 +35,8 @@ void RenderThread::stop()
     std::lock_guard<std::mutex> lock(m_mutex);
     if(!m_started)
       return;
+    if(m_workerId == std::this_thread::get_id())
+      throw std::logic_error("RenderThread cannot join itself");
     m_stop = true;
   }
   m_jobCv.notify_all();
@@ -41,7 +47,7 @@ void RenderThread::stop()
     std::lock_guard<std::mutex> lock(m_mutex);
     m_started = false;
     m_busy = false;
-    m_jobs.clear();
+    m_pending = {};
   }
 }
 
@@ -50,6 +56,8 @@ void RenderThread::submit(std::function<void()> job)
   if(!job)
     return;
   std::unique_lock<std::mutex> lock(m_mutex);
+  if(m_stop || (m_started && m_workerId == std::this_thread::get_id()))
+    throw std::logic_error("RenderThread submission after stop or from its own worker");
   if(!m_started)
   {
     // No worker: run inline so callers never silently drop a frame.
@@ -59,7 +67,7 @@ void RenderThread::submit(std::function<void()> job)
   }
   // One-frame pipeline: wait for the previous job to finish before queueing the
   // next one, which also bounds the caller's slot reuse.
-  m_idleCv.wait(lock, [this]() { return (!m_busy && m_jobs.empty()) || m_stop; });
+  m_idleCv.wait(lock, [this]() { return (!m_busy && !m_pending) || m_stop; });
   if(m_error)
   {
     std::exception_ptr error = m_error;
@@ -68,20 +76,18 @@ void RenderThread::submit(std::function<void()> job)
     std::rethrow_exception(error);
   }
   if(m_stop)
-  {
-    lock.unlock();
-    job();
-    return;
-  }
+    throw std::logic_error("RenderThread stopped while waiting for a frame slot");
+  m_pending = std::move(job);
   m_busy = true;
-  m_jobs.push_back(std::move(job));
   m_jobCv.notify_one();
 }
 
 void RenderThread::waitIdle()
 {
   std::unique_lock<std::mutex> lock(m_mutex);
-  m_idleCv.wait(lock, [this]() { return !m_busy && m_jobs.empty(); });
+  if(m_started && m_workerId == std::this_thread::get_id())
+    throw std::logic_error("RenderThread cannot wait on itself");
+  m_idleCv.wait(lock, [this]() { return !m_busy && !m_pending; });
   if(m_error)
   {
     std::exception_ptr error = m_error;
@@ -111,11 +117,10 @@ void RenderThread::run()
     std::function<void()> job;
     {
       std::unique_lock<std::mutex> lock(m_mutex);
-      m_jobCv.wait(lock, [this]() { return m_stop || !m_jobs.empty(); });
-      if(m_stop && m_jobs.empty())
+      m_jobCv.wait(lock, [this]() { return m_stop || static_cast<bool>(m_pending); });
+      if(m_stop && !m_pending)
         return;
-      job = std::move(m_jobs.front());
-      m_jobs.pop_front();
+      job = std::exchange(m_pending, {});
       m_busy = true;
     }
 
@@ -131,6 +136,7 @@ void RenderThread::run()
       m_error = std::current_exception();
     }
 
+    job = {}; // Release frame owners before the producer may reuse the slot.
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       ++m_completedJobs;

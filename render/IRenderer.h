@@ -2,6 +2,7 @@
 
 #include "../rhi/RHITypes.h"
 #include "RendererSettings.h"
+#include "ScreenOverlay.h"
 
 namespace demo
 {
@@ -32,7 +33,7 @@ namespace demo
 		IRenderer& operator=(const IRenderer&) = delete;
 
 		// The caller keeps the window and surface alive through shutdown().
-		[[nodiscard]] virtual bool initialize(void* window, rhi::Surface& surface, bool vSync) = 0;
+		[[nodiscard]] virtual bool initialize(void* window, rhi::Surface& surface, bool vSync, std::unique_ptr<ScreenOverlay> overlay = {}) = 0;
 		[[nodiscard]] virtual bool initializeHeadless(rhi::Extent2D size, rhi::TextureFormat format) = 0;
 		virtual void shutdown() = 0;
 		[[nodiscard]] virtual const RendererSupport& support() const noexcept = 0;

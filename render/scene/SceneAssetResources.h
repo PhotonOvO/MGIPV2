@@ -74,6 +74,9 @@ namespace demo
 		void updateMeshTransform(MeshHandle handle, const glm::mat4& transform);
 		RenderDevice::ViewportTextureRef resolveViewportTexture(TextureHandle handle) const;
 		MaterialHandle getMaterialHandle(uint32_t slot) const;
+		// CPU material pool only. No argument table or in-flight buffer writes.
+		[[nodiscard]] bool setRuntimeMaterialFactors(MaterialHandle handle, glm::vec4 baseColor,
+		                                            float metallic, float roughness, const glm::vec3* emissive, bool validateOnly);
 		glm::vec4 getMaterialBaseColorFactor(MaterialHandle handle) const;
 		int32_t getMaterialBaseColorTextureIndex(MaterialHandle materialHandle,
 			const GltfUploadResult* gltfModel) const;

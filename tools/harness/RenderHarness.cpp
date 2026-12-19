@@ -4,7 +4,8 @@
 //
 // * default: a minimal RHI workload (fullscreen triangle) emitting PNG (LDR) or
 //   PFM (HDR) with an explicit extent/format/color space.
-// * --legacy-device or --hmobile-device: select a scene renderer through
+// * --legacy-device, --hmobile-device, --mobile-device or --frontier-device
+//   select a scene renderer through
 //   RendererFactory. Both drive the real
 //   GPUDrivenRenderer/PassExecutor pipeline from explicit RenderParams,
 //   replaying the hidden-window automation capture (warmup/motion/hold frames at
@@ -12,6 +13,8 @@
 //   identical scene, camera, quality and frame index. Flags: --width/--height,
 //   --warmup/--motion/--hold, --preroll, --automation, --taa/--no-post,
 //   --no-ddgi, --dump-frame, --scene, --output.
+#include "render/RenderTelemetry.h"
+#include <charconv>
 #include "render/GPURuntime.h"
 #include "render/Presentation.h"
 #include "render/Camera.h"
@@ -21,12 +24,14 @@
 #include "render/rt/intro/IntroHybridPipeline.h"
 #include "loader/GltfLoader.h"
 #include "scene/SceneAssetBuilder.h"
-#include "scene/SceneUploadPlanner.h"
+#include "scene/RuntimeSceneUpdate.h"
 #include "rhi/RHICommandBuffer.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIFactory.h"
+#if defined(MGIF_HARNESS_METAL_BLIT)
 #include "stb_image_write.h"
 #include "_autogen/shader.blit.slang.metallib.h"
+#endif
 
 #include <glm/glm.hpp>
 
@@ -53,6 +58,7 @@ void require(bool ok, const char* message)
     throw std::runtime_error(message);
 }
 
+#if defined(MGIF_HARNESS_METAL_BLIT)
 struct Options
 {
   uint32_t width{64};
@@ -412,6 +418,8 @@ void run(demo::GPURuntime& runtime, const Options& options)
   device.destroyTexture(source);
 }
 
+#endif
+
 // --- H04 phase 3: legacy pipeline adapter --------------------------------
 // Drives the real GPUDrivenRenderer/PassExecutor pipeline from explicit
 // RenderParams with no WSI. It mirrors the hidden-window automation capture
@@ -429,6 +437,7 @@ struct LegacyOptions
   std::string automation{};
   std::string scene{"resources/GLTF_Sponza/sponza.gltf"};
   std::string output{"out/h04/phase3/legacy.png"};
+  bool runtimeUpdate{false};
   bool taa{false};
   bool noDdgi{false};
   bool noPost{false};
@@ -488,7 +497,12 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
 
   demo::GltfLoader loader;
   demo::GltfModel model;
-  require(loader.load(options.scene, model), "headless glTF load failed");
+  if(!loader.load(options.scene, model))
+    throw std::runtime_error("headless glTF load failed: " + loader.getLastError());
+  std::cerr << "[SceneImport] glTF=" << model.metadata.version << " generator=" << model.metadata.generator
+            << " materials=" << model.materials.size() << '\n';
+  for(const auto& extension : model.metadata.unsupportedMaterialExtensions)
+    std::cerr << "[SceneImport] optional material extension retained without shading: " << extension << '\n';
 
   // Same projection options the editor uses for a document load
   // (SceneProjection: buildMeshlets + buildMeshLod), so the GPU scene layout
@@ -496,13 +510,9 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
   demo::SceneAssetBuilder::BuildOptions buildOptions;
   buildOptions.buildMeshlets = true;
   buildOptions.buildMeshLod = true;
-  auto asset = std::make_shared<demo::SceneAsset>(
-    demo::SceneAssetBuilder::build(model, buildOptions));
-  demo::SceneUploadPlanner planner;
-  demo::SceneUploadPlan plan = planner.build(demo::makeSceneAssetView(*asset)).plan;
-  const demo::SceneUploadPlanValidationResult validation =
-    demo::SceneUploadPlanner::validate(demo::makeSceneAssetView(*asset), plan);
-  require(validation.valid, "legacy scene upload plan failed validation");
+  auto candidate = demo::prepareRuntimeScene(demo::SceneAssetBuilder::build(model, buildOptions));
+  auto asset = std::make_shared<demo::SceneAsset>(std::move(candidate.asset));
+  const auto& plan = candidate.plan;
 
   demo::SceneUploadResult upload;
   session.sceneUpload->executeUploadCommand([&](demo::rhi::CommandBuffer& cmd) {
@@ -510,20 +520,40 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
   });
   session.sceneUpload->waitForIdle();
 
-  // Match the app's automation schedule: the fallback step keeps every raster
-  // substitute and only runs PrepareLights + DeferredCombine.
-  const bool rayQueryInCompute =
-    session.giDebug->supportsRayQueryInCompute();
-  session.referenceControl->setIntroSchedule(demo::introBuildSchedule(
-    {.mode = demo::IntroMode::Realtime,
-     .step = demo::kIntroFallbackStep,
-     .rayTracingAvailable = rayQueryInCompute,
-     .desktopTarget = true}));
+  const auto& support = session.renderer->support();
+  const bool hybridUpdate = options.runtimeUpdate && support.type == demo::RendererType::hmobile;
+  const bool rayQueryInCompute = session.giDebug->supportsRayQueryInCompute();
   if(options.noDdgi)
     session.giDebug->setDDGIEnabled(false);
+  if(hybridUpdate)
+  {
+    require(rayQueryInCompute && support.rtgi && support.rayTracedAO,
+            "HMobile runtime update needs RTGI and RTAO kernels");
+    auto config = session.giDebug->getDDGIConfig();
+    config.rtgiEnabled = true;
+    config.rtaoEnabled = true;
+    config.rtgiReflectionsEnabled = false;
+    config.hybridRTDirectLightingEnabled = false;
+    session.giDebug->setDDGIConfig(config);
+  }
+  // Preserve the paired raster comparison unless explicitly exercising RT updates.
+  const uint8_t step = hybridUpdate ? uint8_t{2} : demo::kIntroFallbackStep;
+  session.referenceControl->setIntroSchedule(demo::introBuildSchedule(
+    {.mode = demo::IntroMode::Realtime,
+     .step = step,
+     .rayTracingAvailable = rayQueryInCompute,
+     .desktopTarget = true}));
+  if(hybridUpdate)
+  {
+    const auto schedule = session.referenceControl->getIntroSchedule();
+    require(!schedule.clampedToFallback && schedule.activeStep == step, "RT update schedule unavailable");
+  }
 
   demo::Camera camera;
-  camera.setClipSpaceConvention(demo::clipspace::BackendConvention::metal);
+  const auto backend = session.renderer->support().backend;
+  using Convention = demo::clipspace::BackendConvention;
+  camera.setClipSpaceConvention(backend == BackendType::vulkan ? Convention::vulkan :
+                                backend == BackendType::d3d12 ? Convention::d3d12 : Convention::metal);
   camera.setPerspective(45.0f,
                         static_cast<float>(options.width) / static_cast<float>(options.height),
                         0.1f, 100.0f);
@@ -543,6 +573,7 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
                                : std::min<uint32_t>(options.dumpFrame,
                                                     options.totalFrames() - 1u);
   shaderio::CameraUniforms cameraUniforms{};
+  uint64_t fallbackFrames = 0;
   const auto renderFrame = [&](const AutomationPose& pose, float timeSeconds)
   {
     camera.setPosition(pose.position);
@@ -587,26 +618,74 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
     }
     demo::RenderOutput frameOutput{};
     session.renderer->record({&params}, frameOutput);
+    if(frameOutput.diagnostic && *frameOutput.diagnostic && (!frameOutput.recorded || !fallbackFrames))
+      std::cerr << "[RenderHarness] diagnostic=" << frameOutput.diagnostic << '\n';
     require(frameOutput.recorded, "headless scene frame not submitted");
+    require(!hybridUpdate || !frameOutput.usedRasterFallback, "HMobile runtime update fell back to raster");
+    if(frameOutput.usedRasterFallback)
+      ++fallbackFrames;
   };
   for(uint32_t preroll = 0; preroll < options.preroll; ++preroll)
     renderFrame(automationPose(options, 0u), -static_cast<float>(options.preroll - preroll) * fixedDt);
+  if(options.runtimeUpdate)
+    require(dumpFrame >= 2, "runtime update requires at least three frames through capture");
+  glm::vec3 originalEmission{};
   for(uint32_t frame = 0; frame < options.totalFrames(); ++frame)
   {
+    if(options.runtimeUpdate && (frame == 1 || frame == 2))
+    {
+      const auto& instances = plan.instances.instances;
+      const auto found = std::find_if(instances.begin(), instances.end(), [&](const auto& instance) {
+        return instance.nodeIndex < asset->nodes.size() && instance.materialIndex < asset->materials.size()
+            && asset->materials[instance.materialIndex].materialWorkflow == 0
+            && instance.instanceIndex < upload.instanceToDrawRecord.size()
+            && upload.instanceToDrawRecord[instance.instanceIndex] != UINT32_MAX;
+      });
+      require(found != instances.end(), "no mapped metallic-roughness instance");
+      const auto& node = asset->nodes[found->nodeIndex];
+      const auto& material = asset->materials[found->materialIndex];
+      const demo::RuntimeNodeUpdate nodes[] = {
+        {found->nodeIndex, node.runtimeIdentity, node.translation + glm::vec3(0.05f, 0, 0)}};
+      auto color = material.baseColorFactor;
+      color.r = frame == 1 ? 0.2f : 0.8f;
+      if(frame == 1) originalEmission = material.emissiveFactor;
+      const demo::RuntimeMaterialUpdate factors[] = {
+        {found->materialIndex, color, material.metallicFactor, material.roughnessFactor,
+         frame == 1 ? glm::vec3(3.0f, 1.0f, 0.5f) : originalEmission}};
+      // Exercise a combined transform/material change, then material-only publication.
+      const auto poses = std::span<const demo::RuntimeNodeUpdate>(nodes).first(frame == 1 ? 1u : 0u);
+      if(hybridUpdate) session.sceneUpload->waitForRuntimeSceneReaders();
+      if(const char* error = session.sceneUpload->updateRuntimeScene(*asset, upload, {poses, factors, {}}))
+        throw std::runtime_error(error);
+      std::cerr << "[RenderHarness] runtime-update frame=" << frame
+                << " instance=" << found->instanceIndex << " material=" << found->materialIndex << '\n';
+    }
     renderFrame(automationPose(options, frame), static_cast<float>(frame) * fixedDt);
 
     if(frame == dumpFrame)
     {
       // The app dumps the settled frame after its submission, through the
       // upload manager's own copy submission.
-      session.outputCapture->requestOutputTextureDump(options.output.c_str());
-      const bool dumped = session.outputCapture->flushPendingOutputTextureDump();
+      const bool dumped = session.debugResources->exportResource(
+          demo::DebugResource::outputLdr, options.output.c_str());
       std::cerr << "[FRAME_DUMP] marker=" << (dumped ? "written" : "failed")
                 << " path=" << options.output << " frame=" << frame << '\n';
-      require(dumped, "headless legacy pipeline dump failed");
+      require(dumped, "headless scene dump failed");
     }
   }
   session.sceneUpload->waitForIdle();
+  const auto telemetry = demo::RenderTelemetry::from(session.telemetry->getRuntimeProfileSnapshot());
+  if(telemetry.availablePasses)
+  {
+    const auto& id = telemetry.identity;
+    std::cerr << "[RenderTelemetry] frame=" << id.frameNumber << " execution=" << id.executionSerial
+              << " slot=" << id.slot << " queue=" << id.submission.queue.index
+              << " generation=" << id.submission.queue.generation << " submission=" << id.submission.value
+              << " gpu-pass-sum-ms=" << telemetry.gpuPassSumMs
+              << " available=" << telemetry.availablePasses << "/" << telemetry.passCount << '\n';
+  }
+  else
+    std::cerr << "[RenderTelemetry] unavailable\n";
   // A301/M02-107: expose the visibility lifecycle counters for the validator. They are
   // observable state, not a test hook: the same accessor is what a runbook would read.
   {
@@ -618,6 +697,7 @@ void runScene(const demo::RendererCreateResult& session, const LegacyOptions& op
               << " readbacks-pending=" << diagnostics.readbacksPending
               << " readback-age=" << diagnostics.readbackAgeFrames << '\n';
   }
+  std::cerr << "[RenderHarness] fallback-with-preroll=" << fallbackFrames << '\n';
   std::cerr << "[RenderHarness] legacy frames=" << options.totalFrames()
             << " dump-frame=" << dumpFrame << " size=" << options.width << 'x'
             << options.height << " scene=" << options.scene << '\n';
@@ -635,6 +715,7 @@ int main(int argc, char** argv)
   // phase-1 parser ever sees them.
   LegacyOptions legacy;
   bool legacyMode = false;
+  std::string unknownSceneArgument;
   demo::RendererType sceneRenderer = demo::RendererType::legacyGpuDriven;
   try
   {
@@ -646,26 +727,38 @@ int main(int argc, char** argv)
           throw std::runtime_error(std::string("missing value for ") + what);
         return std::string_view{argv[++index]};
       };
-      if(arg == "--legacy-device" || arg == "--hmobile-device")
+      const auto number = [&](const char* name) {
+        const auto value = next(name);
+        uint32_t n{};
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), n);
+        if(result.ec != std::errc{} || result.ptr != value.data() + value.size())
+          throw std::runtime_error(std::string("invalid unsigned integer for ") + name);
+        return n;
+      };
+      if(arg == "--legacy-device" || arg == "--hmobile-device" || arg == "--mobile-device" || arg == "--frontier-device")
       {
         require(!legacyMode, "choose exactly one headless scene renderer");
         legacyMode = true;
+        if(arg == "--mobile-device") sceneRenderer = demo::RendererType::mobile;
+        if(arg == "--frontier-device") sceneRenderer = demo::RendererType::frontier;
         if(arg == "--hmobile-device") sceneRenderer = demo::RendererType::hmobile;
       }
       else if(arg == "--width")
-        legacy.width = static_cast<uint32_t>(std::stoul(std::string(next("--width"))));
+        legacy.width = number("--width");
       else if(arg == "--height")
-        legacy.height = static_cast<uint32_t>(std::stoul(std::string(next("--height"))));
+        legacy.height = number("--height");
       else if(arg == "--warmup")
-        legacy.warmup = static_cast<uint32_t>(std::stoul(std::string(next("--warmup"))));
+        legacy.warmup = number("--warmup");
       else if(arg == "--motion")
-        legacy.motion = static_cast<uint32_t>(std::stoul(std::string(next("--motion"))));
+        legacy.motion = number("--motion");
       else if(arg == "--hold")
-        legacy.hold = static_cast<uint32_t>(std::stoul(std::string(next("--hold"))));
+        legacy.hold = number("--hold");
       else if(arg == "--dump-frame")
-        legacy.dumpFrame = static_cast<uint32_t>(std::stoul(std::string(next("--dump-frame"))));
+        legacy.dumpFrame = number("--dump-frame");
       else if(arg == "--scene")
         legacy.scene = std::string(next("--scene"));
+      else if(arg == "--runtime-update")
+        legacy.runtimeUpdate = true;
       else if(arg == "--taa")
         legacy.taa = true;
       else if(arg == "--no-ddgi")
@@ -673,11 +766,13 @@ int main(int argc, char** argv)
       else if(arg == "--no-post")
         legacy.noPost = true;
       else if(arg == "--preroll")
-        legacy.preroll = static_cast<uint32_t>(std::stoul(std::string(next("--preroll"))));
+        legacy.preroll = number("--preroll");
       else if(arg.starts_with("--automation="))
         legacy.automation = std::string(arg.substr(std::string_view{"--automation="}.size()));
       else if(arg == "--output")
         legacy.output = std::string(next("--output"));
+      else if(arg != "--headless" && arg != "--no-ui" && arg != "--auto-exit")
+        unknownSceneArgument = std::string(arg);
     }
   }
   catch(const std::exception& error)
@@ -686,13 +781,30 @@ int main(int argc, char** argv)
     return 2;
   }
 
+  if(legacyMode && (!unknownSceneArgument.empty() || !legacy.width || !legacy.height ||
+      uint64_t(legacy.warmup) + legacy.motion + legacy.hold + legacy.preroll >= UINT32_MAX ||
+      !legacy.totalFrames() || legacy.output.empty()))
+  {
+    std::cerr << "[RenderHarness] invalid scene arguments or frame range " << unknownSceneArgument << '\n';
+    return 2;
+  }
+  if(legacy.runtimeUpdate && !legacyMode)
+  {
+    std::cerr << "[RenderHarness] --runtime-update requires a scene renderer\n";
+    return 2;
+  }
   if(legacyMode)
   {
     try
     {
-      auto session = demo::RendererFactory::create(sceneRenderer, demo::rhi::BackendType::metal);
+      const auto backend = demo::backendFor(sceneRenderer, demo::rhi::BackendType::metal);
+      require(!legacy.runtimeUpdate || sceneRenderer == demo::RendererType::mobile ||
+              sceneRenderer == demo::RendererType::frontier || sceneRenderer == demo::RendererType::hmobile,
+              "runtime updates require Mobile, Frontier or HMobile");
+      auto session = demo::RendererFactory::create(sceneRenderer, backend);
       require(bool(session), session.diagnostic.c_str());
-      runScene(session, legacy);
+      try { runScene(session, legacy); }
+      catch(...) { session.renderer->shutdown(); throw; }
       std::cerr << "[MGIP_SHUTDOWN] begin\n";
       std::cerr << "[MGIP_SHUTDOWN] app-released\n";
       return 0;
@@ -703,6 +815,10 @@ int main(int argc, char** argv)
       return 1;
     }
   }
+#if !defined(MGIF_HARNESS_METAL_BLIT)
+  std::cerr << "[RenderHarness] select --mobile-device or --frontier-device\n";
+  return 2;
+#else
   try
   {
     const Options options = parseArguments(argc, argv);
@@ -737,4 +853,5 @@ int main(int argc, char** argv)
     std::cerr << "[RenderHarness] failed: " << error.what() << '\n';
     return 1;
   }
+#endif
 }

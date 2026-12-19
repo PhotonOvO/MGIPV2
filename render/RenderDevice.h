@@ -346,6 +346,9 @@ namespace demo
 		                                                      const char* debugName);
 
 		// Get material baseColorFactor and texture info for glTF rendering
+		// CPU material pool only. No argument table or in-flight buffer writes.
+		[[nodiscard]] bool setRuntimeMaterialFactors(MaterialHandle handle, glm::vec4 baseColor,
+		                                            float metallic, float roughness, const glm::vec3* emissive, bool validateOnly);
 		glm::vec4 getMaterialBaseColorFactor(MaterialHandle handle) const;
 		int32_t getMaterialBaseColorTextureIndex(MaterialHandle materialHandle,
 		                                         const SceneUploadResult* gltfModel) const;

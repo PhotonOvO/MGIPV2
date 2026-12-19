@@ -4,9 +4,11 @@
 #include "../render/Camera.h"
 #include "../render/SceneViewResolver.h"
 #include "../render/RendererFactory.h"
+#include "../render/ImGuiRhiRenderer.h"
 
 #include <android/asset_manager.h>
 #include <android_native_app_glue.h>
+#include <imgui.h>
 #include <backends/imgui_impl_android.h>
 
 #include <algorithm>
@@ -90,7 +92,7 @@ public:
       return;
     }
     m_surface = m_rendering.surfaceFactory->createSurface();
-    if(!m_surface || !m_rendering.renderer->initialize(window, *m_surface, true))
+    if(!m_surface || !m_rendering.renderer->initialize(window, *m_surface, true, std::make_unique<demo::ImGuiRhiRenderer>()))
     {
       LOGE("Failed to initialize Android renderer");
       m_surface.reset();
@@ -185,6 +187,7 @@ public:
       params.sceneLights = m_sceneModel->lights;
       params.sceneLightGltfNodes = m_sceneModel->nodes;
     }
+    params.renderUi = true;
     params.recordUi = []() {
       ImGui::Render();
     };

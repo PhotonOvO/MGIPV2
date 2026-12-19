@@ -1,4 +1,5 @@
 #pragma once
+#include <mgif/scene_editor/GltfSource.h>
 
 #include <mgif/scene_editor/EditorObjectId.h>
 #include <mgif/scene_editor/SceneChangeSet.h>
@@ -18,10 +19,6 @@
 namespace tinygltf {
 class Model;
 struct Material;
-}
-
-namespace demo {
-class GltfLoader;
 }
 
 namespace demo::editor {
@@ -96,27 +93,6 @@ enum class MutationCommitStatus : std::uint8_t
 
 using MutationPrePublishCallback = void (*)(const MutationRegistryPlan&, void* context);
 }
-
-enum class GltfDocumentFormat : std::uint8_t
-{
-	ascii,
-	binary
-};
-
-enum class GltfDependencyKind : std::uint8_t
-{
-	buffer,
-	image
-};
-
-struct GltfDependency final
-{
-	GltfDependencyKind kind{GltfDependencyKind::buffer};
-	std::size_t objectIndex{0};
-	std::string uri;
-	std::filesystem::path resolvedPath;
-	std::uint64_t byteSize{0};
-};
 
 struct PrimitiveGeometryStats final
 {
@@ -319,10 +295,7 @@ private:
 	friend class GltfSemanticCompare;
 	friend class GltfValidator;
 	friend class SceneCommands;
-	// GltfLoader is the sole renderer-facing decoder. It needs a read-only
-	// typed view of TinyGLTF to project this authority without reparsing source
-	// bytes; a public adapter would expose the third-party model in this API.
-	friend class ::demo::GltfLoader;
+	friend class SceneProjection;
 	friend class detail::GltfDocumentAccess;
 	friend class detail::SceneCommandsAccess;
 	friend class detail::SceneCompactorAccess;

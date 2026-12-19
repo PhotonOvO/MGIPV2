@@ -116,8 +116,10 @@ namespace demo::rhi::vulkan {
   case ResourceState::General: return VK_IMAGE_LAYOUT_GENERAL;
   case ResourceState::ColorAttachment: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   case ResourceState::DepthStencilAttachment: return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-  case ResourceState::DepthStencilReadOnly: return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-  case ResourceState::ShaderRead: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  // Synchronization2 read-only layout supports both sampling and read-only
+  // depth attachments. Descriptors and rendering attachments must agree.
+  case ResourceState::DepthStencilReadOnly:
+  case ResourceState::ShaderRead: return VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
   case ResourceState::ShaderWrite: return VK_IMAGE_LAYOUT_GENERAL;
   case ResourceState::TransferSrc: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   case ResourceState::TransferDst: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;

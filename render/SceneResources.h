@@ -14,7 +14,7 @@
 
 namespace demo
 {
-	class ImGuiRhiRenderer;
+	class ScreenOverlay;
 
 	class SceneResources
 	{
@@ -26,7 +26,7 @@ namespace demo
 			rhi::TextureFormat depth{rhi::TextureFormat::undefined};
 			rhi::SamplerHandle linearSampler{};
 			rhi::SampleCount sampleCount{rhi::SampleCount::count1};
-			ImGuiRhiRenderer* imguiRenderer{nullptr};
+			ScreenOverlay* imguiRenderer{nullptr};
 			// Scene targets (GBuffer/HDR/depth/velocity) render at size*renderScale;
 			// post/output/history stay at the display size. 1.0 = native.
 			float renderScale{1.0f};
@@ -38,11 +38,11 @@ namespace demo
 		void init(rhi::Device& device, rhi::CommandBuffer& cmd, const CreateInfo& createInfo);
 		void deinit();
 		void update(rhi::CommandBuffer& cmd, rhi::Extent2D newSize, float renderScale = 1.0f);
-		void attachImGuiRenderer(ImGuiRhiRenderer* imguiRenderer);
+		void attachImGuiRenderer(ScreenOverlay* imguiRenderer);
 		void detachImGuiRenderer();
 		[[nodiscard]] float getRenderScale() const { return m_createInfo.renderScale; }
 
-		[[nodiscard]] uint64_t getImTextureID(uint32_t i = 0) const;
+		[[nodiscard]] uint64_t requestAttachmentTextureID(uint32_t i = 0);
 		[[nodiscard]] rhi::Extent2D getSize() const;
 		// Display-resolution extent (post/output/history). getSize() is the display size.
 		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return getSize(); }
@@ -208,6 +208,6 @@ namespace demo
 		Resources m_resources{};
 		std::vector<uint64_t> m_imguiTextureIds;
 		/// Non-owning pointer; may be null when ImGui is not initialised.
-		ImGuiRhiRenderer* m_imguiRenderer{nullptr};
+		ScreenOverlay* m_imguiRenderer{nullptr};
 	};
 } // namespace demo

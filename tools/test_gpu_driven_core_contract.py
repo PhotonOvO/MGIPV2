@@ -148,11 +148,21 @@ class SceneUploadContractTests(unittest.TestCase):
 
     def test_present_exception_keeps_submitted_updates(self):
         body = function_source(read("render/GPUDrivenRenderer.h"), "bool submitPassGraph(")
-        self.assertRegex(body, r"if \(m_renderer\.m_lastSubmittedFrameToken\.isValid\(\)\)\s+commitRecorded\(\);")
+        self.assertIn("recordedRegistry->commitUpdates();", body)
         self.assertRegex(body, r"if \(submitted\)\s+commitRecorded\(\);")
+        self.assertNotIn("presentFrame(", body)
+        renderer = read("render/GPUDrivenRenderer.cpp")
+        execute = function_source(renderer, "bool GPUDrivenRenderer::executePassGraph(")
+        self.assertLess(execute.index("m_renderer.endFrame(frame);"),
+                        execute.index("m_passExecutor.commitSubmission(recorded.serial, frame.submission);"))
+        self.assertNotIn("presentFrame(", execute)
+        render = function_source(renderer, "bool GPUDrivenRenderer::render(")
+        self.assertLess(render.index("submitPassGraph("), render.index("m_renderer.presentFrame();"))
         device = read("render/RenderDevice.cpp")
-        self.assertLess(device.index("m_lastSubmittedFrameToken = submitted;"),
-                        device.index("m_presentation.present()"))
+        end = function_source(device, "void RenderDevice::endFrame(")
+        self.assertIn("frame.submission = m_runtime.frameScheduler.submitFrame(", end)
+        self.assertNotIn("m_presentation.present()", end)
+        self.assertIn("m_presentation.present()", function_source(device, "void RenderDevice::presentFrame("))
 
 
 class SceneViewContractTests(unittest.TestCase):
@@ -177,7 +187,7 @@ class SceneViewContractTests(unittest.TestCase):
                               ("frameTargets", "m_frameTargets")):
             self.assertIn(f"gpuParams.{field} = publishViews ? &{member} : nullptr;", renderer)
             self.assertIn(member + " = {};", renderer)
-        self.assertIn("m_postProcessTargets = {};", renderer)
+        self.assertIn("m_postProcessModule.postProcessTargets = {};", renderer)
 
     def test_passes_read_frame_targets_without_scene(self):
         for name in ("GPUDrivenGBufferPass", "GPUDrivenVelocityPass", "GPUDrivenTAAResolvePass",
@@ -425,7 +435,13 @@ class Phase7LayoutContractTests(unittest.TestCase):
                 self.assertIn(getter, source)
                 self.assertIn("rhi::ResourceState::General", source)
                 self.assertIn("rhi::ResourceState::ShaderRead", source)
-                self.assertIn("resourceBarrier", source)
+                handle = "kPassSSRDenoisedHandle" if "SSR" in path else "kPassAODenoisedHandle"
+                self.assertRegex(source, rf"texture\({handle},\s*ResourceAccess::write,[^;]*?ResourceState::General\)\.required\(\)")
+                light = read("render/passes/GPUDrivenLightPass.cpp")
+                self.assertRegex(light, rf"texture\({handle},\s*ResourceAccess::read,[^;]*?ResourceState::ShaderRead\)")
+                executor = read("render/PassExecutor.cpp")
+                boundary = function_source(executor, "if (requiresResourceBoundary(currentState, requiredState))")
+                self.assertIn("context.commandBuffer->resourceBarrier(std::span{&textureBarrier, 1}", boundary)
 
     def test_denoised_outputs_are_registered_as_pass_resources(self) -> None:
         # Registering the image is what gives PassExecutor a handle to plan the transition with.
@@ -465,7 +481,7 @@ class HotPathBudgetContractTests(unittest.TestCase):
                 self.assertIn(term, predicate)
 
     def test_metrics_output_can_observe_the_descriptor_counter(self) -> None:
-        app = read("app/MinimalLatestApp.h")
+        app = read("app/AutomationCapture.cpp")
         self.assertIn("hot_path_counters", app)
         self.assertIn("descriptor_allocations", app)
 
@@ -475,7 +491,9 @@ class StatsVisibilityContractTests(unittest.TestCase):
         # Without this, a failed or pending readback is indistinguishable from "0 visible".
         app = read("app/MinimalLatestApp.h")
         self.assertIn("isGPUCullingStatsValid", app)
-        self.assertIn("No data", app)
+        panel = read("app/RendererDebugPanel.h")
+        self.assertIn("if(!statsValid)", panel)
+        self.assertIn("No data", panel)
         renderer_header = read("render/GPUDrivenRenderer.h")
         self.assertIn("isGPUCullingStatsValid", renderer_header)
 

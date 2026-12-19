@@ -5,7 +5,7 @@
 #include "../common/FrameDeferredValue.h"
 #include "../common/ProfilerMarkers.h"
 
-#include "GlfwSdl3Compat.h"
+#include "WindowInput.h"
 #include <backends/imgui_impl_sdl3.h>
 
 #ifdef _WIN32
@@ -32,6 +32,11 @@
 #include <mgif/scene_editor/SceneChangeCanonicalizer.h>
 #endif
 #include "../render/RendererFactory.h"
+#include "../render/ImGuiRhiRenderer.h"
+#include "RendererDebugPanel.h"
+#include "SceneFileWatch.h"
+#include "UiDrawPacket.h"
+#include "AutomationOptions.h"
 #include <stdexcept>
 #include "../render/RenderThread.h"
 #include "../render/rt/ui/IntroHybridUI.h"
@@ -93,142 +98,8 @@ inline const char* backendDisplayName(demo::rhi::BackendType backend)
 class MinimalLatestApp
 {
 public:
-  enum class AutomationMode
-  {
-    none,
-    csmTranslateStop,
-    csmRotateStop,
-    rtSponzaCloister,
-  };
-
-  struct AutomationOptions
-  {
-    demo::rhi::BackendType backend{demo::rhi::defaultBackend()};
-    demo::RendererType rendererType{demo::RendererType::automatic};
-    AutomationMode mode{AutomationMode::none};
-    float fixedDeltaSeconds{1.0f / 60.0f};
-    uint32_t warmupFrames{60u};
-    uint32_t motionFrames{60u};
-    uint32_t holdFrames{60u};
-    bool noUi{false};
-    // Batch rendering must not steal focus. Hidden by default whenever a frame is dumped with the UI
-    // off (that is always an automated run); --hidden-window forces it for manual sessions too.
-    bool hiddenWindow{false};
-    // Performance viewer: hide the editor/ImGui UI (full-screen 3D only) and
-    // enable MetalFX temporal upscaling at 0.5x render scale plus frame generation.
-    bool viewer{false};
-    bool noPost{false};
-    bool noFrameGeneration{false};
-    bool noDdgi{false};
-    // Headless-parity reference capture: the editor grid/axes/gizmo packet is a UI layer that
-    // draws into the output texture. Suppressing it lets a hidden-window capture be compared
-    // against the windowless renderer path, which never receives an overlay packet.
-    bool noEditorOverlay{false};
-    bool rtgi{false};
-    // IntroSample-style progression (feature 002). -1 = unset, use the mode default.
-    int introStep{-1};
-    bool ptReference{false};
-    // --scene=<gltf> runs the automation against a purpose-built asset instead of the built-in model.
-    // Honoured by both the scene-path chooser and the scene-ready gate below.
-    std::filesystem::path sceneOverride{};
-
-    uint32_t ptRefSamples{256u};
-    bool noSharc{false};
-    bool ptDebugWindow{false};
-    // --pt-debug-mode=<0..37|sharc-pairs>: force all four PT Debug quadrants to one mode. Batch captures use it
-    // so a single frame proves a specific signal (e.g. 12 = SHaRC Cache) without an interactive UI.
-    int ptDebugMode{-1};
-    bool sharcPairPreset{false};
-    bool rtDirect{false};
-    bool noRtDirect{false};
-    // Verification override for the direct-lighting RIS candidate count (0 = use the step preset).
-    // Exposed because SC-007's variance progression has to be measured at fixed settings.
-    uint32_t rtDirectRisCandidates{0u};
-    // Opt-in for the ReSTIR DI reuse path while its combination bias is being fixed.
-    bool rtDirectRestir{false};
-    bool rtao{false};
-    // The demo spawns 128 animated random point lights purely to exercise
-    // GPUDrivenClusteredLightCulling. They are unshadowed in the deferred path, move
-    // every frame, and dominate the interior lighting, so any physically based GI
-    // comparison (or reproducible capture) must be able to switch them off.
-    bool noTestLights{false};
-    bool withTestLights{false};
-    // Verification only: keep the demo point lights static so ReSTIR temporal reuse can be measured.
-    bool staticTestLights{false};
-    bool noIbl{false};
-    bool forceIbl{false};
-    bool ddgiSmoke{false};
-    bool ddgiHardwareRT{false};
-    bool ddgiHardwareRTMatch{false};
-    bool ddgiDebugIrradiance{false};
-    bool ddgiNoTemporal{false};
-    bool noAaJitter{false};
-    uint32_t ddgiTraceReadbackFrame{0};
-    uint32_t temporalDiffFrame{0};
-    uint32_t velocityReadbackFrame{0};
-    bool taa{false};
-    // Enables screen-space reflections without a UI, so the SSR pass can be exercised (and its
-    // per-frame argument-table path observed) under automation.
-    bool ssr{false};
-    bool autoExit{false};
-    bool captureControlFrame{false};
-    std::filesystem::path captureSyncDirectory{};
-    std::filesystem::path metricsOutputPath{};
-    // When set, the automation settled frame is written here as an 8-bit PNG so a rendering
-    // change can be compared pixel-for-pixel against a recorded baseline.
-    std::filesystem::path dumpFramePath{};
-    // Linear-HDR dump (PFM): the frame before the display transform, for comparison against an
-    // offline render in linear light.
-    std::filesystem::path dumpFrameHdrPath{};
-    // Absolute automation frame the batch dump is taken at (0 = the settled frame as before).
-    uint64_t dumpAtFrame{0u};
-    // Optional camera pose overrides for automation/indirect-lighting inspection.
-    std::optional<glm::vec3> cameraPosOverride{};
-    std::optional<float> cameraYawOverride{};
-    std::optional<float> cameraPitchOverride{};
-    // Normal production-editor startup controls. Automation paths retain
-    // their fixture selection; these options make Demo a direct editor entry.
-    bool editorEmptyStart{false};
-    std::filesystem::path editorStartupScene{};
-    std::filesystem::path editorTransactionDirectory{};
-    // Test-only, Windows desktop visual evidence controls.  Empty values keep
-    // the production automation path byte-for-byte compatible.  
-    std::string editorVisualCase{};
-    std::filesystem::path editorVisualStatePath{};
-    std::filesystem::path editorVisualSyncDirectory{};
-    std::string editorVisualVariant{};   
-    std::optional<std::uint32_t> editorVisualComponent{};
-    float editorVisualDpi{1.0f};
-    // Pinned UI matrix DPI axis for the live acceptance target.  The host
-    // monitor scale is fixed and SetProcessDpiAwarenessContext fails from a
-    // child process, so the native window content scale cannot be varied.
-    // Dear ImGui lays out in logical pixels and scales text plus auto-sized
-    // windows by io.FontGlobalScale, which is the observable UI-scale lever
-    // available here.  The applied value is read back and published in the
-    // live state as a measured fact rather than assumed.
-    float editorLiveUiDpiScale{1.0f};
-    std::string editorVisualExecutableSha256{};
-    std::string editorVisualSourceSha256{};
-    // Test-only, Windows desktop visual evidence control.  A decorated window
-    // cannot present a client area as tall as the host virtual screen because
-    // the default WM_GETMINMAXINFO maximum track size is the virtual screen and
-    // the non-client frame consumes part of it (measured 2560x1421 on a
-    // 2560x1440 host).  The pinned resolution axis includes 2560x1440, so the
-    // visual harness asks for an undecorated window to reach that exact client
-    // extent.  Default false keeps every production window decorated.
-    bool windowUndecorated{false};
-#if defined(MGIF_EDITOR_LIVE_REPLAY)
-    std::string editorLiveCase{};
-    std::filesystem::path editorLiveEvidenceDirectory{};
-    std::filesystem::path editorLiveSyncDirectory{};
-    std::string editorLiveExecutableSha256{};
-    std::string editorLiveSourceSha256{};
-#endif
-#if defined(MGIF_EDITOR_OS_REPLAY)
-    demo::editor::testing::osreplay::CliOptions editorOsReplay{};
-#endif
-    uint32_t captureSyncTimeoutMilliseconds{30000u};
-  };
+  using AutomationMode = demo::app::AutomationMode;
+  using AutomationOptions = demo::app::AutomationOptions;
 
   MinimalLatestApp(demo::rhi::Extent2D size = {1920, 1080})
       : MinimalLatestApp(size, AutomationOptions{})
@@ -334,7 +205,8 @@ public:
       m_viewportSize = m_windowSize;
     }
     m_surface = m_rendering.surfaceFactory->createSurface();
-    if(!m_surface || !m_rendering.renderer->initialize(m_window, *m_surface, m_vSync))
+    if(!m_surface || !m_rendering.renderer->initialize(m_window, *m_surface, m_vSync,
+        m_automationOptions.noUi ? nullptr : std::make_unique<demo::ImGuiRhiRenderer>()))
       throw std::runtime_error("Failed to initialize desktop renderer");
     const auto& rendererSupport = m_rendering.renderer->support();
     LOGI("[Renderer] pipeline=%s backend=%s rayQuery=%d rtgi=%d reflections=%d rtao=%d direct=%d reference=%d temporalUpscaling=%d",
@@ -343,12 +215,11 @@ public:
          rendererSupport.rayTracedAO, rendererSupport.directLighting, rendererSupport.reference,
          rendererSupport.temporalUpscaling);
     if(rendererSupport.diagnostic[0]) LOGW("[Renderer] %s", rendererSupport.diagnostic);
-    // Headless 3D viewer: record the 3D submission on a serial render thread so the
-    // next frame's app logic overlaps the command recording. The editor path keeps
-    // the inline submission because its ImGui/editor state is owned by the main thread.
-    // MGIP_NO_RENDER_THREAD=1 forces the inline path for A/B checks.
+    // Viewer recording can overlap app work. Threaded editor UI waits for
+    // recording before accessing platform windows or publishing another scene.
+    // MGIP_NO_RENDER_THREAD forces inline submission for both paths.
     m_renderThreadEnabled =
-        m_automationOptions.viewer &&
+        (m_automationOptions.viewer || m_automationOptions.threadedUi) &&
         std::getenv("MGIP_NO_RENDER_THREAD") == nullptr;
     if(m_renderThreadEnabled)
     {
@@ -372,7 +243,7 @@ public:
 #endif
     )
     {
-      ImGui::GetIO().IniFilename = nullptr;
+      if(!m_automationOptions.noUi) ImGui::GetIO().IniFilename = nullptr;
     }
     m_editorRendererAdapter.bindRendererIdentity(
         m_rendering.sceneTransactions->editorRendererIdentity(), m_rendering.sceneTransactions->editorDeviceIdentity());
@@ -666,8 +537,11 @@ public:
     }
 
 
-    ImGui::GetIO().ConfigFlags = ImGuiConfigFlags_DockingEnable;
-    resetUIAppearanceStyle();
+    if(!m_automationOptions.noUi)
+    {
+      ImGui::GetIO().ConfigFlags = ImGuiConfigFlags_DockingEnable;
+      resetUIAppearanceStyle();
+    }
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
     if(m_editorLiveEnabled)
     {
@@ -703,7 +577,7 @@ public:
         [this](const demo::editor::ui::NativeDialogRequest& request) {
           return showEditorFileDialog(request);
         };
-    editorCallbacks.clipboard = &m_editorClipboard;
+    if(!m_automationOptions.noUi) editorCallbacks.clipboard = &m_editorClipboard;
     editorCallbacks.cameraRequest =
         [this](const demo::editor::ui::CameraRequest& request) {
           return handleEditorCameraRequest(request);
@@ -1174,13 +1048,13 @@ public:
 
   ~MinimalLatestApp()
   {
+    m_renderThread.stop();
+    m_renderThreadSlot.ui.reset();
     // SceneEditorUi is constructed after the ImGui context and must be
     // destroyed before the renderer tears that context down.
     m_editorViewportRuntime.reset();
     m_editorController.reset();
     resetPublishedEditorScene();
-    // Drain the render worker before any renderer teardown touches shared state.
-    m_renderThread.stop();
     m_rendering.renderer->shutdown();
     glfwDestroyWindow(m_window);
   }
@@ -1188,237 +1062,36 @@ public:
   void run()
   {
     // Report after construction so normal renderer teardown still runs.
-    if(m_startupOpenFailed && m_automationOptions.hiddenWindow && m_automationOptions.autoExit)
+    if(m_startupOpenFailed && m_automationOptions.autoExit)
       throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=scene-open");
+    m_lastFrameTime = std::chrono::steady_clock::now();
     while(!glfwWindowShouldClose(m_window))
     {
       runFrame();
     }
+    waitForRenderThreadIdle(); // Surface failures from the final worker job.
+    if(m_automationOptions.autoExit && isAutomationEnabled() && !m_automationComplete
+#if defined(MGIF_EDITOR_LIVE_REPLAY)
+       && !m_editorLiveEnabled
+#endif
+#if defined(MGIF_EDITOR_OS_REPLAY)
+       && !m_editorOsReplayEnabled
+#endif
+    )
+      throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=early-window-close");
   }
 
 private:
+  void applyScriptedReferenceMutation(std::uint64_t frame);
+  void applyScriptedEmissiveMeshEvent(std::uint64_t frame);
+  void applyScriptedRtgiToggleAndDump();
+
 #if defined(_MSC_VER)
   // Keep the per-frame call visible to native CPU profilers in optimized builds.
   __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
   __attribute__((noinline))
 #endif
-  // Env-gated editor-path instrumentation for the quality iteration list (task 3). Kept deliberately
-  // small: a frame counter, a toggle schedule and an HDR sequence dump on the same call the automation
-  // path uses for --dump-frame-hdr.
-  // Reference invalidation test: normal editor commands on the small in-memory room document.
-  // No input file is saved and no accumulator/revision is forced by this hook.
-  void applyScriptedReferenceMutation(std::uint64_t frame)
-  {
-      static const std::string request = [] {
-          const char* value = std::getenv("MGIP_REF_MUTATION");
-          return value ? std::string(value) : std::string{};
-      }();
-      if(request.empty()) return;
-      char kind[16]{};
-      unsigned long long event = 0;
-      if(std::sscanf(request.c_str(), "%15[^,],%llu", kind, &event) != 2 ||
-         (std::string_view(kind) != "material" && std::string_view(kind) != "geometry"))
-          throw std::invalid_argument("MGIP_REF_MUTATION expects material|geometry,frame");
-      if(frame != event) return;
-      if(m_automationOptions.sceneOverride.filename() != "emitter_room.gltf" ||
-         !m_editorController || !m_editorController->session() || !m_editorController->projection())
-          throw std::runtime_error("reference mutation requires the existing emitter-room editor document");
-      namespace ui = demo::editor::ui;
-      const auto& document = m_editorController->session()->document();
-      const bool material = std::string_view(kind) == "material";
-      const auto target = document.idAt(material ? demo::editor::EditorObjectKind::material
-                                                : demo::editor::EditorObjectKind::node, 0u);
-      const ui::Value value = material ? ui::Value{std::array<double, 4>{0.3, 0.58, 0.55, 1.0}}
-                                      : ui::Value{std::array<double, 3>{0.5, 0.0, 0.0}};
-      const auto dispatch = [&](ui::EditPhase phase) {
-          ui::UiCommand command;
-          command.source = ui::CommandSource::inspector;
-          command.payload = ui::PropertyEdit{target, material ? ui::FieldId::baseColor : ui::FieldId::translation,
-                                            phase, value};
-          if(!m_editorController->dispatch(command).accepted)
-              throw std::runtime_error("reference test editor mutation was rejected");
-      };
-      if(!material) dispatch(ui::EditPhase::begin);
-      dispatch(ui::EditPhase::commit);
-      LOGI("[RefMutation] host=%llu kind=%s accepted=1 publication_pending=%d file_saved=0",
-           static_cast<unsigned long long>(frame), kind, m_editorRendererAdapter.hasPending() ? 1 : 0);
-  }
-
-  // Actual mesh event fixture: inspector commands + scene transactions, never synthetic point lights.
-  void applyScriptedEmissiveMeshEvent(std::uint64_t frame)
-  {
-      static const std::string request = [] {
-          const char* value = std::getenv("MGIP_EMISSIVE_MESH_SCRIPT");
-          return value ? std::string(value) : std::string{};
-      }();
-      if(request.empty()) return;
-      unsigned long long moveFrame = 0, offFrame = 0;
-      if(std::sscanf(request.c_str(), "%llu,%llu", &moveFrame, &offFrame) != 2 || moveFrame >= offFrame)
-          throw std::invalid_argument("MGIP_EMISSIVE_MESH_SCRIPT expects ordered move_frame,off_frame");
-      if(std::getenv("MGIP_LIGHT_SCRIPT") || std::getenv("MGIP_LIGHT_STATE"))
-          throw std::invalid_argument("emissive mesh fixture cannot be combined with analytic-light script");
-      if(frame != moveFrame && frame != offFrame) return;
-      if(m_automationOptions.sceneOverride.filename() != "emissive_mesh_room.gltf" ||
-         !m_editorController || !m_editorController->session() || !m_editorController->projection())
-          throw std::runtime_error("mesh event requires the isolated two-node emitter fixture");
-      namespace ui = demo::editor::ui;
-      const auto& document = m_editorController->session()->document();
-      if(document.objectCount(demo::editor::EditorObjectKind::node) != 2u ||
-         document.objectCount(demo::editor::EditorObjectKind::material) != 2u)
-          throw std::runtime_error("mesh event fixture identity/count mismatch");
-      const auto node = document.idAt(demo::editor::EditorObjectKind::node, 1u);
-      if(document.objectName(node) != "MovableEmissivePanel")
-          throw std::runtime_error("mesh event must target only the independent panel node");
-      const bool moving = frame == moveFrame;
-      const auto target = moving ? node : document.idAt(demo::editor::EditorObjectKind::material, 1u);
-      const ui::Value value = moving ? ui::Value{std::array<double, 3>{2.0, 0.0, 0.0}}
-                                    : ui::Value{std::array<double, 3>{0.0, 0.0, 0.0}};
-      const auto dispatch = [&](ui::EditPhase phase) {
-          ui::UiCommand command;
-          command.source = ui::CommandSource::inspector;
-          command.payload = ui::PropertyEdit{target, moving ? ui::FieldId::translation : ui::FieldId::emissiveColor,
-                                            phase, value};
-          if(!m_editorController->dispatch(command).accepted)
-              throw std::runtime_error("emissive mesh inspector transaction was rejected");
-      };
-      if(moving) dispatch(ui::EditPhase::begin);
-      dispatch(ui::EditPhase::commit);
-      LOGI("[EmissiveMeshEvent] host=%llu state=%s node=1 material=1 action=%s accepted=1 publication_pending=%d analytic_created=0 file_saved=0",
-           static_cast<unsigned long long>(frame), moving ? "B" : "off",
-           moving ? "translation_2_0_0" : "emissive_RGB_zero", m_editorRendererAdapter.hasPending() ? 1 : 0);
-  }
-
-  void applyScriptedRtgiToggleAndDump()
-  {
-      struct ScriptedSequence
-      {
-          std::vector<std::uint64_t> toggleFrames;
-          std::string dumpDir;
-          std::uint64_t dumpFrom{0u}, dumpTo{0u};
-          unsigned long long cameraFrame{~0ull}, resizeFrame{~0ull};
-          glm::vec3 cameraPosition{0.0f};
-          double cameraYaw{0.0}, cameraPitch{0.0};
-          int resizeWidth{0}, resizeHeight{0};
-          bool dumpLdr{false}, exitAfterDump{false}, initialised{false};
-      };
-      static ScriptedSequence sequence;
-      static std::uint64_t frameIndex = 0u;
-      if(!sequence.initialised)
-      {
-          sequence.initialised = true;
-          if(const char* toggleEnv = std::getenv("MGIP_RTGI_TOGGLE_FRAMES"); toggleEnv != nullptr)
-          {
-              std::string_view text{toggleEnv};
-              while(!text.empty())
-              {
-                  const std::size_t comma = text.find(',');
-                  const std::string_view item = text.substr(0u, comma);
-                  if(!item.empty())
-                      sequence.toggleFrames.push_back(std::strtoull(std::string(item).c_str(), nullptr, 10));
-                  if(comma == std::string_view::npos) break;
-                  text.remove_prefix(comma + 1u);
-              }
-              std::sort(sequence.toggleFrames.begin(), sequence.toggleFrames.end());
-          }
-          if(const char* dir = std::getenv("MGIP_SEQ_DUMP_DIR")) sequence.dumpDir = dir;
-          if(const char* from = std::getenv("MGIP_SEQ_DUMP_FROM")) sequence.dumpFrom = std::strtoull(from, nullptr, 10);
-          if(const char* to = std::getenv("MGIP_SEQ_DUMP_TO")) sequence.dumpTo = std::strtoull(to, nullptr, 10);
-          sequence.dumpLdr = std::getenv("MGIP_SEQ_DUMP_LDR") != nullptr;
-          sequence.exitAfterDump = std::getenv("MGIP_SEQ_EXIT_AFTER_DUMP") != nullptr;
-          // Explicit editor-test inputs. No scene/document mutation or automation camera substitution.
-          if(const char* cut = std::getenv("MGIP_RTGI_CAMERA_CUT"))
-          {
-              if(std::sscanf(cut, "%llu,%f,%f,%f,%lf,%lf", &sequence.cameraFrame,
-                             &sequence.cameraPosition.x, &sequence.cameraPosition.y, &sequence.cameraPosition.z,
-                             &sequence.cameraYaw, &sequence.cameraPitch) != 6 ||
-                 !std::isfinite(sequence.cameraPosition.x) || !std::isfinite(sequence.cameraPosition.y) ||
-                 !std::isfinite(sequence.cameraPosition.z) || !std::isfinite(sequence.cameraYaw) ||
-                 !std::isfinite(sequence.cameraPitch))
-                  throw std::invalid_argument("MGIP_RTGI_CAMERA_CUT expects frame,x,y,z,yaw,pitch");
-          }
-          if(const char* resize = std::getenv("MGIP_RTGI_WINDOW_RESIZE"))
-          {
-              if(std::sscanf(resize, "%llu,%d,%d", &sequence.resizeFrame,
-                             &sequence.resizeWidth, &sequence.resizeHeight) != 3 ||
-                 sequence.resizeWidth < 640 || sequence.resizeHeight < 360)
-                  throw std::invalid_argument("MGIP_RTGI_WINDOW_RESIZE expects frame,width>=640,height>=360");
-          }
-          if(!sequence.dumpDir.empty())
-              LOGI("[SeqDump] dir=%s frames=%llu..%llu toggles=%zu ldr=%d", sequence.dumpDir.c_str(),
-                   static_cast<unsigned long long>(sequence.dumpFrom), static_cast<unsigned long long>(sequence.dumpTo),
-                   sequence.toggleFrames.size(), sequence.dumpLdr ? 1 : 0);
-      }
-      if(!sequence.dumpDir.empty() && frameIndex >= sequence.dumpFrom && frameIndex <= sequence.dumpTo)
-      {
-          // Capture-only synchronization: finish CPU recording before reading renderer state and requesting
-          // readback of the previous completed output. The normal editor never enters this branch.
-          waitForRenderThreadIdle();
-          char path[512];
-          std::snprintf(path, sizeof(path), "%s/frame_%05llu.pfm", sequence.dumpDir.c_str(),
-                        static_cast<unsigned long long>(frameIndex));
-          m_rendering.outputCapture->requestOutputTextureHdrDump(path);
-          const bool written = m_rendering.outputCapture->flushPendingOutputTextureHdrDump();
-          LOGI("[SeqDump] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
-               written ? "written" : "failed", path);
-          if(sequence.dumpLdr)
-          {
-              std::snprintf(path, sizeof(path), "%s/frame_%05llu.png", sequence.dumpDir.c_str(),
-                            static_cast<unsigned long long>(frameIndex));
-              m_rendering.outputCapture->requestOutputTextureDump(path);
-              const bool ldrWritten = m_rendering.outputCapture->flushPendingOutputTextureDump();
-              LOGI("[SeqLdr] frame=%llu marker=%s path=%s", static_cast<unsigned long long>(frameIndex),
-                   ldrWritten ? "written" : "failed", path);
-          }
-          const glm::vec3 p = m_camera.getPosition();
-          LOGI("[SeqState] sample=%llu config_at_top=1 step=%u rtgi=%d viewport=%ux%u camera=(%.6f,%.6f,%.6f)",
-               static_cast<unsigned long long>(frameIndex), m_rendering.referenceControl->getIntroSchedule().activeStep,
-               m_rendering.giDebug->getDDGIConfig().rtgiEnabled ? 1 : 0, m_viewportSize.width, m_viewportSize.height,
-               p.x, p.y, p.z);
-      }
-      // Events follow the dump: camera/window events first affect the next output; deferred GI mode
-      // requests first affect the output two samples later. Logs distinguish requests from actual state.
-      for(const std::uint64_t toggleFrame : sequence.toggleFrames)
-      {
-          if(toggleFrame != frameIndex) continue;
-          demo::DDGIConfig config = m_rendering.giDebug->getDDGIConfig();
-          const uint8_t target = config.rtgiEnabled ? demo::kIntroFallbackStep : demo::kIntroDefaultStep;
-          demo::introApplyStepPresetToConfig(demo::introPreset(target), config);
-          demo::IntroScheduleInputs inputs{};
-          inputs.mode = demo::IntroMode::Realtime;
-          inputs.step = target;
-          inputs.rayTracingAvailable = m_rendering.giDebug->supportsRayQueryInCompute();
-          inputs.desktopTarget = true;
-          m_pendingDDGIConfig.defer(config);
-          m_pendingIntroSchedule.defer(demo::introBuildSchedule(inputs));
-          LOGI("[ScriptedToggle] frame=%llu rtgiEnabled=%d step=%u deferred=1 source=ui-preset",
-               static_cast<unsigned long long>(frameIndex), config.rtgiEnabled ? 1 : 0, target);
-      }
-      if(frameIndex == sequence.cameraFrame)
-      {
-          m_camera.setPosition(sequence.cameraPosition);
-          m_camera.setYawPitch(sequence.cameraYaw, sequence.cameraPitch);
-          m_camera.update();
-          m_editorForceFreeCamera = true;
-          LOGI("[ScriptedCamera] frame=%llu position=(%.6f,%.6f,%.6f) yaw=%.6f pitch=%.6f",
-               static_cast<unsigned long long>(frameIndex), sequence.cameraPosition.x, sequence.cameraPosition.y,
-               sequence.cameraPosition.z, sequence.cameraYaw, sequence.cameraPitch);
-      }
-      if(frameIndex == sequence.resizeFrame)
-      {
-          // Real SDL3/OS size event; ordinary ImGui viewport sizing owns renderer.resize().
-          if(!SDL_SetWindowSize(m_window, sequence.resizeWidth, sequence.resizeHeight))
-              throw std::runtime_error("scripted SDL window resize failed");
-          LOGI("[ScriptedResize] frame=%llu logical_window=%dx%d", static_cast<unsigned long long>(frameIndex),
-               sequence.resizeWidth, sequence.resizeHeight);
-      }
-      applyScriptedReferenceMutation(frameIndex);
-      applyScriptedEmissiveMeshEvent(frameIndex);
-      ++frameIndex;
-      if(sequence.exitAfterDump && !sequence.dumpDir.empty() && frameIndex > sequence.dumpTo)
-          glfwSetWindowShouldClose(m_window, true);
-  }
-
   void runFrame()
   {
       // Keep the frame marker at the function boundary for optional native
@@ -1436,6 +1109,28 @@ private:
       {
         demo::profiling::ScopedCpuRange pollEventsRange("AppPreRecord.PollEvents");
         glfwPollEvents();
+      }
+      if(m_watchScene && m_pendingSceneReload.empty())
+      {
+        const auto source = reloadableScene();
+        if(source.empty())
+          m_sceneWatch.reset();
+        else if(m_sceneWatch.changed(source, m_editorController->session()->document().dependencies(),
+                                     std::chrono::steady_clock::now()))
+          m_pendingSceneReload = source;
+      }
+      if(!m_pendingSceneReload.empty())
+      {
+        auto path = std::move(m_pendingSceneReload);
+        m_pendingSceneReload.clear();
+        if(path == reloadableScene())
+        {
+          waitForRenderThreadIdle();
+          m_sceneWatch.reset();
+          handleDroppedScene(path, false);
+        }
+        else
+          reportEditorError("Scene changed before reload. Save edits and retry.");
       }
       // UI draw data may still reference the previous Flax debug descriptor until
       // the frame is submitted. Apply resource-rebuilding config changes only at
@@ -1507,8 +1202,14 @@ private:
       {
       demo::profiling::ScopedCpuRange appPreRecordRange("AppPreRecord");
 
-      framePhase = "ImGuiNewFrame";
+      const bool uiEnabled = !m_automationOptions.noUi;
+      const auto now = std::chrono::steady_clock::now();
+      const float elapsed = std::chrono::duration<float>(now - m_lastFrameTime).count();
+      m_lastFrameTime = now;
+      m_frameDelta = isAutomationEnabled() ? m_automationOptions.fixedDeltaSeconds : elapsed;
+      if(uiEnabled)
       {
+        framePhase = "ImGuiNewFrame";
         demo::profiling::ScopedCpuRange imguiNewFrameRange("AppPreRecord.ImGuiNewFrame");
         m_rendering.rendererUi->beginUiFrame();
         if(isAutomationEnabled())
@@ -1516,114 +1217,122 @@ private:
           ImGui::GetIO().DeltaTime = m_automationOptions.fixedDeltaSeconds;
         }
         framePhase = "ImGuiFrameBegin";
+        m_frameDelta = ImGui::GetIO().DeltaTime;
+        handlePerformanceHotkeys();
       }
-      handlePerformanceHotkeys();
       framePhase = "RuntimeProfiler";
       {
         demo::profiling::ScopedCpuRange runtimeProfilerRange("AppPreRecord.RuntimeProfiler");
-        if(!m_runtimeProfilerDisabled)
+        if(uiEnabled && !m_runtimeProfilerDisabled)
         {
           updateRuntimeProfiler();
         }
       }
 
-      ImGuiID mainDockspaceID = 0;
+      ImGuiViewport* editorMainViewport = nullptr;
+      ImVec2 editorViewportMin{}, editorViewportMax{};
       demo::editor::ui::LayoutState editorLayout{};
+      if(uiEnabled)
       {
-        demo::profiling::ScopedCpuRange dockspaceRange("AppPreRecord.ImGuiDockspace");
-        const ImGuiDockNodeFlags dockFlags = ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingInCentralNode;
-        ImGuiID dockID = mainDockspaceID = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), dockFlags);
-        if(m_editorVisualEnabled && !m_editorVisualDockReset)
+        ImGuiID mainDockspaceID = 0;
         {
-          ImGui::DockBuilderRemoveNodeChildNodes(dockID);
-          m_editorVisualDockReset = true;
-        }
-        ImGuiDockNode* rootDockNode = ImGui::DockBuilderGetNode(dockID);
-        if(rootDockNode != nullptr && !rootDockNode->IsSplitNode())
-        {
-          ImGuiID leftID = ImGui::DockBuilderSplitNode(dockID, ImGuiDir_Left, 0.2f, nullptr, &dockID);
-          editorLayout.sceneBrowserDockId = leftID;
-          ImGui::DockBuilderDockWindow("Settings", leftID);
-          ImGui::DockBuilderDockWindow("Scene Browser", leftID);
-          ImGuiID rightID = ImGui::DockBuilderSplitNode(dockID, ImGuiDir_Right, 0.28f, nullptr, &dockID);
-          editorLayout.inspectorDockId = rightID;
-          ImGui::DockBuilderDockWindow("Inspector", rightID);
-          if(ImGuiDockNode* centralNode = ImGui::DockBuilderGetNode(dockID))
+          demo::profiling::ScopedCpuRange dockspaceRange("AppPreRecord.ImGuiDockspace");
+          const ImGuiDockNodeFlags dockFlags = ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingInCentralNode;
+          ImGuiID dockID = mainDockspaceID = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), dockFlags);
+          if(m_editorVisualEnabled && !m_editorVisualDockReset)
           {
-            centralNode->LocalFlags |= ImGuiDockNodeFlags_NoTabBar;
+            ImGui::DockBuilderRemoveNodeChildNodes(dockID);
+            m_editorVisualDockReset = true;
           }
-          ImGui::DockBuilderFinish(mainDockspaceID);
+          ImGuiDockNode* rootDockNode = ImGui::DockBuilderGetNode(dockID);
+          if(rootDockNode != nullptr && !rootDockNode->IsSplitNode())
+          {
+            ImGuiID leftID = ImGui::DockBuilderSplitNode(dockID, ImGuiDir_Left, 0.2f, nullptr, &dockID);
+            editorLayout.sceneBrowserDockId = leftID;
+            ImGui::DockBuilderDockWindow("Settings", leftID);
+            ImGui::DockBuilderDockWindow("Scene Browser", leftID);
+            ImGuiID rightID = ImGui::DockBuilderSplitNode(dockID, ImGuiDir_Right, 0.28f, nullptr, &dockID);
+            editorLayout.inspectorDockId = rightID;
+            ImGui::DockBuilderDockWindow("Inspector", rightID);
+            if(ImGuiDockNode* centralNode = ImGui::DockBuilderGetNode(dockID))
+            {
+              centralNode->LocalFlags |= ImGuiDockNodeFlags_NoTabBar;
+            }
+            ImGui::DockBuilderFinish(mainDockspaceID);
+          }
         }
-      }
 
-      ImGuiViewport* editorMainViewport = ImGui::GetMainViewport();
-      ImVec2 editorViewportMin = editorMainViewport->WorkPos;
-      ImVec2 editorViewportMax(
-          editorMainViewport->WorkPos.x + editorMainViewport->WorkSize.x,
-          editorMainViewport->WorkPos.y + editorMainViewport->WorkSize.y);
-      if(const ImGuiDockNode* centralNode =
-             ImGui::DockBuilderGetCentralNode(mainDockspaceID);
-         centralNode != nullptr && centralNode->Size.x > 0.0f &&
-         centralNode->Size.y > 0.0f)
-      {
-        editorViewportMin = centralNode->Pos;
-        editorViewportMax = ImVec2(centralNode->Pos.x + centralNode->Size.x,
-                                   centralNode->Pos.y + centralNode->Size.y);
-      }
-      if(m_automationOptions.noUi)
-      {
-        editorViewportMin = ImVec2(0.0f, 0.0f);
-        editorViewportMax = ImGui::GetIO().DisplaySize;
-      }
-
-      if(m_editorController)
-      {
-        const ImGuiIO& io = ImGui::GetIO();
-        const ImVec2 mouse = io.MousePos;
-        // Dear ImGui uses (-FLT_MAX, -FLT_MAX) as its "no mouse" sentinel.
-        // Do not let that sentinel participate in hover/focus arbitration or
-        // turn a stale click edge into viewport ownership.
-        constexpr float imguiMousePosLimit =
-            0.5f * (std::numeric_limits<float>::max)();
-        const bool imguiMousePosValid =
-            ImGui::IsMousePosValid(&mouse) &&
-            std::isfinite(mouse.x) && std::isfinite(mouse.y) &&
-            std::abs(mouse.x) < imguiMousePosLimit &&
-            std::abs(mouse.y) < imguiMousePosLimit;
-        const bool insideCentralViewport =
-            imguiMousePosValid &&
-            mouse.x >= editorViewportMin.x && mouse.y >= editorViewportMin.y &&
-            mouse.x < editorViewportMax.x && mouse.y < editorViewportMax.y;
-        const bool popupActive =
-            ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-        const bool viewportHovered = insideCentralViewport &&
-                                     (m_editorVisualEnabled ||
-                                      !io.WantCaptureMouse) && !popupActive;
-        const bool pointerPressed =
-            imguiMousePosValid &&
-            (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
-             ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
-             ImGui::IsMouseClicked(ImGuiMouseButton_Middle));
-        if(!m_editorVisualEnabled &&
-           glfwGetWindowAttrib(m_window, GLFW_FOCUSED) != GLFW_TRUE)
+        editorMainViewport = ImGui::GetMainViewport();
+        editorViewportMin = editorMainViewport->WorkPos;
+        editorViewportMax = ImVec2(
+            editorMainViewport->WorkPos.x + editorMainViewport->WorkSize.x,
+            editorMainViewport->WorkPos.y + editorMainViewport->WorkSize.y);
+        if(const ImGuiDockNode* centralNode =
+               ImGui::DockBuilderGetCentralNode(mainDockspaceID);
+           centralNode != nullptr && centralNode->Size.x > 0.0f &&
+           centralNode->Size.y > 0.0f)
         {
-          m_editorViewportFocused = false;
+          editorViewportMin = centralNode->Pos;
+          editorViewportMax = ImVec2(centralNode->Pos.x + centralNode->Size.x,
+                                     centralNode->Pos.y + centralNode->Size.y);
         }
-        else if(pointerPressed)
+        if(m_editorController)
         {
-          m_editorViewportFocused = viewportHovered;
+          const ImGuiIO& io = ImGui::GetIO();
+          const ImVec2 mouse = io.MousePos;
+          // Dear ImGui uses (-FLT_MAX, -FLT_MAX) as its "no mouse" sentinel.
+          // Do not let that sentinel participate in hover/focus arbitration or
+          // turn a stale click edge into viewport ownership.
+          constexpr float imguiMousePosLimit =
+              0.5f * (std::numeric_limits<float>::max)();
+          const bool imguiMousePosValid =
+              ImGui::IsMousePosValid(&mouse) &&
+              std::isfinite(mouse.x) && std::isfinite(mouse.y) &&
+              std::abs(mouse.x) < imguiMousePosLimit &&
+              std::abs(mouse.y) < imguiMousePosLimit;
+          const bool insideCentralViewport =
+              imguiMousePosValid &&
+              mouse.x >= editorViewportMin.x && mouse.y >= editorViewportMin.y &&
+              mouse.x < editorViewportMax.x && mouse.y < editorViewportMax.y;
+          const bool popupActive =
+              ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+          const bool viewportHovered = insideCentralViewport &&
+                                       (m_editorVisualEnabled ||
+                                        !io.WantCaptureMouse) && !popupActive;
+          const bool pointerPressed =
+              imguiMousePosValid &&
+              (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+               ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+               ImGui::IsMouseClicked(ImGuiMouseButton_Middle));
+          if(!m_editorVisualEnabled &&
+             glfwGetWindowAttrib(m_window, GLFW_FOCUSED) != GLFW_TRUE)
+          {
+            m_editorViewportFocused = false;
+          }
+          else if(pointerPressed)
+          {
+            m_editorViewportFocused = viewportHovered;
+          }
+          m_editorController->setViewportInteraction(
+              viewportHovered, m_editorViewportFocused);
         }
-        m_editorController->setViewportInteraction(
-            viewportHovered, m_editorViewportFocused);
-      }
 
+      }
+      else
+      {
+        int width = 0, height = 0;
+        glfwGetFramebufferSize(m_window, &width, &height);
+        if(width > 0 && height > 0)
+          m_windowSize = {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
+        editorViewportMax = ImVec2(static_cast<float>(m_windowSize.width), static_cast<float>(m_windowSize.height));
+      }
       if(m_editorController)
       {
         const auto animationTick = isEditorTransactionEnabled()
             ? demo::editor::ui::RuntimeActionResult{true,
                 demo::editor::ui::ProjectionRefresh::none, {}}
             : m_editorController->updateAnimation(
-                static_cast<double>(std::max(ImGui::GetIO().DeltaTime, 0.0f)));
+                static_cast<double>(std::max(m_frameDelta, 0.0f)));
         if(!animationTick.accepted && !animationTick.error.empty())
         {
           reportEditorError(animationTick.error);
@@ -1637,12 +1346,12 @@ private:
       // Camera navigation must settle before the desktop adapter captures its
       // generation-bound view, depth, and inverse view-projection snapshot.
       updateCameraInput();
-      if(m_editorController)
+      if(uiEnabled && m_editorController)
       {
         updateEditorViewportRuntime(editorViewportMin, editorViewportMax);
       }
 
-      if(m_editorController)
+      if(uiEnabled && m_editorController)
       {
         demo::profiling::ScopedCpuRange editorUiRange("AppPreRecord.SceneEditorUI");
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
@@ -1688,7 +1397,7 @@ private:
       glm::vec4 viewportImageRect{0.0f};
       {
         demo::profiling::ScopedCpuRange viewportPanelRange("AppPreRecord.FullWindowViewport");
-        const demo::rhi::Extent2D requestedViewportSize{
+        const auto requestedViewportSize = !uiEnabled ? m_windowSize : demo::rhi::Extent2D{
           m_editorViewportMetrics.colorAttachment.width,
           m_editorViewportMetrics.colorAttachment.height
         };
@@ -1711,711 +1420,565 @@ private:
                                       viewportImageMin.y,
                                       viewportImageMax.x - viewportImageMin.x,
                                       viewportImageMax.y - viewportImageMin.y);
-        const demo::TextureHandle viewportTexture =
-            m_rendering.rendererUi->getViewportTextureHandle();
-        const ImTextureID viewportTextureId =
-            m_rendering.rendererUi->getViewportTextureID(viewportTexture);
-        m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
-        applyAutomationPTDebugMode();
-        m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
-        if(m_showPTDebugWindow && m_rendering.referenceControl->getPTDebugQuadTextureId() != 0u)
+        if(uiEnabled)
         {
-          drawPTDebugSplitViewport(ImGui::GetBackgroundDrawList(editorMainViewport),
-                                   viewportImageMin, viewportImageMax, viewportTextureId);
-        }
-        else if(viewportTextureId != ImTextureID{})
-        {
-          ImGui::GetBackgroundDrawList(editorMainViewport)->AddImage(
-              viewportTextureId, viewportImageMin, viewportImageMax);
-        }
-        if(m_observerCameraActive)
-        {
-          drawObserverCameraFrustumOverlay(ImGui::GetBackgroundDrawList(editorMainViewport),
-                                           viewportImageMin, viewportImageMax);
-        }
-        // The CPU-owned viewport runtime is the single presentation bridge for
-        // the Grid/Gizmo packet. Draw it after the scene image and before any
-        // unrelated debug overlays so the captured client pixels prove the
-        // same snapshot that the RHI overlay pass consumed.
-        auto *visualViewportRuntime = m_editorViewportRuntime.get();
-        if(visualViewportRuntime != nullptr && !m_editorVisualEnabled &&
-           !m_rendering.scenePicking->editorOverlayAvailable())
-        {
-          visualViewportRuntime->drawImGuiOverlay(
-              ImGui::GetBackgroundDrawList(editorMainViewport));
-        }
-        drawFlaxDebugViewportOverlay(viewportImageMin, viewportImageMax);
-      }
-      if(ImGui::Begin("Settings"))
-      {
-        demo::profiling::ScopedCpuRange settingsPanelRange("AppPreRecord.SettingsPanel");
-        // Camera coordinates display
-        ImGui::Separator();
-        ImGui::Text("Camera Position:");
-        const glm::vec3& camPos = m_cameraUniforms.cameraPosition;
-        ImGui::Text("  X: %.2f", camPos.x);
-        ImGui::Text("  Y: %.2f", camPos.y);
-        ImGui::Text("  Z: %.2f", camPos.z);
-
-        ImGui::Separator();
-        if(m_editorController)
-        {
-          const demo::editor::ui::FrameModel editorFrame =
-              m_editorController->buildFrameModel(editorLayout);
-          m_editorController->ui().renderMultipleScenesSettings(
-              editorFrame, *m_editorController);
-        }
-
-        ImGui::Separator();
-        ImGui::Text("Directional Light");
-        ImGui::Checkbox("Test Directional Light", &m_enableTestDirectionalLight);
-        if(m_enableTestDirectionalLight)
-        {
-          bool lightDirectionChanged = ImGui::DragFloat3("Direction", &m_lightSettings.direction.x, 0.01f, -1.0f, 1.0f, "%.3f");
-          if(ImGui::Button("Reset Travel Direction"))
-          {
-            m_lightSettings.direction = glm::normalize(glm::vec3(0.27f, -0.9f, -0.3f));
-          }
-          if(lightDirectionChanged)
-          {
-            if(glm::length(m_lightSettings.direction) < 0.001f)
-            {
-              m_lightSettings.direction = glm::normalize(glm::vec3(0.6, -0.5, -0.6));
-            }
-            else
-            {
-              m_lightSettings.direction = glm::normalize(m_lightSettings.direction);
-            }
-          }
-          ImGui::Text("Travel Dir: %.3f, %.3f, %.3f",
-                      m_lightSettings.direction.x,
-                      m_lightSettings.direction.y,
-                      m_lightSettings.direction.z);
-          ImGui::ColorEdit3("Test Color", &m_testDirectionalLightColor.x);
-          ImGui::SliderFloat("Test Intensity", &m_testDirectionalLightIntensity, 0.0f, 20.0f, "%.2f");
-        }
-        ImGui::Checkbox("IBL", &m_debugOptions.enableIBL);
-        if(m_debugOptions.enableIBL)
-        {
-          ImGui::SliderFloat("IBL Intensity", &m_debugOptions.iblIntensity, 0.0f, 2.0f, "%.2f");
-          const char* iblDebugModes[] = {"Off", "Diffuse", "Specular", "Fallback", "Environment"};
-          ImGui::Combo("IBL Debug", &m_debugOptions.iblDebugMode, iblDebugModes, IM_ARRAYSIZE(iblDebugModes));
-        }
-        ImGui::Separator();
-        ImGui::Text("Global Illumination");
-        {
-          // Feature 002 T036: IntroSample-style GI / Hybrid Step / Reference PT / Telemetry / Debug UI.
-          demo::DDGIConfig giConfig = m_rendering.giDebug->getDDGIConfig();
-          demo::IntroHybridUIContext uiCtx{};
-          uiCtx.rayTracingAvailable = m_rendering.giDebug->supportsRayQueryInCompute();
-          uiCtx.referenceAvailable = m_rendering.referenceControl->isIntroReferenceAvailable();
-          uiCtx.currentSchedule = m_rendering.referenceControl->getIntroSchedule();
-          uiCtx.referenceState = m_rendering.referenceControl->getIntroReferenceState();
-          uiCtx.telemetry = m_rendering.telemetry->getHybridTelemetrySnapshot();
-          uiCtx.observerCameraActive = m_observerCameraActive;
-          uiCtx.drawAdvancedRTGIControls = [this](demo::DDGIConfig& cfg, bool& changed)
-          {
-            drawRTGIConfigUI(cfg, changed);
-          };
-
-          demo::IntroHybridUIActions uiActions{};
-          demo::drawIntroHybridUI(uiCtx, giConfig, m_ptDebugQuadConfig, m_showPTDebugWindow,
-                                  m_ptDebugCenterScale, uiActions);
-          if(uiActions.toggleObserverCamera)
-          {
-            toggleObserverCamera();
-          }
-          if(uiActions.snapMainCameraToObserver)
-          {
-            snapMainCameraToObserver();
-          }
-          if(uiActions.scheduleChanged)
-          {
-            demo::IntroScheduleInputs introInputs{};
-            introInputs.mode = uiActions.requestedMode;
-            introInputs.step = uiActions.requestedStep;
-            introInputs.rayTracingAvailable = uiCtx.rayTracingAvailable;
-            introInputs.desktopTarget = true;
-            m_pendingIntroSchedule.defer(demo::introBuildSchedule(introInputs));
-          }
-          if(uiActions.ddgiConfigChanged)
-          {
-            m_pendingDDGIConfig.defer(giConfig);
-          }
-          if(uiActions.referenceTargetSamplesChanged)
-          {
-            m_rendering.referenceControl->setIntroReferenceTargetSamples(uiActions.newReferenceTargetSamples);
-          }
-          if(uiActions.referenceMaxBouncesChanged)
-          {
-            m_rendering.referenceControl->setIntroReferenceMaxBounces(uiActions.newReferenceMaxBounces);
-          }
-          if(uiActions.restartReferenceAccumulation)
-          {
-            m_rendering.referenceControl->resetIntroReferenceAccumulation();
-          }
+          const demo::TextureHandle viewportTexture =
+              m_rendering.rendererUi->getViewportTextureHandle();
+          const ImTextureID viewportTextureId =
+              m_rendering.rendererUi->getViewportTextureID(viewportTexture);
           m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
           applyAutomationPTDebugMode();
           m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
+          if(m_showPTDebugWindow && m_rendering.referenceControl->getPTDebugQuadTextureId() != 0u)
+          {
+            drawPTDebugSplitViewport(ImGui::GetBackgroundDrawList(editorMainViewport),
+                                     viewportImageMin, viewportImageMax, viewportTextureId);
+          }
+          else if(viewportTextureId != ImTextureID{})
+          {
+            ImGui::GetBackgroundDrawList(editorMainViewport)->AddImage(
+                viewportTextureId, viewportImageMin, viewportImageMax);
+          }
+          if(m_observerCameraActive)
+          {
+            drawObserverCameraFrustumOverlay(ImGui::GetBackgroundDrawList(editorMainViewport),
+                                             viewportImageMin, viewportImageMax);
+          }
+          // The CPU-owned viewport runtime is the single presentation bridge for
+          // the Grid/Gizmo packet. Draw it after the scene image and before any
+          // unrelated debug overlays so the captured client pixels prove the
+          // same snapshot that the RHI overlay pass consumed.
+          auto *visualViewportRuntime = m_editorViewportRuntime.get();
+          if(visualViewportRuntime != nullptr && !m_editorVisualEnabled &&
+             !m_rendering.scenePicking->editorOverlayAvailable())
+          {
+            visualViewportRuntime->drawImGuiOverlay(
+                ImGui::GetBackgroundDrawList(editorMainViewport));
+          }
+          drawFlaxDebugViewportOverlay(viewportImageMin, viewportImageMax);
         }
-        ImGui::Separator();
-        ImGui::SliderFloat("Shadow Distance", &m_lightSettings.shadowDistance, 10.0f, 250.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Shadow Strength", &m_lightSettings.shadowStrength, 0.0f, 1.0f);
-        ImGui::SliderFloat("Normal Bias", &m_lightSettings.normalBias, 0.0001f, 0.02f, "%.4f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Depth Bias", &m_lightSettings.depthBias, 0.0001f, 0.02f, "%.4f", ImGuiSliderFlags_Logarithmic);
-        ImGui::Separator();
-        ImGui::Text("Debug Overlay");
-        ImGui::Checkbox("Enable Debug Pass", &m_debugOptions.enabled);
-        if(ImGui::TreeNode("Scene Overlays"))
+      }
+      if(uiEnabled)
+      {
+        if(ImGui::Begin("Settings"))
         {
-          ImGui::Checkbox("Scene Bounds", &m_debugOptions.showSceneBounds);
-          ImGui::Checkbox("View Frustum", &m_debugOptions.showViewFrustum);
-          ImGui::Checkbox("Viewport Axis", &m_debugOptions.showViewportAxis);
-          ImGui::TreePop();
-        }
-        if(ImGui::TreeNode("Light Overlays"))
-        {
-          ImGui::Checkbox("Shadow Frustum", &m_debugOptions.showShadowFrustum);
-          ImGui::Checkbox("Light Travel Direction", &m_debugOptions.showLightDirection);
-          ImGui::Checkbox("glTF Local Lights", &m_debugOptions.enablePointLights);
-          ImGui::Checkbox("128 Test Point Lights (Stress)", &m_debugOptions.enableTestPointLights);
-          if(m_debugOptions.enableTestPointLights)
-          {
-            ImGui::SameLine();
-            ImGui::Checkbox("Freeze", &m_debugOptions.freezeTestPointLights);
-          }
-          ImGui::Checkbox("Local Light Overlay", &m_debugOptions.showPointLights);
-          ImGui::Checkbox("Coarse Cull Heatmap", &m_debugOptions.showLightCoarseCullingHeatmap);
-          ImGui::Checkbox("Clustered Lighting", &m_debugOptions.enableClusteredLighting);
-          ImGui::Checkbox("Cluster Heatmap", &m_debugOptions.showClusteredLightingHeatmap);
-          ImGui::Checkbox("Cluster Overflow", &m_debugOptions.showClusteredLightingOverflow);
-          ImGui::Checkbox("Ambient Occlusion", &m_debugOptions.enableAO);
-          if(m_debugOptions.enableAO)
-          {
-            ImGui::SliderFloat("AO Radius", &m_debugOptions.aoRadius, 2.0f, 32.0f, "%.1f");
-            ImGui::SliderFloat("AO Intensity", &m_debugOptions.aoIntensity, 0.0f, 2.0f, "%.2f");
-          }
-          ImGui::Checkbox("SSR", &m_debugOptions.enableSSR);
-          if(m_debugOptions.enableSSR)
-          {
-            ImGui::SliderInt("SSR Max Steps", &m_debugOptions.ssrMaxSteps, 8, 64);
-            ImGui::SliderFloat("SSR Thickness", &m_debugOptions.ssrThickness, 0.005f, 0.12f, "%.3f");
-          }
-          ImGui::Checkbox("Shadow Atlas", &m_debugOptions.enableShadowAtlas);
-          ImGui::TreePop();
-        }
-        if(ImGui::TreeNode("Culling Overlays"))
-        {
-          ImGui::Checkbox("GPU Culling Overlay", &m_debugOptions.showGPUCullingOverlay);
-          ImGui::Checkbox("Cull Distance", &m_debugOptions.showCullDistance);
-          if(m_debugOptions.showCullDistance)
-          {
-            ImGui::SliderFloat("Cull Radius", &m_debugOptions.cullDistance, 1.0f, 80.0f);
-          }
-          ImGui::TreePop();
-        }
-        ImGui::Separator();
-        ImGui::Text("Post Process");
-        ImGui::Checkbox("Post Effects", &m_debugOptions.enablePostProcessing);
-        ImGui::SliderFloat("AgX Highlight Compression",
-                           &m_debugOptions.agxHighlightCompression, 0.0f, 0.4f, "%.2f");
-        ImGui::SliderFloat("AgX Shadow Compression",
-                           &m_debugOptions.agxShadowCompression, 0.0f, 0.8f, "%.2f");
-        if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Exposure"))
-        {
-          ImGui::Checkbox("Adaptive", &m_debugOptions.enableAdaptiveExposure);
-          ImGui::SliderFloat("Fixed", &m_debugOptions.postExposure, 0.1f, 4.0f, "%.2f");
-          if(m_debugOptions.enableAdaptiveExposure)
-          {
-            ImGui::SliderFloat("Target Luma", &m_debugOptions.exposureTargetLuminance, 0.03f, 0.8f, "%.2f");
-            ImGui::SliderFloat("Auto Min", &m_debugOptions.minAutoExposure, 0.05f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Auto Max", &m_debugOptions.maxAutoExposure, 1.0f, 8.0f, "%.2f");
-          }
-          ImGui::TreePop();
-        }
-        if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Temporal"))
-        {
-          ImGui::Checkbox("TAA", &m_debugOptions.enableTAA);
-          ImGui::Checkbox("Show Velocity", &m_debugOptions.showVelocity);
-          if(m_debugOptions.enableTAA)
-          {
-            ImGui::SliderFloat("Jitter Scale", &m_debugOptions.taaJitterScale, 0.0f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Blend Weight", &m_debugOptions.taaBlendWeight, 0.0f, 0.98f, "%.2f");
-            ImGui::Checkbox("Filter Input (Lanczos)", &m_debugOptions.taaFilterInput);
-            ImGui::Checkbox("Variance Clip Box", &m_debugOptions.taaVarianceClip);
-            ImGui::Checkbox("Prevent Flicker (Lottes)", &m_debugOptions.taaPreventFlicker);
-            ImGui::Checkbox("Catmull-Rom History", &m_debugOptions.taaCatmullRom);
-          }
-          ImGui::SliderFloat("Render Scale", &m_debugOptions.renderScale, 0.5f, 1.0f, "%.2f");
-          const char* upscaleModes[] = {"Off", "TAA", "Spatial", "MetalFX"};
-          if(ImGui::Combo("Upscaling Mode", &m_debugOptions.upscalingMode, upscaleModes, IM_ARRAYSIZE(upscaleModes)))
-          {
-            m_debugOptions.enableTAA = (m_debugOptions.upscalingMode == 1);
-          }
-          ImGui::Checkbox("Frame Generation (MetalFX)", &m_debugOptions.frameGeneration);
-          ImGui::TextDisabled("Hotkeys: F1 FG | F2 mode | F3/F4 scale | F5/F6 bloom int | F7/F8 bloom thresh | F11 fullscreen");
-          ImGui::TreePop();
-        }
-        if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Bloom"))
-        {
-          ImGui::Checkbox("Enable", &m_debugOptions.enableBloom);
-          if(m_debugOptions.enableBloom)
-          {
-            ImGui::SliderFloat("Intensity", &m_debugOptions.bloomIntensity, 0.0f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Threshold", &m_debugOptions.bloomThreshold, 0.0f, 8.0f, "%.2f");
-          }
-          ImGui::TreePop();
-        }
-        if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Color Grading"))
-        {
-          ImGui::Checkbox("Enable", &m_debugOptions.enableColorGrading);
-          if(m_debugOptions.enableColorGrading)
-          {
-            ImGui::SliderFloat("Saturation", &m_debugOptions.colorSaturation, 0.0f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Contrast", &m_debugOptions.colorContrast, 0.5f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Gamma", &m_debugOptions.colorGamma, 0.5f, 2.5f, "%.2f");
-            ImGui::SliderFloat("LUT Strength", &m_debugOptions.colorLutStrength, 0.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Vignette", &m_debugOptions.vignetteIntensity, 0.0f, 1.0f, "%.2f");
-          }
-          ImGui::TreePop();
-        }
-        if(m_debugOptions.enablePostProcessing && ImGui::TreeNode("Lens"))
-        {
-          ImGui::Checkbox("Enable", &m_debugOptions.enableLensEffects);
-          if(m_debugOptions.enableLensEffects)
-          {
-            ImGui::SliderFloat("Dirt", &m_debugOptions.lensDirtIntensity, 0.0f, 1.0f, "%.2f");
-          }
-          ImGui::TreePop();
-        }
-        if(m_debugOptions.maxAutoExposure < m_debugOptions.minAutoExposure)
-        {
-          m_debugOptions.maxAutoExposure = m_debugOptions.minAutoExposure;
-        }
+          demo::profiling::ScopedCpuRange settingsPanelRange("AppPreRecord.SettingsPanel");
+          // Camera coordinates display
+          ImGui::Separator();
+          ImGui::Text("Camera Position:");
+          const glm::vec3& camPos = m_cameraUniforms.cameraPosition;
+          ImGui::Text("  X: %.2f", camPos.x);
+          ImGui::Text("  Y: %.2f", camPos.y);
+          ImGui::Text("  Z: %.2f", camPos.z);
 
-        // CSM Shadow debug panel
-        {
-          demo::profiling::ScopedCpuRange csmDebugPanelRange("AppPreRecord.CSMDebugPanel");
-          drawCSMDebugPanel();
-        }
+          ImGui::Separator();
+          if(m_editorController)
+          {
+            const demo::editor::ui::FrameModel editorFrame =
+                m_editorController->buildFrameModel(editorLayout);
+            m_editorController->ui().renderMultipleScenesSettings(
+                editorFrame, *m_editorController);
+          }
 
-        ImGui::Separator();
-        ImGui::Text("GPU Culling");
-        const shaderio::GPUCullStats& gpuCullStats = m_rendering.telemetry->getLastGPUCullingStats();
-        const uint32_t totalCullEvaluated = gpuCullStats.totalCount > 0 ? gpuCullStats.totalCount : 1u;
-        if(ImGui::TreeNode("Controls"))
-        {
-          ImGui::Checkbox("Frustum Culling", &m_debugOptions.enableGPUFrustumCulling);
-          ImGui::Checkbox("Hi-Z Occlusion Culling", &m_debugOptions.enableGPUOcclusionCulling);
-          ImGui::Checkbox("Meshlet Hi-Z Occlusion", &m_debugOptions.enableGPUMeshletOcclusionCulling);
-          ImGui::Checkbox("Meshlet Cone Culling", &m_debugOptions.enableGPUMeshletConeCulling);
-          ImGui::TreePop();
-        }
-        if(ImGui::TreeNode("Stats"))
-        {
-          if(!m_rendering.telemetry->isGPUCullingStatsValid())
+          ImGui::Separator();
+          ImGui::Text("Directional Light");
+          ImGui::Checkbox("Test Directional Light", &m_enableTestDirectionalLight);
+          if(m_enableTestDirectionalLight)
           {
-            ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "No data yet (staging readback pending)");
-          }
-          else
-          {
-            ImGui::Text("Visible: %u", gpuCullStats.visibleCount);
-            ImGui::Text("Opaque Visible: %u / %u", gpuCullStats.opaqueVisibleCount, gpuCullStats.opaqueCount);
-            ImGui::Text("Transparent Visible: %u / %u", gpuCullStats.transparentVisibleCount, gpuCullStats.transparentCount);
-            ImGui::Text("Frustum Culled: %u", gpuCullStats.frustumCulledCount);
-            ImGui::Text("Occlusion Culled: %u", gpuCullStats.occlusionCulledCount);
-            ImGui::Text("Hi-Z Candidates: %u", gpuCullStats.hizCandidateCount);
-            ImGui::Text("Hi-Z Tested: %u", gpuCullStats.hizTestedCount);
-            ImGui::Text("Hi-Z Skipped Large: %u", gpuCullStats.hizRejectedLargeCount);
-            ImGui::Text("Hi-Z Skipped Near: %u", gpuCullStats.hizRejectedNearCount);
-            ImGui::Text("Hi-Z Skipped Offscreen: %u", gpuCullStats.hizRejectedOffscreenCount);
-            ImGui::Text("Meshlet Cone Culled: %u", gpuCullStats.meshletConeCulledCount);
-            ImGui::Text("Total: %u", gpuCullStats.totalCount);
-            ImGui::Text("Visible Ratio: %.1f%%",
-                        100.0f * static_cast<float>(gpuCullStats.visibleCount)
-                            / static_cast<float>(totalCullEvaluated));
-          }
-          ImGui::TreePop();
-        }
-
-        // Swapchain diagnostics
-        ImGui::Separator();
-        ImGui::Text("Renderer Backend: %s", m_rendering.telemetry->getBackendName());
-        {
-          demo::profiling::ScopedCpuRange runtimeProfilerPanelRange("AppPreRecord.RuntimeProfilerPanel");
-          drawRuntimeProfilerPanel();
-        }
-        if(m_rendering.telemetry != nullptr)
-        {
-          const demo::GPUDrivenRuntimeStats gpuDrivenStats = m_rendering.telemetry->getGPUDrivenRuntimeStats();
-          const char* authorityName = "None";
-          switch(gpuDrivenStats.authority)
-          {
-            case demo::GPUDrivenSceneAuthority::persistentCullObjects:
-              authorityName = "Persistent Cull Objects";
-              break;
-            case demo::GPUDrivenSceneAuthority::futureSceneObjects:
-              authorityName = "GPU Scene Objects";
-              break;
-            default:
-              break;
-          }
-          const char* indirectSourceName = "None";
-          switch(gpuDrivenStats.indirectSource)
-          {
-            case demo::GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect:
-              indirectSourceName = "GPUCullingPass Opaque Indirect";
-              break;
-            default:
-              break;
-          }
-          const auto& totals = gpuDrivenStats.logicalScene;
-          ImGui::Text("Scene: %u instances, %u meshes, %llu triangles, %u materials",
-                      totals.instances, totals.meshes, static_cast<unsigned long long>(totals.triangles), totals.materials);
-          ImGui::Text("Persistent Objects: %u", gpuDrivenStats.objectCount);
-          ImGui::Text("GPU Path: %s",
-                      m_rendering.telemetry->isExperimentalMeshletPathEnabled() ? "Experimental Meshlet" : "Object-Level Shipping");
-          ImGui::Text("Scene Authority: %s", authorityName);
-          ImGui::Text("Indirect Source: %s", indirectSourceName);
-          if(m_rendering.telemetry->isGPUCullingStatsValid())
-          {
-            ImGui::Text("Indirect Draws: %u", gpuDrivenStats.indirectDrawCount);
-          }
-          else
-          {
-            ImGui::Text("Indirect Draws: No data");
-          }
-          ImGui::Text("Indirect Stride: %u", gpuDrivenStats.indirectCommandStride);
-          ImGui::Text("Persistent Cull Objects: %s", gpuDrivenStats.usesPersistentCullObjects ? "Yes" : "No");
-          ImGui::Text("Render Chain Ownership: %s", gpuDrivenStats.ownsFullRenderChain ? "GPU-Driven Full Chain" : "Hybrid");
-          ImGui::Text("Hi-Z Ownership: %s", gpuDrivenStats.ownsHiZVisibilityChain ? "GPU-Driven" : "Bridged");
-          ImGui::Text("Hi-Z Generation: %llu", static_cast<unsigned long long>(gpuDrivenStats.hiZGeneration));
-          const char* visibilityOwnershipLabel = "CPU Bootstrap";
-          switch(gpuDrivenStats.visibilityOwnership)
-          {
-            case demo::GPUDrivenVisibilityOwnership::gpuSortCpuFeedback:
-              visibilityOwnershipLabel = "GPU Sort + CPU Feedback";
-              break;
-            case demo::GPUDrivenVisibilityOwnership::gpuOwned:
-              visibilityOwnershipLabel = "GPU-Owned";
-              break;
-            case demo::GPUDrivenVisibilityOwnership::cpuBootstrap:
-            default:
-              visibilityOwnershipLabel = "CPU Bootstrap";
-              break;
-          }
-          ImGui::Text("Visibility Ownership: %s", visibilityOwnershipLabel);
-          const auto ownershipLabel = [](demo::GPUDrivenOwnershipState ownership) -> const char* {
-            switch(ownership)
+            bool lightDirectionChanged = ImGui::DragFloat3("Direction", &m_lightSettings.direction.x, 0.01f, -1.0f, 1.0f, "%.3f");
+            if(ImGui::Button("Reset Travel Direction"))
             {
-              case demo::GPUDrivenOwnershipState::gpuOwned:
-                return "GPU-Owned";
-              case demo::GPUDrivenOwnershipState::bridged:
-                return "Bridged";
-              case demo::GPUDrivenOwnershipState::legacy:
-                return "Legacy";
-              case demo::GPUDrivenOwnershipState::disabled:
-              default:
-                return "Disabled";
+              m_lightSettings.direction = glm::normalize(glm::vec3(0.27f, -0.9f, -0.3f));
             }
-          };
-          ImGui::Text("Resource Ownership");
-          ImGui::Text("  Attachments: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.sceneAttachments));
-          ImGui::Text("  Depth Pyramid: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.depthPyramid));
-          ImGui::Text("  Visibility: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.visibility));
-          ImGui::Text("  Lighting: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.lightingResources));
-          ImGui::Text("  Shadows: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.shadowResources));
-          ImGui::Text("  Materials: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.materialDescriptors));
-          if(ImGui::TreeNode("GPU Pass Ownership"))
-          {
-            for(const demo::GPUDrivenPassDiagnostic& passDiagnostic : gpuDrivenStats.passDiagnostics)
+            if(lightDirectionChanged)
             {
-              ImGui::Text("%s: %s", passDiagnostic.name.c_str(), ownershipLabel(passDiagnostic.ownership));
-              if(!passDiagnostic.note.empty())
+              if(glm::length(m_lightSettings.direction) < 0.001f)
               {
-                ImGui::TextWrapped("  %s", passDiagnostic.note.c_str());
+                m_lightSettings.direction = glm::normalize(glm::vec3(0.6, -0.5, -0.6));
+              }
+              else
+              {
+                m_lightSettings.direction = glm::normalize(m_lightSettings.direction);
               }
             }
-            ImGui::TreePop();
+            ImGui::Text("Travel Dir: %.3f, %.3f, %.3f",
+                        m_lightSettings.direction.x,
+                        m_lightSettings.direction.y,
+                        m_lightSettings.direction.z);
+            ImGui::ColorEdit3("Test Color", &m_testDirectionalLightColor.x);
+            ImGui::SliderFloat("Test Intensity", &m_testDirectionalLightIntensity, 0.0f, 20.0f, "%.2f");
           }
-          if(ImGui::TreeNode("Visibility Diagnostics"))
+          ImGui::Checkbox("IBL", &m_debugOptions.enableIBL);
+          if(m_debugOptions.enableIBL)
           {
-            const demo::GPUDrivenVisibilityDiagnostics& visibilityDiagnostics = gpuDrivenStats.visibilityDiagnostics;
-            ImGui::Text("Safe Objects: %u", visibilityDiagnostics.safeObjectCount);
-            ImGui::Text("Current GPU Objects: %u", visibilityDiagnostics.currentGPUCullingObjectCount);
-            ImGui::Text("Previous GPU Objects: %u", visibilityDiagnostics.previousGPUCullingObjectCount);
-            ImGui::Text("Sort Inputs: %u / padded %u",
-                        visibilityDiagnostics.sortInputCount,
-                        visibilityDiagnostics.sortPaddedCount);
-            ImGui::Text("Capacities O/A/T: %u / %u / %u",
-                        visibilityDiagnostics.opaqueCapacity,
-                        visibilityDiagnostics.alphaCapacity,
-                        visibilityDiagnostics.transparentCapacity);
-            ImGui::Text("Same-Frame O/A/T: %u / %u / %u",
-                        visibilityDiagnostics.sameFrameOpaqueCapacity,
-                        visibilityDiagnostics.sameFrameAlphaCapacity,
-                        visibilityDiagnostics.sameFrameTransparentCapacity);
-            ImGui::Text("Depth Previous Indirect: %s",
-                        visibilityDiagnostics.depthUsesPreviousFrameIndirect ? "Yes" : "No");
-            ImGui::Text("Depth Sorted Bootstrap: %s",
-                        visibilityDiagnostics.depthUsesSortedBootstrap ? "Yes" : "No");
-            ImGui::Text("GBuffer Opaque/Alpha Patch: %s",
-                        visibilityDiagnostics.gbufferOpaqueAlphaPatchDispatched ? "Yes" : "No");
-            ImGui::Text("Transparent Patch: %s",
-                        visibilityDiagnostics.transparentPatchDispatched ? "Yes" : "No");
-            ImGui::Text("Transparent CPU Seed: %s",
-                        visibilityDiagnostics.transparentOrderingCpuSeeded ? "Yes" : "No");
-            ImGui::Text("Material Keys CPU Seed: %s",
-                        visibilityDiagnostics.materialSortKeysCpuSeeded ? "Yes" : "No");
-            ImGui::Text("Mobile Transparent Limit: %u%s",
-                        visibilityDiagnostics.maxMobileTransparentDraws,
-                        visibilityDiagnostics.transparentCapacityOverflow ? " (overflow)" : "");
-            ImGui::TreePop();
+            ImGui::SliderFloat("IBL Intensity", &m_debugOptions.iblIntensity, 0.0f, 2.0f, "%.2f");
+            const char* iblDebugModes[] = {"Off", "Diffuse", "Specular", "Fallback", "Environment"};
+            ImGui::Combo("IBL Debug", &m_debugOptions.iblDebugMode, iblDebugModes, IM_ARRAYSIZE(iblDebugModes));
           }
-          if(ImGui::TreeNode("Hi-Z Diagnostics"))
+          ImGui::Separator();
+          const auto& support = m_rendering.renderer->support();
+          if(support.type == demo::RendererType::legacyGpuDriven || support.rtgi || support.reference)
           {
-            const demo::GPUDrivenHiZDiagnostics& hiZDiagnostics = gpuDrivenStats.hiZDiagnostics;
-            const double estimatedMiB =
-                static_cast<double>(hiZDiagnostics.estimatedMemoryBytes) / (1024.0 * 1024.0);
-            ImGui::Text("Valid: %s", hiZDiagnostics.valid ? "Yes" : "No");
-            ImGui::Text("Bound For GPU Culling: %s", hiZDiagnostics.boundForGpuCulling ? "Yes" : "No");
-            ImGui::Text("Source: %u x %u", hiZDiagnostics.sourceWidth, hiZDiagnostics.sourceHeight);
-            ImGui::Text("Pyramid: %u x %u", hiZDiagnostics.pyramidWidth, hiZDiagnostics.pyramidHeight);
-            ImGui::Text("Mips: %u / full %u", hiZDiagnostics.mipCount, hiZDiagnostics.fullMipCount);
-            ImGui::Text("Policy: /%u, max mips %u, min mip %u",
-                        hiZDiagnostics.policyDownsampleDivisor,
-                        hiZDiagnostics.policyMaxMipCount,
-                        hiZDiagnostics.policyMinMipSize);
-            ImGui::Text("Estimated Memory: %.2f MiB", estimatedMiB);
-            ImGui::Text("Generation: %llu", static_cast<unsigned long long>(hiZDiagnostics.generation));
-            ImGui::Text("Controls F/O/MO/MC: %s / %s / %s / %s",
-                        hiZDiagnostics.frustumCullingEnabled ? "On" : "Off",
-                        hiZDiagnostics.occlusionCullingEnabled ? "On" : "Off",
-                        hiZDiagnostics.meshletOcclusionEnabled ? "On" : "Off",
-                        hiZDiagnostics.meshletConeCullingEnabled ? "On" : "Off");
-            ImGui::Text("Depth Epsilon: %.4f", hiZDiagnostics.depthEpsilon);
-            ImGui::Text("Radius Scale/Bias: %.2f / %.2f",
-                        hiZDiagnostics.conservativeRadiusScale,
-                        hiZDiagnostics.conservativeRadiusBias);
-            ImGui::Text("Near Epsilon: %.5f", hiZDiagnostics.nearRejectEpsilon);
-            ImGui::Text("Large Footprint Skip: %.1f px", hiZDiagnostics.largeObjectFootprintThreshold);
-            ImGui::Text("Camera Delta: %.2f / %.2f",
-                        hiZDiagnostics.cameraDeltaDistance,
-                        hiZDiagnostics.fastCameraFallbackDistance);
-            ImGui::Text("Fast Camera Fallback: %s",
-                        hiZDiagnostics.fastCameraFallbackTriggered ? "Triggered" : "Idle");
-            ImGui::TreePop();
-          }
-          if(ImGui::TreeNode("Post Process Diagnostics"))
-          {
-            const demo::GPUDrivenPostProcessDiagnostics& postDiagnostics =
-                gpuDrivenStats.postProcessDiagnostics;
-            const double outputMiB =
-                static_cast<double>(postDiagnostics.outputMemoryBytes) / (1024.0 * 1024.0);
-            const double hdrMiB =
-                static_cast<double>(postDiagnostics.recommendedHdrMemoryBytes) / (1024.0 * 1024.0);
-            const double bloomMiB =
-                static_cast<double>(postDiagnostics.bloomHalfQuarterMemoryBytes) / (1024.0 * 1024.0);
-            ImGui::Text("Output: %u x %u",
-                        postDiagnostics.outputWidth,
-                        postDiagnostics.outputHeight);
-            ImGui::Text("Output Format: %s", postDiagnostics.outputFormatName.c_str());
-            ImGui::Text("Scene Color: %s", postDiagnostics.sceneColorFormatName.c_str());
-            ImGui::Text("Recommended HDR: %s", postDiagnostics.recommendedHdrFormatName.c_str());
-            ImGui::Text("HDR Scene Color Active: %s",
-                        postDiagnostics.hdrSceneColorActive ? "Yes" : "No");
-            ImGui::Text("Tone Map Location: %s",
-                        postDiagnostics.toneMapInLightPass ? "LightPass" : "FinalColor");
-            if(ImGui::TreeNode("Temporal"))
+            ImGui::Text("Global Illumination");
+            // Feature 002 T036: IntroSample-style GI / Hybrid Step / Reference PT / Telemetry / Debug UI.
+            demo::DDGIConfig giConfig = m_rendering.giDebug->getDDGIConfig();
+            demo::IntroHybridUIContext uiCtx{};
+            uiCtx.rayTracingAvailable = support.rtgi && m_rendering.giDebug->supportsRayQueryInCompute();
+            uiCtx.referenceAvailable = support.reference && m_rendering.referenceControl->isIntroReferenceAvailable();
+            uiCtx.currentSchedule = m_rendering.referenceControl->getIntroSchedule();
+            uiCtx.referenceState = m_rendering.referenceControl->getIntroReferenceState();
+            uiCtx.telemetry = m_rendering.telemetry->getHybridTelemetrySnapshot();
+            uiCtx.observerCameraActive = m_observerCameraActive;
+            uiCtx.drawAdvancedRTGIControls = [this](demo::DDGIConfig& cfg, bool& changed)
             {
-              ImGui::Text("Display: %u x %u",
-                          postDiagnostics.displayWidth,
-                          postDiagnostics.displayHeight);
-              ImGui::Text("Internal: %u x %u scale %.2f",
-                          postDiagnostics.internalWidth,
-                          postDiagnostics.internalHeight,
-                          postDiagnostics.renderScale);
-              ImGui::Text("Velocity Buffer: %s",
-                          postDiagnostics.velocityBufferActive ? "On" : "Off");
-              ImGui::Text("TAA: %s history %s blend %.2f jitter %.2f",
-                          postDiagnostics.taaPassActive ? "On" : "Off",
-                          postDiagnostics.taaHistoryValid ? "Valid" : "Cold",
-                          postDiagnostics.taaBlendWeight,
-                          postDiagnostics.taaJitterScale);
-              ImGui::Text("Upscale Mode: %u%s",
-                          postDiagnostics.upscaleMode,
-                          postDiagnostics.internalRenderScaleBlocked ? " (blocked)" : "");
+              drawRTGIConfigUI(cfg, changed);
+            };
+
+            demo::IntroHybridUIActions uiActions{};
+            demo::drawIntroHybridUI(uiCtx, giConfig, m_ptDebugQuadConfig, m_showPTDebugWindow,
+                                    m_ptDebugCenterScale, uiActions);
+            if(uiActions.toggleObserverCamera)
+            {
+              toggleObserverCamera();
+            }
+            if(uiActions.snapMainCameraToObserver)
+            {
+              snapMainCameraToObserver();
+            }
+            if(uiActions.scheduleChanged)
+            {
+              demo::IntroScheduleInputs introInputs{};
+              introInputs.mode = uiActions.requestedMode;
+              introInputs.step = uiActions.requestedStep;
+              introInputs.rayTracingAvailable = uiCtx.rayTracingAvailable;
+              introInputs.desktopTarget = true;
+              m_pendingIntroSchedule.defer(demo::introBuildSchedule(introInputs));
+            }
+            if(uiActions.ddgiConfigChanged)
+            {
+              m_pendingDDGIConfig.defer(giConfig);
+            }
+            if(uiActions.referenceTargetSamplesChanged)
+            {
+              m_rendering.referenceControl->setIntroReferenceTargetSamples(uiActions.newReferenceTargetSamples);
+            }
+            if(uiActions.referenceMaxBouncesChanged)
+            {
+              m_rendering.referenceControl->setIntroReferenceMaxBounces(uiActions.newReferenceMaxBounces);
+            }
+            if(uiActions.restartReferenceAccumulation)
+            {
+              m_rendering.referenceControl->resetIntroReferenceAccumulation();
+            }
+            m_ptDebugQuadConfig.enabled = m_showPTDebugWindow;
+            applyAutomationPTDebugMode();
+            m_rendering.referenceControl->setPTDebugQuadConfig(m_ptDebugQuadConfig);
+          }
+          ImGui::Separator();
+          ImGui::SliderFloat("Shadow Distance", &m_lightSettings.shadowDistance, 10.0f, 250.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Shadow Strength", &m_lightSettings.shadowStrength, 0.0f, 1.0f);
+          ImGui::SliderFloat("Normal Bias", &m_lightSettings.normalBias, 0.0001f, 0.02f, "%.4f", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Depth Bias", &m_lightSettings.depthBias, 0.0001f, 0.02f, "%.4f", ImGuiSliderFlags_Logarithmic);
+          ImGui::Separator();
+          demo::app::drawOverlaySettings(m_rendering.renderer->support(), m_debugOptions);
+          ImGui::Separator();
+          demo::app::drawPostSettings(support, m_debugOptions);
+
+          // CSM Shadow debug panel
+          {
+            demo::profiling::ScopedCpuRange csmDebugPanelRange("AppPreRecord.CSMDebugPanel");
+            drawCSMDebugPanel();
+          }
+
+          ImGui::Separator();
+          demo::app::drawCullingPanel(m_debugOptions, m_rendering.telemetry->getLastGPUCullingStats(),
+                                      m_rendering.telemetry->isGPUCullingStatsValid());
+
+          // Swapchain diagnostics
+          ImGui::Separator();
+          demo::app::drawRendererDebugPanel(m_rendering.renderer->support(), m_lastTelemetry);
+          if(!isAutomationEnabled() && ImGui::Checkbox("Watch scene and external assets", &m_watchScene))
+            m_sceneWatch.reset();
+          if(ImGui::Button("Reload scene from disk"))
+          {
+            m_pendingSceneReload = reloadableScene();
+            if(m_pendingSceneReload.empty())
+              reportEditorError("Reload requires a saved, unmodified scene and an idle editor.");
+          }
+          {
+            demo::profiling::ScopedCpuRange runtimeProfilerPanelRange("AppPreRecord.RuntimeProfilerPanel");
+            drawRuntimeProfilerPanel();
+          }
+          if(m_rendering.telemetry != nullptr)
+          {
+            const demo::GPUDrivenRuntimeStats gpuDrivenStats = m_rendering.telemetry->getGPUDrivenRuntimeStats();
+            const char* authorityName = "None";
+            switch(gpuDrivenStats.authority)
+            {
+              case demo::GPUDrivenSceneAuthority::persistentCullObjects:
+                authorityName = "Persistent Cull Objects";
+                break;
+              case demo::GPUDrivenSceneAuthority::futureSceneObjects:
+                authorityName = "GPU Scene Objects";
+                break;
+              default:
+                break;
+            }
+            const char* indirectSourceName = "None";
+            switch(gpuDrivenStats.indirectSource)
+            {
+              case demo::GPUDrivenIndirectSourceKind::gpuCullingOpaqueIndirect:
+                indirectSourceName = "GPUCullingPass Opaque Indirect";
+                break;
+              default:
+                break;
+            }
+            const auto& totals = gpuDrivenStats.logicalScene;
+            ImGui::Text("Scene: %u instances, %u meshes, %llu triangles, %u materials",
+                        totals.instances, totals.meshes, static_cast<unsigned long long>(totals.triangles), totals.materials);
+            ImGui::Text("Persistent Objects: %u", gpuDrivenStats.objectCount);
+            ImGui::Text("GPU Path: %s",
+                        m_rendering.telemetry->isExperimentalMeshletPathEnabled() ? "Experimental Meshlet" : "Object-Level Shipping");
+            ImGui::Text("Scene Authority: %s", authorityName);
+            ImGui::Text("Indirect Source: %s", indirectSourceName);
+            if(m_rendering.telemetry->isGPUCullingStatsValid())
+            {
+              ImGui::Text("Indirect Draws: %u", gpuDrivenStats.indirectDrawCount);
+            }
+            else
+            {
+              ImGui::Text("Indirect Draws: No data");
+            }
+            ImGui::Text("Indirect Stride: %u", gpuDrivenStats.indirectCommandStride);
+            ImGui::Text("Persistent Cull Objects: %s", gpuDrivenStats.usesPersistentCullObjects ? "Yes" : "No");
+            ImGui::Text("Render Chain Ownership: %s", gpuDrivenStats.ownsFullRenderChain ? "GPU-Driven Full Chain" : "Hybrid");
+            ImGui::Text("Hi-Z Ownership: %s", gpuDrivenStats.ownsHiZVisibilityChain ? "GPU-Driven" : "Bridged");
+            ImGui::Text("Hi-Z Generation: %llu", static_cast<unsigned long long>(gpuDrivenStats.hiZGeneration));
+            const char* visibilityOwnershipLabel = "CPU Bootstrap";
+            switch(gpuDrivenStats.visibilityOwnership)
+            {
+              case demo::GPUDrivenVisibilityOwnership::gpuSortCpuFeedback:
+                visibilityOwnershipLabel = "GPU Sort + CPU Feedback";
+                break;
+              case demo::GPUDrivenVisibilityOwnership::gpuOwned:
+                visibilityOwnershipLabel = "GPU-Owned";
+                break;
+              case demo::GPUDrivenVisibilityOwnership::cpuBootstrap:
+              default:
+                visibilityOwnershipLabel = "CPU Bootstrap";
+                break;
+            }
+            ImGui::Text("Visibility Ownership: %s", visibilityOwnershipLabel);
+            const auto ownershipLabel = [](demo::GPUDrivenOwnershipState ownership) -> const char* {
+              switch(ownership)
+              {
+                case demo::GPUDrivenOwnershipState::gpuOwned:
+                  return "GPU-Owned";
+                case demo::GPUDrivenOwnershipState::bridged:
+                  return "Bridged";
+                case demo::GPUDrivenOwnershipState::legacy:
+                  return "Legacy";
+                case demo::GPUDrivenOwnershipState::disabled:
+                default:
+                  return "Disabled";
+              }
+            };
+            ImGui::Text("Resource Ownership");
+            ImGui::Text("  Attachments: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.sceneAttachments));
+            ImGui::Text("  Depth Pyramid: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.depthPyramid));
+            ImGui::Text("  Visibility: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.visibility));
+            ImGui::Text("  Lighting: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.lightingResources));
+            ImGui::Text("  Shadows: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.shadowResources));
+            ImGui::Text("  Materials: %s", ownershipLabel(gpuDrivenStats.resourceOwnership.materialDescriptors));
+            if(ImGui::TreeNode("GPU Pass Ownership"))
+            {
+              for(const demo::GPUDrivenPassDiagnostic& passDiagnostic : gpuDrivenStats.passDiagnostics)
+              {
+                ImGui::Text("%s: %s", passDiagnostic.name.c_str(), ownershipLabel(passDiagnostic.ownership));
+                if(!passDiagnostic.note.empty())
+                {
+                  ImGui::TextWrapped("  %s", passDiagnostic.note.c_str());
+                }
+              }
               ImGui::TreePop();
             }
-            ImGui::Text("Fixed Exposure: %.2f", postDiagnostics.fixedExposure);
-            ImGui::Text("Adaptive Exposure: %s target %.2f range %.2f-%.2f",
-                        postDiagnostics.adaptiveExposureActive ? "On" : "Off",
-                        postDiagnostics.adaptiveExposureTarget,
-                        postDiagnostics.minAutoExposure,
-                        postDiagnostics.maxAutoExposure);
-            ImGui::Text("Bloom: %.2f / threshold %.2f",
-                        postDiagnostics.bloomIntensity,
-                        postDiagnostics.bloomThreshold);
-            ImGui::Text("Grade S/C/G/LUT/V: %.2f / %.2f / %.2f / %.2f / %.2f",
-                        postDiagnostics.colorSaturation,
-                        postDiagnostics.colorContrast,
-                        postDiagnostics.colorGamma,
-                        postDiagnostics.colorLutStrength,
-                        postDiagnostics.vignetteIntensity);
-            ImGui::Text("Lens Dirt: %.2f", postDiagnostics.lensDirtIntensity);
-            ImGui::Text("Passes E/AE/B/F/LUT/Lens: %s / %s / %s / %s / %s / %s",
-                        postDiagnostics.exposurePassActive ? "On" : "Off",
-                        postDiagnostics.adaptiveExposureActive ? "On" : "Off",
-                        postDiagnostics.bloomPassActive ? "On" : "Off",
-                        postDiagnostics.finalColorPassActive ? "On" : "Off",
-                        postDiagnostics.colorGradingLutActive ? "On" : "Off",
-                        postDiagnostics.lensEffectsActive ? "On" : "Off");
-            ImGui::Text("Memory LDR/HDR/Bloom: %.2f / %.2f / %.2f MiB",
-                        outputMiB,
-                        hdrMiB,
-                        bloomMiB);
-            ImGui::TreePop();
+            if(ImGui::TreeNode("Visibility Diagnostics"))
+            {
+              const demo::GPUDrivenVisibilityDiagnostics& visibilityDiagnostics = gpuDrivenStats.visibilityDiagnostics;
+              ImGui::Text("Safe Objects: %u", visibilityDiagnostics.safeObjectCount);
+              ImGui::Text("Current GPU Objects: %u", visibilityDiagnostics.currentGPUCullingObjectCount);
+              ImGui::Text("Previous GPU Objects: %u", visibilityDiagnostics.previousGPUCullingObjectCount);
+              ImGui::Text("Sort Inputs: %u / padded %u",
+                          visibilityDiagnostics.sortInputCount,
+                          visibilityDiagnostics.sortPaddedCount);
+              ImGui::Text("Capacities O/A/T: %u / %u / %u",
+                          visibilityDiagnostics.opaqueCapacity,
+                          visibilityDiagnostics.alphaCapacity,
+                          visibilityDiagnostics.transparentCapacity);
+              ImGui::Text("Same-Frame O/A/T: %u / %u / %u",
+                          visibilityDiagnostics.sameFrameOpaqueCapacity,
+                          visibilityDiagnostics.sameFrameAlphaCapacity,
+                          visibilityDiagnostics.sameFrameTransparentCapacity);
+              ImGui::Text("Depth Previous Indirect: %s",
+                          visibilityDiagnostics.depthUsesPreviousFrameIndirect ? "Yes" : "No");
+              ImGui::Text("Depth Sorted Bootstrap: %s",
+                          visibilityDiagnostics.depthUsesSortedBootstrap ? "Yes" : "No");
+              ImGui::Text("GBuffer Opaque/Alpha Patch: %s",
+                          visibilityDiagnostics.gbufferOpaqueAlphaPatchDispatched ? "Yes" : "No");
+              ImGui::Text("Transparent Patch: %s",
+                          visibilityDiagnostics.transparentPatchDispatched ? "Yes" : "No");
+              ImGui::Text("Transparent CPU Seed: %s",
+                          visibilityDiagnostics.transparentOrderingCpuSeeded ? "Yes" : "No");
+              ImGui::Text("Material Keys CPU Seed: %s",
+                          visibilityDiagnostics.materialSortKeysCpuSeeded ? "Yes" : "No");
+              ImGui::Text("Mobile Transparent Limit: %u%s",
+                          visibilityDiagnostics.maxMobileTransparentDraws,
+                          visibilityDiagnostics.transparentCapacityOverflow ? " (overflow)" : "");
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("Hi-Z Diagnostics"))
+            {
+              const demo::GPUDrivenHiZDiagnostics& hiZDiagnostics = gpuDrivenStats.hiZDiagnostics;
+              const double estimatedMiB =
+                  static_cast<double>(hiZDiagnostics.estimatedMemoryBytes) / (1024.0 * 1024.0);
+              ImGui::Text("Valid: %s", hiZDiagnostics.valid ? "Yes" : "No");
+              ImGui::Text("Bound For GPU Culling: %s", hiZDiagnostics.boundForGpuCulling ? "Yes" : "No");
+              ImGui::Text("Source: %u x %u", hiZDiagnostics.sourceWidth, hiZDiagnostics.sourceHeight);
+              ImGui::Text("Pyramid: %u x %u", hiZDiagnostics.pyramidWidth, hiZDiagnostics.pyramidHeight);
+              ImGui::Text("Mips: %u / full %u", hiZDiagnostics.mipCount, hiZDiagnostics.fullMipCount);
+              ImGui::Text("Policy: /%u, max mips %u, min mip %u",
+                          hiZDiagnostics.policyDownsampleDivisor,
+                          hiZDiagnostics.policyMaxMipCount,
+                          hiZDiagnostics.policyMinMipSize);
+              ImGui::Text("Estimated Memory: %.2f MiB", estimatedMiB);
+              ImGui::Text("Generation: %llu", static_cast<unsigned long long>(hiZDiagnostics.generation));
+              ImGui::Text("Controls F/O/MO/MC: %s / %s / %s / %s",
+                          hiZDiagnostics.frustumCullingEnabled ? "On" : "Off",
+                          hiZDiagnostics.occlusionCullingEnabled ? "On" : "Off",
+                          hiZDiagnostics.meshletOcclusionEnabled ? "On" : "Off",
+                          hiZDiagnostics.meshletConeCullingEnabled ? "On" : "Off");
+              ImGui::Text("Depth Epsilon: %.4f", hiZDiagnostics.depthEpsilon);
+              ImGui::Text("Radius Scale/Bias: %.2f / %.2f",
+                          hiZDiagnostics.conservativeRadiusScale,
+                          hiZDiagnostics.conservativeRadiusBias);
+              ImGui::Text("Near Epsilon: %.5f", hiZDiagnostics.nearRejectEpsilon);
+              ImGui::Text("Large Footprint Skip: %.1f px", hiZDiagnostics.largeObjectFootprintThreshold);
+              ImGui::Text("Camera Delta: %.2f / %.2f",
+                          hiZDiagnostics.cameraDeltaDistance,
+                          hiZDiagnostics.fastCameraFallbackDistance);
+              ImGui::Text("Fast Camera Fallback: %s",
+                          hiZDiagnostics.fastCameraFallbackTriggered ? "Triggered" : "Idle");
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("Post Process Diagnostics"))
+            {
+              const demo::GPUDrivenPostProcessDiagnostics& postDiagnostics =
+                  gpuDrivenStats.postProcessDiagnostics;
+              const double outputMiB =
+                  static_cast<double>(postDiagnostics.outputMemoryBytes) / (1024.0 * 1024.0);
+              const double hdrMiB =
+                  static_cast<double>(postDiagnostics.recommendedHdrMemoryBytes) / (1024.0 * 1024.0);
+              const double bloomMiB =
+                  static_cast<double>(postDiagnostics.bloomHalfQuarterMemoryBytes) / (1024.0 * 1024.0);
+              ImGui::Text("Output: %u x %u",
+                          postDiagnostics.outputWidth,
+                          postDiagnostics.outputHeight);
+              ImGui::Text("Output Format: %s", postDiagnostics.outputFormatName.c_str());
+              ImGui::Text("Scene Color: %s", postDiagnostics.sceneColorFormatName.c_str());
+              ImGui::Text("Recommended HDR: %s", postDiagnostics.recommendedHdrFormatName.c_str());
+              ImGui::Text("HDR Scene Color Active: %s",
+                          postDiagnostics.hdrSceneColorActive ? "Yes" : "No");
+              ImGui::Text("Tone Map Location: %s",
+                          postDiagnostics.toneMapInLightPass ? "LightPass" : "FinalColor");
+              if(ImGui::TreeNode("Temporal"))
+              {
+                ImGui::Text("Display: %u x %u",
+                            postDiagnostics.displayWidth,
+                            postDiagnostics.displayHeight);
+                ImGui::Text("Internal: %u x %u scale %.2f",
+                            postDiagnostics.internalWidth,
+                            postDiagnostics.internalHeight,
+                            postDiagnostics.renderScale);
+                ImGui::Text("Velocity Buffer: %s",
+                            postDiagnostics.velocityBufferActive ? "On" : "Off");
+                ImGui::Text("TAA: %s history %s blend %.2f jitter %.2f",
+                            postDiagnostics.taaPassActive ? "On" : "Off",
+                            postDiagnostics.taaHistoryValid ? "Valid" : "Cold",
+                            postDiagnostics.taaBlendWeight,
+                            postDiagnostics.taaJitterScale);
+                ImGui::Text("Upscale Mode: %u%s",
+                            postDiagnostics.upscaleMode,
+                            postDiagnostics.internalRenderScaleBlocked ? " (blocked)" : "");
+                ImGui::TreePop();
+              }
+              ImGui::Text("Fixed Exposure: %.2f", postDiagnostics.fixedExposure);
+              ImGui::Text("Adaptive Exposure: %s target %.2f range %.2f-%.2f",
+                          postDiagnostics.adaptiveExposureActive ? "On" : "Off",
+                          postDiagnostics.adaptiveExposureTarget,
+                          postDiagnostics.minAutoExposure,
+                          postDiagnostics.maxAutoExposure);
+              ImGui::Text("Bloom: %.2f / threshold %.2f",
+                          postDiagnostics.bloomIntensity,
+                          postDiagnostics.bloomThreshold);
+              ImGui::Text("Grade S/C/G/LUT/V: %.2f / %.2f / %.2f / %.2f / %.2f",
+                          postDiagnostics.colorSaturation,
+                          postDiagnostics.colorContrast,
+                          postDiagnostics.colorGamma,
+                          postDiagnostics.colorLutStrength,
+                          postDiagnostics.vignetteIntensity);
+              ImGui::Text("Lens Dirt: %.2f", postDiagnostics.lensDirtIntensity);
+              ImGui::Text("Passes E/AE/B/F/LUT/Lens: %s / %s / %s / %s / %s / %s",
+                          postDiagnostics.exposurePassActive ? "On" : "Off",
+                          postDiagnostics.adaptiveExposureActive ? "On" : "Off",
+                          postDiagnostics.bloomPassActive ? "On" : "Off",
+                          postDiagnostics.finalColorPassActive ? "On" : "Off",
+                          postDiagnostics.colorGradingLutActive ? "On" : "Off",
+                          postDiagnostics.lensEffectsActive ? "On" : "Off");
+              ImGui::Text("Memory LDR/HDR/Bloom: %.2f / %.2f / %.2f MiB",
+                          outputMiB,
+                          hdrMiB,
+                          bloomMiB);
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("IBL Diagnostics"))
+            {
+              const demo::GPUDrivenIBLDiagnostics& iblDiagnostics = gpuDrivenStats.iblDiagnostics;
+              const double iblMiB =
+                  static_cast<double>(iblDiagnostics.estimatedMemoryBytes) / (1024.0 * 1024.0);
+              ImGui::Text("Enabled: %s", iblDiagnostics.enabled ? "Yes" : "No");
+              ImGui::Text("State: %s%s",
+                          iblDiagnostics.loaded ? "Loaded" : "Fallback",
+                          iblDiagnostics.fallback ? " (flat ambient)" : "");
+              ImGui::Text("Source: %s", iblDiagnostics.path.empty() ? "<none>" : iblDiagnostics.path.c_str());
+              ImGui::Text("Mode: %s", iblDiagnostics.sourceMode.empty() ? "<unset>" : iblDiagnostics.sourceMode.c_str());
+              ImGui::Text("Status: %s", iblDiagnostics.status.c_str());
+              ImGui::Text("Format: %s", iblDiagnostics.formatName.c_str());
+              ImGui::Text("Size/Mips: %u x %u / %u",
+                          iblDiagnostics.width,
+                          iblDiagnostics.height,
+                          iblDiagnostics.mipCount);
+              ImGui::Text("Intensity: %.2f", iblDiagnostics.intensity);
+              ImGui::Text("Debug Mode: %d", iblDiagnostics.debugMode);
+              ImGui::Text("Split Sum IBL: irradiance %s, prefilter %s, BRDF LUT %s",
+                          iblDiagnostics.irradianceReady ? "Ready" : "Deferred",
+                          iblDiagnostics.prefilteredReady ? "Ready" : "Deferred",
+                          iblDiagnostics.brdfLutReady ? "Ready" : "Deferred");
+              ImGui::Text("Estimated Memory: %.2f MiB", iblMiB);
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("Clustered Lighting Diagnostics"))
+            {
+              const demo::GPUDrivenClusteredLightingDiagnostics& clusterDiagnostics =
+                  gpuDrivenStats.clusteredLightingDiagnostics;
+              ImGui::Text("Enabled: %s", clusterDiagnostics.enabled ? "Yes" : "No");
+              ImGui::Text("Owned Resources: %s", clusterDiagnostics.resourcesOwned ? "Yes" : "No");
+              ImGui::Text("Descriptors: %s", clusterDiagnostics.descriptorsReady ? "Ready" : "Missing");
+              ImGui::Text("Fallback: %s", clusterDiagnostics.fallbackActive ? "Active" : "No");
+              ImGui::Text("Grid: %u x %u x %u (%u)",
+                          clusterDiagnostics.gridX,
+                          clusterDiagnostics.gridY,
+                          clusterDiagnostics.gridZ,
+                          clusterDiagnostics.clusterCount);
+              ImGui::Text("Lights: %u point, %u spot",
+                          clusterDiagnostics.activePointLights,
+                          clusterDiagnostics.activeSpotLights);
+              ImGui::Text("Capacity: %u point, %u spot, %u per cluster",
+                          clusterDiagnostics.maxPointLights,
+                          clusterDiagnostics.maxSpotLights,
+                          clusterDiagnostics.maxLightsPerCluster);
+              ImGui::Text("Memory: %.2f MiB cluster, %.2f MiB light",
+                          static_cast<double>(clusterDiagnostics.clusterMemoryBytes) / (1024.0 * 1024.0),
+                          static_cast<double>(clusterDiagnostics.lightMemoryBytes) / (1024.0 * 1024.0));
+              ImGui::Text("Occupancy: %u max, %u refs",
+                          clusterDiagnostics.maxOccupancy,
+                          clusterDiagnostics.appendedLightReferences);
+              ImGui::Text("Overflow Clusters: %u", clusterDiagnostics.overflowClusterCount);
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("AO / Reflections Diagnostics"))
+            {
+              const demo::GPUDrivenAOReflectionDiagnostics& aoRefl = gpuDrivenStats.aoReflectionDiagnostics;
+              ImGui::Text("AO: %s / %s", aoRefl.aoEnabled ? "Enabled" : "Disabled", aoRefl.aoReady ? "Ready" : "Missing");
+              ImGui::Text("AO Extent: %u x %u", aoRefl.aoWidth, aoRefl.aoHeight);
+              ImGui::Text("SSR: %s / %s", aoRefl.ssrEnabled ? "Enabled" : "Disabled", aoRefl.ssrReady ? "Ready" : "Missing");
+              ImGui::Text("SSR Extent: %u x %u", aoRefl.ssrWidth, aoRefl.ssrHeight);
+              ImGui::Text("Memory: %.2f MiB", static_cast<double>(aoRefl.estimatedMemoryBytes) / (1024.0 * 1024.0));
+              ImGui::TreePop();
+            }
+            if(ImGui::TreeNode("Shadow Atlas Diagnostics"))
+            {
+              const demo::GPUDrivenShadowAtlasDiagnostics& atlas = gpuDrivenStats.shadowAtlasDiagnostics;
+              ImGui::Text("Enabled: %s", atlas.enabled ? "Yes" : "No");
+              ImGui::Text("Ready: %s", atlas.ready ? "Yes" : "No");
+              ImGui::Text("Fallback To CSM: %s", atlas.fallbackToCSM ? "Yes" : "No");
+              ImGui::Text("Atlas: %u x %u, tile %u, capacity %u",
+                          atlas.atlasWidth,
+                          atlas.atlasHeight,
+                          atlas.tileSize,
+                          atlas.tileCapacity);
+              ImGui::Text("Allocated Tiles: %u", atlas.allocatedTiles);
+              ImGui::Text("Memory: %.2f MiB", static_cast<double>(atlas.estimatedMemoryBytes) / (1024.0 * 1024.0));
+              ImGui::Text("Status: %s", atlas.status.c_str());
+              ImGui::TreePop();
+            }
+            ImGui::Text("GPU Sort Feedback: %s", gpuDrivenStats.batchStats.sortPassCount > 0 ? "Active" : "Idle");
+            ImGui::Text("Meshlets: %u", gpuDrivenStats.meshletCount);
+            ImGui::Text("Meshlet Triangles: %u", gpuDrivenStats.meshletTriangleCount);
+            ImGui::Text("Scene Uploads: %u", gpuDrivenStats.sceneUploadCount);
+            ImGui::Text("Last registry upload: %llu bytes / %u ranges",
+                        static_cast<unsigned long long>(gpuDrivenStats.lastSceneUpload.bytes),
+                        gpuDrivenStats.lastSceneUpload.rangeCount);
+            ImGui::Text("Pending Scene Updates: %u", gpuDrivenStats.pendingSceneUpdates);
+            ImGui::Text("Batch Builder: %u visible, %u sort passes",
+                        gpuDrivenStats.batchStats.visibleCount,
+                        gpuDrivenStats.batchStats.sortPassCount);
           }
-          if(ImGui::TreeNode("IBL Diagnostics"))
-          {
-            const demo::GPUDrivenIBLDiagnostics& iblDiagnostics = gpuDrivenStats.iblDiagnostics;
-            const double iblMiB =
-                static_cast<double>(iblDiagnostics.estimatedMemoryBytes) / (1024.0 * 1024.0);
-            ImGui::Text("Enabled: %s", iblDiagnostics.enabled ? "Yes" : "No");
-            ImGui::Text("State: %s%s",
-                        iblDiagnostics.loaded ? "Loaded" : "Fallback",
-                        iblDiagnostics.fallback ? " (flat ambient)" : "");
-            ImGui::Text("Source: %s", iblDiagnostics.path.empty() ? "<none>" : iblDiagnostics.path.c_str());
-            ImGui::Text("Mode: %s", iblDiagnostics.sourceMode.empty() ? "<unset>" : iblDiagnostics.sourceMode.c_str());
-            ImGui::Text("Status: %s", iblDiagnostics.status.c_str());
-            ImGui::Text("Format: %s", iblDiagnostics.formatName.c_str());
-            ImGui::Text("Size/Mips: %u x %u / %u",
-                        iblDiagnostics.width,
-                        iblDiagnostics.height,
-                        iblDiagnostics.mipCount);
-            ImGui::Text("Intensity: %.2f", iblDiagnostics.intensity);
-            ImGui::Text("Debug Mode: %d", iblDiagnostics.debugMode);
-            ImGui::Text("Split Sum IBL: irradiance %s, prefilter %s, BRDF LUT %s",
-                        iblDiagnostics.irradianceReady ? "Ready" : "Deferred",
-                        iblDiagnostics.prefilteredReady ? "Ready" : "Deferred",
-                        iblDiagnostics.brdfLutReady ? "Ready" : "Deferred");
-            ImGui::Text("Estimated Memory: %.2f MiB", iblMiB);
-            ImGui::TreePop();
-          }
-          if(ImGui::TreeNode("Clustered Lighting Diagnostics"))
-          {
-            const demo::GPUDrivenClusteredLightingDiagnostics& clusterDiagnostics =
-                gpuDrivenStats.clusteredLightingDiagnostics;
-            ImGui::Text("Enabled: %s", clusterDiagnostics.enabled ? "Yes" : "No");
-            ImGui::Text("Owned Resources: %s", clusterDiagnostics.resourcesOwned ? "Yes" : "No");
-            ImGui::Text("Descriptors: %s", clusterDiagnostics.descriptorsReady ? "Ready" : "Missing");
-            ImGui::Text("Fallback: %s", clusterDiagnostics.fallbackActive ? "Active" : "No");
-            ImGui::Text("Grid: %u x %u x %u (%u)",
-                        clusterDiagnostics.gridX,
-                        clusterDiagnostics.gridY,
-                        clusterDiagnostics.gridZ,
-                        clusterDiagnostics.clusterCount);
-            ImGui::Text("Lights: %u point, %u spot",
-                        clusterDiagnostics.activePointLights,
-                        clusterDiagnostics.activeSpotLights);
-            ImGui::Text("Capacity: %u point, %u spot, %u per cluster",
-                        clusterDiagnostics.maxPointLights,
-                        clusterDiagnostics.maxSpotLights,
-                        clusterDiagnostics.maxLightsPerCluster);
-            ImGui::Text("Memory: %.2f MiB cluster, %.2f MiB light",
-                        static_cast<double>(clusterDiagnostics.clusterMemoryBytes) / (1024.0 * 1024.0),
-                        static_cast<double>(clusterDiagnostics.lightMemoryBytes) / (1024.0 * 1024.0));
-            ImGui::Text("Occupancy: %u max, %u refs",
-                        clusterDiagnostics.maxOccupancy,
-                        clusterDiagnostics.appendedLightReferences);
-            ImGui::Text("Overflow Clusters: %u", clusterDiagnostics.overflowClusterCount);
-            ImGui::TreePop();
-          }
-          if(ImGui::TreeNode("AO / Reflections Diagnostics"))
-          {
-            const demo::GPUDrivenAOReflectionDiagnostics& aoRefl = gpuDrivenStats.aoReflectionDiagnostics;
-            ImGui::Text("AO: %s / %s", aoRefl.aoEnabled ? "Enabled" : "Disabled", aoRefl.aoReady ? "Ready" : "Missing");
-            ImGui::Text("AO Extent: %u x %u", aoRefl.aoWidth, aoRefl.aoHeight);
-            ImGui::Text("SSR: %s / %s", aoRefl.ssrEnabled ? "Enabled" : "Disabled", aoRefl.ssrReady ? "Ready" : "Missing");
-            ImGui::Text("SSR Extent: %u x %u", aoRefl.ssrWidth, aoRefl.ssrHeight);
-            ImGui::Text("Memory: %.2f MiB", static_cast<double>(aoRefl.estimatedMemoryBytes) / (1024.0 * 1024.0));
-            ImGui::TreePop();
-          }
-          if(ImGui::TreeNode("Shadow Atlas Diagnostics"))
-          {
-            const demo::GPUDrivenShadowAtlasDiagnostics& atlas = gpuDrivenStats.shadowAtlasDiagnostics;
-            ImGui::Text("Enabled: %s", atlas.enabled ? "Yes" : "No");
-            ImGui::Text("Ready: %s", atlas.ready ? "Yes" : "No");
-            ImGui::Text("Fallback To CSM: %s", atlas.fallbackToCSM ? "Yes" : "No");
-            ImGui::Text("Atlas: %u x %u, tile %u, capacity %u",
-                        atlas.atlasWidth,
-                        atlas.atlasHeight,
-                        atlas.tileSize,
-                        atlas.tileCapacity);
-            ImGui::Text("Allocated Tiles: %u", atlas.allocatedTiles);
-            ImGui::Text("Memory: %.2f MiB", static_cast<double>(atlas.estimatedMemoryBytes) / (1024.0 * 1024.0));
-            ImGui::Text("Status: %s", atlas.status.c_str());
-            ImGui::TreePop();
-          }
-          ImGui::Text("GPU Sort Feedback: %s", gpuDrivenStats.batchStats.sortPassCount > 0 ? "Active" : "Idle");
-          ImGui::Text("Meshlets: %u", gpuDrivenStats.meshletCount);
-          ImGui::Text("Meshlet Triangles: %u", gpuDrivenStats.meshletTriangleCount);
-          ImGui::Text("Scene Uploads: %u", gpuDrivenStats.sceneUploadCount);
-          ImGui::Text("Last registry upload: %llu bytes / %u ranges",
-                      static_cast<unsigned long long>(gpuDrivenStats.lastSceneUpload.bytes),
-                      gpuDrivenStats.lastSceneUpload.rangeCount);
-          ImGui::Text("Pending Scene Updates: %u", gpuDrivenStats.pendingSceneUpdates);
-          ImGui::Text("Batch Builder: %u visible, %u sort passes",
-                      gpuDrivenStats.batchStats.visibleCount,
-                      gpuDrivenStats.batchStats.sortPassCount);
-        }
 
-        ImGui::Separator();
-        ImGui::Text("Swapchain");
-        ImGui::Text("VSync Requested: %s", m_rendering.displayControl->getVSync() ? "On" : "Off");
-        ImGui::Text("Present Mode: %s", m_rendering.displayControl->getSwapchainPresentModeName());
-        ImGui::Text("Swap Images: %u", m_rendering.displayControl->getSwapchainImageCount());
-        ImGui::Text("Fullscreen: %s", m_fullscreen ? "Yes" : "No");
-      }
-      ImGui::End();
+          ImGui::Separator();
+          ImGui::Text("Swapchain");
+          ImGui::Text("VSync Requested: %s", m_rendering.displayControl->getVSync() ? "On" : "Off");
+          ImGui::Text("Present Mode: %s", m_rendering.displayControl->getSwapchainPresentModeName());
+          ImGui::Text("Swap Images: %u", m_rendering.displayControl->getSwapchainImageCount());
+          ImGui::Text("Fullscreen: %s", m_windowMode.fullscreen() ? "Yes" : "No");
+        }
+        ImGui::End();
 #if defined(MGIF_EDITOR_LIVE_REPLAY)
-      if(m_editorLiveEnabled &&
-         m_editorLiveStage == EditorLiveReplayStage::markerPending &&
-         m_editorLiveMarkerRenderedFrames == 0u)
-      {
-        ImGui::SetWindowFocus("Scene Browser");
-      }
+        if(m_editorLiveEnabled &&
+           m_editorLiveStage == EditorLiveReplayStage::markerPending &&
+           m_editorLiveMarkerRenderedFrames == 0u)
+        {
+          ImGui::SetWindowFocus("Scene Browser");
+        }
 #endif
 #if defined(MGIF_EDITOR_OS_REPLAY)
-      if(m_editorOsReplayEnabled && m_editorOsSceneBrowserFocusPending)
-      {
-        ImGui::SetWindowFocus("Scene Browser");
-        m_editorOsSceneBrowserFocusPending = false;
-      }
+        if(m_editorOsReplayEnabled && m_editorOsSceneBrowserFocusPending)
+        {
+          ImGui::SetWindowFocus("Scene Browser");
+          m_editorOsSceneBrowserFocusPending = false;
+        }
 #endif
 
-      {
-        demo::profiling::ScopedCpuRange flaxDebugUiRange("AppPreRecord.FlaxDebugUI");
-        // The visual evidence harness owns the editor viewport surface.  The
-        // optional Flax diagnostic atlas uses a separate read/write texture
-        // contract and is intentionally excluded from this focused capture.
-        if((!m_editorController || !m_editorController->hasDocument())
-           && m_rendering.referenceControl->getIntroSchedule().mode != demo::IntroMode::Reference)
         {
-          drawFlaxDebugUI();
+          demo::profiling::ScopedCpuRange flaxDebugUiRange("AppPreRecord.FlaxDebugUI");
+          // The visual evidence harness owns the editor viewport surface.  The
+          // optional Flax diagnostic atlas uses a separate read/write texture
+          // contract and is intentionally excluded from this focused capture.
+          if((!m_editorController || !m_editorController->hasDocument())
+             && m_rendering.referenceControl->getIntroSchedule().mode != demo::IntroMode::Reference)
+          {
+            drawFlaxDebugUI();
+          }
         }
-      }
 
+      }
       framePhase = "Render";
       {
         demo::profiling::ScopedCpuRange buildRenderParamsRange("AppPreRecord.BuildRenderParams");
         frameParams.viewportSize   = m_viewportSize;
-        frameParams.deltaTime      = isAutomationEnabled()
-                                   ? m_automationOptions.fixedDeltaSeconds
-                                   : ImGui::GetIO().DeltaTime;
+        frameParams.deltaTime      = m_frameDelta;
         frameParams.timeSeconds    = m_automationStarted
                                    ? static_cast<float>(m_automationFrame) * m_automationOptions.fixedDeltaSeconds
-                                   : static_cast<float>(ImGui::GetTime());
+                                   : std::chrono::duration<float>(now - m_clockOrigin).count();
         frameParams.materialHandle = m_selectedMaterial;
         frameParams.editorMaterialColorPreview =
             m_editorController ? m_editorController->materialColorPreview()
@@ -2507,10 +2070,10 @@ private:
         frameParams.cullingCameraUniforms =
             m_observerCameraActive ? &m_frozenMainCameraUniforms : nullptr;
         frameParams.editorViewportMetrics =
-            m_editorViewportMetrics.valid() && !m_automationOptions.viewer
+            uiEnabled && m_editorViewportMetrics.valid() && !m_automationOptions.viewer
                 ? &m_editorViewportMetrics : nullptr;
         frameParams.editorOverlayFrame =
-            !m_automationOptions.viewer && !m_automationOptions.noEditorOverlay &&
+            uiEnabled && !m_automationOptions.viewer && !m_automationOptions.noEditorOverlay &&
                     m_editorGizmoAdapter != nullptr &&
                     m_editorGizmoAdapter->snapshot().has_value()
                 ? &*m_editorGizmoAdapter->snapshot()
@@ -2575,19 +2138,14 @@ private:
                 + " frame=" + std::to_string(m_automationFrame);
           }
         }
-        frameParams.recordUi       = [hideUi = m_automationOptions.noUi]() {
-          demo::profiling::ScopedCpuRange renderImguiDrawDataRange("RecordCommandBuffer.RenderImGuiDrawData");
-          ImGui::Render();
-          if(hideUi)
-          {
-            if(ImDrawData* drawData = ImGui::GetDrawData())
-            {
-              drawData->CmdListsCount = 0;
-              drawData->TotalIdxCount = 0;
-              drawData->TotalVtxCount = 0;
-            }
-          }
-        };
+        frameParams.renderUi = !m_automationOptions.noUi;
+        if(frameParams.renderUi)
+        {
+          frameParams.recordUi = [] {
+            demo::profiling::ScopedCpuRange range("RecordCommandBuffer.RenderImGuiDrawData");
+            ImGui::Render();
+          };
+        }
       }
       }
 
@@ -2663,11 +2221,12 @@ private:
       }
       onAutomationFrameRendered();
 
+      if(frameParams.renderUi)
       {
         demo::profiling::ScopedCpuRange imguiEndFrameRange("AppPostRecord.ImGuiEndFrame");
         ImGui::EndFrame();
       }
-      if((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0)
+      if(frameParams.renderUi && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0)
       {
         demo::profiling::ScopedCpuRange platformWindowsRange("AppPostRecord.ImGuiPlatformWindows");
         ImGui::UpdatePlatformWindows();
@@ -2736,6 +2295,8 @@ private:
     {
       demo::RenderOutput output{};
       m_rendering.renderer->record({&params}, output);
+      if(m_automationStarted && !m_automationComplete && !output.recorded)
+        throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=frame-not-submitted");
       return;
     }
 
@@ -2744,13 +2305,12 @@ private:
     // app logic above with the previous frame's recording.
     m_renderThread.waitIdle();
 
-    // ImGui is owned by the main thread: finish the frame here (Render + hidden
-    // draw data) and hand the renderer an empty UI pass so the worker never
-    // touches the ImGui context.
-    if(params.renderUi && params.recordUi)
-    {
-      params.recordUi();
-    }
+    // Reject inputs without a slot owner. UI callbacks run only on the main thread.
+    if((!params.renderUi && params.recordUi) || params.preparedUi ||
+       params.gltfModel || params.gpuDrivenSceneView || params.visibilityInputs || params.frameTargets ||
+       !params.sceneLightGltfNodes.empty() ||
+       (!m_projectedSceneAsset && (!params.sceneLights.empty() || !params.sceneLightSceneNodes.empty())))
+      throw std::logic_error("Threaded frame contains unsupported borrowed data");
 
     RenderThreadFrameSlot& slot = m_renderThreadSlot;
     slot.scene = m_projectedSceneAsset;
@@ -2761,9 +2321,54 @@ private:
         std::min<std::size_t>(params.debugDraw.size(), demo::kMaxDebugDrawCommands));
     slot.debugDraw.assign(commands.begin(), commands.end());
     slot.params.debugDraw = slot.debugDraw;
-    slot.params.cameraUniforms = &slot.camera;
-    slot.params.renderUi = false;
+    slot.params.cameraUniforms = params.cameraUniforms ? &slot.camera : nullptr;
+    if(params.cullingCameraUniforms)
+    {
+      slot.cullingCamera = *params.cullingCameraUniforms;
+      slot.params.cullingCameraUniforms = &slot.cullingCamera;
+    }
+    slot.params.sceneLights = {};
+    slot.params.sceneLightSceneNodes = {};
     slot.params.recordUi = nullptr;
+    if(params.editorViewportMetrics)
+    {
+      slot.viewport = *params.editorViewportMetrics;
+      slot.params.editorViewportMetrics = &slot.viewport;
+    }
+    if(params.editorOverlayFrame)
+    {
+      slot.overlay = *params.editorOverlayFrame;
+      slot.params.editorOverlayFrame = &slot.overlay;
+    }
+    if(params.renderUi)
+    {
+      m_rendering.rendererUi->prepareUi(params);
+      auto* draw = ImGui::GetDrawData();
+      if(!draw) throw std::runtime_error("UI preparation returned no draw data");
+      if(!slot.ui) slot.ui = std::make_unique<demo::app::UiDrawPacket>();
+      slot.params.preparedUi = slot.ui->capture(*draw);
+      if(!slot.params.preparedUi)
+      {
+        // Mutable atlas uploads and application callbacks require the live UI context.
+        if(!m_uiInlineFallback)
+          LOGI("[UI] main-thread recording for texture updates or custom callbacks");
+        m_uiInlineFallback = true;
+        auto inlineParams = params;
+        inlineParams.recordUi = nullptr;
+        inlineParams.preparedUi = draw;
+        demo::RenderOutput output{};
+        m_rendering.renderer->record({&inlineParams}, output);
+        if(m_automationStarted && !m_automationComplete && !output.recorded)
+          throw std::runtime_error("Inline UI frame not submitted");
+        auto profile = m_rendering.telemetry->getRuntimeProfileSnapshot();
+        std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
+        m_renderThreadProfile = std::move(profile);
+        return;
+      }
+      if(m_uiInlineFallback)
+        LOGI("[UI] resumed frame-owned UI recording");
+      m_uiInlineFallback = false;
+    }
     // Keep the scene alive for the worker even if the next frame publishes a new
     // projection; the spans point into the referenced (immutable) asset.
     if(slot.scene != nullptr)
@@ -2771,10 +2376,12 @@ private:
       slot.params.sceneLights = slot.scene->lights;
       slot.params.sceneLightSceneNodes = slot.scene->nodes;
     }
-    m_renderThread.submit([this]() {
+    m_renderThread.submit([this, requireSubmission = m_automationStarted && !m_automationComplete]() {
       const auto t0 = std::chrono::steady_clock::now();
       demo::RenderOutput output{};
       m_rendering.renderer->record({&m_renderThreadSlot.params}, output);
+      if(requireSubmission && !output.recorded)
+        throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=frame-not-submitted");
       m_lastRenderThreadMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
       // Publish the profile for the UI/profiler without making those readers
@@ -2783,6 +2390,9 @@ private:
       std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
       m_renderThreadProfile = std::move(snapshot);
     });
+    // Editor publication and platform windows still share renderer services.
+    if(params.renderUi)
+      m_renderThread.waitIdle();
   }
 
   // Blocks until the render worker has finished its outstanding recording.
@@ -2803,9 +2413,12 @@ private:
   {
     if(!m_renderThreadEnabled)
     {
-      return m_rendering.telemetry->getRuntimeProfileSnapshot();
+      auto snapshot = m_rendering.telemetry->getRuntimeProfileSnapshot();
+      m_lastTelemetry = demo::RenderTelemetry::from(snapshot);
+      return snapshot;
     }
     std::lock_guard<std::mutex> lock(m_renderThreadProfileMutex);
+    m_lastTelemetry = demo::RenderTelemetry::from(m_renderThreadProfile);
     return m_renderThreadProfile;
   }
 
@@ -2818,29 +2431,19 @@ private:
 
   void toggleFullscreen()
   {
-    if(m_fullscreen)
+    if(m_windowMode.fullscreen())
     {
       waitForRenderThreadIdle();
       m_rendering.displayControl->setFullscreen(false, nullptr);
-      glfwSetWindowAttrib(m_window, GLFW_FLOATING, GLFW_FALSE);
-      glfwSetWindowAttrib(m_window, GLFW_DECORATED, GLFW_TRUE);
-      glfwSetWindowMonitor(m_window, nullptr, m_windowedX, m_windowedY, m_windowedWidth, m_windowedHeight, 0);
-      m_fullscreen = false;
+      m_windowMode.leave(m_window);
     }
     else
     {
-      // Save current window position and size
-      glfwGetWindowPos(m_window, &m_windowedX, &m_windowedY);
-      glfwGetWindowSize(m_window, &m_windowedWidth, &m_windowedHeight);
-
-      // Switch to fullscreen on primary monitor
-      GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-      const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-      glfwSetWindowAttrib(m_window, GLFW_DECORATED, GLFW_FALSE);
-      glfwSetWindowAttrib(m_window, GLFW_FLOATING, GLFW_TRUE);
-      glfwSetWindowMonitor(m_window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
-      glfwFocusWindow(m_window);
-      m_fullscreen = true;
+      if(!m_windowMode.enter(m_window))
+      {
+        LOGW("Fullscreen unavailable because the desktop display mode is unknown");
+        return;
+      }
 #ifdef _WIN32
       HMONITOR hmonitor = MonitorFromWindow(glfwGetWin32Window(m_window), MONITOR_DEFAULTTONEAREST);
       waitForRenderThreadIdle();
@@ -2859,14 +2462,19 @@ private:
   demo::RendererCreateResult                              m_rendering;
   // Optional game/render split: the 3D submission for a frame runs on this
   // serial worker so the next frame's app logic overlaps the recording. Only
-  // enabled for the headless 3D viewer path (see renderThreadEnabled()).
+  // enabled for the no-UI viewer path (see renderThreadEnabled()).
   demo::RenderThread                               m_renderThread;
   bool                                              m_renderThreadEnabled{false};
+  bool m_uiInlineFallback{false};
   struct RenderThreadFrameSlot
   {
     demo::RenderParams params{};
     std::vector<demo::DebugDrawCommand> debugDraw;
     shaderio::CameraUniforms camera{};
+    shaderio::CameraUniforms cullingCamera{};
+    demo::editor::EditorViewportMetrics viewport{};
+    demo::EditorOverlayFrameSnapshot overlay{};
+    std::unique_ptr<demo::app::UiDrawPacket> ui;
     std::shared_ptr<const demo::SceneAsset> scene;
   };
   RenderThreadFrameSlot                             m_renderThreadSlot{};
@@ -2940,10 +2548,13 @@ private:
   bool m_automationMetricsWindowStarted{false};
   std::optional<std::chrono::steady_clock::time_point> m_lastAutomationSubmit;
   std::vector<double> m_automationFrameIntervals;
+  demo::RenderTelemetry m_lastTelemetry{};
+  demo::PassProfileIdentity m_metricsProfileIdentity{};
   std::vector<double> m_automationCpuFrameMs;
   std::vector<double> m_automationGpuFrameMs;
   std::vector<std::string> m_automationPassNames;
   std::vector<double> m_automationPassGpuSumMs;
+  std::vector<std::size_t> m_automationPassCounts;
   uint32_t m_automationPassGpuSamples{0u};
 
   std::string m_p6NativeCase;
@@ -3082,15 +2693,11 @@ private:
   std::optional<uint32_t> m_editorDocumentCameraIndex;
   float m_moveSpeed{5.0f};       // Units per second
   float m_rotateSpeed{0.1f};     // Mouse sensitivity
-  bool m_cursorCaptured{false};  // Mouse capture state
-  glm::vec2 m_lastMousePos{0.0f};
+  demo::app::WindowInput m_windowInput;
   uint64_t m_cameraCutSerial{0};
   shaderio::CameraUniforms m_cameraUniforms;  // Camera data for rendering
 
-  // Fullscreen state
-  bool m_fullscreen{false};
-  int m_windowedX{0}, m_windowedY{0};
-  int m_windowedWidth{800}, m_windowedHeight{600};
+  demo::app::WindowMode m_windowMode;
   demo::DirectionalLightSettings m_lightSettings{};
   bool m_enableTestDirectionalLight{false};
   glm::vec3 m_testDirectionalLightColor{1.0f, 0.95f, 0.85f};
@@ -3167,6 +2774,21 @@ private:
   bool m_startupOpenFailed{false};
   bool openModelWithEditor(const std::string& path);
   void handleDroppedScene(const std::filesystem::path& path, bool merge);
+  const std::chrono::steady_clock::time_point m_clockOrigin{std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point m_lastFrameTime{m_clockOrigin};
+  float m_frameDelta{0.0f};
+  demo::app::SceneFileWatch m_sceneWatch;
+  bool m_watchScene{};
+  std::filesystem::path m_pendingSceneReload;
+  [[nodiscard]] std::filesystem::path reloadableScene()
+  {
+    if(!m_editorController || !m_editorController->session() || !m_projectedSceneAsset ||
+       isAutomationEnabled() || m_automationOptions.noUi || m_editorController->ui().modalPending() ||
+       m_editorRendererAdapter.hasPending() || m_editorRendererAdapter.requiresAuthoritativeRebuild())
+      return {};
+    const auto& document = m_editorController->session()->document();
+    return document.dirty() ? std::filesystem::path{} : document.sourcePath();
+  }
   void publishPendingEditorProjection();
   void reportEditorError(std::string_view message);
   [[nodiscard]] std::optional<std::filesystem::path> showEditorFileDialog(
@@ -5060,7 +4682,8 @@ inline void MinimalLatestApp::handlePerformanceHotkeys()
   // F1 toggle frame generation; F2 cycle upscaling Off->TAA->MetalFX;
   // F3 / F4 decrease / increase render scale. Adjustments persist in
   // m_debugOptions and are consumed by the next frame.
-  if(ImGui::IsKeyPressed(ImGuiKey_F1))
+  const bool temporal = m_rendering.renderer->support().temporalUpscaling;
+  if(temporal && m_debugOptions.upscalingMode == 3 && ImGui::IsKeyPressed(ImGuiKey_F1))
   {
     m_debugOptions.frameGeneration = !m_debugOptions.frameGeneration;
     LOGI("[PERF] frame generation %s", m_debugOptions.frameGeneration ? "ON" : "OFF");
@@ -5069,7 +4692,7 @@ inline void MinimalLatestApp::handlePerformanceHotkeys()
   {
     // Off(0) -> TAA(1) -> MetalFX(3) -> Off(0)
     const int next = m_debugOptions.upscalingMode == 0 ? 1
-                   : m_debugOptions.upscalingMode == 1 ? 3 : 0;
+                   : temporal && m_debugOptions.upscalingMode == 1 ? 3 : 0;
     m_debugOptions.upscalingMode = next;
     m_debugOptions.enableTAA = (next == 1);
     const char* name = next == 0 ? "Off" : next == 1 ? "TAA" : "MetalFX";
@@ -6065,631 +5688,6 @@ inline void MinimalLatestApp::applyAutomationCameraPose()
   m_camera.setYawPitch(m_automationCurrentPose.yawDegrees, m_automationCurrentPose.pitchDegrees);
 }
 
-inline void MinimalLatestApp::waitForAutomationCaptureHandshake(
-    const char* forcedMarker, const char* phase)
-{
-#if defined(MGIF_EDITOR_LIVE_REPLAY)
-  if(m_editorLiveEnabled && forcedMarker == nullptr)
-  {
-    return;
-  }
-#endif
-  if(!isAutomationCaptureSyncEnabled() || !m_automationStarted || m_automationComplete)
-  {
-    return;
-  }
-
-  const char* boundary = forcedMarker != nullptr
-      ? forcedMarker
-      : automationCaptureHandshakeMarkerForFrame(m_automationFrame);
-  if(boundary == nullptr)
-  {
-    return;
-  }
-
-  const bool visualNormalRendered =
-      m_editorVisualEnabled && std::string_view(boundary) == "normal-rendered";
-  const bool visualPostRenderBoundary =
-      m_editorVisualEnabled &&
-      (visualNormalRendered ||
-       std::string_view(boundary) == "control-rendered" ||
-       std::string_view(boundary) == "control-presented");
-  const bool visualScreenshotBoundary =
-      m_editorVisualEnabled &&
-      (visualPostRenderBoundary ||
-       std::string_view(boundary) == "arm-settled" ||
-       std::string_view(boundary) == "settled" ||
-       std::string_view(boundary) == "control-still" ||
-       std::string_view(boundary) == "control-rendered" ||
-       std::string_view(boundary) == "control-presented");
-#if defined(MGIF_EDITOR_LIVE_REPLAY)
-  const bool liveScreenshotBoundary =
-      m_editorLiveEnabled && forcedMarker != nullptr;
-#else
-  constexpr bool liveScreenshotBoundary = false;
-#endif
-  const bool visualFrameBinding =
-      visualScreenshotBoundary || liveScreenshotBoundary ||
-      (m_editorVisualEnabled &&
-       (std::string_view(boundary) == "arm-settled" ||
-        std::string_view(boundary) == "settled"));
-  const char* handshakePhase = visualPostRenderBoundary
-      ? "post-render"
-      : (phase != nullptr && phase[0] != '\0'
-      ? phase
-      : "pre-render");
-
-  if(visualScreenshotBoundary || liveScreenshotBoundary)
-  {
-    // Drain the backend before every visual screenshot fence so the state and
-    // pixels observe a completed preceding frame, not a CPU-only submit.
-    m_editorVisualGpuIdleWaited = true;
-    waitForRendererIdle();
-  }
-
-  if(m_editorVisualEnabled && m_editorVisualStage != EditorVisualStage::idle)
-  {
-    // The adapter snapshot was closed at the end of the preceding frame; seal
-    // that coherent value before publishing each boundary consumed by the
-    // external capture harness.
-    m_editorVisualBoundary = boundary;
-    writeEditorVisualState();
-  }
-
-  std::error_code filesystemError;
-  std::filesystem::create_directories(m_automationOptions.captureSyncDirectory, filesystemError);
-  if(filesystemError)
-  {
-    throw std::runtime_error("Could not create capture sync directory: " + filesystemError.message());
-  }
-
-  const std::filesystem::path readyPath =
-      m_automationOptions.captureSyncDirectory / (std::string(boundary) + ".ready.json");
-  const std::filesystem::path readyTempPath = readyPath.string() + ".tmp";
-  const std::filesystem::path continuePath =
-      m_automationOptions.captureSyncDirectory / (std::string(boundary) + ".continue");
-
-  const auto removeStaleMarker = [](const std::filesystem::path& path) {
-    std::error_code removeError;
-    std::filesystem::remove(path, removeError);
-    if(removeError)
-    {
-      throw std::runtime_error("Could not remove stale capture sync marker " + path.string()
-                               + ": " + removeError.message());
-    }
-  };
-  removeStaleMarker(readyTempPath);
-  removeStaleMarker(readyPath);
-  removeStaleMarker(continuePath);
-
-  {
-    std::ofstream readyFile(readyTempPath, std::ios::out | std::ios::trunc);
-    if(!readyFile)
-    {
-      throw std::runtime_error("Could not open capture ready marker: " + readyTempPath.string());
-    }
-    readyFile << std::fixed << std::setprecision(9)
-              << "{\n"
-              << "  \"protocol\": \"mgif-csm-capture-sync-v1\",\n"
-              << "  \"phase\": \"" << handshakePhase << "\",\n"
-              << (visualFrameBinding
-                      ? "  \"rendered_frame\": "
-                        + std::to_string(m_automationFrame == 0u
-                                             ? 0u
-                                             : m_automationFrame - 1u)
-                        + ",\n"
-                      : "")
-              << "  \"no_post\": " << (m_automationOptions.noPost ? "true" : "false") << ",\n"
-              << "  \"no_ddgi\": " << (m_automationOptions.noDdgi ? "true" : "false") << ",\n"
-              << "  \"taa\": " << (m_automationOptions.taa ? "true" : "false") << ",\n"
-              << "  \"capture_control\": " << (m_automationOptions.captureControlFrame ? "true" : "false") << ",\n"
-              << "  \"marker\": \"" << boundary << "\",\n"
-              << "  \"mode\": \"" << automationModeName() << "\",\n"
-              << "  \"frame\": " << m_automationFrame << ",\n";
-#if defined(MGIF_EDITOR_LIVE_REPLAY)
-    if(m_editorLiveEnabled)
-    {
-      const auto authority = captureEditorLiveAuthority();
-      readyFile << "  \"live\": {\n"
-                << "    \"case\": \""
-                << m_automationOptions.editorLiveCase << "\",\n"
-                << "    \"dispatch_mode\": \"direct-typed-command\",\n"
-                << "    \"os_click\": false,\n"
-                << "    \"native_dialog\": false,\n"
-                << "    \"state_path\": \""
-                << (m_automationOptions.editorLiveEvidenceDirectory /
-                    "state.json").generic_string() << "\",\n"
-                << "    \"result_path\": \""
-                << (m_automationOptions.editorLiveEvidenceDirectory /
-                    "result.json").generic_string() << "\",\n"
-                << "    \"executable_sha256\": \""
-                << m_automationOptions.editorLiveExecutableSha256
-                << "\",\n"
-                << "    \"source_sha256\": \""
-                << m_automationOptions.editorLiveSourceSha256 << "\",\n"
-                << "    \"document_digest\": \""
-                << authority.documentDigest << "\",\n"
-                << "    \"projection_digest\": \""
-                << authority.projectionDigest << "\"\n"
-                << "  },\n";
-    }
-#endif
-    readyFile << "  \"current\": {\n"
-              << "    \"position\": [" << m_automationCurrentPose.position.x << ", "
-              << m_automationCurrentPose.position.y << ", " << m_automationCurrentPose.position.z << "],\n"
-              << "    \"yaw_degrees\": " << m_automationCurrentPose.yawDegrees << ",\n"
-              << "    \"pitch_degrees\": " << m_automationCurrentPose.pitchDegrees << "\n"
-              << "  },\n"
-              << "  \"previous\": {\n"
-              << "    \"position\": [" << m_automationPreviousPose.position.x << ", "
-              << m_automationPreviousPose.position.y << ", " << m_automationPreviousPose.position.z << "],\n"
-              << "    \"yaw_degrees\": " << m_automationPreviousPose.yawDegrees << ",\n"
-              << "    \"pitch_degrees\": " << m_automationPreviousPose.pitchDegrees << "\n"
-              << "  }\n"
-              << "}\n";
-    readyFile.flush();
-    if(!readyFile)
-    {
-      throw std::runtime_error("Could not write capture ready marker: " + readyTempPath.string());
-    }
-  }
-
-  std::filesystem::rename(readyTempPath, readyPath, filesystemError);
-  if(filesystemError)
-  {
-    throw std::runtime_error("Could not publish capture ready marker: " + filesystemError.message());
-  }
-
-  const std::string readyPathText = readyPath.string();
-  LOGI("[CSM_AUTOMATION] marker=capture-ready boundary=%s mode=%s frame=%llu phase=%s no_post=%d no_ddgi=%d taa=%d capture_control=%d ready=%s",
-       boundary,
-       automationModeName(),
-       static_cast<unsigned long long>(m_automationFrame),
-       handshakePhase,
-       m_automationOptions.noPost ? 1 : 0,
-       m_automationOptions.noDdgi ? 1 : 0,
-       m_automationOptions.taa ? 1 : 0,
-       m_automationOptions.captureControlFrame ? 1 : 0,
-       readyPathText.c_str());
-
-  const auto deadline = std::chrono::steady_clock::now()
-                      + std::chrono::milliseconds(m_automationOptions.captureSyncTimeoutMilliseconds);
-  while(true)
-  {
-    const bool continueRequested = std::filesystem::exists(continuePath, filesystemError);
-    if(filesystemError)
-    {
-      throw std::runtime_error("Could not query capture continue marker: " + filesystemError.message());
-    }
-    if(continueRequested)
-    {
-      break;
-    }
-    if(std::chrono::steady_clock::now() >= deadline)
-    {
-      LOGE("[CSM_AUTOMATION] marker=capture-timeout boundary=%s mode=%s frame=%llu timeout_ms=%u",
-           boundary,
-           automationModeName(),
-           static_cast<unsigned long long>(m_automationFrame),
-           m_automationOptions.captureSyncTimeoutMilliseconds);
-      throw std::runtime_error("Timed out waiting for capture continue marker: " + continuePath.string());
-    }
-    // The Windows visual harness intentionally pauses at each capture
-    // boundary. Keep the native window responsive so DWM never substitutes a
-    // white ghost window and posted pointer/button input reaches GLFW before
-    // the following frame. Other capture protocols preserve their old loop.
-    if(m_editorVisualEnabled
-#if defined(MGIF_EDITOR_LIVE_REPLAY)
-       || m_editorLiveEnabled
-#endif
-    )
-    {
-      glfwPollEvents();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-
-  for(std::uint32_t attempt = 0u; ; ++attempt)
-  {
-    filesystemError.clear();
-    std::filesystem::remove(continuePath, filesystemError);
-    if(!filesystemError || attempt >= 20u)
-    {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  if(filesystemError)
-  {
-    throw std::runtime_error("Could not consume capture continue marker: " + filesystemError.message());
-  }
-  LOGI("[CSM_AUTOMATION] marker=capture-continue boundary=%s mode=%s frame=%llu phase=%s",
-       boundary,
-       automationModeName(),
-       static_cast<unsigned long long>(m_automationFrame),
-       handshakePhase);
-}
-
-inline void MinimalLatestApp::logAutomationMarker(const char* marker) const
-{
-  LOGI("[CSM_AUTOMATION] marker=%s mode=%s frame=%llu current_pos=(%.6f,%.6f,%.6f) current_yaw_pitch=(%.6f,%.6f) previous_pos=(%.6f,%.6f,%.6f) previous_yaw_pitch=(%.6f,%.6f)",
-       marker,
-       automationModeName(),
-       static_cast<unsigned long long>(m_automationFrame),
-       m_automationCurrentPose.position.x,
-       m_automationCurrentPose.position.y,
-       m_automationCurrentPose.position.z,
-       m_automationCurrentPose.yawDegrees,
-       m_automationCurrentPose.pitchDegrees,
-       m_automationPreviousPose.position.x,
-       m_automationPreviousPose.position.y,
-       m_automationPreviousPose.position.z,
-       m_automationPreviousPose.yawDegrees,
-       m_automationPreviousPose.pitchDegrees);
-}
-
-inline void MinimalLatestApp::beginAutomationMetricsWindow()
-{
-  if(m_automationOptions.metricsOutputPath.empty() ||
-     m_automationMetricsWindowStarted ||
-     !m_automationStarted ||
-     m_automationFrame < m_automationOptions.warmupFrames)
-  {
-    return;
-  }
-
-  m_rendering.telemetry->resetRhiHotPathCounters();
-  m_rendering.telemetry->resetSubstituteCounters();
-  m_automationFrameIntervals.clear();
-  m_automationCpuFrameMs.clear();
-  m_automationGpuFrameMs.clear();
-  m_automationPassNames.clear();
-  m_automationPassGpuSumMs.clear();
-  m_automationPassGpuSamples = 0u;
-  m_automationMetricsWindowStarted = true;
-  LOGI("[RHI_METRICS] marker=window-start backend=%s frame=%llu",
-       backendDisplayName(m_automationOptions.backend),
-       static_cast<unsigned long long>(m_automationFrame));
-}
-
-inline void MinimalLatestApp::recordAutomationMetricsFrame()
-{
-  if(!m_automationMetricsWindowStarted)
-  {
-    return;
-  }
-
-  const demo::RuntimeProfileSnapshot snapshot = renderProfileSnapshot();
-  if(!snapshot.cpuPassDurationsMs.empty())
-  {
-    const double cpuMs = std::accumulate(
-      snapshot.cpuPassDurationsMs.begin(),
-      snapshot.cpuPassDurationsMs.end(), 0.0,
-      [](double total, double value) {
-        return total + std::max(0.0, value);
-      });
-    m_automationCpuFrameMs.push_back(cpuMs);
-  }
-  if(snapshot.gpuValid && !snapshot.gpuPassDurationsMs.empty())
-  {
-    const double gpuMs = std::accumulate(
-      snapshot.gpuPassDurationsMs.begin(),
-      snapshot.gpuPassDurationsMs.end(), 0.0,
-      [](double total, double value) {
-        return total + std::max(0.0, value);
-      });
-    m_automationGpuFrameMs.push_back(gpuMs);
-    if(m_automationPassNames.empty() && snapshot.passNames.size() == snapshot.gpuPassDurationsMs.size())
-    {
-      m_automationPassNames = snapshot.passNames;
-      m_automationPassGpuSumMs.assign(snapshot.gpuPassDurationsMs.size(), 0.0);
-    }
-    if(m_automationPassGpuSumMs.size() == snapshot.gpuPassDurationsMs.size())
-    {
-      for(size_t i = 0; i < snapshot.gpuPassDurationsMs.size(); ++i)
-      {
-        m_automationPassGpuSumMs[i] += std::max(0.0, snapshot.gpuPassDurationsMs[i]);
-      }
-      ++m_automationPassGpuSamples;
-    }
-  }
-}
-
-inline void MinimalLatestApp::writeAutomationMetrics() const
-{
-  if(!m_automationMetricsWindowStarted ||
-     m_automationOptions.metricsOutputPath.empty())
-  {
-    return;
-  }
-
-  struct MetricSummary
-  {
-    size_t count{0};
-    double average{0.0};
-    double minimum{0.0};
-    double maximum{0.0};
-    double p95{0.0};
-  };
-  const auto summarize = [](const std::vector<double>& values) {
-    MetricSummary summary{};
-    summary.count = values.size();
-    if(values.empty())
-    {
-      return summary;
-    }
-    summary.average =
-      std::accumulate(values.begin(), values.end(), 0.0) /
-      static_cast<double>(values.size());
-    const auto [minimum, maximum] =
-      std::minmax_element(values.begin(), values.end());
-    summary.minimum = *minimum;
-    summary.maximum = *maximum;
-    std::vector<double> sorted = values;
-    std::sort(sorted.begin(), sorted.end());
-    const size_t p95Index = static_cast<size_t>(
-      std::ceil(static_cast<double>(sorted.size()) * 0.95)) - 1u;
-    summary.p95 = sorted[std::min(p95Index, sorted.size() - 1u)];
-    return summary;
-  };
-
-  const MetricSummary cpu = summarize(m_automationCpuFrameMs);
-  const MetricSummary gpu = summarize(m_automationGpuFrameMs);
-  const demo::rhi::RHIHotPathCounters counters =
-    m_rendering.telemetry->getRhiHotPathCounters();
-  const demo::EditorGpuInteractionDiagnostics interactionDiagnostics =
-    m_rendering.scenePicking->editorInteractionDiagnostics();
-  const char* backend = backendDisplayName(m_automationOptions.backend);
-
-  std::error_code filesystemError;
-  const std::filesystem::path parent =
-    m_automationOptions.metricsOutputPath.parent_path();
-  if(!parent.empty())
-  {
-    std::filesystem::create_directories(parent, filesystemError);
-    if(filesystemError)
-    {
-      throw std::runtime_error(
-        "Could not create metrics output directory: " +
-        filesystemError.message());
-    }
-  }
-
-  std::ofstream output(
-    m_automationOptions.metricsOutputPath,
-    std::ios::out | std::ios::trunc);
-  if(!output)
-  {
-    throw std::runtime_error(
-      "Could not open metrics output: " +
-      m_automationOptions.metricsOutputPath.string());
-  }
-  const auto writeSummary = [&output](
-    const char* name, const MetricSummary& summary, bool comma) {
-    output << "    " << std::quoted(name) << ": {"
-           << std::quoted("samples") << ": " << summary.count
-           << ", " << std::quoted("average_ms") << ": " << summary.average
-           << ", " << std::quoted("min_ms") << ": " << summary.minimum
-           << ", " << std::quoted("max_ms") << ": " << summary.maximum
-           << ", " << std::quoted("p95_ms") << ": " << summary.p95 << "}"
-           << (comma ? "," : "") << std::endl;
-  };
-
-  output << std::fixed << std::setprecision(6)
-         << '{' << std::endl
-         << "  " << std::quoted("schema") << ": "
-         << std::quoted("mgif-rhi-stable-window-v1") << ',' << std::endl
-         << "  " << std::quoted("backend") << ": "
-         << std::quoted(backend) << ',' << std::endl
-         << "  " << std::quoted("automation_mode") << ": "
-         << std::quoted(automationModeName()) << ',' << std::endl
-         << "  " << std::quoted("warmup_frames") << ": "
-         << m_automationOptions.warmupFrames << ',' << std::endl
-         << "  " << std::quoted("timings") << ": {" << std::endl;
-  writeSummary("submit_interval", summarize(m_automationFrameIntervals), true);
-  writeSummary("cpu_pass_sum", cpu, true);
-  writeSummary("gpu_pass_sum", gpu, false);
-  output << "  }," << std::endl;
-  // Submit-to-submit wall clock includes pacing and waits, not GPU duration.
-  output << "  \"submit_interval_ms\": [";
-  for(size_t i = 0; i < m_automationFrameIntervals.size(); ++i)
-    output << (i ? ", " : "") << m_automationFrameIntervals[i];
-  output << "]," << std::endl;
-#if defined(__APPLE__)
-  struct rusage usage{};
-  if(getrusage(RUSAGE_SELF, &usage) == 0)
-    output << "  \"process_peak_rss_bytes\": " << usage.ru_maxrss << "," << std::endl;
-#endif
-  if(m_automationPassGpuSamples > 0u && m_automationPassNames.size() == m_automationPassGpuSumMs.size())
-  {
-    output << "  " << std::quoted("per_pass_gpu_ms") << ": {" << std::endl;
-    for(size_t i = 0; i < m_automationPassNames.size(); ++i)
-    {
-      const double avgMs = m_automationPassGpuSumMs[i] / static_cast<double>(m_automationPassGpuSamples);
-      output << "    " << std::quoted(m_automationPassNames[i]) << ": " << avgMs
-             << (i + 1u < m_automationPassNames.size() ? "," : "") << std::endl;
-    }
-    output << "  }," << std::endl;
-  }
-  output << "  " << std::quoted("hot_path_counters") << ": {" << std::endl
-         << "    " << std::quoted("command_buffer_begins") << ": "
-         << counters.commandBufferBegins << ',' << std::endl
-         << "    " << std::quoted("encoder_begins") << ": "
-         << counters.encoderBegins << ',' << std::endl
-         << "    " << std::quoted("queue_submits") << ": "
-         << counters.queueSubmits << ',' << std::endl
-         << "    " << std::quoted("submitted_command_buffers") << ": "
-         << counters.submittedCommandBuffers << ',' << std::endl
-         << "    " << std::quoted("descriptor_updates") << ": "
-         << counters.descriptorUpdates << ',' << std::endl
-         << "    " << std::quoted("descriptor_allocations") << ": "
-         << counters.descriptorAllocations << ',' << std::endl
-         << "    " << std::quoted("table_version_allocations") << ": "
-         << counters.tableVersionAllocations << ',' << std::endl
-         << "    " << std::quoted("pipeline_creations") << ": "
-         << counters.pipelineCreations << ',' << std::endl
-         << "    " << std::quoted("argument_layout_creations") << ": "
-         << counters.argumentLayoutCreations << ',' << std::endl
-         << "    " << std::quoted("texture_view_creations") << ": "
-         << counters.textureViewCreations << ',' << std::endl
-         << "    " << std::quoted("command_recording_heap_allocations") << ": "
-         << counters.commandRecordingHeapAllocations << ',' << std::endl
-         << "    " << std::quoted("command_recording_native_object_creations") << ": "
-         << counters.commandRecordingNativeObjectCreations << std::endl
-         << "  }," << std::endl
-         << "  " << std::quoted("stable_recording_budget_met") << ": "
-         << (counters.stableRecordingBudgetMet() ? "true" : "false") << ',' << std::endl;
-  {
-    // Feature 002 T035: hybrid RT telemetry, straight from the GPU counters (no CPU estimate).
-    const demo::IntroFrameSchedule introSchedule = m_rendering.referenceControl->getIntroSchedule();
-    const demo::HybridTelemetrySnapshot telemetry = m_rendering.telemetry->getHybridTelemetrySnapshot();
-    output << "  " << std::quoted("intro_hybrid") << ": {" << std::endl
-           << "    " << std::quoted("mode") << ": "
-           << std::quoted(demo::introModeName(introSchedule.mode)) << ',' << std::endl
-           << "    " << std::quoted("active_step") << ": "
-           << static_cast<unsigned>(introSchedule.activeStep) << ',' << std::endl
-           << "    " << std::quoted("pass_count") << ": " << introSchedule.passCount() << ',' << std::endl
-           << "    " << std::quoted("suppressed_substitutes") << ": "
-           << introSchedule.suppressedSubstitutes << ',' << std::endl
-           << "    " << std::quoted("telemetry_valid") << ": "
-           << (telemetry.valid ? "true" : "false") << ',' << std::endl
-           << "    " << std::quoted("traced_diffuse_pixels") << ": "
-           << telemetry.tracedDiffusePixels << ',' << std::endl
-           << "    " << std::quoted("traced_specular_pixels") << ": "
-           << telemetry.tracedSpecularPixels << ',' << std::endl
-           << "    " << std::quoted("stage_recorded") << ": " << telemetry.stageRecorded
-           << ',' << std::endl
-           << "    " << std::quoted("stage_early_out") << ": " << telemetry.stageEarlyOut
-           << ',' << std::endl
-           << "    " << std::quoted("sharc") << ": {" << std::endl
-           << "      " << std::quoted("queries") << ": " << telemetry.sharcQueries << ',' << std::endl
-           << "      " << std::quoted("hits") << ": " << telemetry.sharcHits << ',' << std::endl
-           << "      " << std::quoted("hit_rate") << ": " << telemetry.sharcHitRate() << ',' << std::endl
-           << "      " << std::quoted("evictions") << ": " << telemetry.sharcEvictions << std::endl
-           << "    }," << std::endl
-           // ReSTIR reuse is not implemented yet (Steps 7/8 still route through the legacy
-           // direct-lighting path), so the field is reported as 0 rather than guessed.
-           << "    " << std::quoted("restir") << ": {\n"
-           << "      " << std::quoted("reuse_rate") << ": 0.0\n"
-           << "    }," << std::endl
-           << "    " << std::quoted("descriptor_allocations") << ": "
-           << counters.descriptorAllocations << ',' << std::endl
-           << "    " << std::quoted("substitute_work") << ": {" << std::endl;
-    const demo::RTSubstituteCounters& substitutes = m_rendering.telemetry->getSubstituteCounters();
-    for(uint32_t i = 0u; i < static_cast<uint32_t>(demo::RTSubstituteWork::Count); ++i)
-    {
-      const auto substitute = static_cast<demo::RTSubstituteWork>(i);
-      output << "      " << std::quoted(demo::rtSubstituteName(substitute)) << ": {"
-             << std::quoted("executed") << ": " << substitutes.executed[i]
-             << ", " << std::quoted("suppressed") << ": " << substitutes.suppressed[i] << "}"
-             << (i + 1u < static_cast<uint32_t>(demo::RTSubstituteWork::Count) ? "," : "")
-             << std::endl;
-    }
-    output << "    }" << std::endl
-           << "  }" << (m_p6NativeEnabled ? "," : "") << std::endl;
-    if(m_automationOptions.ptDebugWindow && (m_automationOptions.sharcPairPreset
-       || m_automationOptions.ptDebugMode >= SHARC_PAIR_MODE_FIRST))
-    {
-      const auto path = m_automationOptions.metricsOutputPath.string() + ".sharc.csv";
-      LOGI("[SharcPair] %s %s", m_rendering.outputCapture->writeSharcPairs(path.c_str()) ? "written" : "unavailable", path.c_str());
-    }
-    LOGI("[IntroTelemetry] valid=%d traced_diffuse=%llu traced_specular=%llu "
-         "sharc_queries=%llu sharc_hits=%llu sharc_hit_rate=%.3f sharc_evictions=%llu",
-         telemetry.valid ? 1 : 0,
-         static_cast<unsigned long long>(telemetry.tracedDiffusePixels),
-         static_cast<unsigned long long>(telemetry.tracedSpecularPixels),
-         static_cast<unsigned long long>(telemetry.sharcQueries),
-         static_cast<unsigned long long>(telemetry.sharcHits),
-         static_cast<double>(telemetry.sharcHitRate()),
-         static_cast<unsigned long long>(telemetry.sharcEvictions));
-  }
-  if(m_p6NativeEnabled)
-  {
-    const auto completionName = [](demo::editor::PickCompletion completion) {
-      switch(completion)
-      {
-      case demo::editor::PickCompletion::hit: return "hit";
-      case demo::editor::PickCompletion::miss: return "miss";
-      case demo::editor::PickCompletion::error: return "error";
-      case demo::editor::PickCompletion::cancelled: return "cancelled";
-      }
-      return "unknown";
-    };
-    const auto intentName = [](demo::editor::PickIntent intent) {
-      return intent == demo::editor::PickIntent::doubleFocus
-                 ? "doubleFocus" : "singleSelect";
-    };
-    output << "  " << std::quoted("p6_native") << ": {" << std::endl
-           << "    " << std::quoted("case") << ": "
-           << std::quoted(m_p6NativeCase) << "," << std::endl
-           << "    " << std::quoted("fixture") << ": "
-           << std::quoted(m_p6NativeFixturePath.string()) << "," << std::endl
-           << "    " << std::quoted("completed") << ": "
-           << (m_p6NativeStage == P6NativeInteractionStage::complete
-                   ? "true" : "false") << "," << std::endl
-           << "    " << std::quoted("submitted") << ": "
-           << m_p6NativeSubmitted << "," << std::endl
-           << "    " << std::quoted("terminal_count") << ": "
-           << m_p6NativeTerminals.size() << "," << std::endl
-           << "    " << std::quoted("selection_effects") << ": "
-           << m_p6NativeSelectionEffects << "," << std::endl
-           << "    " << std::quoted("camera_effects") << ": "
-           << m_p6NativeCameraEffects << "," << std::endl
-           << "    " << std::quoted("highlight_updates") << ": "
-           << m_p6NativeHighlightUpdates << "," << std::endl
-           << "    " << std::quoted("browser_focus_events") << ": "
-           << m_p6NativeBrowserFocusEvents << "," << std::endl
-           << "    " << std::quoted("initial_selection_revision") << ": "
-           << m_p6NativeInitialSelectionRevision << "," << std::endl
-           << "    " << std::quoted("final_selection_revision") << ": "
-           << (m_editorController ? m_editorController->selectionRevision() : 0u)
-           << "," << std::endl
-           << "    " << std::quoted("initial_view_revision") << ": "
-           << m_p6NativeInitialViewRevision << "," << std::endl
-           << "    " << std::quoted("final_view_revision") << ": "
-           << m_editorViewRevision << "," << std::endl
-           << "    " << std::quoted("initial_move_speed") << ": "
-           << m_p6NativeInitialMoveSpeed << "," << std::endl
-           << "    " << std::quoted("final_move_speed") << ": "
-           << m_moveSpeed << "," << std::endl
-           << "    " << std::quoted("gpu_occurrence_passes") << ": "
-           << interactionDiagnostics.occurrencePassExecutions << "," << std::endl
-           << "    " << std::quoted("gpu_highlight_passes") << ": "
-           << interactionDiagnostics.highlightPassExecutions << "," << std::endl
-           << "    " << std::quoted("gpu_highlight_occurrence_count") << ": "
-           << interactionDiagnostics.lastHighlightOccurrenceCount << "," << std::endl
-           << "    " << std::quoted("gpu_highlight_selection_revision") << ": "
-           << interactionDiagnostics.lastHighlightSelectionRevision << "," << std::endl
-           << "    " << std::quoted("terminals") << ": [" << std::endl;
-    for(std::size_t index = 0u; index < m_p6NativeTerminals.size(); ++index)
-    {
-      const demo::editor::EditorPickResult &terminal = m_p6NativeTerminals[index];
-      output << "      {" << std::quoted("serial") << ": " << terminal.serial
-             << ", " << std::quoted("intent") << ": "
-             << std::quoted(intentName(terminal.intent))
-             << ", " << std::quoted("completion") << ": "
-             << std::quoted(completionName(terminal.completion))
-             << ", " << std::quoted("reason") << ": "
-             << static_cast<unsigned>(terminal.reason)
-             << ", " << std::quoted("occurrence_slot") << ": "
-             << (terminal.occurrence ? terminal.occurrence->slot : 0u)
-             << "}" << (index + 1u == m_p6NativeTerminals.size() ? "" : ",")
-             << std::endl;
-    }
-    output << "    ]" << std::endl << "  }" << std::endl;
-  }
-  output << '}' << std::endl;
-  output.flush();
-  if(!output)
-  {
-    throw std::runtime_error(
-      "Could not write metrics output: " +
-      m_automationOptions.metricsOutputPath.string());
-  }
-	LOGI("[RHI_METRICS] marker=written backend=%s output=%s",
-	     backend, m_automationOptions.metricsOutputPath.string().c_str());
-}
-
 inline void MinimalLatestApp::writeEditorVisualState() const
 {
   if(!m_editorVisualEnabled || m_automationOptions.editorVisualStatePath.empty())
@@ -7644,28 +6642,30 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
               ? "native interaction did not complete before the fixed frame budget"
               : m_p6NativeFailure);
     }
+    waitForRenderThreadIdle();
     m_automationComplete = true;
     writeAutomationMetrics();
     if(!m_automationOptions.dumpFrameHdrPath.empty())
     {
-      m_rendering.outputCapture->requestOutputTextureHdrDump(m_automationOptions.dumpFrameHdrPath.string().c_str());
-      const bool hdrDumped = m_rendering.outputCapture->flushPendingOutputTextureHdrDump();
+      const bool hdrDumped = m_rendering.debugResources->exportResource(
+              demo::DebugResource::outputHdr, m_automationOptions.dumpFrameHdrPath.string().c_str());
       LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu (linear HDR)",
            hdrDumped ? "written" : "failed",
            m_automationOptions.dumpFrameHdrPath.string().c_str(),
            static_cast<unsigned long long>(m_automationFrame));
+      if(!hdrDumped) throw std::runtime_error("Requested frame export failed");
     }
     if(!m_automationOptions.dumpFramePath.empty())
     {
       // The settled frame has already been submitted at this point, so the copy is issued as its
       // own upload-manager submission rather than appended to a frame command buffer.
-      m_rendering.outputCapture->requestOutputTextureDump(
-          m_automationOptions.dumpFramePath.string().c_str());
-      const bool dumped = m_rendering.outputCapture->flushPendingOutputTextureDump();
+      const bool dumped = m_rendering.debugResources->exportResource(
+              demo::DebugResource::outputLdr, m_automationOptions.dumpFramePath.string().c_str());
       LOGI("[FRAME_DUMP] marker=%s path=%s frame=%llu",
            dumped ? "written" : "failed",
            m_automationOptions.dumpFramePath.string().c_str(),
            static_cast<unsigned long long>(m_automationFrame));
+      if(!dumped) throw std::runtime_error("Requested frame export failed");
     }
     if(m_rendering.telemetry != nullptr)
     {
@@ -7705,74 +6705,6 @@ inline void MinimalLatestApp::onAutomationFrameRendered()
     return;
   }
   ++m_automationFrame;
-}
-
-inline bool MinimalLatestApp::populateActiveSceneCameraUniforms(shaderio::CameraUniforms& uniforms) const
-{
-  if(m_editorForceFreeCamera)
-  {
-    return false;
-  }
-
-  if(!m_projectedSceneAsset) return false;
-  std::span<const demo::SceneCamera> cameras(m_projectedSceneAsset->cameras);
-  if(m_editorDocumentCameraIndex.has_value()
-     && *m_editorDocumentCameraIndex < cameras.size())
-  {
-    cameras = cameras.subspan(*m_editorDocumentCameraIndex, 1);
-  }
-  return demo::populatePrimarySceneCameraUniforms(
-      cameras, m_projectedSceneAsset->nodes,
-      std::span<const demo::GltfNodeData>{}, m_camera.getProjectionMatrix(),
-      uniforms, m_camera.getProjectionConvention());
-}
-
-inline bool MinimalLatestApp::hasActiveSceneCamera() const
-{
-  shaderio::CameraUniforms sceneCameraUniforms{};
-  return populateActiveSceneCameraUniforms(sceneCameraUniforms);
-}
-
-inline void MinimalLatestApp::updateActiveCamera()
-{
-  m_camera.update();
-  m_sceneCameraNavigation.update();
-  refreshActiveCameraUniforms();
-}
-
-inline void MinimalLatestApp::refreshActiveCameraUniforms()
-{
-  if(m_automationStarted)
-  {
-    glm::mat4 projection = m_camera.getProjectionMatrix();
-    if(editorVisualUsesOrthographicProjection())
-    {
-      const float aspect = m_viewportSize.height > 0u
-          ? static_cast<float>(m_viewportSize.width) /
-                static_cast<float>(m_viewportSize.height)
-          : 1.0f;
-      constexpr float halfVerticalSpan = 3.0f;
-      projection = demo::clipspace::makeOrthographicProjection(
-          -halfVerticalSpan * aspect, halfVerticalSpan * aspect,
-          -halfVerticalSpan, halfVerticalSpan, 0.1f, 100.0f,
-          m_camera.getProjectionConvention());
-    }
-    demo::populateCameraUniforms(m_camera.getViewMatrix(), projection,
-                                 m_camera.getPosition(), m_cameraUniforms);
-    return;
-  }
-
-  shaderio::CameraUniforms sceneCameraUniforms{};
-  if(populateActiveSceneCameraUniforms(sceneCameraUniforms))
-  {
-    demo::populateNavigatedSceneCameraUniforms(
-        sceneCameraUniforms, m_sceneCameraNavigation.getViewMatrix(), m_cameraUniforms);
-  }
-  else
-  {
-    demo::populateCameraUniforms(
-        m_camera.getViewMatrix(), m_camera.getProjectionMatrix(), m_camera.getPosition(), m_cameraUniforms);
-  }
 }
 
 inline void MinimalLatestApp::syncLightAnglesFromDirection()
@@ -7924,7 +6856,7 @@ inline void MinimalLatestApp::publishPendingEditorProjection()
             ? "renderer rejected the editor scene publication"
             : published.message);
       }
-      if(m_automationOptions.hiddenWindow && m_automationOptions.autoExit && !m_automationStarted)
+      if(m_automationOptions.autoExit && !m_automationStarted)
         throw std::runtime_error("[CSM_AUTOMATION] marker=automation-failed reason=scene-publication");
       return;
     }
@@ -8377,152 +7309,6 @@ inline void MinimalLatestApp::loadMeshSDFForDDGI()
     m_meshSDFLoaded = false;
     m_meshSDFStatus = error.empty() ? ("Failed to load: " + sdfPath.string()) : error;
   }
-}
-
-inline void MinimalLatestApp::drawFlaxDebugViewportOverlay(const ImVec2& viewportMin,
-                                                            const ImVec2& viewportMax)
-{
-  if(!m_debugOptions.flaxGIDebugOverlayEnabled
-     || m_rendering.referenceControl->getIntroSchedule().mode == demo::IntroMode::Reference
-     || m_rendering.giDebug->getDDGIConfig().rtgiEnabled)
-  {
-    return;
-  }
-  const demo::FlaxGIDebugViewSet views = m_rendering.giDebug->getFlaxGIDebugViewSet();
-  if(!views.isValid())
-  {
-    return;
-  }
-
-  ImDrawList* drawList = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
-  drawList->PushClipRect(viewportMin, viewportMax, true);
-  const float viewportWidth = viewportMax.x - viewportMin.x;
-  const float tileSize = glm::clamp(viewportWidth * 0.14f, 72.0f, 144.0f);
-  const float gap = 5.0f;
-  const float atlasWidth = 4.0f * tileSize + 3.0f * gap;
-  const ImVec2 origin(viewportMax.x - atlasWidth - 8.0f, viewportMin.y + 8.0f);
-  const ImTextureID textureId = static_cast<ImTextureID>(views.textureId);
-
-  for(uint32_t index = 0; index < static_cast<uint32_t>(demo::FlaxGIDebugView::count); ++index)
-  {
-    if((m_debugOptions.flaxGIDebugViewMask & (1u << index)) == 0u)
-    {
-      continue;
-    }
-    const uint32_t column = index % views.columns;
-    const uint32_t row = index / views.columns;
-    const ImVec2 minimum(origin.x + column * (tileSize + gap),
-                         origin.y + row * (tileSize + gap));
-    const ImVec2 maximum(minimum.x + tileSize, minimum.y + tileSize);
-    const ImVec2 uv0(static_cast<float>(column) / static_cast<float>(views.columns),
-                     static_cast<float>(row) / static_cast<float>(views.rows));
-    const ImVec2 uv1(static_cast<float>(column + 1u) / static_cast<float>(views.columns),
-                     static_cast<float>(row + 1u) / static_cast<float>(views.rows));
-    drawList->AddRectFilled(ImVec2(minimum.x - 1.0f, minimum.y - 1.0f),
-                            ImVec2(maximum.x + 1.0f, maximum.y + 1.0f), IM_COL32(0, 0, 0, 220));
-    drawList->AddImage(textureId, minimum, maximum, uv0, uv1);
-    const std::string_view label = demo::flaxGIDebugViewName(static_cast<demo::FlaxGIDebugView>(index));
-    drawList->AddRectFilled(minimum, ImVec2(maximum.x, minimum.y + ImGui::GetFontSize() + 4.0f),
-                            IM_COL32(0, 0, 0, 175));
-    drawList->AddText(ImVec2(minimum.x + 3.0f, minimum.y + 2.0f), IM_COL32_WHITE,
-                      std::string(label).c_str());
-  }
-  drawList->PopClipRect();
-}
-
-inline void MinimalLatestApp::updateCameraInput()
-{
-  demo::profiling::ScopedCpuRange inputCameraRange("AppPreRecord.InputCamera");
-  if(isAutomationEnabled())
-  {
-    // A native double-focus is a real editor camera action. Once it has been
-    // accepted, keep the focused camera instead of overwriting it with the
-    // fixed automation pose later in the same frame.
-    if(!(m_p6NativeEnabled && m_p6NativeCameraEffects != 0u))
-    {
-      applyAutomationCameraPose();
-    }
-  }
-  else
-  {
-    const bool viewportCapture =
-        m_editorViewportRuntime != nullptr &&
-        m_editorViewportRuntime->cameraNavigationSuppressed();
-    const bool gizmoCapture =
-        m_editorGizmoAdapter != nullptr &&
-        m_editorGizmoAdapter->suppressesCameraAndPicking();
-    if((viewportCapture || gizmoCapture) && m_cursorCaptured)
-    {
-      glfwSetInputMode(m_window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-      m_cursorCaptured = false;
-    }
-    if(!viewportCapture && !gizmoCapture)
-    {
-      glm::vec3 moveDir{0.0f};
-      if(glfwGetKey(m_window, GLFW_KEY_W) == GLFW_PRESS) moveDir.z += 1.0f;
-      if(glfwGetKey(m_window, GLFW_KEY_S) == GLFW_PRESS) moveDir.z -= 1.0f;
-      if(glfwGetKey(m_window, GLFW_KEY_A) == GLFW_PRESS) moveDir.x -= 1.0f;
-      if(glfwGetKey(m_window, GLFW_KEY_D) == GLFW_PRESS) moveDir.x += 1.0f;
-      if(glfwGetKey(m_window, GLFW_KEY_Q) == GLFW_PRESS) moveDir.y += 1.0f;
-      if(glfwGetKey(m_window, GLFW_KEY_E) == GLFW_PRESS) moveDir.y -= 1.0f;
-
-      static bool f11Pressed = false;
-      if(glfwGetKey(m_window, GLFW_KEY_F11) == GLFW_PRESS)
-      {
-        if(!f11Pressed)
-        {
-          f11Pressed = true;
-          toggleFullscreen();
-        }
-      }
-      else
-      {
-        f11Pressed = false;
-      }
-
-      demo::Camera& navigationCamera =
-          hasActiveSceneCamera() ? m_sceneCameraNavigation : m_camera;
-      if(glm::length(moveDir) > 0.0f)
-      {
-        moveDir = glm::normalize(moveDir) * m_moveSpeed *
-                  ImGui::GetIO().DeltaTime;
-        navigationCamera.move(moveDir);
-      }
-
-      if(glfwGetMouseButton(m_window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS)
-      {
-        if(!m_cursorCaptured)
-        {
-          glfwSetInputMode(m_window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-          double xpos = 0.0;
-          double ypos = 0.0;
-          glfwGetCursorPos(m_window, &xpos, &ypos);
-          m_lastMousePos = glm::vec2(static_cast<float>(xpos),
-                                     static_cast<float>(ypos));
-          m_cursorCaptured = true;
-        }
-        else
-        {
-          double xpos = 0.0;
-          double ypos = 0.0;
-          glfwGetCursorPos(m_window, &xpos, &ypos);
-          const float deltaX =
-              static_cast<float>(xpos - m_lastMousePos.x) * m_rotateSpeed;
-          const float deltaY =
-              static_cast<float>(ypos - m_lastMousePos.y) * m_rotateSpeed;
-          m_lastMousePos = glm::vec2(static_cast<float>(xpos),
-                                     static_cast<float>(ypos));
-          navigationCamera.rotate(deltaX, -deltaY);
-        }
-      }
-      else if(m_cursorCaptured)
-      {
-        glfwSetInputMode(m_window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-        m_cursorCaptured = false;
-      }
-    }
-  }
-  updateActiveCamera();
 }
 
 inline void MinimalLatestApp::updateEditorViewportRuntime(
@@ -9330,789 +8116,4 @@ inline void MinimalLatestApp::finishEditorViewportRuntimeFrame()
     }
   }
   m_editorViewportRuntime->endFrame();
-}
-
-// Single shared RTGI parameter block (T6.1/T6.2/T6.3). Both the GI panel and any
-// other surface call this so the RTGI controls are defined exactly once.
-inline void MinimalLatestApp::drawRTGIConfigUI(demo::DDGIConfig& config, bool& changed)
-{
-  int scaleIdx = config.rtgiResolutionScale < 0.75f ? 1 : 0;
-  const char* scales[] = {"Full (1.0)", "Half (0.5)"};
-  if(ImGui::Combo("RTGI Resolution", &scaleIdx, scales, IM_ARRAYSIZE(scales)))
-  {
-    config.rtgiResolutionScale = scaleIdx == 1 ? 0.5f : 1.0f;
-    changed = true;
-  }
-  int rtgiRays = static_cast<int>(config.rtgiRaysPerPixel);
-  if(ImGui::SliderInt("RTGI Rays / Pixel", &rtgiRays, 1, 16))
-  {
-    config.rtgiRaysPerPixel = static_cast<uint32_t>(std::max(rtgiRays, 1));
-    changed = true;
-  }
-  changed |= ImGui::SliderFloat("RTGI Intensity", &config.rtgiIntensity, 0.1f, 4.0f, "%.2f");
-  changed |= ImGui::SliderFloat("RTGI Max Distance", &config.rtgiMaxDistance, 2.0f, 80.0f, "%.1f");
-  changed |= ImGui::SliderFloat("RTGI Env Intensity", &config.rtgiEnvironmentIntensity, 0.0f, 3.0f, "%.2f");
-
-  ImGui::SeparatorText("Hybrid RT Direct Lighting (2.B)");
-  changed |= ImGui::Checkbox("Stochastic RT Direct (skips CSM/ShadowAtlas)", &config.hybridRTDirectLightingEnabled);
-  if(config.hybridRTDirectLightingEnabled)
-  {
-    float sunDeg = glm::degrees(config.rtSunAngularRadius);
-    if(ImGui::SliderFloat("Sun Angular Radius (deg)", &sunDeg, 0.0f, 3.0f, "%.2f"))
-    {
-      config.rtSunAngularRadius = glm::radians(sunDeg);
-      changed = true;
-    }
-    int sunRays = static_cast<int>(config.rtDirectShadowRaysPerPixel);
-    if(ImGui::SliderInt("Direct Sun Shadow Rays / Pixel", &sunRays, 1, 4))
-    {
-      config.rtDirectShadowRaysPerPixel = static_cast<uint32_t>(std::max(sunRays, 1));
-      changed = true;
-    }
-  }
-
-  ImGui::SeparatorText("Pure HWRT Reflections (1.B)");
-  changed |= ImGui::Checkbox("Enable RT Reflections", &config.rtgiReflectionsEnabled);
-  if(config.rtgiReflectionsEnabled)
-  {
-    int reflRays = static_cast<int>(config.rtgiReflectionRaysPerPixel);
-    if(ImGui::SliderInt("Reflection Rays / Pixel", &reflRays, 1, 16))
-    {
-      config.rtgiReflectionRaysPerPixel = static_cast<uint32_t>(std::max(reflRays, 1));
-      changed = true;
-    }
-    changed |= ImGui::SliderFloat("Reflection Roughness Cutoff", &config.rtgiReflectionRoughnessCutoff, 0.0f, 1.0f, "%.2f");
-    const auto tileStats = m_rendering.telemetry->getReflectionTileStats();
-    if(tileStats.totalTiles > 0u)
-    {
-      const float activePct = 100.0f * static_cast<float>(tileStats.activeTiles)
-        / static_cast<float>(tileStats.totalTiles);
-      ImGui::Text("Tile Compaction: %u / %u active (%.1f%% skipped)",
-                  tileStats.activeTiles, tileStats.totalTiles, 100.0f - activePct);
-    }
-  }
-
-  ImGui::SeparatorText("Hit Shading");
-  {
-    int bounces = static_cast<int>(config.rtgiBounceCount);
-    if(ImGui::SliderInt("Bounces (path vertices)", &bounces, 1, 4))
-    {
-      config.rtgiBounceCount = static_cast<uint32_t>(std::clamp(bounces, 1, 4));
-      changed = true;
-    }
-  }
-  changed |= ImGui::Checkbox("Multi-bounce (prev-frame feedback)", &config.rtgiMultiBounce);
-  if(config.rtgiMultiBounce)
-    changed |= ImGui::SliderFloat("Multi-bounce Intensity", &config.rtgiMultiBounceIntensity, 0.0f, 1.0f, "%.2f");
-  changed |= ImGui::Checkbox("Sun Shadow", &config.rtgiSunShadow);
-  changed |= ImGui::Checkbox("Local Lights", &config.rtgiLocalLights);
-  if(config.rtgiLocalLights)
-  {
-    int maxLights = static_cast<int>(config.rtgiMaxLocalLights);
-    if(ImGui::SliderInt("Max Local Lights", &maxLights, 0, 16))
-    {
-      config.rtgiMaxLocalLights = static_cast<uint32_t>(std::max(maxLights, 0));
-      changed = true;
-    }
-  }
-  changed |= ImGui::Checkbox("Emissive", &config.rtgiEmissive);
-
-  ImGui::SeparatorText("Denoise");
-  changed |= ImGui::Checkbox("Temporal Accumulation", &config.rtgiTemporalEnabled);
-  if(config.rtgiTemporalEnabled)
-  {
-    int maxFrames = static_cast<int>(config.rtgiHistoryMaxFrames);
-    if(ImGui::SliderInt("History Max Frames", &maxFrames, 1, 64))
-    {
-      config.rtgiHistoryMaxFrames = static_cast<uint32_t>(std::max(maxFrames, 1));
-      changed = true;
-    }
-  }
-  changed |= ImGui::Checkbox("Spatial Filter", &config.rtgiSpatialEnabled);
-  if(config.rtgiSpatialEnabled)
-  {
-    int iters = static_cast<int>(config.rtgiSpatialIterations);
-    if(ImGui::SliderInt("Spatial Iterations", &iters, 0, 5))
-    {
-      config.rtgiSpatialIterations = static_cast<uint32_t>(std::max(iters, 0));
-      changed = true;
-    }
-  }
-
-  const char* debugViews[] = {"Off", "Diffuse raw", "Diffuse resolved", "Reflection raw",
-                              "Reflection resolved", "History length", "Hit distance",
-                              "Furnace white (E/PI)", "Furnace tinted (E/PI)",
-                              "Direct + shadows only", "Indirect (GI) only"};
-  int debugView = config.rtgiDebugView;
-  if(ImGui::Combo("RTGI Debug View", &debugView, debugViews, IM_ARRAYSIZE(debugViews)))
-  {
-    config.rtgiDebugView = debugView;
-    changed = true;
-  }
-}
-
-inline void MinimalLatestApp::drawFlaxDebugUI()
-{
-  if(!ImGui::Begin("FlaxDebugUI"))
-  {
-    ImGui::End();
-    return;
-  }
-
-  demo::DDGIConfig config = m_rendering.giDebug->getDDGIConfig();
-  bool configChanged = false;
-  bool enabled = config.enabled;
-  if(ImGui::Checkbox("Enable GI", &enabled))
-  {
-    config.enabled = enabled;
-    configChanged = true;
-  }
-  ImGui::SeparatorText("Ray-traced GI (RTGI)");
-  configChanged |= ImGui::Checkbox("Enable RTGI (hardware RT)", &config.rtgiEnabled);
-  if(config.rtgiEnabled)
-  {
-    // Shared RTGI parameter block (same implementation as the GI panel, T6.1).
-    drawRTGIConfigUI(config, configChanged);
-    if(configChanged)
-    {
-      m_pendingDDGIConfig.defer(config);
-    }
-    ImGui::End();
-    return;
-  }
-
-  ImGui::SeparatorText("Software Fallback GI (FlaxGI)");
-
-  ImGui::SeparatorText("Execution Control");
-  configChanged |= ImGui::Checkbox("Freeze GI", &config.flaxGIFreeze);
-  ImGui::SameLine();
-  if(ImGui::Button(config.flaxGISingleStep ? "Full Frame Armed" : "Run Full Frame"))
-  {
-    config.flaxGISingleStep = true;
-    config.flaxGIFreeze = false;
-    configChanged = true;
-  }
-  if(ImGui::Button("Reset Probe History"))
-  {
-    ++m_debugOptions.flaxGIResetRequestId;
-  }
-
-  constexpr demo::FlaxGIDebugStage runnableStages[] = {
-    demo::FlaxGIDebugStage::classify,
-    demo::FlaxGIDebugStage::initArgs,
-    demo::FlaxGIDebugStage::updateInactive,
-    demo::FlaxGIDebugStage::traceRays,
-    demo::FlaxGIDebugStage::updateDistance,
-    demo::FlaxGIDebugStage::updateIrradiance,
-  };
-  int selectedStage = static_cast<int>(m_debugOptions.flaxGIRunToStage)
-                    - static_cast<int>(demo::FlaxGIDebugStage::classify);
-  selectedStage = glm::clamp(selectedStage, 0, static_cast<int>(std::size(runnableStages)) - 1);
-  const std::string selectedName(demo::flaxGIDebugStageName(runnableStages[selectedStage]));
-  if(ImGui::BeginCombo("Stop After Stage", selectedName.c_str()))
-  {
-    for(int index = 0; index < static_cast<int>(std::size(runnableStages)); ++index)
-    {
-      const bool selected = index == selectedStage;
-      const std::string name(demo::flaxGIDebugStageName(runnableStages[index]));
-      if(ImGui::Selectable(name.c_str(), selected))
-      {
-        m_debugOptions.flaxGIRunToStage = runnableStages[index];
-      }
-      if(selected) ImGui::SetItemDefaultFocus();
-    }
-    ImGui::EndCombo();
-  }
-  if(ImGui::Button("Run To Selected Stage"))
-  {
-    ++m_debugOptions.flaxGIRunToStageRequestId;
-  }
-
-  ImGui::SeparatorText("FlaxGI Parameters");
-  configChanged |= ImGui::SliderFloat("Coverage Radius", &config.giDistance, 5.0f, 200.0f, "%.0f");
-  configChanged |= ImGui::SliderFloat("Ray Max Distance", &config.maxDistance, 5.0f, 200.0f, "%.0f");
-  configChanged |= ImGui::SliderFloat("History Weight", &config.probeHistoryWeight, 0.5f, 0.999f, "%.3f");
-  configChanged |= ImGui::SliderFloat("Normal Bias", &config.normalBias, 0.0f, 2.0f, "%.3f");
-  configChanged |= ImGui::SliderFloat("View Bias", &config.viewBias, 0.0f, 2.0f, "%.3f");
-  configChanged |= ImGui::SliderFloat("Indirect Intensity", &config.indirectLightingIntensity, 0.0f, 5.0f, "%.2f");
-  int maxProbes = static_cast<int>(config.maxUpdatedProbesPerFrame);
-  if(ImGui::InputInt("Max Probes / Frame", &maxProbes, 64, 256))
-  {
-    config.maxUpdatedProbesPerFrame = static_cast<uint32_t>(std::max(maxProbes, 0));
-    configChanged = true;
-  }
-  ImGui::TextDisabled("All allocated cascades execute; DDGI Cascade selects their debug draw.");
-
-  configChanged |= ImGui::Checkbox("Request Surface Atlas", &config.enableGlobalSurfaceAtlas);
-  ImGui::SameLine();
-  ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.2f, 1.0f), "Not Implemented");
-  bool disableIBL = config.flaxGIDisableIBL;
-  if(ImGui::Checkbox("Disable IBL While Inspecting FlaxGI", &disableIBL))
-  {
-    config.flaxGIDisableIBL = disableIBL;
-    m_debugOptions.flaxGIDisableIBL = disableIBL;
-    configChanged = true;
-  }
-
-  ImGui::SeparatorText("Probe Visualization");
-  ImGui::Checkbox("Visualize FlaxGI Probes", &m_debugOptions.ddgiDebugVisualize);
-  ImGui::SliderFloat("Bounce Debug Chroma Boost", &m_debugOptions.flaxGIDebugChromaBoost,
-                     1.0f, 2.0f, "%.2f");
-  if(m_debugOptions.ddgiDebugVisualize)
-  {
-    ImGui::SliderFloat("Probe Visualize Scale", &m_debugOptions.flaxGIProbeVisualizationScale,
-                       0.1f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-  }
-  const int maximumDebugCascade =
-    std::max(static_cast<int>(config.maxCascades) - 1, 0);
-  ImGui::SliderInt("DDGI Cascade (-1 = All)",
-                   &m_debugOptions.ddgiDebugCascadeIndex, -1, maximumDebugCascade);
-  ImGui::Checkbox("Only Active Probes", &m_debugOptions.ddgiDebugActiveProbes);
-  ImGui::Checkbox("DDGI Probe State", &m_debugOptions.ddgiDebugProbeState);
-  ImGui::Checkbox("Surface Atlas Coverage", &m_debugOptions.ddgiDebugSurfaceAtlasCoverage);
-
-  ImGui::SeparatorText("Viewport Debug Tiles");
-  ImGui::Checkbox("Overlay On Main Viewport", &m_debugOptions.flaxGIDebugOverlayEnabled);
-  ImGui::SliderFloat("SDF Z Slice", &m_debugOptions.flaxGIDebugSDFSlice, 0.0f, 1.0f, "%.3f");
-  ImGui::SliderFloat("Debug Exposure", &m_debugOptions.flaxGIDebugExposure, 0.05f, 8.0f, "%.2f",
-                     ImGuiSliderFlags_Logarithmic);
-  ImGui::InputInt("Probe Irradiance Page", &m_debugOptions.flaxGIProbeOverviewPage, 1, 4);
-  m_debugOptions.flaxGIProbeOverviewPage =
-    std::max(m_debugOptions.flaxGIProbeOverviewPage, 0);
-  ImGui::TextDisabled(
-    "Green Distance/State tiles are semantic state colors; bounce RGB is shown in "
-    "Trace Radiance / Probe Irradiance.");
-  for(uint32_t index = 0; index < static_cast<uint32_t>(demo::FlaxGIDebugView::count); ++index)
-  {
-    bool visible = (m_debugOptions.flaxGIDebugViewMask & (1u << index)) != 0u;
-    const std::string label(demo::flaxGIDebugViewName(static_cast<demo::FlaxGIDebugView>(index)));
-    if(ImGui::Checkbox(label.c_str(), &visible))
-    {
-      if(visible) m_debugOptions.flaxGIDebugViewMask |= (1u << index);
-      else m_debugOptions.flaxGIDebugViewMask &= ~(1u << index);
-    }
-  }
-
-  ImGui::SeparatorText("Stage Validation");
-  const demo::FlaxGIDebugSnapshot snapshot = m_rendering.giDebug->getFlaxGIDebugSnapshot();
-  ImGui::Text("Distance Moments: v%u, normalized E[d] / E[d^2]",
-              snapshot.distanceMomentSchemaVersion);
-  ImGui::Text("Spacing / Horizon: %.3f / %.3f", snapshot.probeSpacing,
-              snapshot.distanceMomentHorizon);
-  ImGui::Text("SDF Voxel / Ray Start / Self Hit: %.4f / %.4f / %.4f",
-              snapshot.sdfVoxelSize, snapshot.traceRayStartOffset,
-              snapshot.selfHitThreshold);
-  ImGui::Text("Visibility Floor: %.3f", snapshot.minimumVisibility);
-  ImGui::Separator();
-  for(uint32_t index = 0; index < static_cast<uint32_t>(demo::FlaxGIDebugStage::count); ++index)
-  {
-    const demo::FlaxGIDebugStage stage = static_cast<demo::FlaxGIDebugStage>(index);
-    const demo::FlaxGIDebugStageStatus& status = snapshot.stages[index];
-    const ImVec4 color = status.state == demo::FlaxGIDebugStageState::valid
-      ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f)
-      : status.state == demo::FlaxGIDebugStageState::invalid
-        || status.state == demo::FlaxGIDebugStageState::blocked
-        ? ImVec4(1.0f, 0.35f, 0.3f, 1.0f)
-        : status.state == demo::FlaxGIDebugStageState::notImplemented
-          ? ImVec4(1.0f, 0.55f, 0.2f, 1.0f)
-          : ImVec4(0.75f, 0.8f, 0.9f, 1.0f);
-    const std::string stageName(demo::flaxGIDebugStageName(stage));
-    const std::string stateName(demo::flaxGIDebugStageStateName(status.state));
-    ImGui::TextColored(color, "%02u %-24s %s", index + 1u, stageName.c_str(), stateName.c_str());
-    if(!status.reason.empty())
-    {
-      ImGui::Indent();
-      ImGui::TextWrapped("%.*s", static_cast<int>(status.reason.size()), status.reason.data());
-      ImGui::Unindent();
-    }
-  }
-
-  const demo::FlaxGIDebugTelemetry& telemetry = snapshot.telemetry;
-  ImGui::SeparatorText("GPU Telemetry");
-  if(telemetry.gpuReadbackValid)
-  {
-    ImGui::Text("Source Frame: %llu", static_cast<unsigned long long>(telemetry.sourceFrame));
-    ImGui::TextColored(telemetry.activeProbeCountValid ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f)
-                                                       : ImVec4(1.0f, 0.35f, 0.3f, 1.0f),
-                       "Active Probes: %u (%s)", telemetry.classifiedActiveProbeCount,
-                       telemetry.activeProbeCountValid ? "Valid" : "Classify Failed");
-    ImGui::Text("Trace Dispatch: %u,%u,%u", telemetry.actualDispatch.trace.x,
-                telemetry.actualDispatch.trace.y, telemetry.actualDispatch.trace.z);
-    ImGui::Text("Distance Dispatch: %u,%u,%u", telemetry.actualDispatch.distance.x,
-                telemetry.actualDispatch.distance.y, telemetry.actualDispatch.distance.z);
-    ImGui::Text("Irradiance Dispatch: %u,%u,%u", telemetry.actualDispatch.irradiance.x,
-                telemetry.actualDispatch.irradiance.y, telemetry.actualDispatch.irradiance.z);
-    ImGui::TextColored(telemetry.indirectArgsValid ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f)
-                                                    : ImVec4(1.0f, 0.35f, 0.3f, 1.0f),
-                       "Indirect Args: %s", telemetry.indirectArgsValid ? "Valid" : "Mismatch");
-  }
-  else
-  {
-    ImGui::TextDisabled("GPU telemetry is pending the first completed readback frame.");
-  }
-
-  const char* lightingModes[] = {"Off", "Irradiance", "No Visibility", "Diffuse Term", "Gate State", "Atlas Direct"};
-  ImGui::Combo("Lighting Debug", &m_debugOptions.flaxGIDebugMode,
-               lightingModes, IM_ARRAYSIZE(lightingModes));
-  ImGui::SliderFloat("Lighting Debug Scale", &m_debugOptions.flaxGIDebugScale, 0.01f, 10.0f, "%.2f");
-
-  if(configChanged)
-  {
-    m_pendingDDGIConfig.defer(config);
-  }
-  ImGui::End();
-}
-
-inline void MinimalLatestApp::drawObserverCameraFrustumOverlay(ImDrawList* drawList,
-                                                               const ImVec2& viewportMin,
-                                                               const ImVec2& viewportMax) const
-{
-  if(drawList == nullptr || !m_observerCameraActive)
-  {
-    return;
-  }
-  const float vpW = viewportMax.x - viewportMin.x;
-  const float vpH = viewportMax.y - viewportMin.y;
-  if(vpW <= 16.0f || vpH <= 16.0f)
-  {
-    return;
-  }
-  // Project world points using the live observer camera's viewProjection into viewport pixel space.
-  const glm::mat4 obsVP = m_cameraUniforms.unjitteredViewProjection;
-  const auto projectPoint = [&](const glm::vec3& world, ImVec2& outScreen) -> bool
-  {
-    const glm::vec4 clip = obsVP * glm::vec4(world, 1.0f);
-    if(clip.w <= 1e-4f)
-    {
-      return false;
-    }
-    const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-    if(ndc.z < -0.1f || ndc.z > 1.1f)
-    {
-      return false;
-    }
-    const float u = ndc.x * 0.5f + 0.5f;
-    const float v = 0.5f - ndc.y * 0.5f;
-    outScreen = ImVec2(viewportMin.x + u * vpW, viewportMin.y + v * vpH);
-    return true;
-  };
-
-  // Reconstruct the frozen main camera's 8 frustum corners (reversed-Z: near=1, far=0; clamp far
-  // to a readable inspection depth ~35m along each corner ray so the wireframe stays crisp).
-  const glm::mat4 frozenInvVP = m_frozenMainCameraUniforms.unjitteredInverseViewProjection;
-  const glm::vec3 frozenPos = m_frozenMainCameraUniforms.cameraPosition;
-  std::array<glm::vec3, 8> corners{};
-  static constexpr float kSignX[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
-  static constexpr float kSignY[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
-  for(int i = 0; i < 4; ++i)
-  {
-    glm::vec4 nearW = frozenInvVP * glm::vec4(kSignX[i], kSignY[i], 1.0f, 1.0f);
-    glm::vec4 farW  = frozenInvVP * glm::vec4(kSignX[i], kSignY[i], 0.005f, 1.0f);
-    nearW /= std::max(std::abs(nearW.w), 1e-6f);
-    farW  /= std::max(std::abs(farW.w), 1e-6f);
-    const glm::vec3 dir = glm::normalize(glm::vec3(farW) - frozenPos);
-    corners[i]     = frozenPos + dir * 0.35f;
-    corners[i + 4] = frozenPos + dir * std::min(glm::length(glm::vec3(farW) - frozenPos), 30.0f);
-  }
-
-  static constexpr int kEdges[12][2] = {
-    {0,1},{1,2},{2,3},{3,0},
-    {4,5},{5,6},{6,7},{7,4},
-    {0,4},{1,5},{2,6},{3,7},
-  };
-  const ImU32 frustumCol = IM_COL32(45, 220, 255, 225);
-  for(const auto& e : kEdges)
-  {
-    ImVec2 p0, p1;
-    if(projectPoint(corners[e[0]], p0) && projectPoint(corners[e[1]], p1))
-    {
-      drawList->AddLine(p0, p1, frustumCol, 2.0f);
-    }
-  }
-  ImVec2 originPx, fwdPx;
-  const glm::mat4 frozenInvView = glm::inverse(m_frozenMainCameraUniforms.view);
-  const glm::vec3 frozenFwd = glm::normalize(-glm::vec3(frozenInvView[2]));
-  if(projectPoint(frozenPos, originPx))
-  {
-    drawList->AddCircleFilled(originPx, 6.0f, IM_COL32(255, 225, 45, 245));
-    drawList->AddCircle(originPx, 8.0f, IM_COL32(0, 0, 0, 220), 0, 1.5f);
-    if(projectPoint(frozenPos + frozenFwd * 2.5f, fwdPx))
-    {
-      drawList->AddLine(originPx, fwdPx, IM_COL32(255, 140, 30, 245), 2.5f);
-    }
-  }
-
-  // Top-center banner inside viewport reminding user Observer Camera is active.
-  const char* banner = "OBSERVER CAMERA (F9 to return) | Main Culling & CSM Frustum Frozen";
-  const ImVec2 sz = ImGui::CalcTextSize(banner);
-  const float bx = (viewportMin.x + viewportMax.x - sz.x) * 0.5f - 10.0f;
-  const float by = viewportMin.y + 8.0f;
-  drawList->AddRectFilled(ImVec2(bx, by), ImVec2(bx + sz.x + 20.0f, by + sz.y + 8.0f),
-                          IM_COL32(18, 90, 130, 215), 4.0f);
-  drawList->AddRect(ImVec2(bx, by), ImVec2(bx + sz.x + 20.0f, by + sz.y + 8.0f),
-                    IM_COL32(70, 225, 255, 235), 4.0f, 0, 1.5f);
-  drawList->AddText(ImVec2(bx + 10.0f, by + 4.0f), IM_COL32(255, 255, 255, 255), banner);
-}
-
-inline void MinimalLatestApp::drawPTDebugSplitViewport(ImDrawList* drawList,
-                                                       const ImVec2& viewportMin,
-                                                       const ImVec2& viewportMax,
-                                                       ImTextureID ptTextureId)
-{
-  if(drawList == nullptr)
-  {
-    return;
-  }
-  const float viewportW = viewportMax.x - viewportMin.x;
-  const float viewportH = viewportMax.y - viewportMin.y;
-  if(viewportW <= 16.0f || viewportH <= 16.0f)
-  {
-    return;
-  }
-
-  const ImVec2 viewportMid((viewportMin.x + viewportMax.x) * 0.5f,
-                           (viewportMin.y + viewportMax.y) * 0.5f);
-  const demo::rhi::Extent2D renderExt = m_rendering.displayControl->getDisplayExtent();
-  const float renderAspect = (renderExt.width > 0u && renderExt.height > 0u)
-      ? static_cast<float>(renderExt.width) / static_cast<float>(renderExt.height)
-      : (viewportW / viewportH);
-
-  const auto aspectFitRect = [&](const ImVec2& boxMin, const ImVec2& boxMax,
-                                 ImVec2& outMin, ImVec2& outMax)
-  {
-    const float boxW = std::max(boxMax.x - boxMin.x, 1.0f);
-    const float boxH = std::max(boxMax.y - boxMin.y, 1.0f);
-    float fitW = boxW;
-    float fitH = fitW / renderAspect;
-    if(fitH > boxH)
-    {
-      fitH = boxH;
-      fitW = fitH * renderAspect;
-    }
-    const float cx = (boxMin.x + boxMax.x) * 0.5f;
-    const float cy = (boxMin.y + boxMax.y) * 0.5f;
-    outMin = ImVec2(cx - fitW * 0.5f, cy - fitH * 0.5f);
-    outMax = ImVec2(cx + fitW * 0.5f, cy + fitH * 0.5f);
-  };
-
-  const auto drawCornerBadge = [&](const ImVec2& anchor, bool rightAlign, bool bottomAlign, const char* text)
-  {
-    const ImVec2 textSize = ImGui::CalcTextSize(text);
-    const float padX = 6.0f;
-    const float padY = 3.0f;
-    const float boxW = textSize.x + padX * 2.0f;
-    const float boxH = textSize.y + padY * 2.0f;
-    const float x = rightAlign ? (anchor.x - boxW - 8.0f) : (anchor.x + 8.0f);
-    const float y = bottomAlign ? (anchor.y - boxH - 8.0f) : (anchor.y + 8.0f);
-    drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(0, 0, 0, 185), 3.0f);
-    drawList->AddText(ImVec2(x + padX, y + padY), IM_COL32(240, 240, 240, 245), text);
-  };
-
-  const uint32_t activeSignals = m_rendering.referenceControl->getActivePTDebugSignalMask();
-  const auto paneLabel = [&](uint32_t m) -> std::string
-  {
-    std::string label(demo::introDebugModeName(m));
-    if(demo::introDebugModeInactive(m, activeSignals))
-    {
-      label += " (inactive)";
-    }
-    return label;
-  };
-
-  drawList->AddRectFilled(viewportMin, viewportMax, IM_COL32(14, 14, 18, 255));
-
-  const demo::ImGuiRhiRenderer::TextureID quadTexId = m_rendering.referenceControl->getPTDebugQuadTextureId();
-  const demo::DebugViewportLayout layout =
-      m_ptDebugQuadConfig.layout == demo::DebugViewportLayout::Off
-          ? demo::DebugViewportLayout::FiveWayInset
-          : m_ptDebugQuadConfig.layout;
-  const ImU32 dividerCol = IM_COL32(255, 255, 255, 92);
-
-  if(layout == demo::DebugViewportLayout::Single)
-  {
-    if(quadTexId != 0u)
-    {
-      drawList->AddImage(static_cast<ImTextureID>(quadTexId), viewportMin, viewportMax);
-    }
-    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
-                    paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
-    return;
-  }
-
-  if(layout == demo::DebugViewportLayout::Split2Up)
-  {
-    if(quadTexId != 0u)
-    {
-      ImVec2 lMin, lMax, rMin, rMax;
-      aspectFitRect(viewportMin, ImVec2(viewportMid.x, viewportMax.y), lMin, lMax);
-      aspectFitRect(ImVec2(viewportMid.x, viewportMin.y), viewportMax, rMin, rMax);
-      drawList->AddImage(static_cast<ImTextureID>(quadTexId), lMin, lMax,
-                         ImVec2(0.0f, 0.0f), ImVec2(0.5f, 1.0f));
-      drawList->AddImage(static_cast<ImTextureID>(quadTexId), rMin, rMax,
-                         ImVec2(0.5f, 0.0f), ImVec2(1.0f, 1.0f));
-    }
-    drawList->AddLine(ImVec2(viewportMid.x, viewportMin.y), ImVec2(viewportMid.x, viewportMax.y),
-                      dividerCol, 1.5f);
-    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
-                    paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
-    drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true, false,
-                    paneLabel(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
-    return;
-  }
-
-  if(layout == demo::DebugViewportLayout::WipeCompare)
-  {
-    if(quadTexId != 0u)
-    {
-      drawList->AddImage(static_cast<ImTextureID>(quadTexId), viewportMin, viewportMax);
-    }
-    const float wipeX = viewportMin.x + viewportW * std::clamp(m_ptDebugQuadConfig.wipePosition, 0.0f, 1.0f);
-    drawList->AddLine(ImVec2(wipeX, viewportMin.y), ImVec2(wipeX, viewportMax.y),
-                      IM_COL32(255, 220, 70, 240), 2.0f);
-    drawList->AddCircleFilled(ImVec2(wipeX, viewportMid.y), 7.0f, IM_COL32(255, 220, 70, 240));
-    drawList->AddCircle(ImVec2(wipeX, viewportMid.y), 7.0f, IM_COL32(0, 0, 0, 220), 0, 1.5f);
-    drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false,
-                    ("L: " + paneLabel(m_ptDebugQuadConfig.quadrantModes[0])).c_str());
-    drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true, false,
-                    ("R: " + paneLabel(m_ptDebugQuadConfig.quadrantModes[1])).c_str());
-    return;
-  }
-
-  // Quad2x2 and FiveWayInset: 4 outer aspect-fitted quadrants.
-  const ImVec2 quadBoxMin[4] = {
-    ImVec2(viewportMin.x, viewportMin.y),
-    ImVec2(viewportMid.x, viewportMin.y),
-    ImVec2(viewportMin.x, viewportMid.y),
-    ImVec2(viewportMid.x, viewportMid.y),
-  };
-  const ImVec2 quadBoxMax[4] = {
-    ImVec2(viewportMid.x, viewportMid.y),
-    ImVec2(viewportMax.x, viewportMid.y),
-    ImVec2(viewportMid.x, viewportMax.y),
-    ImVec2(viewportMax.x, viewportMax.y),
-  };
-  const ImVec2 quadUv0[4] = {
-    ImVec2(0.0f, 0.0f), ImVec2(0.5f, 0.0f), ImVec2(0.0f, 0.5f), ImVec2(0.5f, 0.5f),
-  };
-  const ImVec2 quadUv1[4] = {
-    ImVec2(0.5f, 0.5f), ImVec2(1.0f, 0.5f), ImVec2(0.5f, 1.0f), ImVec2(1.0f, 1.0f),
-  };
-  if(quadTexId != 0u)
-  {
-    for(int q = 0; q < 4; ++q)
-    {
-      ImVec2 imgMin, imgMax;
-      aspectFitRect(quadBoxMin[q], quadBoxMax[q], imgMin, imgMax);
-      drawList->AddImage(static_cast<ImTextureID>(quadTexId), imgMin, imgMax, quadUv0[q], quadUv1[q]);
-    }
-  }
-
-  drawList->AddLine(ImVec2(viewportMid.x, viewportMin.y), ImVec2(viewportMid.x, viewportMax.y), dividerCol, 1.0f);
-  drawList->AddLine(ImVec2(viewportMin.x, viewportMid.y), ImVec2(viewportMax.x, viewportMid.y), dividerCol, 1.0f);
-
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMin.y), false, false, paneLabel(m_ptDebugQuadConfig.quadrantModes[0]).c_str());
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMin.y), true,  false, paneLabel(m_ptDebugQuadConfig.quadrantModes[1]).c_str());
-  drawCornerBadge(ImVec2(viewportMin.x, viewportMax.y), false, true,  paneLabel(m_ptDebugQuadConfig.quadrantModes[2]).c_str());
-  drawCornerBadge(ImVec2(viewportMax.x, viewportMax.y), true,  true,  paneLabel(m_ptDebugQuadConfig.quadrantModes[3]).c_str());
-
-  if(layout == demo::DebugViewportLayout::Quad2x2)
-  {
-    return;
-  }
-
-  // FiveWayInset: aspect-fitted live FinalColor output centered over the 4 quadrants.
-  const ImVec2 maxInsetMin(viewportMid.x - viewportW * m_ptDebugCenterScale * 0.5f,
-                           viewportMid.y - viewportH * m_ptDebugCenterScale * 0.5f);
-  const ImVec2 maxInsetMax(viewportMid.x + viewportW * m_ptDebugCenterScale * 0.5f,
-                           viewportMid.y + viewportH * m_ptDebugCenterScale * 0.5f);
-  ImVec2 insetMin, insetMax;
-  aspectFitRect(maxInsetMin, maxInsetMax, insetMin, insetMax);
-
-  drawList->AddRectFilled(ImVec2(insetMin.x - 4.0f, insetMin.y - 4.0f),
-                          ImVec2(insetMax.x + 4.0f, insetMax.y + 4.0f),
-                          IM_COL32(0, 0, 0, 200), 6.0f);
-  if(ptTextureId != ImTextureID{})
-  {
-    drawList->AddImage(ptTextureId, insetMin, insetMax);
-  }
-  drawList->AddRect(insetMin, insetMax, IM_COL32(255, 72, 82, 240), 4.0f, 0, 2.5f);
-
-  const demo::IntroFrameSchedule introSched = m_rendering.referenceControl->getIntroSchedule();
-  std::string centerLabel;
-  if(introSched.mode == demo::IntroMode::Reference)
-  {
-    const demo::ReferenceAccumulatorState st = m_rendering.referenceControl->getIntroReferenceState();
-    centerLabel = "Reference PT (" + std::to_string(st.accumulatedSamples) + "/"
-                + (st.targetSamples == 0u ? std::string("inf") : std::to_string(st.targetSamples)) + ")";
-  }
-  else
-  {
-    centerLabel = "PT Result | " + std::string(demo::introPreset(introSched.activeStep).label);
-  }
-  const ImVec2 lblSize = ImGui::CalcTextSize(centerLabel.c_str());
-  drawList->AddRectFilled(ImVec2(insetMin.x + 6.0f, insetMin.y + 6.0f),
-                          ImVec2(insetMin.x + 18.0f + lblSize.x, insetMin.y + 12.0f + lblSize.y),
-                          IM_COL32(0, 0, 0, 185), 3.0f);
-  drawList->AddText(ImVec2(insetMin.x + 12.0f, insetMin.y + 9.0f),
-                    IM_COL32(255, 255, 255, 250), centerLabel.c_str());
-}
-inline void MinimalLatestApp::drawCSMDebugPanel()
-{
-  if(ImGui::CollapsingHeader("CSM Shadows"))
-  {
-    ImGui::Indent();
-
-    ImGui::Checkbox("Show Cascade Frustums", &m_showShadowCascades);
-
-    if(m_showShadowCascades)
-    {
-      static const char* cascadeNames[] = {
-        "All Cascades", "Cascade 0 (Near)", "Cascade 1", "Cascade 2", "Cascade 3 (Far)"
-      };
-      ImGui::Combo("Cascade Filter", &m_cascadeIndex, cascadeNames, 5);
-
-      ImGui::Checkbox("Cascade Overlay (Screen)", &m_cascadeOverlayMode);
-      if(m_cascadeOverlayMode)
-      {
-        ImGui::SliderFloat("Overlay Alpha", &m_cascadeOverlayAlpha, 0.1f, 0.5f);
-      }
-    }
-
-    // Display split distances from shadow uniforms
-    const shaderio::ShadowUniforms* shadowData = m_rendering.shadowDebug->getShadowUniformsData();
-    if(shadowData != nullptr)
-    {
-      ImGui::Separator();
-      ImGui::Text("Cascade Split Distances:");
-      const glm::vec4& splits = shadowData->cascadeSplitDistances;
-      ImGui::Text("  C0: %.2f", splits.x);
-      ImGui::Text("  C1: %.2f", splits.y);
-      ImGui::Text("  C2: %.2f", splits.z);
-      ImGui::Text("  C3: %.2f", splits.w);
-      ImGui::Text("  Resolution: %d", m_rendering.shadowDebug->getCascadeResolution());
-    }
-
-    ImGui::Unindent();
-  }
-}
-
-inline void MinimalLatestApp::updateRuntimeProfiler()
-{
-  try
-  {
-    const demo::RuntimeProfileSnapshot snapshot = renderProfileSnapshot();
-    if(snapshot.passNames.empty())
-    {
-      return;
-    }
-
-    static constexpr size_t kMaxReasonableProfilePassCount = 256;
-    const size_t safePassCount = std::min({
-        snapshot.passNames.size(),
-        snapshot.cpuPassDurationsMs.size(),
-        snapshot.gpuPassDurationsMs.size(),
-        kMaxReasonableProfilePassCount,
-    });
-    if(safePassCount == 0)
-    {
-      return;
-    }
-
-    static constexpr std::array<uint32_t, 8> kTaskColors = {
-        legit::Colors::peterRiver,
-        legit::Colors::emerald,
-        legit::Colors::sunFlower,
-        legit::Colors::carrot,
-        legit::Colors::amethyst,
-        legit::Colors::alizarin,
-        legit::Colors::clouds,
-        legit::Colors::turqoise,
-    };
-
-    auto buildTasks = [](const std::vector<std::string>& passNames,
-                         const std::vector<double>& durationsMs,
-                         size_t count,
-                         const std::array<uint32_t, 8>& colors,
-                         std::vector<legit::ProfilerTask>& outTasks) {
-      outTasks.clear();
-      outTasks.reserve(count);
-
-      double cursorSeconds = 0.0;
-      for(size_t i = 0; i < count; ++i)
-      {
-        const double durationSeconds = std::max(0.0, durationsMs[i]) * 1e-3;
-        if(durationSeconds <= 0.0)
-        {
-          continue;
-        }
-
-        legit::ProfilerTask task{};
-        task.startTime = cursorSeconds;
-        task.endTime = cursorSeconds + durationSeconds;
-        task.name = passNames[i];
-        task.color = colors[i % colors.size()];
-        outTasks.push_back(task);
-        cursorSeconds = task.endTime;
-      }
-    };
-
-    buildTasks(snapshot.passNames, snapshot.cpuPassDurationsMs, safePassCount, kTaskColors, m_cpuProfilerTasks);
-    buildTasks(snapshot.passNames, snapshot.gpuPassDurationsMs, safePassCount, kTaskColors, m_gpuProfilerTasks);
-
-    m_cpuProfilerGraph.LoadFrameData(m_cpuProfilerTasks.data(), m_cpuProfilerTasks.size());
-    if(snapshot.gpuValid)
-    {
-      m_gpuProfilerGraph.LoadFrameData(m_gpuProfilerTasks.data(), m_gpuProfilerTasks.size());
-    }
-    else
-    {
-      m_gpuProfilerGraph.LoadFrameData(nullptr, 0);
-    }
-
-    m_runtimeProfilerInitialized = true;
-  }
-  catch(const std::bad_alloc&)
-  {
-    m_cpuProfilerTasks.clear();
-    m_gpuProfilerTasks.clear();
-    m_cpuProfilerGraph.LoadFrameData(nullptr, 0);
-    m_gpuProfilerGraph.LoadFrameData(nullptr, 0);
-    m_runtimeProfilerInitialized = false;
-    m_runtimeProfilerDisabled = true;
-    LOGE("Runtime profiler disabled after allocation failure");
-  }
-}
-
-inline void MinimalLatestApp::drawRuntimeProfilerPanel()
-{
-  if(m_runtimeProfilerDisabled)
-  {
-    ImGui::TextUnformatted("Runtime Profiler: disabled after allocation failure.");
-    return;
-  }
-
-  if(!m_runtimeProfilerInitialized)
-  {
-    ImGui::TextUnformatted("Runtime Profiler: waiting for frame timings...");
-    return;
-  }
-
-  ImGui::SeparatorText("Runtime Profiler");
-  const float maxFrameTime = std::max(1.0f / 30.0f, ImGui::GetIO().DeltaTime * 1.5f);
-  const float availableWidth = ImGui::GetContentRegionAvail().x;
-  const int legendWidth = 220;
-  const int graphWidth = std::max(120, static_cast<int>(availableWidth) - legendWidth);
-
-  ImGui::TextUnformatted("CPU Pass Timeline");
-  m_cpuProfilerGraph.useColoredLegendText = true;
-  m_cpuProfilerGraph.frameWidth = 3;
-  m_cpuProfilerGraph.frameSpacing = 1;
-  m_cpuProfilerGraph.RenderTimings(graphWidth, legendWidth, 140, 0, maxFrameTime);
-
-  ImGui::Spacing();
-  ImGui::TextUnformatted("GPU Pass Timeline");
-  m_gpuProfilerGraph.useColoredLegendText = true;
-  m_gpuProfilerGraph.frameWidth = 3;
-  m_gpuProfilerGraph.frameSpacing = 1;
-  m_gpuProfilerGraph.RenderTimings(graphWidth, legendWidth, 140, 0, maxFrameTime);
 }

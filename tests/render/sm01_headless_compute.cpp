@@ -1,4 +1,3 @@
-#define SDL_MAIN_HANDLED
 
 #include "render/GPURuntime.h"
 #include "rhi/RHIFactory.h"
@@ -8,8 +7,6 @@
 #include "shaders/shader_io.h"
 #include "_autogen/shader.bitonic_sort.slang.h"
 
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
 #include <array>
@@ -38,20 +35,6 @@ void require(bool ok, const char* message)
   if(!ok)
     throw std::runtime_error(message);
 }
-
-struct SdlCleanup
-{
-  bool sdlInitialized{false};
-  bool vulkanLoaded{false};
-
-  ~SdlCleanup()
-  {
-    if(vulkanLoaded)
-      SDL_Vulkan_UnloadLibrary();
-    if(sdlInitialized)
-      SDL_Quit();
-  }
-};
 
 struct ScopedRuntime
 {
@@ -199,23 +182,15 @@ void computeAndVerify(demo::GPURuntime& runtime)
 
 int main(int, char**)
 {
-  SdlCleanup sdlCleanup;
   ScopedRuntime state;
 
   try
   {
-    if(!SDL_Init(SDL_INIT_VIDEO))
-      throw std::runtime_error(SDL_GetError());
-    sdlCleanup.sdlInitialized = true;
-
-    if(!SDL_Vulkan_LoadLibrary(nullptr))
-      throw std::runtime_error(SDL_GetError());
-    sdlCleanup.vulkanLoaded = true;
-
     utils::Logger::getInstance().setLogLevel(utils::Logger::LogLevel::eINFO);
 
     rhi::DeviceCreateInfo deviceInfo{};
     deviceInfo.enableValidationLayers = true;
+    deviceInfo.enablePresentation = false;
 
     state.runtime.initOwned(rhi::createDevice(rhi::BackendType::vulkan), deviceInfo, 1);
 

@@ -82,6 +82,7 @@ private:
 	friend class detail::GltfDocumentAccess;
 	friend class detail::SceneCommandsAccess;
 	friend class GltfDocumentIO;
+	friend class GltfSourceReader;
 };
 
 } // namespace demo::editor

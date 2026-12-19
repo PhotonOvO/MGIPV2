@@ -236,6 +236,14 @@ void FrameScheduler::waitForFrame(uint32_t frameIndex)
     m_queue->wait(token);
 }
 
+bool FrameScheduler::allFramesComplete() const
+{
+  if(m_recording || !m_queue) return false;
+  for(const auto& slot : m_frames)
+    if(slot.submission.isValid() && !m_queue->isComplete(slot.submission)) return false;
+  return true;
+}
+
 void FrameScheduler::waitForAllFrames()
 {
   VKDEMO_CPU_SCOPE("RHI.Frame.WaitForCompletion");

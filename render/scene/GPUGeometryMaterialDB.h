@@ -129,6 +129,20 @@ namespace demo
 			return m_cpuInstanceShading;
 		}
 
+		struct Patch
+		{
+			uint32_t instance{};
+			const glm::mat4* transform{};
+			const glm::vec4* baseColor{};
+			const glm::vec3* emissive{};
+			float metallic{};
+			float roughness{};
+		};
+		[[nodiscard]] uint32_t instanceForDraw(uint32_t draw) const noexcept
+		{ return draw < m_instanceByDraw.size() ? m_instanceByDraw[draw] : UINT32_MAX; }
+		// Only after all readers have retired. Publish mapped bytes after refit submission.
+		bool patchInstances(rhi::Device&, std::span<const Patch>, const std::function<bool()>& submitRefit);
+
 	private:
 		void destroyArenaBuffers(rhi::Device& device);
 
@@ -143,11 +157,15 @@ namespace demo
 		uint32_t m_materialCapacity{0};
 		rhi::BufferHandle m_emissiveBuffer{};
 		uint32_t m_emissiveCapacity{0};
+		std::vector<uint32_t> m_triangleCounts;
+		std::vector<uint32_t> m_emitterByInstance;
 		std::vector<EmissiveLightInstance> m_emissiveLights;
 
 		uint32_t m_instanceCount{0};
 		uint32_t m_geometryValidCount{0};
 		std::vector<rhi::TextureViewHandle> m_bindlessTextureViews;
+		std::vector<uint32_t> m_instanceByDraw;
+		std::vector<GPUMaterialData> m_cpuMaterials;
 		std::vector<RTInstanceShading> m_cpuInstanceShading;
 	};
 } // namespace demo

@@ -37,11 +37,6 @@
 #include <glm/glm.hpp>
 #include "../../../common/logger.h"
 #include "VulkanDebugUtil.h"
-#ifdef __ANDROID__
-#include "backends/imgui_impl_android.h"
-#endif
-#include "imgui.h"
-#include "imgui_internal.h"
 #include "stb_image.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN

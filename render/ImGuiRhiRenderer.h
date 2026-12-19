@@ -1,51 +1,37 @@
 #pragma once
 
-#include "ImGuiRhiTypes.h"
-
-#include "../rhi/RHICommandBuffer.h"
-#include "../rhi/RHIDevice.h"
-
-#include <cstdint>
-#include <memory>
+#include "ScreenOverlay.h"
 
 namespace demo
 {
-  class ImGuiRhiRenderer
+  class ImGuiRhiRenderer final : public ScreenOverlay
   {
   public:
-    using TextureID = uint64_t;
-
-    struct InitInfo
-    {
-      rhi::Device* device{nullptr};
-      rhi::TextureFormat swapchainFormat{rhi::TextureFormat::undefined};
-      uint32_t frameCount{0};
-      void* window{nullptr};
-    };
-
+    void prepareUi(const RenderParams& params, const OverlayCallbacks& callbacks) const override;
     ImGuiRhiRenderer();
-    ~ImGuiRhiRenderer();
+    ~ImGuiRhiRenderer() override;
 
     ImGuiRhiRenderer(const ImGuiRhiRenderer&) = delete;
     ImGuiRhiRenderer& operator=(const ImGuiRhiRenderer&) = delete;
 
-    void init(const InitInfo& info);
-    void shutdown();
-    void newFrame();
+    void init(const InitInfo& info) override;
+    void shutdown() override;
+    void newFrame() override;
 
     void render(
       rhi::CommandBuffer& commandBuffer,
       rhi::TextureHandle target,
       rhi::TextureViewHandle targetView,
       rhi::Extent2D targetExtent,
-      uint32_t frameIndex);
+      uint32_t frameIndex,
+      ImDrawData* prepared = nullptr) override;
 
-    [[nodiscard]] bool isInitialized() const;
+    [[nodiscard]] bool isInitialized() const override;
 
     [[nodiscard]] TextureID registerTexture(
       rhi::TextureViewHandle view,
-      rhi::ArgumentAccessIntent accessIntent = rhi::ArgumentAccessIntent::readWrite);
-    void unregisterTexture(TextureID textureId);
+      rhi::ArgumentAccessIntent accessIntent = rhi::ArgumentAccessIntent::readWrite) override;
+    void unregisterTexture(TextureID textureId) override;
 
   private:
     struct Impl;

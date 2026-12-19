@@ -33,11 +33,15 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <memory>
 #include <string>
 #include <vector>
 
+struct ImDrawData;
+
 namespace demo
 {
+	class RuntimeSceneIndex;
 	struct SceneUploadResult;
 	struct UploadBufferRecord
 	{
@@ -378,7 +382,8 @@ namespace demo
 		std::optional<editor::SceneMaterialColorPreview> editorMaterialColorPreview;
 		rhi::ClearColorValue clearColor{0.2F, 0.2F, 0.3F, 1.0F};
 		std::function<void()> recordUi;
-		bool renderUi{true};
+		bool renderUi{false};
+		ImDrawData* preparedUi{nullptr}; // Frame-owned on the worker, borrowed only for inline replay.
 		glm::vec4 viewportImageRect{0.0f}; // x, y, width, height in ImGui screen space
 		// glTF model data for rendering
 		const SceneUploadResult* gltfModel{nullptr};
@@ -546,6 +551,9 @@ namespace demo
 		std::vector<TextureHandle> textures;
 		std::vector<SceneDrawRecord> drawRecords;
 		std::vector<uint32_t> instanceToDrawRecord;
+		// Valid only for the topology returned by commitSceneUploadPlan.
+		uint64_t runtimeTopology{0};
+		std::weak_ptr<const RuntimeSceneIndex> runtimeIndex;
 		std::vector<uint32_t> drawCommandToDrawRecord;
 		std::vector<MeshHandle> drawMeshHandles;
 		std::vector<size_t> opaqueDrawIndices;

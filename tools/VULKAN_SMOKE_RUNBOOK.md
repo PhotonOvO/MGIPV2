@@ -10,7 +10,9 @@
 - 构建目录：`G:\Temp\mgif-csm-vulkan-debug`
 - 唯一受测可执行文件：`G:\Temp\mgif-csm-vulkan-debug\Demo.exe`
 - Debug 构建会启用 `VK_LAYER_KHRONOS_validation`，无需额外设置 `VK_INSTANCE_LAYERS`。
-- `--no-ui` 只关闭 ImGui 绘制，不是 headless 模式；测试仍会创建 GLFW/Vulkan 窗口。
+- `--no-ui` 跳过 ImGui 初始化和绘制，仍通过 SDL3 创建窗口与 Vulkan 呈现资源。`--hidden-window` 仅隐藏该窗口。
+- 如需证明验证层已实际加载，在当前测试进程环境中设置 `VK_LOADER_DEBUG=layer`，保留标准错误中的 `Insert instance layer "VK_LAYER_KHRONOS_validation"` 和实例创建成功记录。
+- 独立离屏验证可使用 `RenderHarness --mobile-device --runtime-update --no-ddgi --output scene.png`。该入口通过 `DeviceCreateInfo::enablePresentation=false` 跳过窗口扩展，不替代下文的窗口回归。
 - 本流程不启动、不附加、不关闭、不终止 `qrenderdoc.exe`。禁止按进程名执行 `taskkill`；超时时只能终止当前脚本持有句柄的那个 `Demo.exe`。
 
 先确认缓存和可执行文件位置：

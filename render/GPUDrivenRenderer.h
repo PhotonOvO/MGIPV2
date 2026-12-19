@@ -39,6 +39,7 @@
 #include "passes/GPUDrivenForwardPass.h"
 #include "passes/GPUDrivenGBufferPass.h"
 #include "passes/GPUDrivenImguiPass.h"
+#include "../scene/RuntimeSceneUpdate.h"
 #include "passes/GPUDrivenClusteredLightCullingPass.h"
 #include "passes/GPUDrivenAOPass.h"
 #include "passes/GPUDrivenSSRPass.h"
@@ -85,7 +86,6 @@
 #include "VisibilityResources.h"
 #include "RenderDevice.h"
 
-#include <imgui.h>
 
 #include "../common/AtomicSharedPtr.h"
 #include <array>
@@ -417,7 +417,7 @@ namespace demo
 		~GPUDrivenRenderer();
 
 		[[nodiscard]] std::unique_ptr<rhi::Surface> createSurface() const { return m_renderer.createSurface(); }
-		void init(void* window, rhi::Surface& surface, bool vSync);
+		void init(void* window, rhi::Surface& surface, bool vSync, std::unique_ptr<ScreenOverlay> overlay = {});
 		// H04: initialize the full pipeline graph without a window/Surface/Swapchain;
 		// Present and ImGui passes are disabled.
 		void initHeadless(rhi::Extent2D extent, rhi::TextureFormat format);
@@ -440,32 +440,33 @@ namespace demo
 		[[nodiscard]] uint32_t getFrameSlotCount() const { return m_renderer.getFrameResourceCount(); }
 		void resize(rhi::Extent2D size);
 		void beginUiFrame() { m_imguiHost.beginFrame(); }
+		void prepareUi(const RenderParams& params) const { m_imguiPass->prepareUi(params); }
 		// True when the frame was submitted, regardless of presentation status.
 		bool render(const RenderParams& params, const DebugPassOptions* options = nullptr);
 		void setSceneRenderingSuspended(bool suspended) { m_suspendSceneRendering = suspended; }
 		[[nodiscard]] bool isSceneRenderingSuspended() const { return m_suspendSceneRendering; }
-		ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view)
+		ScreenOverlay::TextureID registerDebugTexture(rhi::TextureViewHandle view)
 		{
 			return m_imguiHost.registerDebugTexture(view);
 		}
-		void unregisterDebugTexture(ImGuiRhiRenderer::TextureID textureId)
+		void unregisterDebugTexture(ScreenOverlay::TextureID textureId)
 		{
 			m_imguiHost.unregisterDebugTexture(textureId);
 		}
 
 		TextureHandle getViewportTextureHandle() const { return m_renderer.getViewportTextureHandle(); }
-		ImTextureID getViewportTextureID(TextureHandle handle) const
+		uint64_t getViewportTextureID(TextureHandle handle)
 		{
 			const RenderDevice::ViewportTextureRef ref = m_renderer.resolveViewportTexture(handle);
 			switch (ref.kind)
 			{
 			case RenderDevice::ViewportTextureRef::Kind::viewportAttachment:
-				return static_cast<ImTextureID>(m_sceneResources.getImTextureID(ref.attachmentIndex));
+				return static_cast<uint64_t>(m_sceneResources.requestAttachmentTextureID(ref.attachmentIndex));
 			case RenderDevice::ViewportTextureRef::Kind::outputTexture:
-				return static_cast<ImTextureID>(m_sceneResources.getOutputTextureImID());
+				return static_cast<uint64_t>(m_sceneResources.getOutputTextureImID());
 			case RenderDevice::ViewportTextureRef::Kind::none:
 			default:
-				return ImTextureID{};
+				return uint64_t{};
 			}
 		}
 		MaterialHandle getMaterialHandle(uint32_t slot) const { return m_renderer.getMaterialHandle(slot); }
@@ -486,6 +487,10 @@ namespace demo
 
 		void destroyGltfResources(const GltfUploadResult& result);
 		void updateMeshTransform(MeshHandle handle, const glm::mat4& transform);
+		// Recording boundary only. A non-null diagnostic rejects this publication.
+		[[nodiscard]] const char* applyRuntimeUpdate(SceneAsset& asset, const SceneUploadResult& binding,
+		                                            RuntimeSceneUpdate changes);
+		void waitForRuntimeSceneReaders();
 		void updateSceneInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform);
 		[[nodiscard]] bool removeSceneInstance(uint32_t instanceIndex);
 		void syncActiveSceneRuntimeState(SceneUploadResult& ioResult) const;
@@ -2323,7 +2328,7 @@ namespace demo
 		void resetIntroReferenceAccumulation() { m_reconstructionModule.history.frame.reference.restartedThisFrame = true; }
 		void setPTDebugQuadConfig(const PTDebugQuadConfig& config);
 		[[nodiscard]] const PTDebugQuadConfig& getPTDebugQuadConfig() const { return m_ptDebugQuadConfig; }
-		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const { return m_ptDebugQuadTextureId; }
+		[[nodiscard]] ScreenOverlay::TextureID getPTDebugQuadTextureId() const { return m_ptDebugQuadTextureId; }
 		void recordPTDebugQuad(const struct PassContext& context);
 
 		// Feature 002 T016: records the built-in reference path tracer for this frame. Returns false
@@ -2354,7 +2359,7 @@ namespace demo
 		rhi::TextureHandle m_ptDebugUintFallbackImage{};
 		rhi::TextureViewHandle m_ptDebugUintFallbackView{};
 		bool m_ptDebugUintFallbackInitialized{false};
-		ImGuiRhiRenderer::TextureID m_ptDebugQuadTextureId{0u};
+		ScreenOverlay::TextureID m_ptDebugQuadTextureId{0u};
 		rhi::ArgumentLayoutHandle m_ptDebugQuadLayout{};
 		std::array<rhi::ArgumentTableHandle, 3> m_ptDebugQuadTables{};
 		rhi::PipelineHandle m_ptDebugQuadPipeline{};
@@ -2397,6 +2402,13 @@ namespace demo
 		GPUDrivenVisibilityInputs m_visibilityInputs{};
 		GPUDrivenFrameTargets m_frameTargets{};
 		GPUDrivenRuntimeStats m_runtimeStats{};
+		std::shared_ptr<RuntimeSceneIndex> m_runtimeIndex;
+		std::vector<std::vector<uint32_t>> m_runtimeMaterialDraws;
+		std::vector<std::vector<uint32_t>> m_runtimeShadowIndices;
+		std::vector<uint32_t> m_runtimeChangedDraws;
+		void updateInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform, bool batch);
+		void markRuntimeDrawDirty(uint32_t draw);
+		rhi::SubmissionToken m_runtimeRefitToken{};
 		SceneUploadResult m_activeUploadResultStorage{};
 		const SceneUploadResult* m_activeUploadResult{nullptr};
 		std::unordered_map<uint64_t, GPUSceneObjectHandle> m_objectHandleByMeshHandle;

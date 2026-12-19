@@ -9,7 +9,7 @@
 #include "SceneDeltaResourceJournal.h"
 
 #include <mgif/scene_editor/SceneChangeSet.h>
-#include <mgif/scene_editor/SceneProjection.h>
+#include <mgif/scene_editor/SceneProjectionOwnerCapability.h>
 #include <mgif/scene_editor/SceneRuntimeMapping.h>
 
 #include <atomic>

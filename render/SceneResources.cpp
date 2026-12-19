@@ -8,7 +8,7 @@
 #include "../loader/Ktx2Loader.h"
 #include "../scene/SceneAssetView.h"
 #include "../scene/SceneUploadPlanner.h"
-#include "ImGuiRhiRenderer.h"
+#include "ScreenOverlay.h"
 #include "../common/ProfilerMarkers.h"
 #include "BatchUploadContext.h"
 #include "RHIFormatBridge.h"
@@ -132,7 +132,7 @@ namespace demo
 		create(cmd);
 	}
 
-	void SceneResources::attachImGuiRenderer(ImGuiRhiRenderer* imguiRenderer)
+	void SceneResources::attachImGuiRenderer(ScreenOverlay* imguiRenderer)
 	{
 		detachImGuiRenderer();
 		m_imguiRenderer = imguiRenderer;
@@ -150,10 +150,35 @@ namespace demo
 		m_createInfo.imguiRenderer = nullptr;
 	}
 
-	uint64_t SceneResources::getImTextureID(uint32_t i) const
-	{
-		return i < m_imguiTextureIds.size() ? m_imguiTextureIds[i] : 0u;
-	}
+    uint64_t SceneResources::requestAttachmentTextureID(uint32_t i)
+    {
+        // The host resolves UI IDs before recording, with the previous recording drained.
+        // Each attachment has one immutable view per scene-resource generation.
+        if (!m_imguiRenderer || !m_imguiRenderer->isInitialized() || i >= m_resources.colorImages.size())
+            return 0;
+        if (m_resources.uiImageViews.empty())
+        {
+            m_imguiTextureIds.resize(m_resources.colorImages.size());
+            m_resources.uiImageViews.resize(m_resources.colorImages.size());
+        }
+        if (m_imguiTextureIds[i]) return m_imguiTextureIds[i];
+        auto& view = m_resources.uiImageViews[i];
+        if (view.isNull())
+        {
+            rhi::TextureViewCreateDesc desc{};
+            desc.image = m_resources.colorImages[i].image;
+            desc.format = m_createInfo.color[i];
+            desc.viewType = rhi::ImageViewType::e2D;
+            desc.aspect = rhi::TextureAspect::color;
+            desc.levelCount = 1;
+            desc.components.a = rhi::ComponentSwizzle::one;
+            desc.debugName = "SceneColorUIView";
+            view = m_rhiDevice->createTextureView(desc);
+        }
+        if (!view.isNull())
+            m_imguiTextureIds[i] = m_imguiRenderer->registerTexture(view, rhi::ArgumentAccessIntent::sampledRead);
+        return m_imguiTextureIds[i];
+    }
 
 	rhi::Extent2D SceneResources::getSize() const
 	{
@@ -263,9 +288,6 @@ namespace demo
 
 		m_resources.colorImages.resize(numColor);
 		m_resources.colorViews.resize(numColor);
-		m_resources.uiImageViews.resize(numColor);
-		m_imguiTextureIds.resize(numColor);
-
 		for (uint32_t c = 0; c < numColor; ++c)
 		{
 			const std::string imageName = "SceneColor" + std::to_string(c);
@@ -281,9 +303,7 @@ namespace demo
 			m_resources.colorViews[c] = createView(m_resources.colorImages[c].image, m_createInfo.color[c],
 			                                       rhi::TextureAspect::color, "SceneColorView" + std::to_string(c));
 
-			m_resources.uiImageViews[c] = createView(m_resources.colorImages[c].image, m_createInfo.color[c],
-			                                         rhi::TextureAspect::color, "SceneColorUIView" + std::to_string(c),
-			                                         rhi::ComponentMapping{.a = rhi::ComponentSwizzle::one});
+
 		}
 
 		// Create output texture (follows screen size, like Unity/UE)
@@ -592,15 +612,6 @@ namespace demo
 		if (m_imguiRenderer == nullptr || !m_imguiRenderer->isInitialized())
 		{
 			return;
-		}
-
-		for (size_t d = 0; d < m_resources.uiImageViews.size(); ++d)
-		{
-			if (!m_resources.uiImageViews[d].isNull())
-			{
-				m_imguiTextureIds[d] = m_imguiRenderer->registerTexture(
-					m_resources.uiImageViews[d], rhi::ArgumentAccessIntent::sampledRead);
-			}
 		}
 
 		// Create ImGui descriptor for output texture
@@ -3379,6 +3390,29 @@ namespace demo
 			return m_materials->sampleMaterials[slot];
 		}
 		return kNullMaterialHandle;
+	}
+
+	bool SceneAssetResources::setRuntimeMaterialFactors(MaterialHandle handle, glm::vec4 baseColor,
+	                                                   float metallic, float roughness, const glm::vec3* emissive, bool validateOnly)
+	{
+		auto* material = m_materials->materialPool.tryGet(handle);
+		// Opacity changes also affect packed shadows and require a full publication.
+		if (!material || material->baseColorFactor.w != baseColor.w)
+			return false;
+		if (!validateOnly)
+		{
+			material->baseColorFactor = baseColor;
+			material->metallicFactor = metallic;
+			material->roughnessFactor = roughness;
+			if (emissive) material->emissiveFactor = *emissive;
+		}
+		return true;
+	}
+
+	bool RenderDevice::setRuntimeMaterialFactors(MaterialHandle handle, glm::vec4 baseColor,
+	                                            float metallic, float roughness, const glm::vec3* emissive, bool validateOnly)
+	{
+		return m_sceneAssets->setRuntimeMaterialFactors(handle, baseColor, metallic, roughness, emissive, validateOnly);
 	}
 
 	glm::vec4 SceneAssetResources::getMaterialBaseColorFactor(MaterialHandle handle) const

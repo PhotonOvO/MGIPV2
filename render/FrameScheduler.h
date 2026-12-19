@@ -36,6 +36,7 @@ public:
 
   void waitForFrame(uint32_t frameIndex);
   void waitForAllFrames();
+  [[nodiscard]] bool allFramesComplete() const;
 
   [[nodiscard]] uint32_t frameCount() const noexcept;
   [[nodiscard]] uint32_t currentFrameIndex() const noexcept;

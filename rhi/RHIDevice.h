@@ -32,6 +32,9 @@ namespace demo::rhi
 	{
 		CapabilityRequirements capabilityRequirements{};
 		bool enableValidationLayers{true};
+        // False for offscreen workloads that never initialize a surface or swapchain.
+        // Backends must not require a platform video subsystem in this mode.
+        bool enablePresentation{true};
 	};
 
 	struct PhysicalDeviceInfo

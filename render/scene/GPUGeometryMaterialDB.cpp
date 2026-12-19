@@ -1,4 +1,5 @@
 #include "GPUGeometryMaterialDB.h"
+#include <cmath>
 
 #include "../../common/logger.h"
 
@@ -46,12 +47,124 @@ namespace demo
 			device.destroyBuffer(m_materialBuffer);
 			m_materialBuffer = {};
 		}
+		if (!m_emissiveBuffer.isNull())
+		{
+			device.destroyBuffer(m_emissiveBuffer);
+			m_emissiveBuffer = {};
+		}
+		m_emissiveCapacity = 0;
+		m_emissiveLights.clear();
+		m_triangleCounts.clear();
+		m_emitterByInstance.clear();
 		m_instanceShadingCapacity = 0;
 		m_materialCapacity = 0;
 		m_instanceCount = 0;
 		m_geometryValidCount = 0;
 		m_bindlessTextureViews.clear();
 		m_cpuInstanceShading.clear();
+		m_cpuMaterials.clear();
+		m_instanceByDraw.clear();
+	}
+
+	bool GPUGeometryMaterialDB::patchInstances(rhi::Device& device, std::span<const Patch> patches,
+	                                           const std::function<bool()>& submitRefit)
+	{
+		if (patches.empty()) return true;
+		struct Row { uint32_t index; RTInstanceShading shading; GPUMaterialData material; bool writeMaterial; bool writeEmitter; };
+		std::vector<Row> rows;
+		rows.reserve(patches.size());
+		bool needsMaterials = false;
+		bool needsEmitters = false;
+		for (const auto& patch : patches)
+		{
+			const auto i = patch.instance;
+			if (i >= m_instanceCount || i >= m_cpuMaterials.size() || i >= m_cpuInstanceShading.size())
+				return false;
+			auto& row = rows.emplace_back(Row{i, m_cpuInstanceShading[i], m_cpuMaterials[i], patch.baseColor != nullptr, patch.emissive != nullptr});
+			if (patch.transform)
+			{
+				const auto n = glm::transpose(glm::inverse(glm::mat3(*patch.transform)));
+				for (int col = 0; col < 3; ++col)
+					for (int j = 0; j < 3; ++j)
+						if (!std::isfinite(n[col][j])) return false;
+				row.shading.normalRow0 = glm::vec4(n[0][0], n[1][0], n[2][0], 0);
+				row.shading.normalRow1 = glm::vec4(n[0][1], n[1][1], n[2][1], 0);
+				row.shading.normalRow2 = glm::vec4(n[0][2], n[1][2], n[2][2], 0);
+			}
+			if (patch.emissive)
+			{
+				if (!patch.baseColor || i >= m_triangleCounts.size() || i >= m_emitterByInstance.size())
+					return false;
+				needsEmitters = true;
+				row.shading.emissive = glm::vec4(*patch.emissive, 0.0f);
+				row.material.emissiveFactor = glm::vec4(*patch.emissive, 1.0f);
+			}
+			if (patch.baseColor)
+			{
+				needsMaterials = true;
+				row.material.baseColorFactor = row.shading.baseColor = *patch.baseColor;
+				row.material.pbrFactors.x = row.shading.material.x = patch.metallic;
+				row.material.pbrFactors.y = row.shading.material.y = patch.roughness;
+			}
+		}
+		struct Mapping
+		{
+			rhi::Device& device;
+			rhi::BufferHandle handle;
+			void* bytes;
+			~Mapping() { if (bytes) device.unmapBuffer(handle); }
+		};
+		Mapping shading{device, m_instanceShadingBuffer, device.mapBuffer(m_instanceShadingBuffer)};
+		if (!shading.bytes) return false;
+		Mapping materials{device, m_materialBuffer, needsMaterials ? device.mapBuffer(m_materialBuffer) : nullptr};
+		if (needsMaterials && !materials.bytes) return false;
+		if (needsEmitters && (m_emissiveBuffer.isNull() || m_emissiveCapacity < m_instanceCount))
+			return false;
+		Mapping emitters{device, m_emissiveBuffer, needsEmitters ? device.mapBuffer(m_emissiveBuffer) : nullptr};
+		if (needsEmitters && !emitters.bytes) return false;
+		const auto writeEmitter = [&](uint32_t slot, const EmissiveLightInstance& value) {
+			std::memcpy(static_cast<std::byte*>(emitters.bytes) + slot * sizeof(value), &value, sizeof(value));
+		};
+		if (!submitRefit()) return false;
+		for (const auto& row : rows)
+		{
+			m_cpuInstanceShading[row.index] = row.shading;
+			std::memcpy(static_cast<std::byte*>(shading.bytes) + row.index * sizeof(row.shading),
+			            &row.shading, sizeof(row.shading));
+			if (!row.writeMaterial) continue;
+			m_cpuMaterials[row.index] = row.material;
+			std::memcpy(static_cast<std::byte*>(materials.bytes) + row.index * sizeof(row.material),
+			            &row.material, sizeof(row.material));
+			if (!row.writeEmitter) continue;
+			auto& slot = m_emitterByInstance[row.index];
+			const auto radiance = glm::vec3(row.shading.emissive);
+			if (glm::any(glm::greaterThan(radiance, glm::vec3(0))))
+			{
+				if (slot == UINT32_MAX)
+				{
+					slot = static_cast<uint32_t>(m_emissiveLights.size());
+					m_emissiveLights.emplace_back();
+				}
+				auto& emitter = m_emissiveLights[slot];
+				emitter.meta = glm::uvec4(row.index, m_triangleCounts[row.index], 0, 0);
+				emitter.emissive = row.shading.emissive;
+				writeEmitter(slot, emitter);
+			}
+			else if (slot != UINT32_MAX)
+			{
+				const auto last = static_cast<uint32_t>(m_emissiveLights.size() - 1);
+				if (slot != last)
+				{
+					m_emissiveLights[slot] = m_emissiveLights[last];
+					m_emitterByInstance[m_emissiveLights[slot].meta.x] = slot;
+					writeEmitter(slot, m_emissiveLights[slot]);
+				}
+				m_emissiveLights.pop_back();
+				writeEmitter(last, {});
+				slot = UINT32_MAX;
+			}
+		}
+		return true;
 	}
 
 	bool GPUGeometryMaterialDB::rebuild(
@@ -65,6 +178,8 @@ namespace demo
 		std::span<const rhi::TextureViewHandle> bindlessTextureViews)
 	{
 		m_cpuInstanceShading.clear();
+		m_cpuMaterials.clear();
+		m_instanceByDraw.clear();
 		m_instanceCount = 0;
 		m_geometryValidCount = 0;
 
@@ -90,11 +205,15 @@ namespace demo
 		uint64_t totalVertexBytes = 0;
 		uint64_t totalIndexBytes = 0;
 
-		std::vector<GPUMaterialData> cpuMaterials;
+		m_instanceByDraw.assign(drawRecords.size(), UINT32_MAX);
+		auto& cpuMaterials = m_cpuMaterials;
 		cpuMaterials.reserve(drawRecords.size());
 		m_cpuInstanceShading.reserve(drawRecords.size());
 
 		m_emissiveLights.clear();
+		m_emissiveLights.reserve(drawRecords.size());
+		m_emitterByInstance.clear();
+		m_triangleCounts.clear();
 		for (const auto& rec : drawRecords)
 		{
 			const MeshRecord* mesh = meshLookup(rec.meshHandle);
@@ -141,6 +260,8 @@ namespace demo
 			// Emitter list for next-event estimation: one entry per instance whose material emits.
 			// The loader folds KHR_materials_emissive_strength into the rgb factor, and the GPU record
 			// forces alpha to 1 (emissive = rgb * strength), so rgb already is the emitted radiance.
+			m_triangleCounts.push_back(mesh->indexCount / 3u);
+			m_emitterByInstance.push_back(UINT32_MAX);
 			const glm::vec3 emissiveRadiance = glm::vec3(mat.emissiveFactor);
 			if (emissiveRadiance.x > 0.0f || emissiveRadiance.y > 0.0f || emissiveRadiance.z > 0.0f)
 			{
@@ -148,6 +269,7 @@ namespace demo
 				emitter.emissive = glm::vec4(emissiveRadiance, 0.0f);
 				emitter.meta = glm::uvec4(static_cast<uint32_t>(m_cpuInstanceShading.size()),
 				                          mesh->indexCount / 3u, 0u, 0u);
+				m_emitterByInstance.back() = static_cast<uint32_t>(m_emissiveLights.size());
 				m_emissiveLights.push_back(emitter);
 			}
 
@@ -167,6 +289,7 @@ namespace demo
 			shading.normalRow0 = glm::vec4(normalMatrix[0][0], normalMatrix[1][0], normalMatrix[2][0], 0.0f);
 			shading.normalRow1 = glm::vec4(normalMatrix[0][1], normalMatrix[1][1], normalMatrix[2][1], 0.0f);
 			shading.normalRow2 = glm::vec4(normalMatrix[0][2], normalMatrix[1][2], normalMatrix[2][2], 0.0f);
+			m_instanceByDraw[static_cast<size_t>(&rec - drawRecords.data())] = static_cast<uint32_t>(m_cpuInstanceShading.size());
 			m_cpuInstanceShading.push_back(shading);
 			if (std::getenv("MGIP_EMISSIVE_MESH_TRACE") != nullptr)
 			{
@@ -311,8 +434,8 @@ namespace demo
 			device.unmapBuffer(m_materialBuffer);
 		}
 
-		// Upload the emitter list (cap at least 1 so the buffer is never zero-sized).
-		const uint32_t emissiveCapacity = std::max<uint32_t>(static_cast<uint32_t>(m_emissiveLights.size()), 1u);
+		// Reserve one row per possible emitter so toggles never replace a bound buffer.
+		const uint32_t emissiveCapacity = std::max<uint32_t>(m_instanceCount, 1u);
 		if (m_emissiveBuffer.isNull() || m_emissiveCapacity < emissiveCapacity)
 		{
 			if (!m_emissiveBuffer.isNull())

@@ -7629,7 +7629,7 @@ namespace demo
 	}
 #endif
 
-	void GPUDrivenRenderer::init(void* window, rhi::Surface& surface, bool vSync)
+	void GPUDrivenRenderer::init(void* window, rhi::Surface& surface, bool vSync, std::unique_ptr<ScreenOverlay> overlay)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Init");
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
@@ -7649,9 +7649,11 @@ namespace demo
 			m_renderer.getRHIDevice(),
 			m_renderer.getSwapchainImageFormat(),
 			m_renderer.getFrameResourceCount(),
-			window);
+			window, std::move(overlay));
 		m_sceneResources.attachImGuiRenderer(m_imguiHost.renderer());
-		initRendererResources();
+        initRendererResources();
+        if (!m_imguiHost.isInitialized())
+            (void)m_passExecutor.setPassEnabled(*m_imguiPass, false);
 	}
 
 	void GPUDrivenRenderer::validateProgram(rhi::Surface* surface)
@@ -10165,8 +10167,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			if (refAlbedoTrace)
 			{
 				std::fprintf(stderr,
-				             "[AlbedoTrace] ref frame=%u texViews=%zu materialBufferNull=%d\n",
-				             context.frameNumber, bindlessTexViews.size(),
+				             "[AlbedoTrace] ref frame=%llu texViews=%zu materialBufferNull=%d\n",
+				             static_cast<unsigned long long>(context.frameNumber), bindlessTexViews.size(),
 				             materialBuffer.isNull() ? 1 : 0);
 			}
 			const uint32_t texLimit = (!furnaceActive && !materialBuffer.isNull() && !bindlessTexViews.empty())
@@ -10885,6 +10887,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	bool GPUDrivenRenderer::render(const RenderParams& params, const DebugPassOptions* options)
 	{
+        if (params.renderUi && !m_imguiHost.isInitialized())
+            throw std::logic_error("UI requested without a screen overlay");
 		VKDEMO_CPU_SCOPE("Renderer.GPUDriven.Render");
 		updateRTSchedule();
 		// Frame boundary: safe place to allocate persistent RT resources (SHaRC cache pipelines/buffers)
@@ -11777,6 +11781,24 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		SceneUploadResult result = m_renderer.commitSceneUploadPlan(asset, plan, cmd);
 		m_activeUploadResultStorage = result;
 		rebuildGPUDrivenScene(asset, plan, m_activeUploadResultStorage, cmd);
+		m_runtimeIndex = std::make_shared<RuntimeSceneIndex>();
+		m_runtimeIndex->bind(asset, plan);
+		m_runtimeShadowIndices.resize(result.drawRecords.size());
+		for (uint32_t i = 0; i < result.shadowPackedMeshes.size(); ++i)
+		{
+			const auto draw = result.shadowPackedMeshes[i].drawRecordIndex;
+			if (draw < m_runtimeShadowIndices.size()) m_runtimeShadowIndices[draw].push_back(i);
+		}
+		m_runtimeMaterialDraws.resize(result.materials.size());
+		for (uint32_t i = 0; i < result.drawRecords.size(); ++i)
+		{
+			const auto material = result.drawRecords[i].materialIndex;
+			if (material < m_runtimeMaterialDraws.size()) m_runtimeMaterialDraws[material].push_back(i);
+		}
+		result.runtimeIndex = m_runtimeIndex;
+		m_activeUploadResultStorage.runtimeIndex = m_runtimeIndex;
+		result.runtimeTopology = m_sceneTopologyVersion;
+		m_activeUploadResultStorage.runtimeTopology = result.runtimeTopology;
 		return result;
 	}
 
@@ -11798,6 +11820,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		// A replace upload must retire all readers before clearGPUDrivenScene destroys
 		// or reuses those allocations. Explicit uploadGltfModelBatch remains append-only.
 		m_renderer.waitForIdle();
+		// A lazy RT build must never reuse the previous scene's instance ordering.
+		m_rtSceneModule.shutdown(getRHIDevice());
 		clearGPUDrivenScene();
 		m_surfaceModule.hiZDepthPyramid.resize(m_renderer.getSceneExtent());
 	}
@@ -11920,7 +11944,141 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 	}
 
+	void GPUDrivenRenderer::waitForRuntimeSceneReaders()
+	{
+		if (!m_rtSceneModule.asManager.isValid()) return;
+		auto& scheduler = m_renderer.m_runtime.frameScheduler;
+		if (scheduler.isRecording()) throw std::logic_error("Cannot retire RT readers during frame recording");
+		auto& queue = scheduler.queue();
+		for (uint32_t slot = 0; slot < scheduler.frameCount(); ++slot) scheduler.waitForFrame(slot);
+		if (m_runtimeRefitToken.isValid() && !queue.isComplete(m_runtimeRefitToken))
+			queue.wait(m_runtimeRefitToken);
+	}
+
+	const char* GPUDrivenRenderer::applyRuntimeUpdate(SceneAsset& asset, const SceneUploadResult& binding,
+	                                                RuntimeSceneUpdate changes)
+	{
+		const auto& live = m_activeUploadResultStorage;
+		if (!m_runtimeIndex || binding.runtimeIndex.lock() != m_runtimeIndex ||
+		    m_activeUploadResult != &live || !binding.runtimeTopology ||
+		    binding.runtimeTopology != m_sceneTopologyVersion || binding.runtimeTopology != live.runtimeTopology)
+			return "Stale runtime scene binding";
+		if (m_renderer.m_runtime.frameScheduler.isRecording()) return "Runtime updates require a frame boundary";
+		const auto patch = m_runtimeIndex->prepare(asset, changes);
+		if (patch.poses.empty() && patch.materials.empty()) return nullptr;
+
+		auto& accel = m_rtSceneModule.asManager;
+		auto& db = m_rtSceneModule.geometryMaterialDB;
+		const bool hybrid = m_useHybridGraph && accel.isValid();
+		if (needsRayTracingScene() && getRHIDevice().getBackendInfo().type == rhi::BackendType::metal && !hybrid)
+			return "Requested RT scene is not ready";
+		if (hybrid && accel.getInstanceCount() != db.getInstanceCount())
+			return "RT geometry and shading tables disagree";
+		using ShadingPatch = GPUGeometryMaterialDB::Patch;
+		std::unordered_map<uint32_t, ShadingPatch> rows;
+		std::vector<AccelerationStructureManager::TransformPatch> refits;
+		std::vector<std::pair<uint32_t, const glm::mat4*>> transforms;
+		for (const auto& [node, pose] : patch.poses)
+		{
+			for (const auto instance : m_runtimeIndex->instances(node))
+			{
+				if (instance >= live.instanceToDrawRecord.size()) return "Invalid runtime instance";
+				const auto draw = live.instanceToDrawRecord[instance];
+				if (draw == UINT32_MAX) continue;
+				if (draw >= live.drawRecords.size() || live.drawRecords[draw].instanceIndex != instance)
+					return "Invalid runtime draw mapping";
+				const auto& record = live.drawRecords[draw];
+				if (record.worldTransform == pose.world) continue;
+				uint32_t dense{};
+				if (draw >= m_objectHandleByDrawRecord.size() ||
+				    !m_sceneRegistry.tryGetDenseIndex(m_objectHandleByDrawRecord[draw], dense) ||
+				    !m_geometryModule.sceneMeshPool.tryGet(record.meshHandle))
+					return "Runtime transform has no live GPU scene object";
+				transforms.emplace_back(instance, &pose.world);
+				if (hybrid) rows[draw].transform = &pose.world;
+			}
+		}
+		for (const auto& [slot, material] : patch.materials)
+		{
+			if (slot >= live.materials.size() || slot >= m_runtimeMaterialDraws.size() ||
+			    !m_renderer.setRuntimeMaterialFactors(live.materials[slot], material.baseColor,
+			                                          material.metallic, material.roughness,
+			                                          material.emissive ? &*material.emissive : nullptr, true))
+				return "Runtime material is unavailable or opacity changed";
+			if (hybrid)
+				for (const auto draw : m_runtimeMaterialDraws[slot])
+				{
+					auto& row = rows[draw];
+					row.baseColor = &material.baseColor;
+					row.metallic = material.metallic;
+					row.roughness = material.roughness;
+					row.emissive = material.emissive ? &*material.emissive : nullptr;
+				}
+		}
+
+		if (!rows.empty())
+		{
+			std::vector<ShadingPatch> shading;
+			shading.reserve(rows.size());
+			for (auto& [draw, row] : rows)
+			{
+				row.instance = accel.instanceForDraw(draw);
+				if (row.instance != db.instanceForDraw(draw)) return "Stale RT draw mapping";
+				if (row.instance == UINT32_MAX) continue;
+				shading.push_back(row);
+				if (row.transform) refits.push_back({row.instance, *row.transform});
+			}
+			auto& queue = m_renderer.m_runtime.frameScheduler.queue();
+			const auto busy = [&](rhi::SubmissionToken t) { return t.isValid() && !queue.isComplete(t); };
+			if (busy(m_runtimeRefitToken) || !m_renderer.m_runtime.frameScheduler.allFramesComplete())
+				return "RT scene readers pending; retry after waitForRuntimeSceneReaders";
+			if (!db.patchInstances(getRHIDevice(), shading, [&] {
+				if (refits.empty()) return true;
+				bool encoded = false;
+				m_runtimeRefitToken = m_renderer.m_runtime.uploadManager.execute([&](rhi::CommandBuffer& cmd) {
+					encoded = accel.refitChanged(getRHIDevice(), cmd, refits);
+				});
+				return encoded;
+			})) return "RT update failed: invalid transform, unavailable buffer or TLAS packing failure";
+		}
+
+		for (const auto& [instance, world] : transforms)
+			updateInstanceTransform(instance, *world, true);
+		if (!transforms.empty()) refreshSceneView();
+		for (const auto& [slot, material] : patch.materials)
+		{
+			if (!m_renderer.setRuntimeMaterialFactors(live.materials[slot], material.baseColor,
+			                                         material.metallic, material.roughness,
+			                                          material.emissive ? &*material.emissive : nullptr, false))
+				throw std::logic_error("Runtime material invalidated during publication");
+			for (const auto draw : m_runtimeMaterialDraws[slot]) markRuntimeDrawDirty(draw);
+		}
+		m_runtimeIndex->publish(asset, patch);
+		if (!patch.materials.empty() || !transforms.empty())
+		{
+			m_reconstructionModule.history.frame.reference.restartedThisFrame = true;
+			if (hybrid) m_reconstructionModule.history.resetDenoise();
+			if (!patch.materials.empty()) m_reconstructionModule.history.resetTAA();
+		}
+		return nullptr;
+	}
+
 	void GPUDrivenRenderer::updateSceneInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform)
+	{
+		updateInstanceTransform(instanceIndex, transform, false);
+	}
+
+	void GPUDrivenRenderer::markRuntimeDrawDirty(uint32_t draw)
+	{
+		if (draw < m_drawIndicesByDrawRecord.size() && !m_drawIndicesByDrawRecord[draw].empty())
+		{
+			for (const auto index : m_drawIndicesByDrawRecord[draw]) markPersistentDrawDirty(index);
+		}
+		else if (draw < m_drawIndexByDrawRecord.size() && m_drawIndexByDrawRecord[draw] != UINT32_MAX)
+			markPersistentDrawDirty(m_drawIndexByDrawRecord[draw]);
+	}
+
+	void GPUDrivenRenderer::updateInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform, bool batch)
 	{
 		if (m_activeUploadResult != &m_activeUploadResultStorage
 			|| instanceIndex >= m_activeUploadResultStorage.instanceToDrawRecord.size())
@@ -11966,16 +12124,21 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			m_sceneDrawRecords[drawRecordIndex].worldTransform = transformHistory.currentWorldTransform;
 			m_sceneDrawRecords[drawRecordIndex].boundsSphere = boundsSphere;
 		}
-		for (ShadowPackedMesh& packedMesh : m_activeUploadResultStorage.shadowPackedMeshes)
+		const auto updateShadow = [&](ShadowPackedMesh& packed) {
+			updateShadowPackedMeshRuntimeState(packed, transformHistory.currentWorldTransform,
+			                                  transformHistory.previousWorldTransform, boundsSphere);
+		};
+		if (m_runtimeIndex && m_activeUploadResultStorage.runtimeTopology == m_sceneTopologyVersion &&
+		    drawRecordIndex < m_runtimeShadowIndices.size())
 		{
-			if (packedMesh.drawRecordIndex == drawRecordIndex)
-			{
-				updateShadowPackedMeshRuntimeState(
-					packedMesh,
-					transformHistory.currentWorldTransform,
-					transformHistory.previousWorldTransform,
-					boundsSphere);
-			}
+			for (auto i : m_runtimeShadowIndices[drawRecordIndex])
+				updateShadow(m_activeUploadResultStorage.shadowPackedMeshes[i]);
+			m_runtimeChangedDraws.push_back(drawRecordIndex);
+		}
+		else
+		{
+			for (auto& packed : m_activeUploadResultStorage.shadowPackedMeshes)
+				if (packed.drawRecordIndex == drawRecordIndex) updateShadow(packed);
 		}
 
 		const GPUSceneObjectHandle objectHandle =
@@ -11986,23 +12149,10 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 			&& m_sceneRegistry.updateTransform(
 				objectHandle, transformHistory.currentWorldTransform, boundsSphere);
 
-		bool markedDraws = false;
-		if (drawRecordIndex < m_drawIndicesByDrawRecord.size())
-		{
-			for (const uint32_t drawIndex : m_drawIndicesByDrawRecord[drawRecordIndex])
-			{
-				markPersistentDrawDirty(drawIndex);
-				markedDraws = true;
-			}
-		}
-		if (!markedDraws && drawRecordIndex < m_drawIndexByDrawRecord.size()
-			&& m_drawIndexByDrawRecord[drawRecordIndex] != UINT32_MAX)
-		{
-			markPersistentDrawDirty(m_drawIndexByDrawRecord[drawRecordIndex]);
-		}
-		m_sceneUploadPending = registryUpdated;
+		markRuntimeDrawDirty(drawRecordIndex);
+		m_sceneUploadPending = m_sceneUploadPending || registryUpdated;
 		m_runtimeStats.pendingSceneUpdates = m_sceneUploadPending ? 1u : 0u;
-		refreshSceneView();
+		if (!batch) refreshSceneView();
 	}
 
 	bool GPUDrivenRenderer::removeSceneInstance(uint32_t instanceIndex)
@@ -12745,6 +12895,24 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::commitSubmittedSceneTransformHistory()
 	{
+		if (m_runtimeIndex && m_activeUploadResult == &m_activeUploadResultStorage &&
+		    m_activeUploadResultStorage.runtimeTopology == m_sceneTopologyVersion &&
+		    m_previousTransformByMeshHandle.empty() && m_previousTransformByDrawIndex.empty())
+		{
+			// Advance motion only for records actually submitted. Queue the same
+			// ranges again so a stationary next frame sees zero velocity.
+			for (const auto draw : m_runtimeChangedDraws)
+			{
+				commitSubmittedTransformHistory(m_reconstructionModule.history.transforms.at(draw));
+				for (const auto i : m_runtimeShadowIndices.at(draw))
+					commitShadowPackedMeshSubmittedState(m_activeUploadResultStorage.shadowPackedMeshes[i]);
+				markRuntimeDrawDirty(draw);
+			}
+			m_runtimeChangedDraws.clear();
+			m_previousTransformResetPending = false;
+			return;
+		}
+		m_runtimeChangedDraws.clear();
 		bool committedTransformHistory = false;
 		for (SubmittedTransformHistory& history : m_reconstructionModule.history.transforms)
 		{
@@ -13216,6 +13384,11 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 
 	void GPUDrivenRenderer::clearGPUDrivenScene()
 	{
+		m_runtimeIndex.reset();
+		m_runtimeMaterialDraws.clear();
+		m_runtimeShadowIndices.clear();
+		m_runtimeChangedDraws.clear();
+		m_runtimeRefitToken = {};
 		advanceSceneTopologyVersion();
 		clearShadowPackedBufferMirrors();
 		m_sceneRegistry.clear();
@@ -13416,7 +13589,8 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		});
 		m_sceneUploadPending = false;
 		m_persistentDrawDataDirty = true;
-		m_dirtyPersistentDrawIndices.clear();
+		if (m_runtimeChangedDraws.empty() || m_activeUploadResultStorage.runtimeTopology != m_sceneTopologyVersion)
+			m_dirtyPersistentDrawIndices.clear();
 		m_runtimeStats.sceneUploadCount += 1;
 		m_runtimeStats.pendingSceneUpdates = 0;
 		m_runtimeStats.objectCount = m_sceneRegistry.getObjectCount();
@@ -13831,9 +14005,13 @@ void GPUDrivenRenderer::shutdownFlaxDDGIResources()
 		}
 		bool hasMotionPreviousTransforms =
 			!m_previousTransformByDrawIndex.empty() || !m_previousTransformByMeshHandle.empty();
-		for (const SubmittedTransformHistory& history : m_reconstructionModule.history.transforms)
+		if (m_runtimeIndex && m_activeUploadResult == &m_activeUploadResultStorage &&
+		    m_activeUploadResultStorage.runtimeTopology == m_sceneTopologyVersion)
+			hasMotionPreviousTransforms = hasMotionPreviousTransforms || !m_runtimeChangedDraws.empty();
+		else
 		{
-			hasMotionPreviousTransforms = hasMotionPreviousTransforms || history.updatedSinceLastSubmit;
+			for (const SubmittedTransformHistory& history : m_reconstructionModule.history.transforms)
+				hasMotionPreviousTransforms = hasMotionPreviousTransforms || history.updatedSinceLastSubmit;
 		}
 		m_previousTransformResetPending = hasMotionPreviousTransforms && !resetPreviousTransforms;
 		m_persistentDrawDataDirty = false;

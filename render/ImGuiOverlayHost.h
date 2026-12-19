@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ImGuiRhiRenderer.h"
+#include "ScreenOverlay.h"
 #include "Presentation.h"
 #include "../rhi/RHICommandBuffer.h"
 #include "../rhi/RHIDevice.h"
@@ -26,68 +26,71 @@ namespace demo
 		void init(rhi::Device& device,
 		          rhi::TextureFormat swapchainFormat,
 		          uint32_t frameCount,
-		          void* window)
+		          void* window, std::unique_ptr<ScreenOverlay> overlay)
 		{
-			ImGuiRhiRenderer::InitInfo rendererInfo{
+			m_renderer = std::move(overlay);
+			if (!m_renderer) return;
+			ScreenOverlay::InitInfo rendererInfo{
 				.device = &device,
 				.swapchainFormat = swapchainFormat,
 				.frameCount = frameCount,
 				.window = window,
 			};
-			m_renderer.init(rendererInfo);
+			m_renderer->init(rendererInfo);
 		}
 
 		void shutdown()
 		{
-			m_renderer.shutdown();
+			if (m_renderer) m_renderer->shutdown();
+			m_renderer.reset();
 		}
 
 		[[nodiscard]] bool isInitialized() const
 		{
-			return m_renderer.isInitialized();
+			return m_renderer && m_renderer->isInitialized();
 		}
 
-		[[nodiscard]] ImGuiRhiRenderer* renderer() noexcept
+		[[nodiscard]] ScreenOverlay* renderer() noexcept
 		{
-			return &m_renderer;
+			return m_renderer.get();
 		}
 
-		[[nodiscard]] const ImGuiRhiRenderer* renderer() const noexcept
+		[[nodiscard]] const ScreenOverlay* renderer() const noexcept
 		{
-			return &m_renderer;
+			return m_renderer.get();
 		}
 
 		void beginFrame()
 		{
-			if (m_renderer.isInitialized())
+			if (isInitialized())
 			{
-				m_renderer.newFrame();
+				m_renderer->newFrame();
 			}
 		}
 
-		[[nodiscard]] ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view)
+		[[nodiscard]] ScreenOverlay::TextureID registerDebugTexture(rhi::TextureViewHandle view)
 		{
-			if (!m_renderer.isInitialized())
+			if (!isInitialized())
 			{
 				return 0u;
 			}
-			return m_renderer.registerTexture(view, rhi::ArgumentAccessIntent::readWrite);
+			return m_renderer->registerTexture(view, rhi::ArgumentAccessIntent::readWrite);
 		}
 
-		void unregisterDebugTexture(ImGuiRhiRenderer::TextureID textureId)
+		void unregisterDebugTexture(ScreenOverlay::TextureID textureId)
 		{
-			if (textureId != 0u && m_renderer.isInitialized())
+			if (textureId != 0u && isInitialized())
 			{
-				m_renderer.unregisterTexture(textureId);
+				m_renderer->unregisterTexture(textureId);
 			}
 		}
 
 		void renderToPresentation(rhi::CommandBuffer& cmdBuffer,
 		                          const Presentation& presentation,
 		                          rhi::Extent2D targetExtent,
-		                          uint32_t frameIndex)
+		                          uint32_t frameIndex, ImDrawData* prepared = nullptr)
 		{
-			if (!m_renderer.isInitialized() || presentation.swapchain == nullptr)
+			if (!isInitialized() || presentation.swapchain == nullptr)
 			{
 				return;
 			}
@@ -133,15 +136,15 @@ namespace demo
 					? targetExtent
 					: presentation.swapchain->getExtent();
 
-			m_renderer.render(
+			m_renderer->render(
 				cmdBuffer,
 				targetHandle,
 				targetView,
 				resolvedExtent,
-				frameIndex);
+				frameIndex, prepared);
 		}
 
 	private:
-		ImGuiRhiRenderer m_renderer;
+		std::unique_ptr<ScreenOverlay> m_renderer;
 	};
 } // namespace demo

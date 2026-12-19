@@ -1,11 +1,6 @@
 #include "GltfLoader.h"
-#include "SceneCacheSerializer.h"
 #include "../common/ProfilerMarkers.h"
 #include "../common/logger.h"
-
-#include <mgif/scene_editor/GltfDocument.h>
-#include <mgif/scene_editor/GltfDocumentIO.h>
-#include <mgif/scene_editor/GltfSemanticCompare.h>
 
 #include <mgif/scene_editor/EditorLimits.h>
 
@@ -654,63 +649,45 @@ static bool readFloatAccessor(
     std::vector<float>& out
 );
 
-bool GltfLoader::load(const std::string& filepath, GltfModel& outModel) {
+bool GltfLoader::decodeRuntime(const tinygltf::Model& model, const std::filesystem::path& sourcePath,
+                               std::optional<int> selectedScene,
+                               std::span<const std::filesystem::path> dependencies, GltfModel& outModel)
+{
     GltfModel candidate;
-    if(!loadCandidate(filepath, candidate)) {
+    if(!decodeModel(model, sourcePath, selectedScene, dependencies, candidate))
         return false;
-    }
     outModel = std::move(candidate);
     return true;
 }
 
-bool GltfLoader::loadCandidate(const std::string& filepath, GltfModel& outModel) {
-    const auto result = editor::GltfDocumentIO::loadCandidate(std::filesystem::path(filepath));
-    if(!result.succeeded() || result.candidate() == nullptr)
-    {
-        m_lastError = result.message().empty() ? "Failed to load glTF document" : result.message();
-        return false;
-    }
-    return decode(*result.candidate(), outModel);
-}
-
-bool GltfLoader::decode(const editor::GltfDocument& document, GltfModel& outModel)
+bool GltfLoader::describeSource(const tinygltf::Model& model, GltfImportMetadata& metadata)
 {
-    // Scene cache: a clean (unmodified) document whose on-disk source is unchanged
-    // can be served from the binary cache, skipping glTF decode. The first load
-    // decodes and writes the cache; every later load of the same source reads it.
-    const std::filesystem::path& sourcePath = document.sourcePath();
-    if(!document.dirty() && !sourcePath.empty())
+    metadata = {model.asset.generator, model.asset.version, model.asset.copyright,
+                model.extensionsUsed, model.extensionsRequired, {}};
+    const auto unsupported = [](const std::string& name) {
+        return (name.starts_with("KHR_materials_") || name == "KHR_texture_transform")
+            && name != "KHR_materials_emissive_strength"
+            && name != "KHR_materials_variants"
+            && name != "KHR_materials_pbrSpecularGlossiness";
+    };
+    for(const auto& name : model.extensionsRequired)
     {
-        SceneCacheSerializer cache;
-        const std::filesystem::path cachePath = cache.buildCachePath(sourcePath);
-        if(cache.isCacheValid(cachePath, sourcePath) && cache.loadCache(cachePath, outModel))
+        if(unsupported(name))
         {
-            LOGI("[SceneCache] hit: loaded %s from %s", sourcePath.filename().string().c_str(),
-                 cachePath.string().c_str());
-            return true;
-        }
-        if(!decodeModel(document.authorityModel(), sourcePath, &document, outModel))
-        {
+            m_lastError = "Unsupported required glTF material extension: " + name;
             return false;
         }
-        if(cache.saveCache(cachePath, outModel, sourcePath))
-        {
-            LOGI("[SceneCache] miss: decoded %s and wrote cache %s",
-                 sourcePath.filename().string().c_str(), cachePath.string().c_str());
-        }
-        else
-        {
-            LOGW("[SceneCache] decoded %s but failed to write cache: %s",
-                 sourcePath.filename().string().c_str(), cache.getLastError().c_str());
-        }
-        return true;
     }
-    return decodeModel(document.authorityModel(), sourcePath, &document, outModel);
+    for(const auto& name : model.extensionsUsed)
+        if(unsupported(name))
+            metadata.unsupportedMaterialExtensions.push_back(name);
+    return true;
 }
 
 bool GltfLoader::decodeModel(const tinygltf::Model& model,
                              const std::filesystem::path& sourcePath,
-                             const editor::GltfDocument* document,
+                             std::optional<int> selectedScene,
+                             std::span<const std::filesystem::path> dependencies,
                              GltfModel& outModel)
 {
     VKDEMO_CPU_SCOPE("Scene.Gltf.DecodeDocument");
@@ -718,22 +695,13 @@ bool GltfLoader::decodeModel(const tinygltf::Model& model,
     outModel = {};
     m_nodeVisitState.clear();
     m_lightDefinitions.clear();
+    if(!describeSource(model, outModel.metadata)) return false;
     outModel.sourcePath = sourcePath.string();
     outModel.sourceDirectory = sourcePath.parent_path().string();
 
-    if(document != nullptr)
-    {
-        outModel.dependencies.reserve(document->dependencies().size());
-        for(const editor::GltfDependency& dependency : document->dependencies())
-        {
-            // Record full identity (size + mtime + path hash) so the scene cache can
-            // validate dependency freshness; a size-only record never validates.
-            const std::filesystem::path relativePath = dependency.resolvedPath.empty()
-                ? std::filesystem::path(dependency.uri)
-                : dependency.resolvedPath.lexically_relative(sourcePath.parent_path());
-            addExternalDependency(sourcePath.parent_path(), relativePath, outModel);
-        }
-    }
+    outModel.dependencies.reserve(dependencies.size());
+    for(const auto& relativePath : dependencies)
+        addExternalDependency(sourcePath.parent_path(), relativePath, outModel);
     if(!hasReasonableModelShape(model))
     {
         m_lastError = "glTF contains unreasonable node, mesh, material, or image counts";
@@ -782,14 +750,11 @@ bool GltfLoader::decodeModel(const tinygltf::Model& model,
 
     outModel.name = sourcePath.filename().string();
     m_nodeVisitState.assign(model.nodes.size(), 0u);
-    int sceneIndex = model.defaultScene;
-    if(document != nullptr)
+    int sceneIndex = selectedScene.value_or(model.defaultScene);
+    if(selectedScene && (sceneIndex < 0 || static_cast<size_t>(sceneIndex) >= model.scenes.size()))
     {
-        const auto currentScene = document->currentSceneIndex();
-        if(currentScene)
-        {
-            sceneIndex = static_cast<int>(*currentScene);
-        }
+        m_lastError = "Invalid selected glTF scene";
+        return false;
     }
     if(sceneIndex < 0 && !model.scenes.empty())
     {

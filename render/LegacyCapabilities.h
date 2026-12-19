@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GPUDrivenRenderer.h"
+#include "DebugResourceRegistry.h"
 #include "ISceneTransactions.h"
 #if !defined(__ANDROID__)
 #include "editor/ScenePicking.h"
@@ -21,8 +22,9 @@ namespace demo
 	public:
 		virtual ~IRendererUi() = default;
 		virtual void beginUiFrame() = 0;
+		virtual void prepareUi(const RenderParams& params) = 0;
 		virtual TextureHandle getViewportTextureHandle() const = 0;
-		virtual ImTextureID getViewportTextureID(TextureHandle handle) const = 0;
+		virtual uint64_t getViewportTextureID(TextureHandle handle) const = 0;
 	};
 
 #if !defined(__ANDROID__)
@@ -70,6 +72,9 @@ namespace demo
 			rhi::CommandBuffer& cmd) = 0;
 		virtual SceneUploadResult commitSceneUploadPlan(const SceneAsset&, const SceneUploadPlan&,
 		                                              rhi::CommandBuffer&) = 0;
+		virtual void waitForRuntimeSceneReaders() = 0;
+		[[nodiscard]] virtual const char* updateRuntimeScene(SceneAsset& asset, const SceneUploadResult& binding,
+		                                                   RuntimeSceneUpdate changes) = 0;
 		virtual void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn) = 0;
 		virtual void setSceneRenderingSuspended(bool suspended) = 0;
 		virtual void destroyGltfResources(const GltfUploadResult& result) = 0;
@@ -116,7 +121,7 @@ namespace demo
 		virtual void setIntroReferenceMaxBounces(uint32_t bounces) = 0;
 		virtual void resetIntroReferenceAccumulation() = 0;
 		virtual void setPTDebugQuadConfig(const PTDebugQuadConfig& config) = 0;
-		virtual ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const = 0;
+		virtual ScreenOverlay::TextureID getPTDebugQuadTextureId() const = 0;
 		virtual uint32_t getActivePTDebugSignalMask() const = 0;
 	};
 
@@ -126,17 +131,6 @@ namespace demo
 		virtual ~IShadowDebug() = default;
 		virtual const shaderio::ShadowUniforms* getShadowUniformsData() const = 0;
 		virtual uint32_t getCascadeResolution() const = 0;
-	};
-
-	class IOutputCapture
-	{
-	public:
-		virtual ~IOutputCapture() = default;
-		virtual void requestOutputTextureDump(const char* path) = 0;
-		virtual void requestOutputTextureHdrDump(const char* path) = 0;
-		virtual bool flushPendingOutputTextureHdrDump() = 0;
-		virtual bool flushPendingOutputTextureDump() = 0;
-		virtual bool writeSharcPairs(const char* path) const = 0;
 	};
 
 	class ITelemetry
@@ -153,7 +147,6 @@ namespace demo
 		virtual void resetRhiHotPathCounters() noexcept = 0;
 		virtual uint32_t frameSlotCount() const = 0;
 		virtual VisibilityDiagnostics visibilityDiagnostics() const = 0;
-		virtual const char* getBackendName() const = 0;
 		virtual GPUDrivenRuntimeStats getGPUDrivenRuntimeStats() const = 0;
 		virtual bool isExperimentalMeshletPathEnabled() const = 0;
 		virtual RayScheduler::ReflectionTileStats getReflectionTileStats() const = 0;
@@ -189,13 +182,14 @@ namespace demo::legacy
 	public:
 		explicit LegacyRendererUi(GPUDrivenRenderer& renderer) : gpu(renderer) {}
 
+		void prepareUi(const RenderParams& params) override { gpu.prepareUi(params); }
 		void beginUiFrame() override
 		{ gpu.beginUiFrame(); }
 
 		TextureHandle getViewportTextureHandle() const override
 		{ return gpu.getViewportTextureHandle(); }
 
-		ImTextureID getViewportTextureID(TextureHandle handle) const override
+		uint64_t getViewportTextureID(TextureHandle handle) const override
 		{ return gpu.getViewportTextureID(handle); }
 	};
 
@@ -350,6 +344,12 @@ namespace demo::legacy
 		SceneUploadResult commitSceneUploadPlan(const SceneAsset& asset, const SceneUploadPlan& plan,
 		                                        rhi::CommandBuffer& commands) override
 		{ return gpu.commitSceneUploadPlan(asset, plan, commands); }
+
+		void waitForRuntimeSceneReaders() override { gpu.waitForRuntimeSceneReaders(); }
+
+		const char* updateRuntimeScene(SceneAsset& asset, const SceneUploadResult& binding,
+		                               RuntimeSceneUpdate changes) override
+		{ return gpu.applyRuntimeUpdate(asset, binding, changes); }
 
 		void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn) override
 		{ gpu.executeUploadCommand(std::move(uploadFn)); }
@@ -526,7 +526,7 @@ namespace demo::legacy
 		void setPTDebugQuadConfig(const PTDebugQuadConfig& config) override
 		{ gpu.setPTDebugQuadConfig(config); }
 
-		ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const override
+		ScreenOverlay::TextureID getPTDebugQuadTextureId() const override
 		{ return gpu.getPTDebugQuadTextureId(); }
 
 		uint32_t getActivePTDebugSignalMask() const override
@@ -547,27 +547,37 @@ namespace demo::legacy
 		{ return gpu.getCSMShadowResources().getCascadeResolution(); }
 	};
 
-	class LegacyOutputCapture final : public IOutputCapture
+	class SessionDebugResources final : public DebugResourceRegistry
 	{
 		GPUDrivenRenderer& gpu;
 
 	public:
-		explicit LegacyOutputCapture(GPUDrivenRenderer& renderer) : gpu(renderer) {}
+		explicit SessionDebugResources(GPUDrivenRenderer& renderer) : gpu(renderer) {}
 
-		void requestOutputTextureDump(const char* path) override
-		{ gpu.requestOutputTextureDump(path); }
+		bool supports(DebugResource resource) const noexcept override
+        {
+            return resource == DebugResource::outputLdr || resource == DebugResource::outputHdr
+                || (resource == DebugResource::sharcPairs && gpu.usesHybridGraph());
+        }
 
-		void requestOutputTextureHdrDump(const char* path) override
-		{ gpu.requestOutputTextureHdrDump(path); }
-
-		bool flushPendingOutputTextureHdrDump() override
-		{ return gpu.flushPendingOutputTextureHdrDump(); }
-
-		bool flushPendingOutputTextureDump() override
-		{ return gpu.flushPendingOutputTextureDump(); }
-
-		bool writeSharcPairs(const char* path) const override
-		{ return gpu.getHybridTelemetry().writeSharcPairs(path); }
+    private:
+        bool writeResource(DebugResource resource, const char* path) override
+		{
+			if(!path || !*path)
+				return false;
+			switch(resource)
+			{
+			case DebugResource::outputLdr:
+				gpu.requestOutputTextureDump(path);
+				return gpu.flushPendingOutputTextureDump();
+			case DebugResource::outputHdr:
+				gpu.requestOutputTextureHdrDump(path);
+				return gpu.flushPendingOutputTextureHdrDump();
+			case DebugResource::sharcPairs:
+				return gpu.usesHybridGraph() && gpu.getHybridTelemetry().writeSharcPairs(path);
+			}
+			return false;
+		}
 	};
 
 	class LegacyTelemetry final : public ITelemetry
@@ -604,9 +614,6 @@ namespace demo::legacy
 		uint32_t frameSlotCount() const override { return gpu.getFrameSlotCount(); }
 		VisibilityDiagnostics visibilityDiagnostics() const override
 		{ return gpu.getRenderDevice().getVisibilityDiagnostics(); }
-
-		const char* getBackendName() const override
-		{ return "GPUDrivenRenderer"; }
 
 		GPUDrivenRuntimeStats getGPUDrivenRuntimeStats() const override
 		{ return gpu.getRuntimeStats(); }

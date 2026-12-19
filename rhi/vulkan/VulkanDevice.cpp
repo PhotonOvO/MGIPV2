@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include "../../common/ProfilerMarkers.h"
 #include "VulkanCommandAllocator.h"
+#include "VulkanBarrierConversions.h"
 #include "internal/VulkanCommon.h"
 #include "VulkanCommandBuffer.h"
 #include "VulkanDeviceLossPolicy.h"
@@ -159,22 +160,26 @@ namespace demo::rhi::vulkan
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR
 		};
 		// Window-system-integration surface extensions per platform.
-#ifdef __ANDROID__
-		m_createInfo.instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-		m_createInfo.instanceExtensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
-#else
-		Uint32 sdlExtensionCount = 0;
-		const char* const* sdlExtensions = SDL_Vulkan_GetInstanceExtensions(&sdlExtensionCount);
-		ensure(sdlExtensions != nullptr && sdlExtensionCount > 0,
-		       "SDL failed to provide Vulkan instance extensions");
-		for(Uint32 index = 0; index < sdlExtensionCount; ++index)
+		if (m_createInfo.base.enablePresentation)
 		{
-			pushUnique(m_createInfo.instanceExtensions, sdlExtensions[index]);
-		}
+#ifdef __ANDROID__
+			m_createInfo.instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+			m_createInfo.instanceExtensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+#else
+			Uint32 sdlExtensionCount = 0;
+			const char* const* sdlExtensions = SDL_Vulkan_GetInstanceExtensions(&sdlExtensionCount);
+			ensure(sdlExtensions != nullptr && sdlExtensionCount > 0,
+			       "SDL failed to provide Vulkan instance extensions");
+			for(Uint32 index = 0; index < sdlExtensionCount; ++index)
+			{
+				pushUnique(m_createInfo.instanceExtensions, sdlExtensions[index]);
+			}
 #endif
+			m_createInfo.deviceExtensions.push_back({VK_KHR_SWAPCHAIN_EXTENSION_NAME, true, nullptr});
+			m_createInfo.deviceExtensions.push_back({"VK_EXT_full_screen_exclusive", false, nullptr});
+		}
 		// Debug utils for event markers (RenderDoc, PIX, etc.)
 		m_createInfo.instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-		m_createInfo.deviceExtensions.push_back({VK_KHR_SWAPCHAIN_EXTENSION_NAME, true, nullptr});
 		m_createInfo.deviceExtensions.push_back({VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, false, nullptr});
 		m_createInfo.deviceExtensions.push_back({
 			VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, false, &sUnifiedImageLayoutsFeature
@@ -182,7 +187,6 @@ namespace demo::rhi::vulkan
 		m_createInfo.deviceExtensions.push_back({
 			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, false, &sDynamicState3Features
 		});
-		m_createInfo.deviceExtensions.push_back({"VK_EXT_full_screen_exclusive", false, nullptr});
 
 		initInstance();
 		ensure(m_instance != VK_NULL_HANDLE, "VulkanDevice::init failed: Vulkan instance is null");
@@ -549,6 +553,7 @@ namespace demo::rhi::vulkan
 
 	void VulkanDevice::initSurface(Surface& surface, const WindowHandle& window)
 	{
+		ensure(m_createInfo.base.enablePresentation, "Presentation disabled for this Vulkan device");
 		ensure(m_instance != VK_NULL_HANDLE && m_physicalDevice != VK_NULL_HANDLE,
 		       "VulkanDevice::initSurface requires an initialized device");
 		auto* vulkanSurface = dynamic_cast<VulkanSurface*>(&surface);
@@ -568,6 +573,7 @@ namespace demo::rhi::vulkan
 
 	std::unique_ptr<Swapchain> VulkanDevice::createSwapchain(Surface& surface, bool vSync)
 	{
+		ensure(m_createInfo.base.enablePresentation, "Presentation disabled for this Vulkan device");
 		ensure(m_device != VK_NULL_HANDLE, "VulkanDevice::createSwapchain requires an initialized device");
 		const VkSurfaceKHR nativeSurface = static_cast<VulkanSurface&>(surface).backendHandle();
 		ensure(nativeSurface != VK_NULL_HANDLE, "VulkanDevice::createSwapchain requires an initialized surface");
@@ -925,11 +931,11 @@ namespace demo::rhi::vulkan
 		{
 			pushUnique(enabledInstanceExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 		}
-		if (extensionAvailable(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, m_availableInstanceExtensions))
+		if (m_createInfo.base.enablePresentation && extensionAvailable(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, m_availableInstanceExtensions))
 		{
 			pushUnique(enabledInstanceExtensions, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 		}
-		if (extensionAvailable(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME, m_availableInstanceExtensions))
+		if (m_createInfo.base.enablePresentation && extensionAvailable(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME, m_availableInstanceExtensions))
 		{
 			pushUnique(enabledInstanceExtensions, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
 		}
@@ -2197,7 +2203,7 @@ namespace demo::rhi::vulkan
 					.imageLayout = (w.type == ArgumentType::storageTexture
 						               || w.accessIntent == ArgumentAccessIntent::readWrite)
 						               ? VK_IMAGE_LAYOUT_GENERAL
-						               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+						               : toVkImageLayout(ResourceState::ShaderRead),
 				};
 				out.pImageInfo = &imageInfos[i];
 				break;
@@ -2231,7 +2237,7 @@ namespace demo::rhi::vulkan
 					.imageView = m_resourceTable->resolveTextureView(w.textureView),
 					.imageLayout = (w.accessIntent == ArgumentAccessIntent::readWrite)
 						               ? VK_IMAGE_LAYOUT_GENERAL
-						               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+						               : toVkImageLayout(ResourceState::ShaderRead),
 				};
 				out.pImageInfo = &imageInfos[i];
 				break;

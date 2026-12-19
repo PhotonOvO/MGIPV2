@@ -309,8 +309,18 @@ target_include_directories(scene_change_contract
 )
 target_compile_features(scene_change_contract PUBLIC cxx_std_20)
 target_link_libraries(scene_change_contract PRIVATE "$<$<PLATFORM_ID:Windows>:bcrypt;crypt32>")
-add_library(scene_editor_document STATIC
+add_library(mgif_gltf_source STATIC
   loader/TinyGltfImplementation.cpp
+  loader/GltfIoPaths.h
+  loader/GltfSourceReader.cpp
+  scene/editor/include/mgif/scene_editor/GltfSource.h
+  scene/editor/GltfValidator.cpp)
+target_include_directories(mgif_gltf_source PUBLIC
+  "${CMAKE_CURRENT_LIST_DIR}/scene/editor/include")
+target_compile_features(mgif_gltf_source PUBLIC cxx_std_20)
+target_link_libraries(mgif_gltf_source PRIVATE tinygltf)
+
+add_library(scene_editor_document STATIC
   scene/editor/include/mgif/scene_editor/EditorLimits.h
   scene/editor/include/mgif/scene_editor/EditorObjectId.h
   scene/editor/include/mgif/scene_editor/EditorHistoryPolicy.h
@@ -325,14 +335,13 @@ add_library(scene_editor_document STATIC
   scene/editor/SceneCommands.cpp
   scene/editor/GltfDocumentIO.cpp
   scene/editor/GltfSemanticCompare.cpp
-  scene/editor/GltfValidator.cpp
 )
 add_library(MGIF::scene_editor_document ALIAS scene_editor_document)
 target_include_directories(scene_editor_document
   PUBLIC "${CMAKE_CURRENT_LIST_DIR}/scene/editor/include"
 )
 target_compile_features(scene_editor_document PUBLIC cxx_std_20)
-target_link_libraries(scene_editor_document PRIVATE tinygltf)
+target_link_libraries(scene_editor_document PRIVATE tinygltf mgif_gltf_source)
 if(WIN32
    AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"
    AND POLICY CMP0184
@@ -344,10 +353,11 @@ if(WIN32
   # work. Clear runtime checks only for this target, then restore /RTC1 per
   # source; TinyGLTF alone gets /O2 in Debug to keep editor saves usable.
   # Existing caches and custom runtime-check flags bypass this block.
-  set_target_properties(scene_editor_document PROPERTIES
+  set_target_properties(scene_editor_document mgif_gltf_source PROPERTIES
     MSVC_RUNTIME_CHECKS "")
   get_target_property(scene_editor_document_sources scene_editor_document SOURCES)
-  foreach(source IN LISTS scene_editor_document_sources)
+  get_target_property(gltf_source_files mgif_gltf_source SOURCES)
+  foreach(source IN LISTS scene_editor_document_sources gltf_source_files)
     if(source STREQUAL "loader/TinyGltfImplementation.cpp"
        OR source MATCHES "/loader/TinyGltfImplementation[.]cpp$")
       set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
@@ -443,17 +453,6 @@ target_compile_features(scene_runtime_mapping_runtime PUBLIC cxx_std_20)
 target_link_libraries(scene_runtime_mapping_runtime PUBLIC
   scene_change_contract)
 
-# Android keeps only allocation/reverse lookup; desktop also validates document projection.
-if(ANDROID)
-  target_compile_definitions(scene_runtime_mapping_runtime PRIVATE
-    MGIF_SCENE_MAPPING_FACTORY_ONLY=1)
-else()
-  target_include_directories(scene_runtime_mapping_runtime PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/_deps/glm-src")
-  target_link_libraries(scene_runtime_mapping_runtime PUBLIC
-    scene_editor_document)
-endif()
-
 add_library(scene_editor_interaction_contract STATIC
   scene/editor/include/mgif/scene_editor/EditorPicking.h
   scene/editor/EditorPicking.cpp
@@ -463,7 +462,6 @@ add_library(MGIF::scene_editor_interaction_contract ALIAS
 target_include_directories(scene_editor_interaction_contract PUBLIC "${CMAKE_CURRENT_LIST_DIR}/scene/editor/include" "${CMAKE_CURRENT_LIST_DIR}")
 target_compile_features(scene_editor_interaction_contract PUBLIC cxx_std_20)
 target_link_libraries(scene_editor_interaction_contract PUBLIC
-  scene_editor_core
   scene_runtime_mapping_runtime
 )
 
@@ -504,11 +502,17 @@ if(NOT ANDROID)
   target_compile_features(scene_merger_runtime PUBLIC cxx_std_20)
   target_link_libraries(scene_merger_runtime PRIVATE scene_editor_document)
 
+  add_library(scene_mapping_validation STATIC scene/editor/SceneMappingValidation.cpp)
+  target_compile_features(scene_mapping_validation PUBLIC cxx_std_20)
+  target_include_directories(scene_mapping_validation PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/_deps/glm-src")
+  target_link_libraries(scene_mapping_validation PUBLIC
+    scene_runtime_mapping_runtime scene_editor_document)
   add_library(scene_runtime_mapping_contract INTERFACE)
   add_library(MGIF::scene_runtime_mapping_contract ALIAS
     scene_runtime_mapping_contract)
   target_link_libraries(scene_runtime_mapping_contract INTERFACE
-    scene_runtime_mapping_runtime)
+    scene_mapping_validation)
 
   add_library(renderer_scene_transaction STATIC
     render/editor/SceneDeltaCounters.h
@@ -719,7 +723,9 @@ if(BUILD_TESTING AND NOT ANDROID)
     tests/editor/scene_projection_tests.cpp
     scene/editor/SceneProjection.cpp
     scene/editor/SceneRuntimeMapping.cpp
+    scene/editor/SceneMappingValidation.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -738,7 +744,9 @@ if(BUILD_TESTING AND NOT ANDROID)
     tests/editor/scene_commands_tests.cpp
     scene/editor/SceneProjection.cpp
     scene/editor/SceneRuntimeMapping.cpp
+    scene/editor/SceneMappingValidation.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -769,7 +777,9 @@ if(BUILD_TESTING AND NOT ANDROID)
     tests/editor/scene_editor_p3_regression_tests.cpp
     scene/editor/SceneProjection.cpp
     scene/editor/SceneRuntimeMapping.cpp
+    scene/editor/SceneMappingValidation.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -789,7 +799,9 @@ if(BUILD_TESTING AND NOT ANDROID)
   set(DEMO_EDITOR_P4_PROJECTION_TEST_SOURCES
     scene/editor/SceneProjection.cpp
     scene/editor/SceneRuntimeMapping.cpp
+    scene/editor/SceneMappingValidation.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -1010,7 +1022,7 @@ if(BUILD_TESTING AND NOT ANDROID)
     MGIF_TEST_SOURCE_DIR="${CMAKE_CURRENT_LIST_DIR}"
   )
   target_link_libraries(editor_picking_contract_tests PRIVATE
-    scene_editor_interaction_contract
+    scene_editor_interaction_contract scene_editor_core
   )
   add_test(NAME scene_editor.picking_contract
     COMMAND editor_picking_contract_tests)
@@ -1043,6 +1055,9 @@ if(BUILD_TESTING AND NOT ANDROID)
     list(APPEND DEMO_SCENE_EDITOR_TEST_TARGETS editor_rhi_contract_tests)
   endif()
 
+
+  add_custom_target(scene_editor_tests DEPENDS ${DEMO_SCENE_EDITOR_TEST_TARGETS})
+  add_custom_target(scene_editor_p0_scaffold DEPENDS scene_editor_tests)
 
   add_test(NAME scene_editor.acceptance_report_validator
     COMMAND "${Python3_EXECUTABLE}"
@@ -1134,8 +1149,22 @@ function(mgif_finalize_editor_dependency_targets)
       "final scene_editor_core must not re-export dependencies; INTERFACE_LINK_LIBRARIES=${DEMO_FINAL_SCENE_EDITOR_INTERFACE_LINKS}")
   endif()
 
+  get_target_property(reader_sources mgif_gltf_source SOURCES)
+  get_target_property(reader_links mgif_gltf_source LINK_LIBRARIES)
+  get_target_property(reader_interface mgif_gltf_source INTERFACE_LINK_LIBRARIES)
+  set(expected_reader_sources
+    loader/TinyGltfImplementation.cpp
+    loader/GltfIoPaths.h
+    loader/GltfSourceReader.cpp
+    scene/editor/include/mgif/scene_editor/GltfSource.h
+    scene/editor/GltfValidator.cpp)
+  if(NOT "${reader_sources}" STREQUAL "${expected_reader_sources}" OR
+     NOT "${reader_links}" STREQUAL "tinygltf" OR
+     NOT "${reader_interface}" STREQUAL "$<LINK_ONLY:tinygltf>")
+    message(FATAL_ERROR "glTF source reader must keep its bounded parser and pinned TinyGLTF dependency")
+  endif()
+
   set(DEMO_EXPECTED_SCENE_EDITOR_DOCUMENT_SOURCES
-    "${CMAKE_SOURCE_DIR}/loader/TinyGltfImplementation.cpp"
     "${CMAKE_SOURCE_DIR}/scene/editor/include/mgif/scene_editor/EditorLimits.h"
     "${CMAKE_SOURCE_DIR}/scene/editor/include/mgif/scene_editor/EditorObjectId.h"
     "${CMAKE_SOURCE_DIR}/scene/editor/include/mgif/scene_editor/EditorHistoryPolicy.h"
@@ -1150,7 +1179,6 @@ function(mgif_finalize_editor_dependency_targets)
     "${CMAKE_SOURCE_DIR}/scene/editor/SceneCommands.cpp"
     "${CMAKE_SOURCE_DIR}/scene/editor/GltfDocumentIO.cpp"
     "${CMAKE_SOURCE_DIR}/scene/editor/GltfSemanticCompare.cpp"
-    "${CMAKE_SOURCE_DIR}/scene/editor/GltfValidator.cpp"
   )
   get_target_property(DEMO_FINAL_SCENE_EDITOR_DOCUMENT_SOURCES scene_editor_document SOURCES)
   set(DEMO_FINAL_SCENE_EDITOR_DOCUMENT_ABSOLUTE_SOURCES)
@@ -1168,13 +1196,13 @@ function(mgif_finalize_editor_dependency_targets)
     message(FATAL_ERROR "final scene_editor_document SOURCES differ from the locked production source set")
   endif()
   get_target_property(DEMO_FINAL_SCENE_EDITOR_DOCUMENT_LINKS scene_editor_document LINK_LIBRARIES)
-  if(NOT "${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_LINKS}" STREQUAL "tinygltf")
+  if(NOT "${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_LINKS}" STREQUAL "tinygltf;mgif_gltf_source")
     message(FATAL_ERROR
-      "final scene_editor_document must link only pinned TinyGLTF; LINK_LIBRARIES=${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_LINKS}")
+      "final scene_editor_document must link only pinned TinyGLTF and the source reader; LINK_LIBRARIES=${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_LINKS}")
   endif()
   get_target_property(DEMO_FINAL_SCENE_EDITOR_DOCUMENT_INTERFACE_LINKS
     scene_editor_document INTERFACE_LINK_LIBRARIES)
-  if(NOT "${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_INTERFACE_LINKS}" STREQUAL "$<LINK_ONLY:tinygltf>")
+  if(NOT "${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_INTERFACE_LINKS}" STREQUAL "$<LINK_ONLY:tinygltf>;$<LINK_ONLY:mgif_gltf_source>")
     message(FATAL_ERROR
       "final scene_editor_document must not re-export dependencies; INTERFACE_LINK_LIBRARIES=${DEMO_FINAL_SCENE_EDITOR_DOCUMENT_INTERFACE_LINKS}")
   endif()
@@ -2038,10 +2066,16 @@ if(NOT ANDROID)
   # P7 owns the backend-neutral packet path, the RHI overlay pass, and the
   # desktop input adapter. Keep these targets outside the frozen P0 target
   # declaration block so dependency-policy source locations remain stable.
-  add_library(editor_gizmo_overlay_runtime STATIC
+  add_library(editor_overlay_geometry STATIC
     render/editor/EditorOverlayTypes.h
     render/editor/GizmoGeometry.h
-    render/editor/GizmoGeometry.cpp
+    render/editor/GizmoGeometry.cpp)
+  target_include_directories(editor_overlay_geometry PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/_deps/glm-src")
+  target_compile_features(editor_overlay_geometry PUBLIC cxx_std_20)
+
+  add_library(editor_gizmo_overlay_runtime STATIC
     render/editor/GridModel.h
     render/editor/GridModel.cpp
     render/editor/TransformGizmo.h
@@ -2053,6 +2087,7 @@ if(NOT ANDROID)
     "${CMAKE_CURRENT_LIST_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}/_deps/glm-src")
   target_compile_features(editor_gizmo_overlay_runtime PUBLIC cxx_std_20)
+  target_link_libraries(editor_gizmo_overlay_runtime PUBLIC editor_overlay_geometry)
 
   add_library(editor_overlay_rhi_runtime STATIC
     render/editor/EditorOverlayShaderInterop.h
@@ -2065,7 +2100,7 @@ if(NOT ANDROID)
     "${CMAKE_CURRENT_LIST_DIR}")
   target_compile_features(editor_overlay_rhi_runtime PUBLIC cxx_std_20)
   target_link_libraries(editor_overlay_rhi_runtime PUBLIC
-    editor_gizmo_overlay_runtime)
+    editor_overlay_geometry)
 
   add_library(editor_input_router_runtime STATIC
     scene/editor/include/mgif/scene_editor/EditorInputRouter.h
@@ -2113,7 +2148,7 @@ if(NOT ANDROID)
       "${CMAKE_CURRENT_BINARY_DIR}/_deps/tinygltf-src"
   )
   target_link_libraries(desktop_scene_editor_ui PRIVATE
-    animation_playback_runtime imgui_demo scene_editor_core
+    animation_playback_runtime imgui_demo scene_editor_core scene_mapping_validation
     editor_input_router_runtime
     editor_overlay_runtime
     editor_gizmo_overlay_runtime
@@ -2217,6 +2252,7 @@ if(BUILD_TESTING AND NOT ANDROID)
   add_executable(editor_controller_animation_tests
     tests/editor/editor_controller_animation_tests.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -2241,6 +2277,7 @@ if(BUILD_TESTING AND NOT ANDROID)
   add_executable(editor_controller_transaction_tests
     tests/editor/editor_controller_transaction_tests.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp
@@ -2323,6 +2360,7 @@ if(BUILD_TESTING AND NOT ANDROID)
   add_executable(editor_ui_replay_tests
     tests/editor/editor_ui_replay_tests.cpp
     loader/GltfLoader.cpp
+    loader/GltfSource.cpp
     loader/SceneCacheSerializer.cpp
     scene/SceneAssetBuilder.cpp
     scene/SceneAssetSerializer.cpp)
@@ -2379,13 +2417,13 @@ if(BUILD_TESTING AND NOT ANDROID)
   target_compile_definitions(editor_overlay_rhi_tests PRIVATE
     MGIF_TEST_SOURCE_DIR="${CMAKE_CURRENT_LIST_DIR}")
   target_link_libraries(editor_overlay_rhi_tests PRIVATE
-    editor_overlay_rhi_runtime)
+    editor_overlay_rhi_runtime editor_gizmo_overlay_runtime)
   add_test(NAME scene_editor.overlay_rhi COMMAND editor_overlay_rhi_tests)
 
   add_executable(editor_input_router_tests
     tests/editor/editor_input_router_tests.cpp)
   target_link_libraries(editor_input_router_tests PRIVATE
-    editor_input_router_runtime)
+    editor_input_router_runtime scene_editor_core)
   add_test(NAME scene_editor.input_router COMMAND editor_input_router_tests)
 
   set_tests_properties(scene_editor.overlay PROPERTIES
@@ -2404,7 +2442,10 @@ if(BUILD_TESTING AND NOT ANDROID)
     editor_input_router_tests)
 endif()
 
-add_library(demo_core STATIC
+# Renderer objects compile against the public RHI, without platform or UI libraries.
+# demo_core collects them with the selected native backend for application linking.
+add_library(demo_core STATIC rhi/RHIFactory.cpp)
+add_library(mgif_rendering OBJECT
   rhi/RHITypes.h
   rhi/RHIHandles.h
   rhi/RHIResult.h
@@ -2420,7 +2461,6 @@ add_library(demo_core STATIC
   rhi/RHISwapchain.h
   rhi/RHIDevice.h
   rhi/RHIFactory.h
-  rhi/RHIFactory.cpp
   rhi/RHISurface.h
   rhi/RHIQueue.h
   rhi/RHIResourceLifetime.h
@@ -2438,8 +2478,9 @@ add_library(demo_core STATIC
   render/RendererPipelines.h
   render/RenderDevice.h
   render/ImGuiRhiTypes.h
-  render/ImGuiRhiRenderer.h
-  render/ImGuiRhiRenderer.cpp
+  render/ScreenOverlay.h
+  render/RenderTelemetry.h
+  render/DebugResourceRegistry.h
   render/RenderTypes.h
   render/AsyncLoadingCoordinator.h  
   render/AsyncLoadingCoordinator.cpp
@@ -2466,8 +2507,6 @@ add_library(demo_core STATIC
   render/MeshletConverter.cpp
   render/GPUMeshletBuffer.h
   render/GPUMeshletBuffer.cpp
-  render/ImguiAxis.cpp
-  render/ImguiAxis.h
   render/passes/GPUDrivenDepthPyramidPass.h
   render/passes/GPUDrivenDepthPyramidPass.cpp
   render/passes/GPUDrivenCullingPass.h
@@ -2594,6 +2633,7 @@ add_library(demo_core STATIC
   common/ProfilerMarkers.h
   loader/GltfLoader.h
   loader/GltfLoader.cpp
+  loader/GltfSource.cpp
   loader/Ktx2Loader.h
   loader/Ktx2Loader.cpp
   loader/SDFLoader.h
@@ -2616,6 +2656,7 @@ add_library(demo_core STATIC
   scene/SceneUploadPlan.h
   scene/SceneUploadPlanner.h
   scene/SceneUploadPlanner.cpp
+  scene/RuntimeSceneUpdate.cpp
   scene/TransformSystem.h
   scene/TransformSystem.cpp
   render/MeshLodBuilder.h
@@ -2664,8 +2705,6 @@ add_library(demo_core STATIC
   render/rt/intro/DirectLightingRenderer.cpp
   render/rt/intro/SHaRCRenderer.h
   render/rt/intro/SHaRCRenderer.cpp
-  render/rt/ui/IntroHybridUI.h
-  render/rt/ui/IntroHybridUI.cpp
   render/scene/MeshRecord.h
   render/scene/MaterialResources.h
   render/scene/MaterialResources.cpp
@@ -2680,6 +2719,10 @@ add_library(demo_core STATIC
   render/CSMShadowResources.h
   render/CSMShadowResources.cpp
 )
+add_library(MGIF::rendering ALIAS mgif_rendering)
+target_compile_features(mgif_rendering PUBLIC cxx_std_20)
+target_link_libraries(demo_core PUBLIC mgif_rendering)
+
 
 if(DEMO_ENABLE_VULKAN)
   target_sources(demo_core PRIVATE
@@ -2709,7 +2752,10 @@ if(DEMO_ENABLE_VULKAN)
 endif()
 
 if(NOT ANDROID)
-  target_sources(demo_core PRIVATE app/MinimalLatestApp.h)
+  add_library(mgif_editor_host INTERFACE)
+  target_sources(mgif_editor_host INTERFACE "${CMAKE_CURRENT_LIST_DIR}/app/MinimalLatestApp.h")
+  target_link_libraries(mgif_editor_host INTERFACE
+    desktop_scene_editor_ui scene_editor_core scene_mapping_validation demo_core)
 endif()
 
 if(APPLE AND DEMO_ENABLE_METAL4)
@@ -2775,33 +2821,33 @@ if(ANDROID)
 endif()
 
 if(DEMO_ENABLE_VULKAN)
-  target_compile_definitions(demo_core PUBLIC VK_NO_PROTOTYPES DEMO_HAS_VULKAN=1)
+  target_compile_definitions(mgif_rendering PUBLIC VK_NO_PROTOTYPES DEMO_HAS_VULKAN=1)
 endif()
 if(DEMO_PLATFORM_IOS)
-  target_compile_definitions(demo_core PUBLIC DEMO_PLATFORM_IOS=1)
+  target_compile_definitions(mgif_rendering PUBLIC DEMO_PLATFORM_IOS=1)
 endif()
 if(APPLE AND DEMO_ENABLE_METAL4 AND NOT DEMO_ENABLE_VULKAN)
-  target_compile_definitions(demo_core PUBLIC DEMO_DEFAULT_RHI_METAL=1)
+  target_compile_definitions(mgif_rendering PUBLIC DEMO_DEFAULT_RHI_METAL=1)
 endif()
 if(USE_SLANG)
-  target_compile_definitions(demo_core PUBLIC USE_SLANG)
+  target_compile_definitions(mgif_rendering PUBLIC USE_SLANG)
 endif()
 if(APPLE AND DEMO_ENABLE_METAL4 AND USE_SLANG)
   target_compile_definitions(demo_core PRIVATE DEMO_HAS_EMBEDDED_METAL_SHADERS=1)
+  target_compile_definitions(mgif_rendering PRIVATE DEMO_HAS_EMBEDDED_METAL_SHADERS=1)
 endif()
 if(DEMO_HAS_DXC_FINAL_SPIRV)
   target_compile_definitions(demo_core PRIVATE DEMO_HAS_DXC_FINAL_SPIRV=1)
+  target_compile_definitions(mgif_rendering PRIVATE DEMO_HAS_DXC_FINAL_SPIRV=1)
 endif()
 if(VK_SEMAPHORE_DEBUG)
-  target_compile_definitions(demo_core PUBLIC NVVK_SEMAPHORE_DEBUG=1)
+  target_compile_definitions(mgif_rendering PUBLIC NVVK_SEMAPHORE_DEBUG=1)
 endif()
 
-target_include_directories(demo_core
+target_include_directories(mgif_rendering
   PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}
-    ${imgui_SOURCE_DIR}
-    ${imgui_SOURCE_DIR}/backends
     ${meshoptimizer_SOURCE_DIR}/src
 )
 if(DEMO_ENABLE_VULKAN)
@@ -2827,8 +2873,8 @@ endif()
 
 if(VKDEMO_NVTX_INCLUDE_DIR AND EXISTS "${VKDEMO_NVTX_INCLUDE_DIR}/nvtx3/nvToolsExt.h")
   message(STATUS "NVTX markers: enabled (${VKDEMO_NVTX_INCLUDE_DIR})")
-  target_include_directories(demo_core PUBLIC "${VKDEMO_NVTX_INCLUDE_DIR}")
-  target_compile_definitions(demo_core PUBLIC VKDEMO_HAS_NVTX=1)
+  target_include_directories(mgif_rendering PUBLIC "${VKDEMO_NVTX_INCLUDE_DIR}")
+  target_compile_definitions(mgif_rendering PUBLIC VKDEMO_HAS_NVTX=1)
 else()
   message(STATUS "NVTX markers: disabled (set VKDEMO_NVTX_INCLUDE_DIR to enable)")
 endif()
@@ -2838,15 +2884,15 @@ if(DEMO_ENABLE_TRACY)
   # TRACY_ENABLE is what makes the client headers emit instrumentation, and it has to reach
   # every translation unit that includes ProfilerMarkers.h, hence PUBLIC. The client library
   # must be linked into the executable, not only the static core.
-  target_compile_definitions(demo_core PUBLIC TRACY_ENABLE=1 VKDEMO_HAS_TRACY=1)
+  target_compile_definitions(mgif_rendering PUBLIC TRACY_ENABLE=1 VKDEMO_HAS_TRACY=1)
   # The client defines the allocator hooks the instrumented translation units reference, so
   # every final executable links it directly. A static library cannot carry that resolution.
-  target_link_libraries(demo_core PUBLIC TracyClient)
+  target_link_libraries(mgif_rendering PUBLIC TracyClient)
   set(DEMO_TRACY_LINK_TARGETS TracyClient)
 endif()
 
    
-target_sources(demo_core PRIVATE
+target_sources(mgif_rendering PRIVATE
   ${STB_IMAGE_PATH}
   ${GENERATED_SHADER_SLANG_HEADERS}
   ${GENERATED_SHADER_SPV_BINARIES}
@@ -2857,18 +2903,17 @@ target_sources(demo_core PRIVATE
   ${SHADER_H_FILES}
 )
 if(TARGET demo_metal_shader_libraries)
-  add_dependencies(demo_core demo_metal_shader_libraries)
+  add_dependencies(mgif_rendering demo_metal_shader_libraries)
 endif()
 if(DEMO_ENABLE_VULKAN)
   target_sources(demo_core PRIVATE
     ${vulkanmemoryallocator_SOURCE_DIR}/include/vk_mem_alloc.h)
 endif()
 
-target_link_libraries(demo_core
+target_link_libraries(demo_core PUBLIC volk)
+target_link_libraries(mgif_rendering
   PUBLIC
-    scene_editor_core
-    volk
-    imgui_demo
+    mgif_gltf_source
     glm
     tinygltf
     meshoptimizer
@@ -2878,20 +2923,18 @@ if(DEMO_ENABLE_VULKAN)
 endif()
 
 if(NOT ANDROID)
-  target_compile_definitions(demo_core PUBLIC
+  target_compile_definitions(mgif_rendering PUBLIC
     MGIF_ENABLE_SCENE_TRANSACTIONS=1)
-  target_link_libraries(demo_core PUBLIC
-    desktop_scene_editor_ui
+  target_link_libraries(mgif_rendering PUBLIC
     scene_change_capture_runtime
-    scene_runtime_mapping_contract
+    scene_runtime_mapping_runtime
     renderer_scene_transaction)
-  target_link_libraries(demo_core PRIVATE editor_overlay_rhi_runtime)
+  target_link_libraries(mgif_rendering PUBLIC editor_overlay_rhi_runtime)
 endif()
 
 if(ANDROID)
-  target_link_libraries(demo_core
-    PRIVATE scene_runtime_mapping_runtime
-    PUBLIC android log native_app_glue)
+  target_link_libraries(mgif_rendering PUBLIC scene_runtime_mapping_runtime)
+  target_link_libraries(demo_core PUBLIC android log native_app_glue)
 else()
   target_link_libraries(demo_core PUBLIC SDL3::SDL3)
 endif()
@@ -2903,9 +2946,39 @@ if(WIN32)
   endif()
 endif()
 
+# Only window hosts that provide a screen overlay need the ImGui implementation.
+add_library(mgif_imgui_overlay STATIC
+  render/ImGuiRhiRenderer.h
+  render/ImguiAxis.h
+  render/rt/ui/IntroHybridUI.h
+  render/ImGuiRhiRenderer.cpp
+  render/ImguiAxis.cpp
+  render/passes/ImGuiDebugOverlay.cpp
+  render/rt/ui/IntroHybridUI.cpp)
+target_link_libraries(mgif_imgui_overlay PUBLIC demo_core imgui_demo)
+if(APPLE AND DEMO_ENABLE_METAL4 AND USE_SLANG)
+  target_compile_definitions(mgif_imgui_overlay PRIVATE DEMO_HAS_EMBEDDED_METAL_SHADERS=1)
+  if(TARGET demo_metal_shader_libraries)
+    add_dependencies(mgif_imgui_overlay demo_metal_shader_libraries)
+  endif()
+endif()
+target_include_directories(mgif_imgui_overlay PUBLIC
+  "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
+if(NOT ANDROID)
+  target_link_libraries(mgif_editor_host INTERFACE mgif_imgui_overlay)
+endif()
+
+# Compile host methods with the same replay flags as each executable.
+set(MGIF_APP_HOST_SOURCES
+  app/ScriptedAutomation.cpp
+  app/AutomationCapture.cpp
+  app/CameraNavigation.cpp
+  app/DebugPanels.cpp
+)
+
 if(ANDROID)
   add_library(DemoAndroid SHARED app/AndroidNativeApp.cpp)
-  target_link_libraries(DemoAndroid PRIVATE demo_core)
+  target_link_libraries(DemoAndroid PRIVATE mgif_imgui_overlay)
 elseif(DEMO_PLATFORM_IOS)
   # Unique per-SDK target names keep Xcode schemes unambiguous when the macOS,
   # simulator, and device projects are joined in one MGIP.xcworkspace.
@@ -2916,9 +2989,11 @@ elseif(DEMO_PLATFORM_IOS)
   endif()
   add_executable(${DEMO_IOS_APP_TARGET} MACOSX_BUNDLE
     app/MinimalLatestApp.cpp
+    ${MGIF_APP_HOST_SOURCES}
+    app/AutomationOptions.cpp
     app/editor/EditorTransactionPath.cpp
   )
-  target_link_libraries(${DEMO_IOS_APP_TARGET} PRIVATE demo_core)
+  target_link_libraries(${DEMO_IOS_APP_TARGET} PRIVATE mgif_editor_host)
   set_target_properties(${DEMO_IOS_APP_TARGET} PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_LIST_DIR}/app/ios/Info.plist.in"
     MACOSX_BUNDLE_BUNDLE_NAME "MGIP Demo"
@@ -2951,16 +3026,19 @@ elseif(DEMO_PLATFORM_IOS)
 else()
   add_executable(Demo
     app/MinimalLatestApp.cpp
+    ${MGIF_APP_HOST_SOURCES}
+    app/AutomationOptions.cpp
     app/editor/EditorTransactionPath.cpp
   )
-  target_link_libraries(Demo PRIVATE demo_core)
+  target_link_libraries(Demo PRIVATE mgif_editor_host)
+  add_executable(RenderHarness EXCLUDE_FROM_ALL tools/harness/RenderHarness.cpp)
+  target_link_libraries(RenderHarness PRIVATE demo_core)
   if(APPLE AND DEMO_ENABLE_METAL4 AND USE_SLANG)
     # Retired experiments remain available as explicit targets only.
     add_executable(GPUHarness EXCLUDE_FROM_ALL tools/harness/GPUHarness.cpp)
     target_link_libraries(GPUHarness PRIVATE demo_core)
     add_dependencies(GPUHarness demo_metal_shader_libraries)
-    add_executable(RenderHarness EXCLUDE_FROM_ALL tools/harness/RenderHarness.cpp)
-    target_link_libraries(RenderHarness PRIVATE demo_core)
+    target_compile_definitions(RenderHarness PRIVATE MGIF_HARNESS_METAL_BLIT=1)
     add_dependencies(RenderHarness demo_metal_shader_libraries)
   endif()
   if(DEMO_ENABLE_TRACY)
@@ -2972,21 +3050,36 @@ else()
     # them. Staging the runtime beside the binary happens here as well.
     target_sources(Demo PRIVATE rhi/d3d12/D3D12AgilitySDK.cpp)
     demo_apply_d3d12_agility(Demo)
+    target_sources(RenderHarness PRIVATE rhi/d3d12/D3D12AgilitySDK.cpp)
+    demo_apply_d3d12_agility(RenderHarness)
   endif()
 endif()
 # Keep the registry model runnable on desktop checkouts without the full editor test suite.
 if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
+  add_executable(ui_draw_packet_tests tests/render/ui_draw_packet.cpp)
+  target_link_libraries(ui_draw_packet_tests PRIVATE mgif_imgui_overlay)
+  add_executable(runtime_host_contract_tests tests/render/runtime_host_contract.cpp)
+  target_link_libraries(runtime_host_contract_tests PRIVATE demo_core)
+  add_executable(runtime_gltf_source_tests tests/render/runtime_gltf_source.cpp)
+  target_link_libraries(runtime_gltf_source_tests PRIVATE mgif_gltf_source)
+  add_executable(runtime_scene_update_tests tests/render/runtime_scene_update.cpp)
+  target_link_libraries(runtime_scene_update_tests PRIVATE demo_core)
   add_executable(renderer_selection_tests tests/render/renderer_selection.cpp)
   target_link_libraries(renderer_selection_tests PRIVATE demo_core)
   add_executable(pass_execution_tests tests/render/pass_execution.cpp)
   target_link_libraries(pass_execution_tests PRIVATE demo_core)
   add_executable(frame_history_tests tests/render/frame_history.cpp)
   target_link_libraries(frame_history_tests PRIVATE demo_core)
-  if(BUILD_TESTING)
-    add_test(NAME renderer_selection COMMAND renderer_selection_tests)
-    add_test(NAME pass_execution COMMAND pass_execution_tests)
-    add_test(NAME frame_history COMMAND frame_history_tests)
-  endif()
+  # Standalone regression targets can run without the optional editor suite.
+  enable_testing()
+  add_test(NAME ui_draw_packet COMMAND ui_draw_packet_tests)
+  add_test(NAME runtime_host_contract COMMAND runtime_host_contract_tests)
+  add_test(NAME runtime_gltf_source COMMAND runtime_gltf_source_tests
+    "${CMAKE_CURRENT_LIST_DIR}/tests/assets/runtime_minimal.gltf")
+  add_test(NAME runtime_scene_update COMMAND runtime_scene_update_tests)
+  add_test(NAME renderer_selection COMMAND renderer_selection_tests)
+  add_test(NAME pass_execution COMMAND pass_execution_tests)
+  add_test(NAME frame_history COMMAND frame_history_tests)
   add_executable(sm01_frame_context_tests tests/render/sm01_frame_context.cpp)
   target_link_libraries(sm01_frame_context_tests PRIVATE demo_core)
   add_executable(sm01_headless_compute_tests tests/render/sm01_headless_compute.cpp)
@@ -3003,7 +3096,18 @@ if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
   target_link_libraries(sm01_transient_slots_tests PRIVATE demo_core)
   add_executable(sm01_upload_retirement_tests tests/render/sm01_upload_retirement.cpp)
   target_link_libraries(sm01_upload_retirement_tests PRIVATE demo_core)
+  if(DEMO_ENABLE_VULKAN)
+    foreach(case IN ITEMS frame_context headless_compute offscreen_graphics present_failure
+                          presentation_optional runtime_ownership transient_slots upload_retirement)
+      add_test(NAME sm01_${case} COMMAND sm01_${case}_tests)
+      set_tests_properties(sm01_${case} PROPERTIES LABELS "vulkan" TIMEOUT 90)
+    endforeach()
+  endif()
   add_custom_target(runtime_regression_tests DEPENDS
+    ui_draw_packet_tests
+    runtime_gltf_source_tests
+    runtime_host_contract_tests
+    runtime_scene_update_tests
     renderer_selection_tests
     pass_execution_tests
     frame_history_tests
@@ -3021,7 +3125,10 @@ endif()
 if(NOT ANDROID AND NOT DEMO_PLATFORM_IOS)
   add_executable(gpu_scene_registry_model_tests tests/gpu_scene_registry_model_tests.cpp)
   target_link_libraries(gpu_scene_registry_model_tests PRIVATE demo_core)
-  if(BUILD_TESTING)
+  if(TARGET runtime_regression_tests)
+    add_dependencies(runtime_regression_tests gpu_scene_registry_model_tests)
+  endif()
+  if(BUILD_TESTING OR DEMO_RUNTIME_REGRESSION_TESTS)
     add_test(NAME gpu_scene_registry_model COMMAND gpu_scene_registry_model_tests)
   else()
     set_target_properties(gpu_scene_registry_model_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
@@ -3030,13 +3137,14 @@ endif()
 if(BUILD_TESTING AND NOT ANDROID)
   add_executable(editor_ui_live_replay_acceptance
     app/editor/EditorUiLiveReplayMain.cpp
+    ${MGIF_APP_HOST_SOURCES}
     app/editor/EditorTransactionPath.cpp)
   target_compile_features(editor_ui_live_replay_acceptance PRIVATE cxx_std_20)
   target_compile_definitions(editor_ui_live_replay_acceptance PRIVATE
     MGIF_EDITOR_LIVE_REPLAY=1
     MGIF_SOURCE_DIR="${CMAKE_CURRENT_LIST_DIR}")
   target_link_libraries(editor_ui_live_replay_acceptance PRIVATE
-    demo_core
+    mgif_editor_host
     editor_test_driver)
   set_target_properties(editor_ui_live_replay_acceptance PROPERTIES
     OUTPUT_NAME editor_ui_live_replay)
@@ -3051,19 +3159,20 @@ if(BUILD_TESTING AND NOT ANDROID)
   target_include_directories(editor_ui_os_replay_host PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}")
   target_link_libraries(editor_ui_os_replay_host PUBLIC
-    demo_core
+    mgif_editor_host
     editor_ui_os_replay_runtime
     editor_ui_os_replay_cli)
 
   add_executable(editor_ui_os_replay_acceptance
     app/editor/EditorUiOsReplayMain.cpp
+    ${MGIF_APP_HOST_SOURCES}
     app/editor/EditorTransactionPath.cpp)
   target_compile_features(editor_ui_os_replay_acceptance PRIVATE cxx_std_20)
   target_compile_definitions(editor_ui_os_replay_acceptance PRIVATE
     MGIF_EDITOR_OS_REPLAY=1
     MGIF_SOURCE_DIR="${CMAKE_CURRENT_LIST_DIR}")
   target_link_libraries(editor_ui_os_replay_acceptance PRIVATE
-    demo_core
+    mgif_editor_host
     editor_ui_os_replay_plan
     editor_ui_os_replay_runtime
     editor_ui_os_replay_cli
@@ -3078,7 +3187,7 @@ if(BUILD_TESTING AND NOT ANDROID)
   add_executable(editor_renderer_integration_tests
     tests/editor/editor_renderer_integration_tests.cpp
   )
-  target_link_libraries(editor_renderer_integration_tests PRIVATE demo_core)
+  target_link_libraries(editor_renderer_integration_tests PRIVATE mgif_editor_host)
   add_test(NAME scene_editor.renderer_integration
     COMMAND editor_renderer_integration_tests)
   add_dependencies(scene_editor_tests editor_renderer_integration_tests)
@@ -3356,14 +3465,14 @@ if(NOT ANDROID)
     "${CMAKE_CURRENT_LIST_DIR}"
     "${CMAKE_CURRENT_LIST_DIR}/scene/editor/include")
   target_compile_features(editor_picking_runtime PUBLIC cxx_std_20)
-  target_link_libraries(demo_core PRIVATE editor_picking_runtime)
+  target_link_libraries(mgif_rendering PUBLIC editor_picking_runtime)
   if(BUILD_TESTING)
     add_executable(editor_selection_picking_integration_tests
       tests/editor/editor_selection_picking_integration_tests.cpp)
     target_compile_definitions(editor_selection_picking_integration_tests PRIVATE
       MGIF_TEST_SOURCE_DIR="${CMAKE_CURRENT_LIST_DIR}")
     target_link_libraries(editor_selection_picking_integration_tests PRIVATE
-      demo_core editor_picking_runtime editor_input_router_runtime)
+      mgif_editor_host editor_picking_runtime editor_input_router_runtime)
     add_test(NAME scene_editor.selection_picking_integration
       COMMAND editor_selection_picking_integration_tests)
     add_dependencies(scene_editor_tests
@@ -3377,7 +3486,7 @@ if(NOT ANDROID)
       "${CMAKE_CURRENT_LIST_DIR}"
       "${CMAKE_CURRENT_LIST_DIR}/scene/editor/include")
     target_link_libraries(editor_gizmo_integration_tests PRIVATE
-      demo_core
+      mgif_editor_host
       editor_gizmo_overlay_runtime
       editor_overlay_rhi_runtime
       editor_input_router_runtime)
@@ -3450,4 +3559,39 @@ endif()
 # Literal top-level EOF scheduling is part of the forward-coverage contract.
 # The bounded drain yields to any calls that were deferred earlier (including
 # calls they enqueue) and seals the final target census only after it stabilizes.
+# Editor hosts may consume the runtime, never the other way around.
+function(mgif_check_runtime_scene_links root)
+  set(pending "${root}")
+  set(visited)
+  set(editor_targets imgui_demo mgif_imgui_overlay mgif_editor_host desktop_scene_editor_ui scene_editor_core
+    scene_editor_document scene_mapping_validation editor_gizmo_overlay_runtime
+    editor_input_router_runtime editor_overlay_runtime)
+  if(root STREQUAL "mgif_rendering")
+    list(APPEND editor_targets SDL3::SDL3 SDL3-shared SDL3-static native_app_glue demo_core)
+  endif()
+  while(pending)
+    list(POP_FRONT pending current)
+    if(current IN_LIST visited OR NOT TARGET "${current}")
+      continue()
+    endif()
+    list(APPEND visited "${current}")
+    if(current IN_LIST editor_targets)
+      message(FATAL_ERROR "${root} depends on excluded target ${current}")
+    endif()
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+      get_target_property(edges "${current}" "${property}")
+      foreach(edge IN LISTS edges)
+        if(edge MATCHES "^[$]<LINK_ONLY:([^>]+)>$")
+          set(edge "${CMAKE_MATCH_1}")
+        endif()
+        if(TARGET "${edge}")
+          get_target_property(real_target "${edge}" NAME)
+          list(APPEND pending "${real_target}")
+        endif()
+      endforeach()
+    endforeach()
+  endwhile()
+endfunction()
+cmake_language(DEFER CALL mgif_check_runtime_scene_links mgif_rendering)
+cmake_language(DEFER CALL mgif_check_runtime_scene_links demo_core)
 cmake_language(DEFER CALL mgif_editor_dependency_tail_drain)

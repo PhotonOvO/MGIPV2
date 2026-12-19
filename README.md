@@ -2,12 +2,18 @@
 
 See [renderer selection and migration status](roadmap/slices/A505-A512.md) for desktop, Android and headless entry points, capability checks and outstanding platform gates.
 
+See [application and runtime scene migration](roadmap/slices/A601-A613.md) for import, frame ownership, debug exports, reload and deferred regression coverage.
+
 A modern, low-level Rendering Hardware Interface designed for **Vulkan 1.3+**, **DirectX 12**, and **Metal 4**.
 
 This RHI is built around modern GPU execution models instead of mirroring a single native graphics API.  
 Its core design focuses on explicit resource lifetime, GPU-driven rendering, reusable command recording, argument-table based resource binding, and pass-level synchronization.
 
 ---
+
+For offscreen workloads set `DeviceCreateInfo::enablePresentation` to `false` before device initialization. Vulkan then skips SDL video queries and surface/swapchain extensions. Windowed sessions keep the default `true`, including hidden windows and `--no-ui` runs. Validation layers are configured independently.
+
+To run the standalone regressions without the editor test suite, configure with `-DDEMO_RUNTIME_REGRESSION_TESTS=ON -DBUILD_TESTING=OFF`, build `runtime_regression_tests`, then run `ctest --test-dir <build> -LE vulkan` followed by `ctest --test-dir <build> -L vulkan` on a Vulkan machine.
 
 ## 1. Core Objects
 

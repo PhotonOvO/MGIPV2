@@ -297,6 +297,7 @@ namespace demo
 #else
 		deviceCreateInfo.enableValidationLayers = false;
 #endif
+		deviceCreateInfo.enablePresentation = !m_headless;
 		m_runtime.initDevice(rhi::createDevice(m_backend), deviceCreateInfo);
 		const rhi::CapabilityReport capabilityReport = m_runtime.device().queryCapabilities();
 		m_indirectExecution = capabilityReport.indirect;
@@ -323,6 +324,7 @@ namespace demo
 	void RenderDevice::init(void* window, rhi::Surface& surface, bool vSync)
 	{
 		VKDEMO_CPU_SCOPE("Renderer.Device.Init");
+		m_headless = false;
 		initDeviceBackend();
 		m_presentation.init(m_runtime.device(), surface, rhi::WindowHandle{window}, vSync);
 		// WR-08: swapchain format comes from the backend after rebuild (authoritative negotiation result).

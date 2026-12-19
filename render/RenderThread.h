@@ -2,7 +2,6 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <mutex>
@@ -32,10 +31,12 @@ public:
   RenderThread& operator=(const RenderThread&) = delete;
 
   void start(const char* name = "Render");
-  // Drains queued jobs, then joins. Idempotent.
+  // Owner thread only. Drains and joins. waitIdle() still reports any failure.
+  // The destructor never propagates worker exceptions.
   void stop();
 
-  // Enqueues `job`; blocks while `maxPending` jobs are already outstanding.
+  // One outstanding job. Before first start jobs run inline.
+  // After stop begins submissions fail until the owner calls start again.
   void submit(std::function<void()> job);
 
   // Blocks until every queued job has finished and the worker is idle.
@@ -50,8 +51,9 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_jobCv;
   std::condition_variable m_idleCv;
-  std::deque<std::function<void()>> m_jobs;
+  std::function<void()> m_pending;
   std::thread m_thread;
+  std::thread::id m_workerId{};
   uint64_t m_completedJobs{0};
   bool m_busy{false};
   std::exception_ptr m_error;

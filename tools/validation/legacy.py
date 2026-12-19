@@ -1,6 +1,6 @@
 """H04 phase 3: legacy pipeline adapter, windowless capture parity.
 
-Runs RenderHarness --legacy-device with the hidden-window capture profile
+Runs RenderHarness --legacy-device (and --hmobile-device with --compare-hmobile) with the hidden-window capture profile
 (1920x1080, 8 warmup + 24 motion + 8 hold frames, csm-translate-stop camera,
 TAA on, DDGI off) in two passes:
 
@@ -98,6 +98,8 @@ def main():
     parser.add_argument("--expected", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--compare-hmobile", action="store_true",
+                        help="also compare HMobile with this run's Legacy capture")
     parser.add_argument("--scene", type=Path,
                         default=Path(__file__).resolve().parents[2] / "resources/GLTF_Sponza/sponza.gltf")
     parser.add_argument("--timeout", type=int, default=300)
@@ -113,8 +115,26 @@ def main():
     # The legacy pipeline resolves assets (environment KTX2, scene) relative to
     # the repository root, exactly like the Demo application.
     root = Path(__file__).resolve().parents[2]
-    image = out / "legacy.png"
-    result = dict(status="FAIL", exe_sha256=args.expected, scene_sha256=digest(scene),
+    if not args.compare_hmobile:
+        return run_renderer(args, root, exe, scene, out, "legacy", args.reference)
+
+    baseline = out / "legacy"
+    baseline.mkdir()
+    candidate = out / "hmobile"
+    candidate.mkdir()
+    scene_hash = digest(scene)
+    first = run_renderer(args, root, exe, scene, baseline, "legacy", args.reference)
+    second = run_renderer(args, root, exe, scene, candidate, "hmobile", baseline / "legacy.png")
+    stable = digest(scene) == scene_hash and digest(exe) == args.expected
+    passed = not first and not second and stable
+    save(out / "result.json", dict(status="PASS" if passed else "FAIL",
+         inputs_unchanged=stable, legacy="legacy/result.json", hmobile="hmobile/result.json"))
+    return 0 if passed else 1
+
+
+def run_renderer(args, root, exe, scene, out, renderer, reference):
+    image = out / f"{renderer}.png"
+    result = dict(status="FAIL", renderer=renderer, exe_sha256=args.expected, scene_sha256=digest(scene),
                   profile=dict(automation="csm-translate-stop", frames=FRAMES,
                                dump_frame=DUMP_FRAME, width=WIDTH, height=HEIGHT,
                                preroll=1, taa=True, ddgi=False),
@@ -122,7 +142,7 @@ def main():
     problems = []
     for name, env, check in (("validation", dict(os.environ, **VALIDATION_ENV), False),
                              ("capture", dict(os.environ), True)):
-        argv = [str(exe), "--legacy-device",
+        argv = [str(exe), f"--{renderer}-device",
                 "--width", str(WIDTH), "--height", str(HEIGHT),
                 "--warmup", "8", "--motion", "24", "--hold", "8",
                 "--preroll", "1",
@@ -139,6 +159,10 @@ def main():
                 pass_env.pop(key, None)
         code = execute(argv, root, log, args.timeout, env=pass_env)
         text = log.read_text(errors="replace")
+        if args.compare_hmobile:
+            expected = "LegacyGpuDriven" if renderer == "legacy" else "HMobile"
+            if re.findall(r"\[RenderHarness\] renderer=(\w+)", text) != [expected]:
+                problems.append(f"{name}: missing or conflicting renderer identity")
         order = ["[RenderHarness] legacy complete", "[MGIP_SHUTDOWN] begin",
                  "[MGIP_SHUTDOWN] app-released"]
         positions = [text.find(token) for token in order]
@@ -194,14 +218,19 @@ def main():
                     check_image(image)
                 except (OSError, ValueError) as exc:
                     problems.append("capture: " + str(exc))
-                if args.reference is not None:
+                if reference is not None:
                     try:
-                        ok, metrics = compare(image, args.reference)
+                        ok, metrics = compare(image, reference)
                         result["comparison"] = metrics
                         if not ok:
                             problems.append("capture: reference comparison out of tolerance")
                     except (OSError, ValueError) as exc:
                         problems.append("capture: comparison failed: " + str(exc))
+        fallback = re.findall(r"\[RenderHarness\] fallback-with-preroll=(\d+)", text)
+        if len(fallback) == 1:
+            entry["fallback_frames_including_preroll"] = int(fallback[0])
+        elif args.compare_hmobile:
+            problems.append(f"{name}: missing or conflicting fallback counter")
         result["passes"].append(entry)
     if not problems:
         result["status"] = "PASS"
