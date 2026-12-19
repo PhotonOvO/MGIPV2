@@ -104,6 +104,7 @@ public:
   struct AutomationOptions
   {
     demo::rhi::BackendType backend{demo::rhi::defaultBackend()};
+    demo::RendererType rendererType{demo::RendererType::automatic};
     AutomationMode mode{AutomationMode::none};
     float fixedDeltaSeconds{1.0f / 60.0f};
     uint32_t warmupFrames{60u};
@@ -239,7 +240,7 @@ public:
   MinimalLatestApp(demo::rhi::Extent2D size, AutomationOptions automationOptions)
       : m_windowSize(size)
 	  , m_viewportSize(size)
-      , m_rendering(demo::RendererFactory::create(demo::RendererType::legacyGpuDriven, automationOptions.backend))
+      , m_rendering(demo::RendererFactory::create(automationOptions.rendererType, automationOptions.backend))
       , m_editorRendererAdapter(automationOptions.backend)
       , m_automationOptions(automationOptions)
       , m_editorTransactionSmoke(
@@ -335,6 +336,13 @@ public:
     m_surface = m_rendering.surfaceFactory->createSurface();
     if(!m_surface || !m_rendering.renderer->initialize(m_window, *m_surface, m_vSync))
       throw std::runtime_error("Failed to initialize desktop renderer");
+    const auto& rendererSupport = m_rendering.renderer->support();
+    LOGI("[Renderer] pipeline=%s backend=%s rayQuery=%d rtgi=%d reflections=%d rtao=%d direct=%d reference=%d temporalUpscaling=%d",
+         demo::rendererName(rendererSupport.type), demo::rhi::toString(rendererSupport.backend),
+         rendererSupport.apiRayQuery, rendererSupport.rtgi, rendererSupport.reflections,
+         rendererSupport.rayTracedAO, rendererSupport.directLighting, rendererSupport.reference,
+         rendererSupport.temporalUpscaling);
+    if(rendererSupport.diagnostic[0]) LOGW("[Renderer] %s", rendererSupport.diagnostic);
     // Headless 3D viewer: record the 3D submission on a serial render thread so the
     // next frame's app logic overlaps the command recording. The editor path keeps
     // the inline submission because its ImGui/editor state is owned by the main thread.
@@ -450,7 +458,19 @@ public:
       introInputs.rayTracingAvailable =
           m_rendering.giDebug->supportsRayQueryInCompute();
       introInputs.desktopTarget = true;
-      const demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
+      demo::IntroFrameSchedule introSchedule = demo::introBuildSchedule(introInputs);
+      if(rendererSupport.type != demo::RendererType::legacyGpuDriven)
+      {
+        if(const char* reason = demo::unsupportedIntroPass(introSchedule, rendererSupport))
+        {
+          if(m_automationOptions.ptReference) throw std::runtime_error(reason);
+          LOGW("[Renderer] %s, using raster step", reason);
+          introSchedule = demo::introBuildSchedule({.step = demo::kIntroFallbackStep, .rayTracingAvailable = false});
+          introSchedule.clampedToFallback = true;
+        }
+        if(!introInputs.rayTracingAvailable && introInputs.step != demo::kIntroFallbackStep)
+          introSchedule.clampedToFallback = true;
+      }
       m_rendering.referenceControl->setIntroSchedule(introSchedule);
       m_rendering.referenceControl->setIntroReferenceTargetSamples(m_automationOptions.ptRefSamples);
       if(m_automationOptions.ptDebugWindow)

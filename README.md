@@ -1,5 +1,7 @@
 # Modern GPU Interface Architecture
 
+See [renderer selection and migration status](roadmap/slices/A505-A512.md) for desktop, Android and headless entry points, capability checks and outstanding platform gates.
+
 A modern, low-level Rendering Hardware Interface designed for **Vulkan 1.3+**, **DirectX 12**, and **Metal 4**.
 
 This RHI is built around modern GPU execution models instead of mirroring a single native graphics API.  
@@ -595,7 +597,7 @@ Backend-specific APIs stay inside backend implementation files.
 
 ## Renderer DebugDraw
 
-Check `RendererFacade::debugDrawAvailable()` before submitting debug geometry.
+On desktop, check that `RendererCreateResult::scenePicking` is present and reports `editorOverlayAvailable()` before submitting editor overlay geometry.
 Assign a span of `demo::DebugDrawCommand` from `render/DebugDraw.h` to
 `RenderParams::debugDraw` and keep its storage alive through `render()`.
 Submit it again on each frame that needs it. The renderer processes up to

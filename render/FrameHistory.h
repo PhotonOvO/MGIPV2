@@ -63,6 +63,9 @@ namespace demo
 		void shutdown() noexcept;
 		void resetImages() noexcept;
 		void invalidateContent() noexcept;
+		void resetTAA() noexcept;
+		void resetMetalFx() noexcept;
+		void resetDenoise() noexcept;
 
 		// Snapshot only CPU state. Neither GPU handles nor per-object arrays are copied.
 		class Attempt

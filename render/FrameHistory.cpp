@@ -18,19 +18,34 @@ namespace demo
 		if (const auto terminal = executor.terminalTextureState(logical)) state = *terminal;
 	}
 
+	void FrameHistory::resetTAA() noexcept
+	{
+		frame.taaHistoryValid = false;
+		frame.taaHistoryWrittenThisFrame = false;
+		frame.currentTAAJitterUv = {};
+		frame.previousTAAJitterUv = {};
+	}
+
+	void FrameHistory::resetMetalFx() noexcept
+	{
+		frame.metalFxHistoryValid = false;
+		frame.metalFxWritten = false;
+	}
+
+	void FrameHistory::resetDenoise() noexcept
+	{
+		frame.denoise = {};
+		recordedDenoise = {};
+	}
+
 	void FrameHistory::invalidateContent() noexcept
 	{
 		frame.previousCameraValid = false;
 		frame.hiZCameraHistoryValid = false;
-		frame.taaHistoryValid = false;
-		frame.taaHistoryWrittenThisFrame = false;
-		frame.metalFxHistoryValid = false;
-		frame.metalFxWritten = false;
-		frame.denoise = {};
+		resetTAA();
+		resetMetalFx();
+		resetDenoise();
 		frame.reference.restartedThisFrame = true;
-		recordedDenoise = {};
-		frame.currentTAAJitterUv = {};
-		frame.previousTAAJitterUv = {};
 		surface.invalidate();
 	}
 

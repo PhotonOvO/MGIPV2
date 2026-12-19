@@ -1,4 +1,5 @@
 #include "DDGIDebugPass.h"
+#include "../RenderScope.h"
 #include "../rt/RTPipeline.h"
 #include "../EmbeddedShaderLibrary.h"
 #include "../FlaxDDGIResources.h"
@@ -273,7 +274,7 @@ namespace demo
 			PassResourceDependency::texture(kPassSceneColorHdrHandle, ResourceAccess::readWrite,
 			                                rhi::StageFlags::rasterColorOut, rhi::HazardFlags::textureWrites,
 			                                rhi::ResourceState::ColorAttachment).required(),
-			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::fragmentShader, rhi::HazardFlags::textureWrites,
+			PassResourceDependency::texture(kPassSceneDepthHandle, ResourceAccess::read, rhi::StageFlags::rasterDepthOut, rhi::HazardFlags::depthStencil,
 			                                rhi::ResourceState::DepthStencilReadOnly).required(),
 		};
 		return {dependencies.data(), static_cast<uint32_t>(dependencies.size())};
@@ -324,6 +325,16 @@ namespace demo
 			frameIndex * m_visualizedCascadeCount + cascadeIndex;
 		void* dst = m_device->mapBuffer(m_uniformBuffers[uniformIndex]);
 		std::memcpy(dst, &uniforms, sizeof(uniforms));
+	}
+
+	bool DDGIDebugPass::shouldRecord(const PassContext& context) const
+	{
+		if (!context.commandBuffer || !context.params || !context.params->cameraUniforms ||
+		    !context.passBindings || !m_bindings.data.ddgiProbeDataPathEnabled ||
+		    !context.params->debugOptions.ddgiDebugVisualize) return false;
+		const auto& targets = context.passBindings->screenColorDepthTargets;
+		return targets.valid && !targets.depthView.isNull() && !targets.colorView.isNull() &&
+		       targets.extent.width && targets.extent.height;
 	}
 
 	void DDGIDebugPass::execute(const PassContext& context) const
@@ -421,48 +432,52 @@ namespace demo
 			.clearValue = {0.0f, 0},
 		};
 
-		rhi::RenderEncoder* enc = context.commandBuffer->beginRenderPass(rhi::RenderPassDesc{
+		RenderScope scope(*context.commandBuffer, rhi::RenderPassDesc{
 			.renderArea = {{0, 0}, targets.extent},
 			.colorTargets = std::span{&colorTarget, 1},
 			.depthTarget = &depthTarget,
 		});
-		enc->setViewport(rhi::Viewport{
-			0.0f, 0.0f, static_cast<float>(targets.extent.width),
-			static_cast<float>(targets.extent.height), 0.0f, 1.0f
-		});
-		enc->setScissor(rhi::Rect2D{{0, 0}, targets.extent});
-
-		enc->setPipeline(m_pipeline);
-
-		// Procedural UV sphere: stacks * slices * 6 vertices per instance,
-		// one instance per probe (instance id == probe index in the shader).
-		constexpr uint32_t kSphereVertexCount =
-			static_cast<uint32_t>(shaderio::LDDGIProbeVisStacks * shaderio::LDDGIProbeVisSlices * 6);
-		const auto drawCascade = [&](uint32_t cascadeIndex)
+		scope.phase([&](rhi::RenderEncoder& encoder)
 		{
-			const uint32_t uniformIndex =
-				frameIndex * m_visualizedCascadeCount + cascadeIndex;
-			const uint32_t tableIndex = uniformIndex * 2u + parity;
-			enc->setArgumentTable(rhi::ShaderStage::allGraphics, 0, m_tables[tableIndex]);
-			enc->draw(rhi::DrawDesc{
-				.vertexCount = kSphereVertexCount,
-				.instanceCount = m_visualizedProbeCounts[cascadeIndex],
-				.firstVertex = 0,
-				.firstInstance = 0
+			auto* enc = &encoder;
+			enc->setViewport(rhi::Viewport{
+				0.0f, 0.0f, static_cast<float>(targets.extent.width),
+				static_cast<float>(targets.extent.height), 0.0f, 1.0f
 			});
-		};
-		if (requestedCascade >= 0)
-		{
-			drawCascade(selectedCascade);
-		}
-		else
-		{
-			// Draw coarse cascades first so the inner cascade remains legible.
-			for (uint32_t cascadeIndex = availableCascadeCount; cascadeIndex > 0u; --cascadeIndex)
-				drawCascade(cascadeIndex - 1u);
-		}
+			enc->setScissor(rhi::Rect2D{{0, 0}, targets.extent});
 
-		context.commandBuffer->endEncoding();
+			enc->setPipeline(m_pipeline);
+
+			// Procedural UV sphere: stacks * slices * 6 vertices per instance,
+			// one instance per probe (instance id == probe index in the shader).
+			constexpr uint32_t kSphereVertexCount =
+				static_cast<uint32_t>(shaderio::LDDGIProbeVisStacks * shaderio::LDDGIProbeVisSlices * 6);
+			const auto drawCascade = [&](uint32_t cascadeIndex)
+			{
+				const uint32_t uniformIndex =
+					frameIndex * m_visualizedCascadeCount + cascadeIndex;
+				const uint32_t tableIndex = uniformIndex * 2u + parity;
+				enc->setArgumentTable(rhi::ShaderStage::allGraphics, 0, m_tables[tableIndex]);
+				enc->draw(rhi::DrawDesc{
+					.vertexCount = kSphereVertexCount,
+					.instanceCount = m_visualizedProbeCounts[cascadeIndex],
+					.firstVertex = 0,
+					.firstInstance = 0
+				});
+			};
+			if (requestedCascade >= 0)
+			{
+				drawCascade(selectedCascade);
+			}
+			else
+			{
+				// Draw coarse cascades first so the inner cascade remains legible.
+				for (uint32_t cascadeIndex = availableCascadeCount; cascadeIndex > 0u; --cascadeIndex)
+					drawCascade(cascadeIndex - 1u);
+			}
+
+		});
+		scope.end();
 		context.produced();
 		context.commandBuffer->endEvent();
 	}

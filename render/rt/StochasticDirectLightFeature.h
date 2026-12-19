@@ -10,7 +10,40 @@
 
 namespace demo
 {
-	class GPUDrivenRenderer;
+	class AccelerationStructureManager;
+	class GPUGeometryMaterialDB;
+	class SignalReconstruction;
+	class TemporalSurfaceHistory;
+	struct DDGIConfig;
+
+	// Published immediately before recording. All references are borrowed.
+	struct DirectLightingInputs
+	{
+		bool direct{};
+		bool ao{};
+		const AccelerationStructureManager* acceleration{};
+		const GPUGeometryMaterialDB* geometry{};
+		const DDGIConfig* config{};
+		uint64_t temporalFrame{};
+		uint32_t pointCount{};
+		uint32_t spotCount{};
+		uint32_t emissiveCount{};
+		RenderDevice* device{};
+		rhi::SamplerHandle sampler{};
+		const TemporalSurfaceHistory* surface{};
+		SignalReconstruction* reconstruction{};
+		rhi::BufferHandle instances{};
+		rhi::BufferHandle vertices{};
+		rhi::BufferHandle indices{};
+		rhi::BufferHandle points{};
+		rhi::BufferHandle spots{};
+		rhi::BufferHandle emissive{};
+
+		[[nodiscard]] bool complete() const noexcept
+		{
+			return acceleration && geometry && config && device && surface && reconstruction;
+		}
+	};
 
 	// Self-contained PC Hybrid RT Direct Lighting (2.B) + RTAO feature module.
 	// Owns its MSC RayQuery pipelines, argument layouts, and per-signal raw /
@@ -28,8 +61,8 @@ namespace demo
 		                      executeUpload);
 		void shutdown(RenderDevice& renderDevice);
 
-		void executeDirectLight(GPUDrivenRenderer& renderer, const PassContext& context);
-		void executeRTAO(GPUDrivenRenderer& renderer, const PassContext& context) const;
+		void executeDirectLight(const DirectLightingInputs& inputs, const PassContext& context);
+		void executeRTAO(const DirectLightingInputs& inputs, const PassContext& context) const;
 
 		[[nodiscard]] bool isDirectLightReady() const { return !m_directPipeline.isNull(); }
 		[[nodiscard]] bool isRestirReady() const { return !m_restirPipeline.isNull() && m_restir.isReady(); }
@@ -119,24 +152,28 @@ namespace demo
 	class StochasticDirectLightPass final : public ComputePassNode
 	{
 	public:
-		explicit StochasticDirectLightPass(GPUDrivenRenderer* renderer) : m_renderer(renderer) {}
+		explicit StochasticDirectLightPass(StochasticDirectLightFeature& feature, const DirectLightingInputs& inputs)
+			: m_feature(feature), m_inputs(inputs) {}
 		[[nodiscard]] const char* getName() const override { return "StochasticDirectLightPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		StochasticDirectLightFeature& m_feature;
+		const DirectLightingInputs& m_inputs;
 	};
 
 	class RTAOPass final : public ComputePassNode
 	{
 	public:
-		explicit RTAOPass(GPUDrivenRenderer* renderer) : m_renderer(renderer) {}
+		explicit RTAOPass(StochasticDirectLightFeature& feature, const DirectLightingInputs& inputs)
+			: m_feature(feature), m_inputs(inputs) {}
 		[[nodiscard]] const char* getName() const override { return "RTAOPass"; }
 		[[nodiscard]] HandleSlice<PassResourceDependency> getDependencies() const override;
 		void execute(const PassContext& context) const override;
 
 	private:
-		GPUDrivenRenderer* m_renderer{nullptr};
+		StochasticDirectLightFeature& m_feature;
+		const DirectLightingInputs& m_inputs;
 	};
 } // namespace demo

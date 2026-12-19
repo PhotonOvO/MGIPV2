@@ -578,6 +578,8 @@ namespace demo
 				continue;
 			}
 
+			demo::profiling::ScopedCpuRange passCpuRange(pass->getName());
+			ScopedCommandEvent passCommandEvent(context.commandBuffer, pass->getName());
 			if (hooks != nullptr)
 			{
 				auto local = context;
@@ -598,8 +600,7 @@ namespace demo
 
 					const uint64_t key = toHandleKey(binding->rhiBuffer);
 					BufferUsageState* previousState = findBufferExecutionState(key);
-					if (previousState != nullptr && previousState->stages != rhi::StageFlags::none && requiresBarrier(previousState->access, dependency.access) && context
-						.commandBuffer != nullptr)
+					if (previousState != nullptr && previousState->stages != rhi::StageFlags::none && requiresBarrier(previousState->access, dependency.access) && context.commandBuffer)
 					{
 						// Wave 7 dual-barrier model: buffer producer->consumer sync goes through the
 						// stage-barrier main path (global backend memory barrier). Buffers carry no image
@@ -692,8 +693,6 @@ namespace demo
 			PassContext scopedContext = context;
 			scopedContext.passIndex = passIndex;
 
-			demo::profiling::ScopedCpuRange passCpuRange(pass->getName());
-			ScopedCommandEvent passCommandEvent(context.commandBuffer, pass->getName());
 			scopedContext.recording = PassContext::Recording::invoked;
 			pass->execute(scopedContext);
 			const auto result = scopedContext.recording;

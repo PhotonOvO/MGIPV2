@@ -1,5 +1,17 @@
 #pragma once
 
+#include "RendererGraph.h"
+#include "modules/GeometryModule.h"
+#include "modules/SurfaceModule.h"
+#include "modules/ShadowModule.h"
+#include "modules/LightingModule.h"
+#include "modules/ScreenSpaceModule.h"
+#include "modules/RTSceneModule.h"
+#include "modules/HybridRTModule.h"
+#include "modules/RadianceCacheModule.h"
+#include "modules/ReconstructionModule.h"
+#include "modules/PostProcessModule.h"
+#include "modules/DebugDrawModule.h"
 #include "GPUSceneRegistry.h"
 #include "GPUDrivenLightResources.h"
 #include "GPUMeshletBuffer.h"
@@ -398,7 +410,9 @@ namespace demo
 #endif
 	{
 	public:
-		explicit GPUDrivenRenderer(rhi::BackendType backend = rhi::defaultBackend());
+		explicit GPUDrivenRenderer(rhi::BackendType backend = rhi::defaultBackend(), RendererProgram program = {});
+		[[nodiscard]] RendererSupport rendererSupport() const;
+		[[nodiscard]] bool usesHybridGraph() const noexcept { return m_useHybridGraph; }
 		explicit GPUDrivenRenderer(std::unique_ptr<rhi::Device> sceneTransactionDevice);
 		~GPUDrivenRenderer();
 
@@ -427,7 +441,7 @@ namespace demo
 		void resize(rhi::Extent2D size);
 		void beginUiFrame() { m_imguiHost.beginFrame(); }
 		// True when the frame was submitted, regardless of presentation status.
-		bool render(const RenderParams& params);
+		bool render(const RenderParams& params, const DebugPassOptions* options = nullptr);
 		void setSceneRenderingSuspended(bool suspended) { m_suspendSceneRendering = suspended; }
 		[[nodiscard]] bool isSceneRenderingSuspended() const { return m_suspendSceneRendering; }
 		ImGuiRhiRenderer::TextureID registerDebugTexture(rhi::TextureViewHandle view)
@@ -579,7 +593,7 @@ namespace demo
 		{
 			// RTGI and Reference PT both replace the DDGI probe data path (FlaxDDGI / global SDF);
 			// keep FlaxDDGI only as the non-RT software fallback.
-			if (isRTGIEnabled() || m_introSchedule.mode == IntroMode::Reference)
+			if (isRTGIEnabled() || m_hybridRTModule.introSchedule.mode == IntroMode::Reference)
 				return false;
 			return getDDGIConfig().enabled;
 		}
@@ -590,7 +604,7 @@ namespace demo
 			const DDGIConfig& config = getDDGIConfig();
 			return config.enabled && config.enableGlobalSurfaceAtlas;
 		}
-		[[nodiscard]] bool hasDDGIMeshSDF() const { return m_ddgiMeshSDFLoaded; }
+		[[nodiscard]] bool hasDDGIMeshSDF() const { return m_radianceCacheModule.ddgiMeshSDFLoaded; }
 		void resetDDGIHistory();
 		[[nodiscard]] DDGIConfig getEditableDDGIConfig() const { return getDDGIConfig(); }
 		void setEditableDDGIConfig(const DDGIConfig& config);
@@ -598,17 +612,17 @@ namespace demo
 		[[nodiscard]] FlaxGIDebugSnapshot getFlaxGIDebugSnapshot() const;
 		[[nodiscard]] FlaxGIDebugViewSet getFlaxGIDebugViewSet() const;
 		[[nodiscard]] FlaxGIOutputSelection getFlaxDDGIPublishedOutputSelection() const;
-		[[nodiscard]] FlaxDDGIResources& getFlaxDDGIResources() { return m_flaxDDGIResources; }
-		[[nodiscard]] const FlaxDDGIResources& getFlaxDDGIResources() const { return m_flaxDDGIResources; }
-		[[nodiscard]] const std::vector<DDGICascadeDesc>& getFlaxDDGICascadeDescs() const { return m_flaxDDGICascades; }
-		[[nodiscard]] GlobalSurfaceAtlasPass* getSurfaceAtlasPass() { return &m_surfaceAtlasPass; }
-		[[nodiscard]] const GlobalSurfaceAtlasPass* getSurfaceAtlasPass() const { return &m_surfaceAtlasPass; }
-	[[nodiscard]] const glm::vec3& getFlaxLastCameraPosition() const { return m_flaxLastCameraPosition; }
-	[[nodiscard]] const glm::vec3& getCachedLightDirection() const { return m_cachedLightDirection; }
-	[[nodiscard]] const glm::vec3& getCachedLightColor() const { return m_cachedLightColor; }
+		[[nodiscard]] FlaxDDGIResources& getFlaxDDGIResources() { return m_radianceCacheModule.flaxDDGIResources; }
+		[[nodiscard]] const FlaxDDGIResources& getFlaxDDGIResources() const { return m_radianceCacheModule.flaxDDGIResources; }
+		[[nodiscard]] const std::vector<DDGICascadeDesc>& getFlaxDDGICascadeDescs() const { return m_radianceCacheModule.flaxDDGICascades; }
+		[[nodiscard]] GlobalSurfaceAtlasPass* getSurfaceAtlasPass() { return &m_radianceCacheModule.surfaceAtlasPass; }
+		[[nodiscard]] const GlobalSurfaceAtlasPass* getSurfaceAtlasPass() const { return &m_radianceCacheModule.surfaceAtlasPass; }
+	[[nodiscard]] const glm::vec3& getFlaxLastCameraPosition() const { return m_radianceCacheModule.flaxLastCameraPosition; }
+	[[nodiscard]] const glm::vec3& getCachedLightDirection() const { return m_radianceCacheModule.cachedLightDirection; }
+	[[nodiscard]] const glm::vec3& getCachedLightColor() const { return m_radianceCacheModule.cachedLightColor; }
 	[[nodiscard]] const std::vector<shaderio::FlaxDDGIRadianceSource>& getFlaxRadianceSources() const
 	{
-		return m_flaxRadianceSources;
+		return m_radianceCacheModule.flaxRadianceSources;
 	}
 	void disarmFlaxSingleStep();
 	void rebuildSurfaceAtlasObjects();
@@ -640,12 +654,12 @@ namespace demo
 		void reportSubmittedSceneStats() const;
 		void validateSceneRegistry();
 		[[nodiscard]] const GPUDrivenRuntimeStats& getRuntimeStats() const { return m_runtimeStats; }
-		[[nodiscard]] bool isTAAHistoryValid() const { return m_history.frame.taaHistoryValid; }
-		[[nodiscard]] bool isMetalFxHistoryValid() const { return m_history.frame.metalFxHistoryValid; }
-		void setMetalFxHistoryValid(bool valid) { m_history.frame.metalFxWritten = valid; }
+		[[nodiscard]] bool isTAAHistoryValid() const { return m_reconstructionModule.history.frame.taaHistoryValid; }
+		[[nodiscard]] bool isMetalFxHistoryValid() const { return m_reconstructionModule.history.frame.metalFxHistoryValid; }
+		void setMetalFxHistoryValid(bool valid) { m_reconstructionModule.history.frame.metalFxWritten = valid; }
 		[[nodiscard]] bool didTAAResolveWriteHistoryThisFrame() const
 		{
-			return m_history.frame.taaHistoryWrittenThisFrame;
+			return m_reconstructionModule.history.frame.taaHistoryWrittenThisFrame;
 		}
 
 		void markTAAResolveHistoryWrittenThisFrame();
@@ -672,51 +686,51 @@ namespace demo
 
 		[[nodiscard]] shaderio::ShadowUniforms* getShadowUniformsData()
 		{
-			return m_csmShadowResources.getShadowUniformsData();
+			return m_shadowModule.csmShadowResources.getShadowUniformsData();
 		}
 		[[nodiscard]] const shaderio::ShadowUniforms* getShadowUniformsData() const
 		{
-			return m_csmShadowResources.getShadowUniformsData();
+			return m_shadowModule.csmShadowResources.getShadowUniformsData();
 		}
-		[[nodiscard]] CSMShadowResources& getCSMShadowResources() { return m_csmShadowResources; }
-		[[nodiscard]] const CSMShadowResources& getCSMShadowResources() const { return m_csmShadowResources; }
+		[[nodiscard]] CSMShadowResources& getCSMShadowResources() { return m_shadowModule.csmShadowResources; }
+		[[nodiscard]] const CSMShadowResources& getCSMShadowResources() const { return m_shadowModule.csmShadowResources; }
 
 		[[nodiscard]] rhi::TextureViewHandle getCSMCascadeViewHandle(uint32_t cascadeIndex) const
 		{
-			return cascadeIndex < m_csmCascadeViewHandles.size()
-				       ? m_csmCascadeViewHandles[cascadeIndex]
+			return cascadeIndex < m_shadowModule.csmCascadeViewHandles.size()
+				       ? m_shadowModule.csmCascadeViewHandles[cascadeIndex]
 				       : rhi::TextureViewHandle{};
 		}
 
 		[[nodiscard]] rhi::TextureViewHandle getShadowMapView() const
 		{
-			return m_csmCascadeArrayViewHandle;
+			return m_shadowModule.csmCascadeArrayViewHandle;
 		}
 
 		[[nodiscard]] uint32_t getPersistentObjectCount() const { return m_visibilityInputs.objectCount; }
-		[[nodiscard]] bool isExperimentalMeshletPathEnabled() const { return m_enableExperimentalMeshletPath; }
+		[[nodiscard]] bool isExperimentalMeshletPathEnabled() const { return m_geometryModule.enableExperimentalMeshletPath; }
 
 		[[nodiscard]] bool isMeshletRenderingActive() const
 		{
-			return m_enableExperimentalMeshletPath && m_meshletBuffer.getMeshletCount() > 0u
-				&& m_meshletBuffer.getMeshletIndexBufferRHIHandle().isValid();
+			return m_geometryModule.enableExperimentalMeshletPath && m_geometryModule.meshletBuffer.getMeshletCount() > 0u
+				&& m_geometryModule.meshletBuffer.getMeshletIndexBufferRHIHandle().isValid();
 		}
 
 		[[nodiscard]] rhi::BufferHandle getMeshletIndexBufferRHIHandle() const
 		{
-			return m_meshletBuffer.getMeshletIndexBufferRHIHandle();
+			return m_geometryModule.meshletBuffer.getMeshletIndexBufferRHIHandle();
 		}
 
 		// Stable RHI handles for the scene's shadow packed vertex/index buffers (rebound
 		// when the active upload result changes). Consumed by CSM / shadow-atlas passes.
 		[[nodiscard]] rhi::BufferHandle getShadowPackedVertexBufferRHIHandle() const
 		{
-			return m_shadowPackedVertexBufferRHI;
+			return m_shadowModule.shadowPackedVertexBufferRHI;
 		}
 
 		[[nodiscard]] rhi::BufferHandle getShadowPackedIndexBufferRHIHandle() const
 		{
-			return m_shadowPackedIndexBufferRHI;
+			return m_shadowModule.shadowPackedIndexBufferRHI;
 		}
 
 		[[nodiscard]] bool tryGetMeshDrawIndex(MeshHandle handle, uint32_t& outDrawIndex) const;
@@ -743,86 +757,86 @@ namespace demo
 			const SceneUploadResult* upload) const;
 		[[nodiscard]] std::span<const shaderio::DrawUniforms>
 		getActivePersistentDrawUniforms() const noexcept;
-		[[nodiscard]] MeshPool& getMeshPool() { return m_sceneMeshPool; }
-		[[nodiscard]] const MeshPool& getMeshPool() const { return m_sceneMeshPool; }
+		[[nodiscard]] MeshPool& getMeshPool() { return m_geometryModule.sceneMeshPool; }
+		[[nodiscard]] const MeshPool& getMeshPool() const { return m_geometryModule.sceneMeshPool; }
 		[[nodiscard]] SceneResources& getSceneResources() { return m_sceneResources; }
 		[[nodiscard]] const SceneResources& getSceneResources() const { return m_sceneResources; }
 
 		[[nodiscard]] PipelineHandle getDepthPrepassOpaquePipelineHandle() const
 		{
-			return m_pipelineResources.getDepthPrepassOpaquePipelineHandle();
+			return m_surfaceModule.pipelines.getDepthPrepassOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassAlphaTestPipelineHandle() const
 		{
-			return m_pipelineResources.getDepthPrepassAlphaTestPipelineHandle();
+			return m_surfaceModule.pipelines.getDepthPrepassAlphaTestPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassOpaqueMDIPipelineHandle() const
 		{
-			return m_pipelineResources.getDepthPrepassOpaqueMDIPipelineHandle();
+			return m_surfaceModule.pipelines.getDepthPrepassOpaqueMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDepthPrepassAlphaTestMDIPipelineHandle() const
 		{
-			return m_pipelineResources.getDepthPrepassAlphaTestMDIPipelineHandle();
+			return m_surfaceModule.pipelines.getDepthPrepassAlphaTestMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferOpaquePipelineHandle() const
 		{
-			return m_pipelineResources.getGBufferOpaquePipelineHandle();
+			return m_surfaceModule.pipelines.getGBufferOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferAlphaTestPipelineHandle() const
 		{
-			return m_pipelineResources.getGBufferAlphaTestPipelineHandle();
+			return m_surfaceModule.pipelines.getGBufferAlphaTestPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferOpaqueMDIPipelineHandle() const
 		{
-			return m_pipelineResources.getGBufferOpaqueMDIPipelineHandle();
+			return m_surfaceModule.pipelines.getGBufferOpaqueMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGBufferAlphaTestMDIPipelineHandle() const
 		{
-			return m_pipelineResources.getGBufferAlphaTestMDIPipelineHandle();
+			return m_surfaceModule.pipelines.getGBufferAlphaTestMDIPipelineHandle();
 		}
 
-		[[nodiscard]] PipelineHandle getLightPipelineHandle() const { return m_gpuDrivenLightHdrPipeline; }
+		[[nodiscard]] PipelineHandle getLightPipelineHandle() const { return m_lightingModule.gpuDrivenLightHdrPipeline; }
 
 		[[nodiscard]] PipelineHandle getGPUDrivenLightHdrPipelineHandle() const
 		{
-			return m_gpuDrivenLightHdrPipeline;
+			return m_lightingModule.gpuDrivenLightHdrPipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getGPUDrivenSkyboxPipelineHandle() const
 		{
-			return m_gpuDrivenSkyboxPipeline;
+			return m_lightingModule.gpuDrivenSkyboxPipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getBloomPrefilterPipelineHandle() const
 		{
-			return m_gpuDrivenBloomPrefilterPipeline;
+			return m_postProcessModule.gpuDrivenBloomPrefilterPipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getBloomDownsamplePipelineHandle() const
 		{
-			return m_gpuDrivenBloomDownsamplePipeline;
+			return m_postProcessModule.gpuDrivenBloomDownsamplePipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getBloomUpsamplePipelineHandle() const
 		{
-			return m_gpuDrivenBloomUpsamplePipeline;
+			return m_postProcessModule.gpuDrivenBloomUpsamplePipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getFinalColorPipelineHandle() const
 		{
-			return m_gpuDrivenFinalColorPipeline;
+			return m_postProcessModule.gpuDrivenFinalColorPipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getVelocityPipelineHandle() const
 		{
-			return m_gpuDrivenVelocityPipeline;
+			return m_surfaceModule.gpuDrivenVelocityPipeline;
 		}
 
 		[[nodiscard]] PipelineHandle getTAAResolvePipelineHandle() const
@@ -830,48 +844,48 @@ namespace demo
 			// Bloom/Final use this handle as the current-frame TAA source gate.
 			// Do not expose the history-writing pipeline until the resolve draw has
 			// actually been recorded for this frame.
-			return m_history.frame.taaHistoryWrittenThisFrame ? m_gpuDrivenTAAResolvePipeline : PipelineHandle{};
+			return m_reconstructionModule.history.frame.taaHistoryWrittenThisFrame ? m_reconstructionModule.gpuDrivenTAAResolvePipeline : PipelineHandle{};
 		}
 
 		[[nodiscard]] PipelineHandle getTAAResolveExecutionPipelineHandle() const
 		{
-			return m_gpuDrivenTAAResolvePipeline;
+			return m_reconstructionModule.gpuDrivenTAAResolvePipeline;
 		}
 
 
 		[[nodiscard]] PipelineHandle getForwardMDIPipelineHandle() const
 		{
-			return m_pipelineResources.getForwardMDIPipelineHandle();
+			return m_surfaceModule.pipelines.getForwardMDIPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getCSMShadowPipelineHandle() const
 		{
-			return m_pipelineResources.getCSMShadowPipelineHandle();
+			return m_shadowModule.pipelines.getCSMShadowPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getCSMShadowOpaquePipelineHandle() const
 		{
-			return m_pipelineResources.getCSMShadowOpaquePipelineHandle();
+			return m_shadowModule.pipelines.getCSMShadowOpaquePipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getShadowCullingPipelineHandle() const
 		{
-			return m_pipelineResources.getShadowCullingPipelineHandle();
+			return m_shadowModule.pipelines.getShadowCullingPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getDebugPipelineHandle() const
 		{
-			return m_pipelineResources.getDebugPipelineHandle();
+			return m_debugDrawModule.pipelines.getDebugPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGPUCullingDebugPipelineHandle() const
 		{
-			return m_pipelineResources.getGPUCullingDebugPipelineHandle();
+			return m_debugDrawModule.pipelines.getGPUCullingDebugPipelineHandle();
 		}
 
 		[[nodiscard]] PipelineHandle getGPUCullingPipelineHandle() const
 		{
-			return m_pipelineResources.getGPUCullingPipelineHandle();
+			return m_geometryModule.pipelines.getGPUCullingPipelineHandle();
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getGPUCullingArgumentTable(uint32_t frameIndex) const
@@ -889,27 +903,27 @@ namespace demo
 			return m_renderer.getGraphicsMaterialArgumentTable();
 		}
 
-		[[nodiscard]] bool getIBLEnvironmentLoaded() const { return m_iblEnvironmentLoaded; }
-		[[nodiscard]] bool getIBLUsingFallback() const { return m_iblUsingFallback; }
-		[[nodiscard]] rhi::TextureViewHandle getIBLEnvironmentView() const { return m_iblEnvironmentView; }
-		[[nodiscard]] bool isIBLEnvironmentEnabledForFlax() const { return m_cachedIBLEnvironmentEnabled; }
+		[[nodiscard]] bool getIBLEnvironmentLoaded() const { return m_lightingModule.iblEnvironmentLoaded; }
+		[[nodiscard]] bool getIBLUsingFallback() const { return m_lightingModule.iblUsingFallback; }
+		[[nodiscard]] rhi::TextureViewHandle getIBLEnvironmentView() const { return m_lightingModule.iblEnvironmentView; }
+		[[nodiscard]] bool isIBLEnvironmentEnabledForFlax() const { return m_lightingModule.cachedIBLEnvironmentEnabled; }
 		[[nodiscard]] float getIBLEnvironmentIntensityForFlax() const { return m_cachedIBLEnvironmentIntensity; }
 		[[nodiscard]] rhi::TextureFormat getIBLEnvironmentFormat() const;
 
 		[[nodiscard]] rhi::Extent2D getIBLEnvironmentExtent() const
 		{
-			return rhi::Extent2D{m_iblEnvironmentExtent.width, m_iblEnvironmentExtent.height};
+			return rhi::Extent2D{m_lightingModule.iblEnvironmentExtent.width, m_lightingModule.iblEnvironmentExtent.height};
 		}
 
-		[[nodiscard]] uint32_t getIBLEnvironmentMipCount() const { return m_iblEnvironmentMipCount; }
-		[[nodiscard]] uint64_t getIBLEnvironmentEstimatedBytes() const { return m_iblEnvironmentEstimatedBytes; }
-		[[nodiscard]] const std::string& getIBLEnvironmentPath() const { return m_iblEnvironmentPath; }
-		[[nodiscard]] const std::string& getIBLEnvironmentStatus() const { return m_iblEnvironmentStatus; }
+		[[nodiscard]] uint32_t getIBLEnvironmentMipCount() const { return m_lightingModule.iblEnvironmentMipCount; }
+		[[nodiscard]] uint64_t getIBLEnvironmentEstimatedBytes() const { return m_lightingModule.iblEnvironmentEstimatedBytes; }
+		[[nodiscard]] const std::string& getIBLEnvironmentPath() const { return m_lightingModule.iblEnvironmentPath; }
+		[[nodiscard]] const std::string& getIBLEnvironmentStatus() const { return m_lightingModule.iblEnvironmentStatus; }
 
 		[[nodiscard]] rhi::ArgumentTableHandle getLightCoarseCullingArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_lightCoarseCullingArgumentTables.size()
-				       ? m_lightCoarseCullingArgumentTables[frameIndex]
+			return frameIndex < m_lightingModule.lightCoarseCullingArgumentTables.size()
+				       ? m_lightingModule.lightCoarseCullingArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 
@@ -917,88 +931,88 @@ namespace demo
 
 		[[nodiscard]] PipelineHandle getClusteredLightCullingPipelineHandle() const
 		{
-			return m_clusteredLightCullingPipeline;
+			return m_lightingModule.clusteredLightCullingPipeline;
 		}
 
 		[[nodiscard]] rhi::BufferHandle getClusterStatsReadbackBufferHandle(
 			uint32_t frameIndex) const
 		{
-			return m_lightResources.getClusterStatsReadbackBuffer(frameIndex);
+			return m_lightingModule.lightResources.getClusterStatsReadbackBuffer(frameIndex);
 		}
 
 		// Stats buffer (binding 8) registered as owned=false handle alongside the coarse-culling table.
 		[[nodiscard]] rhi::BufferHandle getClusterStatsBufferHandle(uint32_t frameIndex) const
 		{
 			const size_t idx = static_cast<size_t>(frameIndex) * 9u + 8u;
-			return idx < m_lightCoarseCullingBufferHandles.size()
-				       ? m_lightCoarseCullingBufferHandles[idx]
+			return idx < m_lightingModule.lightCoarseCullingBufferHandles.size()
+				       ? m_lightingModule.lightCoarseCullingBufferHandles[idx]
 				       : rhi::BufferHandle{};
 		}
 
 		[[nodiscard]] rhi::Extent2D getPhase7HalfExtent() const
 		{
-			return rhi::Extent2D{m_targets.phase7HalfExtent.width, m_targets.phase7HalfExtent.height};
+			return rhi::Extent2D{m_screenSpaceModule.targets.phase7HalfExtent.width, m_screenSpaceModule.targets.phase7HalfExtent.height};
 		}
 
 		[[nodiscard]] rhi::Extent2D getSceneViewDepthExtent() const { return m_frameTargets.surface.sceneDepthExtent; }
-		[[nodiscard]] rhi::TextureHandle getAORawImageHandle() const { return m_targets.aoRawImage; }
-		[[nodiscard]] rhi::TextureHandle getAODenoisedImageHandle() const { return m_targets.aoDenoisedImage; }
+		[[nodiscard]] rhi::TextureHandle getAORawImageHandle() const { return m_screenSpaceModule.targets.aoRawImage; }
+		[[nodiscard]] rhi::TextureHandle getAODenoisedImageHandle() const { return m_screenSpaceModule.targets.aoDenoisedImage; }
 
 		// --- Pure ray-traced GI (RTGI) ---
-		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_targets.rtgiDiffuseRawView; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIView() const { return m_hybridRTModule.targets.rtgiDiffuseRawView; }
 		// P0-2: emissive instances available for area-light NEE (0 = feature off, hit emission only).
 		[[nodiscard]] uint32_t getEmissiveLightCount() const
 		{
-			return m_geometryMaterialDB.getEmissiveLightCount();
+			return m_rtSceneModule.geometryMaterialDB.getEmissiveLightCount();
 		}
 		[[nodiscard]] rhi::BufferHandle getEmissiveLightBuffer() const
 		{
-			return m_geometryMaterialDB.getEmissiveLightBuffer();
+			return m_rtSceneModule.geometryMaterialDB.getEmissiveLightBuffer();
 		}
-		[[nodiscard]] rhi::Extent2D getRTGITraceExtent() const { return m_targets.rtgiTraceExtent; }
-		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_rtgiPipeline; }
-		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_rtReflectionPipeline; }
+		[[nodiscard]] rhi::Extent2D getRTGITraceExtent() const { return m_hybridRTModule.targets.rtgiTraceExtent; }
+		[[nodiscard]] PipelineHandle getRTGIPipelineHandle() const { return m_hybridRTModule.rtgiPipeline; }
+		[[nodiscard]] PipelineHandle getRTReflectionPipelineHandle() const { return m_hybridRTModule.rtReflectionPipeline; }
 		// Step 6 unified indirect (T027). Null when the offline MSC kernel was not built.
 		[[nodiscard]] PipelineHandle getIntroIndirectPipelineHandle() const
 		{
-			return m_introIndirectPipeline;
+			return m_hybridRTModule.introIndirectPipeline;
 		}
-		[[nodiscard]] rhi::TextureViewHandle getRTReflectionRawView() const { return m_targets.rtReflectionRawView; }
-		[[nodiscard]] TemporalSurfaceHistory& getTemporalSurfaceHistory() { return m_history.surface; }
-		[[nodiscard]] const TemporalSurfaceHistory& getTemporalSurfaceHistory() const { return m_history.surface; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionRawView() const { return m_hybridRTModule.targets.rtReflectionRawView; }
+		[[nodiscard]] TemporalSurfaceHistory& getTemporalSurfaceHistory() { return m_reconstructionModule.history.surface; }
+		[[nodiscard]] const TemporalSurfaceHistory& getTemporalSurfaceHistory() const { return m_reconstructionModule.history.surface; }
 		[[nodiscard]] rhi::TextureViewHandle getRTGIPrevDepthView() const
 		{
-			return m_history.surface.getPrevDepthView();
+			return m_reconstructionModule.history.surface.getPrevDepthView();
 		}
-		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_signalReconstruction; }
-		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_signalReconstruction; }
-		[[nodiscard]] const RadianceCache& getRadianceCache() const { return m_radianceCache; }
-		[[nodiscard]] RadianceCache& getRadianceCache() { return m_radianceCache; }
-		[[nodiscard]] const RayScheduler& getRayScheduler() const { return m_rayScheduler; }
-		[[nodiscard]] RayScheduler& getRayScheduler() { return m_rayScheduler; }
+		[[nodiscard]] const SignalReconstruction& getSignalReconstruction() const { return m_reconstructionModule.signalReconstruction; }
+		[[nodiscard]] SignalReconstruction& getSignalReconstruction() { return m_reconstructionModule.signalReconstruction; }
+		[[nodiscard]] const RadianceCache& getRadianceCache() const { return m_radianceCacheModule.radianceCache; }
+		[[nodiscard]] RadianceCache& getRadianceCache() { return m_radianceCacheModule.radianceCache; }
+		[[nodiscard]] const RayScheduler& getRayScheduler() const { return m_hybridRTModule.rayScheduler; }
+		[[nodiscard]] RayScheduler& getRayScheduler() { return m_hybridRTModule.rayScheduler; }
 		[[nodiscard]] const StochasticDirectLightFeature& getStochasticDirectLightFeature() const
 		{
-			return m_stochasticDirectLightFeature;
+			return m_hybridRTModule.stochasticDirectLightFeature;
 		}
 		[[nodiscard]] StochasticDirectLightFeature& getStochasticDirectLightFeature()
 		{
-			return m_stochasticDirectLightFeature;
+			return m_hybridRTModule.stochasticDirectLightFeature;
 		}
 		[[nodiscard]] bool isHybridRTDirectLightingActive() const
 		{
-			return m_introSchedule.mode != IntroMode::Reference
+			return m_hybridRTModule.introSchedule.mode != IntroMode::Reference
 				&& getDDGIConfig().hybridRTDirectLightingEnabled
-				&& m_stochasticDirectLightFeature.isDirectLightReady()
-				&& m_asManager.isValid()
+				&& m_hybridRTModule.stochasticDirectLightFeature.isDirectLightReady()
+				&& m_rtSceneModule.asManager.isValid()
 				&& !isRTGIFurnaceEnabled();
 		}
 		[[nodiscard]] bool isRTAOActive() const
 		{
-			return m_introSchedule.mode != IntroMode::Reference
+			return m_hybridRTModule.introSchedule.mode != IntroMode::Reference
 				&& getDDGIConfig().rtaoEnabled
 				&& !isRTGIEnabled()
-				&& m_stochasticDirectLightFeature.isRTAOReady()
-				&& m_asManager.isValid();
+				&& m_hybridRTModule.stochasticDirectLightFeature.isRTAOReady()
+				&& m_rtSceneModule.asManager.isValid();
 		}
 		// Bitmask of debug signals actively available for the in-viewport DebugView compositor:
 		// bit0 = RTGI diffuse, bit1 = RT reflections, bit2 = Stochastic RT direct lighting,
@@ -1007,7 +1021,7 @@ namespace demo
 		[[nodiscard]] uint32_t getActivePTDebugSignalMask() const
 		{
 			uint32_t mask = 0u;
-			if (!m_introReferenceTarget.view().isNull() && m_history.frame.reference.accumulatedSamples > 0u)
+			if (!m_introReferenceTarget.view().isNull() && m_reconstructionModule.history.frame.reference.accumulatedSamples > 0u)
 			{
 				mask |= 32u;
 			}
@@ -1021,14 +1035,14 @@ namespace demo
 			{
 				mask |= 128u;
 			}
-			if (m_introSchedule.mode == IntroMode::Reference)
+			if (m_hybridRTModule.introSchedule.mode == IntroMode::Reference)
 			{
 				return mask;
 			}
 			if (isRTGIEnabled())
 			{
 				mask |= 1u;
-				if (getDDGIConfig().rtgiReflectionsEnabled && !m_targets.rtReflectionResolvedView.isNull())
+				if (getDDGIConfig().rtgiReflectionsEnabled && !m_reconstructionModule.targets.rtReflectionResolvedView.isNull())
 				{
 					mask |= 2u;
 				}
@@ -1037,11 +1051,11 @@ namespace demo
 			{
 				mask |= 4u;
 			}
-			if (isSHaRCActive() && m_sharcRenderer.isReady())
+			if (isSHaRCActive() && m_radianceCacheModule.sharcRenderer.isReady())
 			{
 				mask |= 8u;
-				if (m_introSchedule.runs(IntroPass::UnifiedIndirect) && !getIntroIndirectPipelineHandle().isNull()
-					&& !m_targets.rtReflectionRawView.isNull() && m_hybridTelemetry.isReady())
+				if (m_hybridRTModule.introSchedule.runs(IntroPass::UnifiedIndirect) && !getIntroIndirectPipelineHandle().isNull()
+					&& !m_hybridRTModule.targets.rtReflectionRawView.isNull() && m_hybridRTModule.hybridTelemetry.isReady())
 					mask |= 256u;
 			}
 			if (isRTAOActive())
@@ -1053,7 +1067,7 @@ namespace demo
 		[[nodiscard]] bool sharcPairViewRequested() const;
 		[[nodiscard]] bool isSHaRCActive() const
 		{
-			return m_introSchedule.mode != IntroMode::Reference
+			return m_hybridRTModule.introSchedule.mode != IntroMode::Reference
 				&& getDDGIConfig().radianceCacheEnabled
 				&& isRTGIEnabled()
 				&& !isRTGIFurnaceEnabled();
@@ -1066,27 +1080,27 @@ namespace demo
 		// question ("does Step N run the raster shadow pass at all?") is answered by 0 vs non-zero.
 		void noteSubstituteExecuted(RTSubstituteWork substitute) noexcept
 		{
-			++m_substituteCounters.executed[static_cast<uint32_t>(substitute)];
+			++m_hybridRTModule.substituteCounters.executed[static_cast<uint32_t>(substitute)];
 		}
 		void noteSubstituteSuppressed(RTSubstituteWork substitute) noexcept
 		{
-			++m_substituteCounters.suppressed[static_cast<uint32_t>(substitute)];
+			++m_hybridRTModule.substituteCounters.suppressed[static_cast<uint32_t>(substitute)];
 		}
 		[[nodiscard]] const RTSubstituteCounters& getSubstituteCounters() const noexcept
 		{
-			return m_substituteCounters;
+			return m_hybridRTModule.substituteCounters;
 		}
 		// The metrics window reports work done *inside the window*, not including the startup
 		// frame that is recorded before the automation schedule is applied.
-		void resetSubstituteCounters() noexcept { m_substituteCounters = {}; }
+		void resetSubstituteCounters() noexcept { m_hybridRTModule.substituteCounters = {}; }
 
-		[[nodiscard]] RTHybridTelemetry& getHybridTelemetry() noexcept { return m_hybridTelemetry; }
+		[[nodiscard]] RTHybridTelemetry& getHybridTelemetry() noexcept { return m_hybridRTModule.hybridTelemetry; }
 		[[nodiscard]] const RTHybridTelemetry& getHybridTelemetry() const noexcept
 		{
-			return m_hybridTelemetry;
+			return m_hybridRTModule.hybridTelemetry;
 		}
-		[[nodiscard]] SHaRCRenderer& getSHaRCRenderer() { return m_sharcRenderer; }
-		[[nodiscard]] const SHaRCRenderer& getSHaRCRenderer() const { return m_sharcRenderer; }
+		[[nodiscard]] SHaRCRenderer& getSHaRCRenderer() { return m_radianceCacheModule.sharcRenderer; }
+		[[nodiscard]] const SHaRCRenderer& getSHaRCRenderer() const { return m_radianceCacheModule.sharcRenderer; }
 
 		// True when at least one active pass traces rays against the scene acceleration
 		// structure this frame (RTGI diffuse/specular, Stochastic RT direct lighting,
@@ -1096,6 +1110,7 @@ namespace demo
 		// external tools to choke on.
 		[[nodiscard]] bool needsRayTracingScene() const
 		{
+			if (!m_useHybridGraph) return false;
 			if (isRTGIFurnaceEnabled())
 			{
 				return true;
@@ -1103,7 +1118,7 @@ namespace demo
 			// Feature 002: Reference mode traces its own paths, so it needs the scene acceleration
 			// structure even though every realtime substitute is suppressed (suppressed=0x1F). Without
 			// this the reference pass had no TLAS to trace against and silently never dispatched.
-			if (m_introSchedule.mode == IntroMode::Reference)
+			if (m_hybridRTModule.introSchedule.mode == IntroMode::Reference)
 			{
 				return true;
 			}
@@ -1112,16 +1127,16 @@ namespace demo
 				|| cfg.rtaoEnabled || cfg.flaxGIHardwareRayTracing;
 		}
 		[[nodiscard]] RenderDevice& getRenderDevice() { return m_renderer; }
-		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_targets.rtgiDiffuseHistoryView[i]; }
-		[[nodiscard]] rhi::TextureViewHandle getRTReflectionHistoryView(uint32_t i) const { return m_targets.rtReflectionHistoryView[i]; }
-		[[nodiscard]] rhi::TextureViewHandle getRTGIDiffuseResolvedView() const { return m_targets.rtgiDiffuseResolvedView; }
-		[[nodiscard]] rhi::TextureViewHandle getRTReflectionResolvedView() const { return m_targets.rtReflectionResolvedView; }
-		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseRawImage() const { return m_targets.rtgiDiffuseRaw; }
-		[[nodiscard]] rhi::TextureHandle getRTReflectionRawImage() const { return m_targets.rtReflectionRaw; }
-		[[nodiscard]] rhi::TextureHandle getRTGIHistoryImage(uint32_t i) const { return m_targets.rtgiDiffuseHistory[i]; }
-		[[nodiscard]] rhi::TextureHandle getRTReflectionHistoryImage(uint32_t i) const { return m_targets.rtReflectionHistory[i]; }
-		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseResolvedImage() const { return m_targets.rtgiDiffuseResolved; }
-		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_targets.rtReflectionResolved; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIHistoryView(uint32_t i) const { return m_reconstructionModule.targets.rtgiDiffuseHistoryView[i]; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionHistoryView(uint32_t i) const { return m_reconstructionModule.targets.rtReflectionHistoryView[i]; }
+		[[nodiscard]] rhi::TextureViewHandle getRTGIDiffuseResolvedView() const { return m_reconstructionModule.targets.rtgiDiffuseResolvedView; }
+		[[nodiscard]] rhi::TextureViewHandle getRTReflectionResolvedView() const { return m_reconstructionModule.targets.rtReflectionResolvedView; }
+		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseRawImage() const { return m_hybridRTModule.targets.rtgiDiffuseRaw; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionRawImage() const { return m_hybridRTModule.targets.rtReflectionRaw; }
+		[[nodiscard]] rhi::TextureHandle getRTGIHistoryImage(uint32_t i) const { return m_reconstructionModule.targets.rtgiDiffuseHistory[i]; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionHistoryImage(uint32_t i) const { return m_reconstructionModule.targets.rtReflectionHistory[i]; }
+		[[nodiscard]] rhi::TextureHandle getRTGIDiffuseResolvedImage() const { return m_reconstructionModule.targets.rtgiDiffuseResolved; }
+		[[nodiscard]] rhi::TextureHandle getRTReflectionResolvedImage() const { return m_reconstructionModule.targets.rtReflectionResolved; }
 		[[nodiscard]] rhi::SamplerHandle getLinearClampSampler() const { return m_linearClampSamplerHandle; }
 		[[nodiscard]] rhi::SamplerHandle getLinearRepeatSampler() const { return m_linearRepeatSamplerHandle; }
 		[[nodiscard]] bool isRTGIEnabled() const;
@@ -1155,13 +1170,13 @@ namespace demo
 			rhi::BufferHandle cbvBuffer,
 			uint64_t cbvOffset,
 			uint64_t cbvSize);
-		[[nodiscard]] AccelerationStructureManager& getASManager() { return m_asManager; }
-		[[nodiscard]] const AccelerationStructureManager& getASManager() const { return m_asManager; }
+		[[nodiscard]] AccelerationStructureManager& getASManager() { return m_rtSceneModule.asManager; }
+		[[nodiscard]] const AccelerationStructureManager& getASManager() const { return m_rtSceneModule.asManager; }
 		[[nodiscard]] rhi::BufferHandle getRTGIInstanceBuffer() const;
-		[[nodiscard]] uint32_t getRTGIInstanceCount() const { return m_rtgiInstanceCount; }
+		[[nodiscard]] uint32_t getRTGIInstanceCount() const { return m_rtSceneModule.rtgiInstanceCount; }
 		[[nodiscard]] rhi::BufferHandle getRTGeometryVertexArena() const;
 		[[nodiscard]] rhi::BufferHandle getRTGeometryIndexArena() const;
-		[[nodiscard]] const GPUGeometryMaterialDB& getGeometryMaterialDB() const { return m_geometryMaterialDB; }
+		[[nodiscard]] const GPUGeometryMaterialDB& getGeometryMaterialDB() const { return m_rtSceneModule.geometryMaterialDB; }
 
 		// White-furnace energy check (MGIP_RTGI_FURNACE=1). Traces against a uniform
 		// white environment with the sun off and a near-zero ray length so every ray
@@ -1182,31 +1197,31 @@ namespace demo
 		[[nodiscard]] rhi::BufferHandle getRTGIFurnaceWhiteInstanceBuffer();
 		void maybeRecordRTGIFurnaceReadback(rhi::CommandBuffer& cmd, uint64_t frameNumber);
 
-		[[nodiscard]] PipelineHandle getAOTracePipelineHandle() const { return m_gtaoPipelineHandle; }
-		[[nodiscard]] PipelineHandle getAODenoisePipelineHandle() const { return m_aoDenoisePipelineHandle; }
+		[[nodiscard]] PipelineHandle getAOTracePipelineHandle() const { return m_screenSpaceModule.gtaoPipelineHandle; }
+		[[nodiscard]] PipelineHandle getAODenoisePipelineHandle() const { return m_screenSpaceModule.aoDenoisePipelineHandle; }
 
 		[[nodiscard]] rhi::ArgumentTableHandle getAOArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_aoArgumentTables.size() ? m_aoArgumentTables[frameIndex] : rhi::ArgumentTableHandle{};
+			return frameIndex < m_screenSpaceModule.aoArgumentTables.size() ? m_screenSpaceModule.aoArgumentTables[frameIndex] : rhi::ArgumentTableHandle{};
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getAODenoiseArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_aoDenoiseArgumentTables.size()
-				       ? m_aoDenoiseArgumentTables[frameIndex]
+			return frameIndex < m_screenSpaceModule.aoDenoiseArgumentTables.size()
+				       ? m_screenSpaceModule.aoDenoiseArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 
-		[[nodiscard]] rhi::TextureHandle getSSRRawImageHandle() const { return m_targets.ssrRawImage; }
-		[[nodiscard]] rhi::TextureHandle getSSRDenoisedImageHandle() const { return m_targets.ssrDenoisedImage; }
+		[[nodiscard]] rhi::TextureHandle getSSRRawImageHandle() const { return m_screenSpaceModule.targets.ssrRawImage; }
+		[[nodiscard]] rhi::TextureHandle getSSRDenoisedImageHandle() const { return m_screenSpaceModule.targets.ssrDenoisedImage; }
 
-		[[nodiscard]] PipelineHandle getSSRTracePipelineHandle() const { return m_ssrTracePipelineHandle; }
-		[[nodiscard]] PipelineHandle getSSRDenoisePipelineHandle() const { return m_ssrDenoisePipelineHandle; }
+		[[nodiscard]] PipelineHandle getSSRTracePipelineHandle() const { return m_screenSpaceModule.ssrTracePipelineHandle; }
+		[[nodiscard]] PipelineHandle getSSRDenoisePipelineHandle() const { return m_screenSpaceModule.ssrDenoisePipelineHandle; }
 
 		[[nodiscard]] rhi::ArgumentTableHandle getSSRDenoiseArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_ssrDenoiseArgumentTables.size()
-				       ? m_ssrDenoiseArgumentTables[frameIndex]
+			return frameIndex < m_screenSpaceModule.ssrDenoiseArgumentTables.size()
+				       ? m_screenSpaceModule.ssrDenoiseArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 		// Builds the SSR compute set (gbuffer/depth/history sampled images + ssrRaw storage image
@@ -1362,16 +1377,16 @@ namespace demo
 
 		[[nodiscard]] uint32_t getSafePersistentObjectCount() const;
 
-		[[nodiscard]] rhi::TextureHandle getShadowAtlasImageHandle() const { return m_targets.shadowAtlasImage; }
-		[[nodiscard]] rhi::TextureViewHandle getShadowAtlasViewHandle() const { return m_targets.shadowAtlasView; }
+		[[nodiscard]] rhi::TextureHandle getShadowAtlasImageHandle() const { return m_shadowModule.targets.shadowAtlasImage; }
+		[[nodiscard]] rhi::TextureViewHandle getShadowAtlasViewHandle() const { return m_shadowModule.targets.shadowAtlasView; }
 
 		[[nodiscard]] rhi::Extent2D getShadowAtlasExtent() const
 		{
-			return rhi::Extent2D{m_targets.shadowAtlasExtent.width, m_targets.shadowAtlasExtent.height};
+			return rhi::Extent2D{m_shadowModule.targets.shadowAtlasExtent.width, m_shadowModule.targets.shadowAtlasExtent.height};
 		}
 
-		[[nodiscard]] uint32_t getShadowAtlasTileSize() const { return m_shadowAtlasTileSize; }
-		void setShadowAtlasAllocatedTiles(uint32_t tiles) { m_shadowAtlasAllocatedTiles = tiles; }
+		[[nodiscard]] uint32_t getShadowAtlasTileSize() const { return m_shadowModule.shadowAtlasTileSize; }
+		void setShadowAtlasAllocatedTiles(uint32_t tiles) { m_shadowModule.shadowAtlasAllocatedTiles = tiles; }
 
 		[[nodiscard]] rhi::GpuPtr getGPUCullingObjectBufferAddress(uint32_t frameIndex) const
 		{
@@ -1427,19 +1442,19 @@ namespace demo
 		void recordGBufferRawVisibilitySource(bool usedRawCullingStream, uint32_t objectCount);
 		void recordGBufferVisibilityPatch(bool patched, uint32_t opaqueCapacity, uint32_t alphaCapacity);
 		void recordForwardVisibilityPatch(bool patched, uint32_t transparentCapacity, uint32_t totalPersistentCapacity);
-		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_lightResources.getActivePointLightCount(); }
-		[[nodiscard]] uint64_t getLightContentKey() const { return m_lightResources.getLightContentKey(); }
-		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_lightResources.getActiveSpotLightCount(); }
+		[[nodiscard]] uint32_t getActivePointLightCount() const { return m_lightingModule.lightResources.getActivePointLightCount(); }
+		[[nodiscard]] uint64_t getLightContentKey() const { return m_lightingModule.lightResources.getLightContentKey(); }
+		[[nodiscard]] uint32_t getActiveSpotLightCount() const { return m_lightingModule.lightResources.getActiveSpotLightCount(); }
 		// RTGI hit-shading light buffers (T2.3).
 		[[nodiscard]] rhi::BufferHandle getRTGIPointLightBuffer(uint32_t frameIndex) const
-			{ return m_lightResources.getPointLightBuffer(frameIndex); }
+			{ return m_lightingModule.lightResources.getPointLightBuffer(frameIndex); }
 		[[nodiscard]] rhi::BufferHandle getRTGISpotLightBuffer(uint32_t frameIndex) const
-			{ return m_lightResources.getSpotLightBuffer(frameIndex); }
+			{ return m_lightingModule.lightResources.getSpotLightBuffer(frameIndex); }
 		[[nodiscard]] rhi::Extent2D getSceneExtent() const { return m_renderer.getSceneExtent(); }
 		[[nodiscard]] rhi::Extent2D getDisplayExtent() const { return m_renderer.getDisplayExtent(); }
 		void setSceneRenderScale(float scale) { m_renderer.setSceneRenderScale(scale); }
 		// MetalFX temporal upscaling replaces the internal TAA resolve when active.
-		[[nodiscard]] bool metalFxTemporalActive() const { return m_history.frame.metalFxTemporalActive; }
+		[[nodiscard]] bool metalFxTemporalActive() const { return m_reconstructionModule.history.frame.metalFxTemporalActive; }
 		[[nodiscard]] rhi::TextureFormat getSceneDepthFormat() const { return m_renderer.getSceneDepthFormat(); }
 		[[nodiscard]] rhi::TextureHandle getSceneDepthImage() const { return m_renderer.getSceneDepthImage(); }
 
@@ -1574,8 +1589,8 @@ namespace demo
 		[[nodiscard]] rhi::TextureViewHandle getVelocityView() const { return m_renderer.getVelocityView(); }
 		[[nodiscard]] rhi::TextureFormat getVelocityFormat() const { return m_renderer.getVelocityFormat(); }
 		[[nodiscard]] uint64_t getVelocityEstimatedBytes() const { return m_renderer.getVelocityEstimatedBytes(); }
-		[[nodiscard]] glm::vec2 getCurrentTAAJitterUv() const { return m_history.frame.currentTAAJitterUv; }
-		[[nodiscard]] glm::vec2 getPreviousTAAJitterUv() const { return m_history.frame.previousTAAJitterUv; }
+		[[nodiscard]] glm::vec2 getCurrentTAAJitterUv() const { return m_reconstructionModule.history.frame.currentTAAJitterUv; }
+		[[nodiscard]] glm::vec2 getPreviousTAAJitterUv() const { return m_reconstructionModule.history.frame.previousTAAJitterUv; }
 
 		[[nodiscard]] rhi::TextureHandle getSceneColorHistoryImage(uint32_t index) const
 		{
@@ -1607,24 +1622,24 @@ namespace demo
 		[[nodiscard]] uint32_t getCurrentFrameIndexHint() const { return m_renderer.getCurrentFrameIndexHint(); }
 		[[nodiscard]] rhi::Device& getRHIDevice() const { return m_renderer.getRHIDevice(); }
 		// DDGI (Wave D1-2): config gate for the FlaxDDGI / Global SDF fallback passes.
-		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_ddgiConfig; }
+		[[nodiscard]] const DDGIConfig& getDDGIConfig() const { return m_radianceCacheModule.ddgiConfig; }
 		// Global SDF volume access for FlaxDDGI SDF fallback tracing.
-		[[nodiscard]] const GlobalSDFPass* getGlobalSDFPass() const { return m_globalSDFPass.get(); }
+		[[nodiscard]] const GlobalSDFPass* getGlobalSDFPass() const { return m_radianceCacheModule.globalSDFPass.get(); }
 		// Monotonically increasing temporal frame counter (never the frames-in-flight ring index).
-		[[nodiscard]] uint64_t getTemporalFrameCounter() const { return m_history.frame.temporalFrameCounter; }
+		[[nodiscard]] uint64_t getTemporalFrameCounter() const { return m_reconstructionModule.history.frame.temporalFrameCounter; }
 		// ArgumentTable wrapping the per-frame lighting-scene descriptor set (set LSetScene).
 		[[nodiscard]] rhi::ArgumentTableHandle getLightingSceneArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_lightingSceneArgumentTables.size()
-				       ? m_lightingSceneArgumentTables[frameIndex]
+			return frameIndex < m_lightingModule.lightingSceneArgumentTables.size()
+				       ? m_lightingModule.lightingSceneArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 
 		// ArgumentTable wrapping the GBuffer/lighting-input texture set (set LSetTextures).
 		[[nodiscard]] rhi::ArgumentTableHandle getLightingInputArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_lightingInputArgumentTables.size()
-				       ? m_lightingInputArgumentTables[frameIndex]
+			return frameIndex < m_lightingModule.lightingInputArgumentTables.size()
+				       ? m_lightingModule.lightingInputArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 
@@ -1632,8 +1647,8 @@ namespace demo
 		// attachment during that pass, so that slot samples the scene colour view instead.
 		[[nodiscard]] rhi::ArgumentTableHandle getTAAResolveInputArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_taaResolveInputArgumentTables.size()
-			       ? m_taaResolveInputArgumentTables[frameIndex]
+			return frameIndex < m_reconstructionModule.taaResolveInputArgumentTables.size()
+			       ? m_reconstructionModule.taaResolveInputArgumentTables[frameIndex]
 			       : rhi::ArgumentTableHandle{};
 		}
 
@@ -1644,8 +1659,8 @@ namespace demo
 		// target is a live colour attachment.
 		[[nodiscard]] rhi::ArgumentTableHandle getLightingOpaqueInputArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_lightOpaqueInputArgumentTables.size()
-				       ? m_lightOpaqueInputArgumentTables[frameIndex]
+			return frameIndex < m_lightingModule.lightOpaqueInputArgumentTables.size()
+				       ? m_lightingModule.lightOpaqueInputArgumentTables[frameIndex]
 				       : rhi::ArgumentTableHandle{};
 		}
 
@@ -1656,26 +1671,26 @@ namespace demo
 		// source: a single descriptor imageLayout cannot be both.
 		[[nodiscard]] rhi::ArgumentTableHandle getBloomPrefilterInputArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_bloomPrefilterArgumentTables.size()
-				       ? m_bloomPrefilterArgumentTables[frameIndex]
+			return frameIndex < m_postProcessModule.bloomPrefilterArgumentTables.size()
+				       ? m_postProcessModule.bloomPrefilterArgumentTables[frameIndex]
 				       : getLightingOpaqueInputArgumentTable(frameIndex);
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getBloomStepInputArgumentTable(uint32_t frameIndex,
 		                                                                  uint32_t stepIndex) const
 		{
-			if (frameIndex >= m_bloomStepInputArgumentTables.size()
-				|| stepIndex >= m_bloomStepInputArgumentTables[frameIndex].size())
+			if (frameIndex >= m_postProcessModule.bloomStepInputArgumentTables.size()
+				|| stepIndex >= m_postProcessModule.bloomStepInputArgumentTables[frameIndex].size())
 			{
 				return rhi::ArgumentTableHandle{};
 			}
-			return m_bloomStepInputArgumentTables[frameIndex][stepIndex];
+			return m_postProcessModule.bloomStepInputArgumentTables[frameIndex][stepIndex];
 		}
 
 		[[nodiscard]] rhi::ArgumentTableHandle getFinalColorInputArgumentTable(uint32_t frameIndex) const
 		{
-			return frameIndex < m_finalColorInputArgumentTables.size()
-			       ? m_finalColorInputArgumentTables[frameIndex]
+			return frameIndex < m_postProcessModule.finalColorInputArgumentTables.size()
+			       ? m_postProcessModule.finalColorInputArgumentTables[frameIndex]
 			       : getLightingInputArgumentTable(frameIndex);
 		}
 		// rhi-typed render targets for the fullscreen screen-space passes (skybox, etc.),
@@ -1829,6 +1844,9 @@ namespace demo
 			std::vector<double> passDurationsMs;
 			bool valid{false};
 			bool hasRecordedQueries{false};
+			PassProfileIdentity identity{};
+			std::vector<uint8_t> available;
+			std::vector<uint64_t> queryData;
 		};
 
 		struct PassGpuProfileState
@@ -1839,6 +1857,8 @@ namespace demo
 			std::vector<double> latestCpuPassDurationsMs;
 			std::vector<double> latestPassDurationsMs;
 			bool latestValid{false};
+			PassProfileIdentity latestIdentity{};
+			std::vector<uint8_t> latestAvailable;
 			std::vector<PassGpuProfileFrame> frames;
 			std::vector<uint64_t> currentCpuPassStartNs;
 		};
@@ -1867,6 +1887,7 @@ namespace demo
 		void resetPassGpuProfileQueries(const FrameContext& frame);
 		void writePassGpuProfileTimestamp(const PassContext& context, uint32_t passIndex, bool isBegin) const;
 
+		void validateProgram(rhi::Surface* surface);
 		void initRendererResources();
 		void initRendererPipelines();
 		void shutdownInternal(rhi::Surface* surface);
@@ -2211,25 +2232,35 @@ namespace demo
 
 		void installResourceBindings() noexcept;
 
+		const RendererProgram m_program{};
+		bool m_useHybridGraph{true};
 		RenderDevice m_renderer;
 		// A109: declared after m_renderer so reverse member destruction keeps the
 		// underlying rhi::Device alive longer than externalized pipeline/ImGui/CSM/scene hosts.
 		PipelineResources m_pipelineResources;
-		ArgumentTableOwner m_lightingBindings;
-		ArgumentTableOwner m_screenBindings;
+		GeometryModule m_geometryModule;
+		SurfaceModule m_surfaceModule;
+		ShadowModule m_shadowModule;
+		LightingModule m_lightingModule;
+		ScreenSpaceModule m_screenSpaceModule;
+		RTSceneModule m_rtSceneModule;
+		HybridRTModule m_hybridRTModule;
+		RadianceCacheModule m_radianceCacheModule;
+		ReconstructionModule m_reconstructionModule;
+		PostProcessModule m_postProcessModule;
+		DebugDrawModule m_debugDrawModule;
+
 		ArgumentTableOwner m_sortBindings;
 		ArgumentTableOwner m_patchBindings;
 		ImGuiOverlayHost m_imguiHost;
-		CSMShadowResources m_csmShadowResources{};
 		SceneResources m_sceneResources{};
-		PersistentRenderTargets m_targets;
-		MeshPool m_sceneMeshPool{};
-		LightResources m_sceneLightResources{};
+		PersistentRenderTargets m_targets{m_screenSpaceModule.targets,
+		                                  m_shadowModule.targets,
+		                                  m_hybridRTModule.targets,
+		                                  m_reconstructionModule.targets};
 		SceneResourceBinding m_sceneResourceBinding{};
 		MeshResourceBindingAdapter m_sceneMeshResourceBinding{};
 		LightResourceBindingAdapter m_sceneLightResourceBinding{};
-		std::array<rhi::TextureViewHandle, shaderio::LCascadeCount> m_csmCascadeViewHandles{};
-		rhi::TextureViewHandle m_csmCascadeArrayViewHandle{};
 #if defined(MGIF_ENABLE_SCENE_TRANSACTIONS)
 		std::unique_ptr<GPUDrivenSceneTransactionBridge> m_sceneTransactionBridge;
 		AtomicSharedPtr<const SceneTransactionRendererState>
@@ -2244,18 +2275,9 @@ namespace demo
 		bool m_editorDeviceIdentityInitialized{false};
 #endif
 		PassExecutor m_passExecutor;
-		DDGIConfig m_ddgiConfig{};
 		PassGpuProfileState m_passGpuProfile;
 		PassProfilingHooks m_passProfilingHooks{this};
 		GPUSceneRegistry m_sceneRegistry;
-		HiZDepthPyramid m_hiZDepthPyramid;
-		GPUDrivenLightResources m_lightResources;
-		GPUMeshletBuffer m_meshletBuffer;
-		rhi::BufferHandle m_shadowPackedVertexBufferRHI{};
-		rhi::BufferHandle m_shadowPackedIndexBufferRHI{};
-		std::vector<shaderio::Meshlet> m_meshletDataCpu;
-		std::vector<uint32_t> m_meshletIndicesCpu;
-		std::vector<shaderio::GPUCullObject> m_meshletCullObjectsCpu;
 		std::vector<uint32_t> m_visibilitySortInputObjects;
 		// GPUSceneObject index per transparent sort input; the GPU keygen derives the key.
 		std::vector<uint32_t> m_visibilitySortInputSceneObjects;
@@ -2263,22 +2285,17 @@ namespace demo
 		std::vector<shaderio::DrawUniforms> m_persistentDrawData;
 		std::vector<SceneUploadResult::SceneDrawRecord> m_sceneDrawRecords;
 		// Backend-agnostic hardware-RT acceleration structure manager (BLAS compaction + TLAS build/refit + ResidencySet).
-		AccelerationStructureManager m_asManager;
 		// Unified GPU geometry & material database (packed RT vertex/index arenas + PBR materials).
-		GPUGeometryMaterialDB m_geometryMaterialDB;
 		std::vector<PersistentDrawIdentity> m_drawIdentityByDrawIndex;
 		std::vector<std::vector<uint32_t>> m_drawIndicesByDrawRecord;
 		std::vector<uint32_t> m_dirtyPersistentDrawIndices;
 		std::vector<PersistentDrawFrameUploadState> m_persistentDrawFrameUploads;
 		std::optional<editor::SceneMaterialColorPreview>
 			m_editorMaterialColorPreview;
-		std::unique_ptr<GPUDrivenDepthPrepass> m_depthPrepass;
 		// Hybrid RT per-frame schedule (feature 001-hybrid-rt-gi, T022). Computed once per frame;
 		// it is the only place that decides which ray-traced features run.
-		FeatureSchedule m_rtSchedule{};
 		// Feature 002: built by the app (the single owner of CLI/settings) and published into the pass
-		// context each frame, exactly like m_rtSchedule.
-		IntroFrameSchedule m_introSchedule{};
+		// context each frame, exactly like m_hybridRTModule.rtSchedule.
 		// A314: binding environment for the frame being recorded, published into the pass context.
 		// Filled once per render() call from the frame-local argument tables and extents.
 		PassBindings m_passBindings{};
@@ -2286,25 +2303,24 @@ namespace demo
 		VisibilityFrameData m_visibilityFrame{};
 		// A301/A317: renderer-owned visibility module state (bootstrap ring + publication tracking).
 		VisibilityResources m_visibilityResources{};
-		uint32_t m_rtScheduleLoggedState{0xFFFFFFFFu};
 
 	public:
-		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_rtSchedule; }
+		[[nodiscard]] const FeatureSchedule& getRTSchedule() const { return m_hybridRTModule.rtSchedule; }
 		// Feature 002: the app owns CLI/settings and builds the schedule once per settings change; the
 		// renderer only stores it and republishes it into the pass context each frame.
 		// A301: publish the visibility module inputs once the scene view for the frame is refreshed.
 		void publishVisibilityFrame(uint32_t frameIndex);
 		void setIntroSchedule(const IntroFrameSchedule& schedule);
-		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_introSchedule; }
+		[[nodiscard]] const IntroFrameSchedule& getIntroSchedule() const { return m_hybridRTModule.introSchedule; }
 		// A314: the passes read this instead of asking this class for the binding environment.
 		[[nodiscard]] const PassBindings& getPassBindings() const { return m_passBindings; }
 		// A301: visibility module inputs for the frame being recorded.
 		[[nodiscard]] const VisibilityFrameData& getVisibilityFrame() const { return m_visibilityFrame; }
 		[[nodiscard]] bool isIntroReferenceAvailable() const;
-		[[nodiscard]] ReferenceAccumulatorState getIntroReferenceState() const { return m_history.frame.reference; }
+		[[nodiscard]] ReferenceAccumulatorState getIntroReferenceState() const { return m_reconstructionModule.history.frame.reference; }
 		void setIntroReferenceTargetSamples(uint32_t samples);
 		void setIntroReferenceMaxBounces(uint32_t bounces);
-		void resetIntroReferenceAccumulation() { m_history.frame.reference.restartedThisFrame = true; }
+		void resetIntroReferenceAccumulation() { m_reconstructionModule.history.frame.reference.restartedThisFrame = true; }
 		void setPTDebugQuadConfig(const PTDebugQuadConfig& config);
 		[[nodiscard]] const PTDebugQuadConfig& getPTDebugQuadConfig() const { return m_ptDebugQuadConfig; }
 		[[nodiscard]] ImGuiRhiRenderer::TextureID getPTDebugQuadTextureId() const { return m_ptDebugQuadTextureId; }
@@ -2345,72 +2361,29 @@ namespace demo
 		bool m_ptDebugQuadReady{false};
 		bool m_ptDebugQuadLayoutInitialized{false};
 		ReferenceTarget m_introReferenceTarget{};
-		SHaRCRenderer m_sharcRenderer{};
 		// T035: GPU counters + non-stalling readback. Created at the frame boundary alongside SHaRC.
-		RTHybridTelemetry m_hybridTelemetry{};
-		RTSubstituteCounters m_substituteCounters{};
 		IntroReferenceConstants m_introReferenceConstants{};
 
 	public:
 
 	private:
 		void updateRTSchedule();
-		std::unique_ptr<GPUDrivenDepthPyramidPass> m_depthPyramidPass;
-		std::unique_ptr<GPUDrivenCullingPass> m_gpuCullingPass;
 		std::unique_ptr<GPUDrivenVisibilitySortPass> m_visibilitySortPass;
-		std::unique_ptr<GPUDrivenClusteredLightCullingPass> m_clusteredLightCullingPass;
-		std::unique_ptr<GPUDrivenCSMShadowPass> m_csmShadowPass;
-		std::unique_ptr<GPUDrivenShadowAtlasPass> m_shadowAtlasPass;
-		std::unique_ptr<GPUDrivenGBufferPass> m_gbufferPass;
-		std::unique_ptr<GPUDrivenLightPass> m_lightPass;
-		std::unique_ptr<GPUDrivenSkyboxPass> m_skyboxPass;
-		std::unique_ptr<GPUDrivenAOPass> m_aoPass;
-		std::unique_ptr<GPUDrivenSSRPass> m_ssrPass;
-		std::unique_ptr<SHaRCUpdatePass> m_sharcUpdatePass;
-		std::unique_ptr<SHaRCResolvePass> m_sharcResolvePass;
-		std::unique_ptr<RTGITracePass> m_rtgiTracePass;
-		std::unique_ptr<UnifiedPathTracePass> m_unifiedPathTracePass;
-		std::unique_ptr<RTGIDenoisePass> m_rtgiDenoisePass;
-		std::unique_ptr<StochasticDirectLightPass> m_stochasticDirectLightPass;
-		std::unique_ptr<RTAOPass> m_rtaoPass;
-		std::unique_ptr<SurfaceHistoryCapturePass> m_surfaceHistoryCapturePass;
 		// DDGI (Wave D1-2): Global SDF clear/compose/mipmap compute pass.
 		// Software DDGI fallback (FlaxDDGI + Global SDF).
-		std::unique_ptr<GlobalSDFPass> m_globalSDFPass;
 
 		// Flax DDGI (FGI-042): cascaded probe resources + state encoding.
-		FlaxDDGIResources m_flaxDDGIResources;
 		// Flax GI (FGI-030): Global Surface Atlas textures and buffers.
-		GlobalSurfaceAtlasPass m_surfaceAtlasPass;
 		// Flax GI (FGI-031/032): tile rasterization and clear pass.
-		SurfaceAtlasRasterPass m_surfaceAtlasRasterPass;
 		// Flax DDGI cascade descriptors (CPU-computed each frame).
-		std::vector<DDGICascadeDesc> m_flaxDDGICascades;
 	// Flax GI (FGI-056): per-cascade update scheduling
 	static constexpr uint32_t kFlaxCascadeUpdateFrequencies[4] = {2, 3, 5, 7};
-	std::vector<uint32_t> m_flaxCascadeFrameCounters;
-	glm::vec3 m_flaxLastCameraPosition{0.0f};
-	bool m_flaxCascadesNeedUpdate{true};
-	glm::vec3 m_cachedLightDirection{0.4f, 0.7f, 0.3f};
-	glm::vec3 m_cachedLightColor{0.7f, 0.55f, 0.35f};
-	bool m_cachedFlaxLightValid{false};
 	[[nodiscard]] glm::vec3 computeFlaxCoverageCenter(const glm::vec3& cameraPosition) const;
 	void rebuildFlaxRadianceSources();
 	void updateFlaxCascadeScheduling(const glm::vec3& cameraPos);
-		GlobalSDFMeshEntry m_ddgiMeshSDFEntry{};
-		bool m_ddgiMeshSDFLoaded{false};
-		std::string m_ddgiMeshSDFPath;
 		// DDGI (Wave D3-2): probe visualization debug draw. Resources are only
 		// created for the current DDGI path; the draw additionally
 		// requires the ImGui "DDGI Probe Visualize" checkbox (default false).
-		std::unique_ptr<DDGIDebugPass> m_ddgiDebugPass;
-	std::unique_ptr<FlaxDDGIPass> m_flaxDDGIPass;
-		std::unique_ptr<GPUDrivenVelocityPass> m_velocityPass;
-		std::unique_ptr<GPUDrivenTAAResolvePass> m_taaResolvePass;
-		std::unique_ptr<GPUDrivenBloomPrefilterPass> m_bloomPrefilterPass;
-		std::unique_ptr<GPUDrivenBloomDownsamplePass> m_bloomDownsamplePass;
-		std::unique_ptr<GPUDrivenFinalColorPass> m_finalColorPass;
-		std::unique_ptr<GPUDrivenForwardPass> m_forwardPass;
 #if !defined(__ANDROID__)
 		std::unique_ptr<RenderPassNode> m_editorOccurrencePass;
 		std::unique_ptr<RenderPassNode> m_editorHighlightPass;
@@ -2423,7 +2396,6 @@ namespace demo
 		GPUDrivenSceneView m_sceneView{};
 		GPUDrivenVisibilityInputs m_visibilityInputs{};
 		GPUDrivenFrameTargets m_frameTargets{};
-		PostProcessTargets m_postProcessTargets{};
 		GPUDrivenRuntimeStats m_runtimeStats{};
 		SceneUploadResult m_activeUploadResultStorage{};
 		const SceneUploadResult* m_activeUploadResult{nullptr};
@@ -2456,51 +2428,14 @@ namespace demo
 		// Wave 9: lighting-input (set LSetTextures) and lighting-scene (set LSetScene) are RHI
 		// ArgumentLayouts + owned ArgumentTables. The coarse-culling set (point/spot + clustered)
 		// is likewise RHI; its 9 light-resource buffers are mirrored as owned=false RHI handles.
-		rhi::ArgumentLayoutHandle m_lightingArgumentLayout{};
-		rhi::ArgumentLayoutHandle m_lightingSceneArgumentLayout{};
-		rhi::ArgumentLayoutHandle m_lightCoarseCullingArgumentLayout{};
-		std::vector<rhi::BufferHandle> m_lightCoarseCullingBufferHandles;
 		// Stable light-resource buffer handles (owned=false) consumed by the lighting-input set.
-		std::vector<rhi::BufferHandle> m_lightingInputBufferHandles;
-		std::vector<rhi::ArgumentTableHandle> m_lightCoarseCullingArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_lightingSceneArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_lightingInputArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_lightOpaqueInputArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_bloomPrefilterArgumentTables;
-		std::vector<std::array<rhi::ArgumentTableHandle, 4>> m_bloomStepInputArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_taaResolveInputArgumentTables;
-		rhi::ArgumentLayoutHandle m_finalColorInputArgumentLayout{};
-		std::vector<rhi::ArgumentTableHandle> m_finalColorInputArgumentTables;
 		rhi::SamplerHandle m_linearClampSamplerHandle{};
 		rhi::SamplerHandle m_linearRepeatSamplerHandle{};
-		rhi::SamplerHandle m_shadowPointClampSamplerHandle{};
-		rhi::SamplerHandle m_iblCubeSamplerHandle{};
-		rhi::SamplerHandle m_iblLutSamplerHandle{};
-		std::array<rhi::ArgumentLayoutHandle, 2> m_lightPipelineArgumentLayouts{};
-		std::array<rhi::ArgumentLayoutHandle, 2> m_finalColorPipelineArgumentLayouts{};
 		// Fullscreen graphics pipelines now live in the device pipeline registry; only
 		// their handles are tracked here.
-		PipelineHandle m_gpuDrivenLightHdrPipeline{};
-		PipelineHandle m_gpuDrivenSkyboxPipeline{};
-		PipelineHandle m_gpuDrivenTAAResolvePipeline{};
-		PipelineHandle m_gpuDrivenBloomPrefilterPipeline{};
-		PipelineHandle m_gpuDrivenBloomDownsamplePipeline{};
-		PipelineHandle m_gpuDrivenBloomUpsamplePipeline{};
-		PipelineHandle m_gpuDrivenFinalColorPipeline{};
-		PipelineHandle m_gpuDrivenVelocityPipeline{};
-		PipelineHandle m_clusteredLightCullingPipeline{};
 		// Wave 9: AO/SSR sets are RHI ArgumentLayouts + owned/temporary ArgumentTables.
-		rhi::ArgumentLayoutHandle m_aoArgumentLayout{};
 		// AO uses persistent argument tables; SSR builds frame-local tables.
-		PipelineHandle m_gtaoPipelineHandle{};
-		PipelineHandle m_aoDenoisePipelineHandle{};
-		PipelineHandle m_ssrTracePipelineHandle{};
-		PipelineHandle m_ssrDenoisePipelineHandle{};
-		rhi::ArgumentLayoutHandle m_ssrLayoutHandle{};
-		std::vector<rhi::ArgumentTableHandle> m_aoArgumentTables;
-		std::vector<rhi::ArgumentTableHandle> m_aoDenoiseArgumentTables;
-		// SSR denoise reuses m_aoArgumentLayout (2 sampled + 1 storage, compute).
-		std::vector<rhi::ArgumentTableHandle> m_ssrDenoiseArgumentTables;
+		// SSR denoise reuses m_screenSpaceModule.aoArgumentLayout (2 sampled + 1 storage, compute).
 #if !defined(__ANDROID__)
 		mutable std::mutex m_editorPickingMutex;
 		std::shared_ptr<EditorPickingGpuTarget> m_editorPickingTarget;
@@ -2538,24 +2473,7 @@ namespace demo
 #endif
 		// Unified previous-frame surface history (PrevDepth + PrevNormal) shared by
 		// all spatiotemporal denoisers and multi-bounce reprojection.
-		FrameHistory m_history;
-		SignalReconstruction m_signalReconstruction{};
-		RadianceCache m_radianceCache{};
-		RayScheduler m_rayScheduler{};
-		StochasticDirectLightFeature m_stochasticDirectLightFeature{};
-		rhi::ArgumentLayoutHandle m_rtgiSrvLayout{};
-		rhi::ArgumentLayoutHandle m_rtgiUavLayout{};
-		rhi::ArgumentLayoutHandle m_rtgiSamplerLayout{};
-		rhi::ArgumentLayoutHandle m_rtgiCbvLayout{};
-		rhi::ArgumentTableHandle m_rtgiSrvTables[3][2]{};
-		rhi::ArgumentTableHandle m_rtgiUavTables[3][2]{};
-		rhi::ArgumentTableHandle m_rtgiSamplerTables[3][2]{};
-		rhi::ArgumentTableHandle m_rtgiCbvTables[3][2]{};
-		PipelineHandle m_rtgiPipeline{};
-		PipelineHandle m_rtReflectionPipeline{};
 		// Step 6 unified indirect (T027).
-		PipelineHandle m_introIndirectPipeline{};
-		uint32_t m_rtgiInstanceCount{0u};
 		// White-furnace test resources (only created when MGIP_RTGI_FURNACE=1).
 		rhi::TextureHandle m_rtgiFurnaceEnvImage{};
 		rhi::TextureViewHandle m_rtgiFurnaceEnvView{};
@@ -2569,51 +2487,18 @@ namespace demo
 		// Per-frame-slot cache for the SSR argument table. Rebuilt only when a binding source
 		// changes; owned by the screen-space module. Frame-local tables are
 		// destroyed at the start of every frame.
-		struct SsrTempArgumentTable
-		{
-			rhi::ArgumentTableHandle table{};
-			rhi::TextureViewHandle historyView{};
-			rhi::TextureViewHandle depthView{};
-			rhi::TextureViewHandle gbufferView0{};
-			rhi::TextureViewHandle gbufferView1{};
-			rhi::TextureViewHandle rawView{};
-			rhi::BufferHandle cameraBuffer{};
-			uint32_t cameraOffset{0};
-		};
-		std::vector<SsrTempArgumentTable> m_ssrTempArgumentTables;
-		uint32_t m_shadowAtlasTileSize{512u};
-		uint32_t m_shadowAtlasAllocatedTiles{0};
-		std::vector<shaderio::LightData> m_gpuDrivenPointLights;
-		std::vector<shaderio::LightData> m_gpuDrivenSpotLights;
-		std::vector<shaderio::FlaxDDGIRadianceSource> m_flaxRadianceSources;
-		rhi::TextureHandle m_iblEnvironmentImage{};
-		rhi::TextureViewHandle m_iblEnvironmentView{};
-		IBLResources m_iblResources{};
+		using SsrTempArgumentTable = ScreenSpaceModule::SsrTempArgumentTable;
 		std::vector<rhi::BufferHandle> m_gpuDrivenRhiStagingBuffers;
-		rhi::TextureFormat m_iblEnvironmentFormat{rhi::TextureFormat::undefined};
-		rhi::Extent2D m_iblEnvironmentExtent{};
-		uint32_t m_iblEnvironmentMipCount{0};
-		uint64_t m_iblEnvironmentEstimatedBytes{0};
-		bool m_iblEnvironmentLoaded{false};
-		bool m_iblUsingFallback{true};
-		bool m_cachedIBLEnvironmentEnabled{false};
 		float m_cachedIBLEnvironmentIntensity{1.0f};
-		std::string m_iblEnvironmentPath;
-		std::string m_iblEnvironmentStatus{"Not initialized"};
 		uint64_t m_sceneTopologyVersion{1};
-		// Generation whose meshlet payloads currently back m_meshletBuffer. The GPU buffer is
+		// Generation whose meshlet payloads currently back m_geometryModule.meshletBuffer. The GPU buffer is
 		// single-instance, so a new published snapshot has to rebuild it.
-		uint64_t m_meshletSourceGeneration{0};
 		// Transaction-path shadow-packed geometry (CSM / ShadowAtlas). Built once per published
 		// generation from the snapshot's SceneAsset so GPUDrivenCSMShadowPass actually has casters
 		// on the scene-transaction load path (fixes missing sun shadows in Steps 0-3 / SC-004).
 		uint64_t m_transactionShadowPackedGeneration{0};
 		SceneUploadResult m_transactionShadowPackedStorage{};
-		uint64_t m_shadowContentVersion{1};
-		bool m_enableExperimentalMeshletPath{false};
 		bool m_suspendSceneRendering{false};
-		bool m_meshletUploadDirty{false};
-		bool m_meshletMetadataFullRewriteDirty{false};
 		bool m_sceneUploadRecorded{false};
 		bool m_sceneUploadPending{false};
 		bool m_persistentDrawDataDirty{false};

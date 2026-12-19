@@ -1,4 +1,5 @@
 #include "EditorOverlayPass.h"
+#include "../modules/WorldDebugDraw.h"
 
 #include "../editor/GizmoGeometry.h"
 #include "../../common/logger.h"
@@ -875,35 +876,7 @@ rhi::RHIResult EditorOverlayPass::encodeFrame(
     slot.axisLineCount = 0u;
   }
 
-  const auto finiteVector = [](auto value) {
-    for (glm::length_t i = 0; i < value.length(); ++i) {
-      if (!std::isfinite(value[i])) return false;
-    }
-    return true;
-  };
-  // The shader uses modes 1/2 for lines and 3/4 for triangles.
-  // Odd modes are scene-occluded. Zero retains the editor line behavior.
-  slot.debugDrawCount = 0u;
-  const auto commands = frame.debugDraw.first(
-      std::min<std::size_t>(frame.debugDraw.size(), kMaxDebugDrawCommands));
-  for (const auto depth : {DebugDrawDepth::sceneOccluded, DebugDrawDepth::alwaysVisible}) {
-    for (const auto &command : commands) {
-      const bool triangle = command.primitive == DebugDrawPrimitive::triangle;
-      if ((!triangle && command.primitive != DebugDrawPrimitive::line) ||
-          command.depth != depth || !finiteVector(command.start) ||
-          !finiteVector(command.end) || !finiteVector(command.color) ||
-          (triangle && !finiteVector(command.third)) ||
-          (!triangle && (!std::isfinite(command.width) || command.width < 0.0f))) {
-        continue;
-      }
-      const float mode = depth == DebugDrawDepth::sceneOccluded ? 1.0f : 2.0f;
-      slot.encodedLines.push_back({
-          glm::vec4(command.start, command.width), glm::vec4(command.end, 1.0f),
-          glm::clamp(command.color, 0.0f, 1.0f),
-          glm::vec4(command.third, mode + (triangle ? 2.0f : 0.0f))});
-      ++slot.debugDrawCount;
-    }
-  }
+  slot.debugDrawCount = appendWorldDebugDraw(frame.debugDraw, slot.encodedLines);
 
   slot.uniforms = {};
   slot.uniforms.viewProjectionRows = *viewProjection;
@@ -1209,17 +1182,18 @@ void EditorOverlayPass::execute(const PassContext &context) const {
     if (slot.debugDrawCount != 0u) {
       constants.flags = {editor::kEditorOverlayDrawAxes,
                          editor::kEditorOverlayDepthAlwaysVisible, 0u, 0u};
-      encoder->setPipeline(m_surface.pipelines[static_cast<std::size_t>(
-          PipelineFamily::axes)]);
-      encoder->setArgumentTable(rhi::ShaderStage::allGraphics,
-                                editor::kEditorOverlayArgumentSlot, slot.argumentTable);
-      encoder->setRootConstants(rhi::ShaderStage::allGraphics,
-                                editor::kEditorOverlayRootSlot, bytesOf(constants));
-      encoder->bindVertexBuffer(
-          0u, slot.lineBuffer,
-          static_cast<std::uint64_t>(slot.gridLineCount + slot.axisLineCount) *
-              sizeof(EditorOverlayLineInstance));
-      encoder->draw({.vertexCount = 6u, .instanceCount = slot.debugDrawCount});
+      recordWorldDebugDraw(*encoder, {
+          .color = colorTarget.view,
+          .sceneDepth = slot.targets.sceneDepthView,
+          .cameraAndDepth = slot.argumentTable,
+          .pipeline = m_surface.pipelines[static_cast<std::size_t>(PipelineFamily::axes)],
+          .instances = slot.lineBuffer,
+          .first = slot.gridLineCount + slot.axisLineCount,
+          .count = slot.debugDrawCount,
+          .argumentSlot = editor::kEditorOverlayArgumentSlot,
+          .rootSlot = editor::kEditorOverlayRootSlot,
+          .constants = bytesOf(constants),
+      });
     }
 
     bool atlasBound = false;

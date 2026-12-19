@@ -71,7 +71,7 @@ class AndroidDemoApp
 public:
   explicit AndroidDemoApp(android_app* app)
       : m_app(app)
-      , m_rendering(demo::RendererFactory::create(demo::RendererType::legacyGpuDriven))
+      , m_rendering(demo::RendererFactory::create(demo::RendererType::mobile, demo::rhi::BackendType::vulkan))
   {
   }
 

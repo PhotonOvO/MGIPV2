@@ -2445,6 +2445,15 @@ add_library(demo_core STATIC
   render/AsyncLoadingCoordinator.cpp
   render/GPUDrivenRenderer.h
   render/GPUDrivenRenderer.cpp
+  render/IRenderer.h
+  render/RendererSettings.h
+  render/RendererGraph.h
+  render/RendererSession.h
+  render/RendererFactory.h
+  render/LegacyRendererAdapter.h
+  render/FrontierRenderer.h
+  render/MobileRenderer.h
+  render/HMobileRenderer.h
   render/MeshSDFQuality.h
   render/GPUDrivenLightResources.h
   render/GPUDrivenLightResources.cpp
@@ -2536,6 +2545,18 @@ add_library(demo_core STATIC
   render/TransientAllocator.h
   render/PassExecutor.cpp
   render/RenderScope.h
+  render/modules/GeometryModule.h
+  render/modules/SurfaceModule.h
+  render/modules/ShadowModule.h
+  render/modules/LightingModule.h
+  render/modules/ScreenSpaceModule.h
+  render/modules/RTSceneModule.h
+  render/modules/HybridRTModule.h
+  render/modules/RadianceCacheModule.h
+  render/modules/ReconstructionModule.h
+  render/modules/PostProcessModule.h
+  render/modules/DebugDrawModule.h
+  render/modules/WorldDebugDraw.h
   render/PassExecutor.h
   render/FrameScheduler.h
   render/FrameScheduler.cpp
@@ -2955,11 +2976,14 @@ else()
 endif()
 # Keep the registry model runnable on desktop checkouts without the full editor test suite.
 if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
+  add_executable(renderer_selection_tests tests/render/renderer_selection.cpp)
+  target_link_libraries(renderer_selection_tests PRIVATE demo_core)
   add_executable(pass_execution_tests tests/render/pass_execution.cpp)
   target_link_libraries(pass_execution_tests PRIVATE demo_core)
   add_executable(frame_history_tests tests/render/frame_history.cpp)
   target_link_libraries(frame_history_tests PRIVATE demo_core)
   if(BUILD_TESTING)
+    add_test(NAME renderer_selection COMMAND renderer_selection_tests)
     add_test(NAME pass_execution COMMAND pass_execution_tests)
     add_test(NAME frame_history COMMAND frame_history_tests)
   endif()
@@ -2980,6 +3004,7 @@ if(NOT ANDROID AND DEMO_RUNTIME_REGRESSION_TESTS)
   add_executable(sm01_upload_retirement_tests tests/render/sm01_upload_retirement.cpp)
   target_link_libraries(sm01_upload_retirement_tests PRIVATE demo_core)
   add_custom_target(runtime_regression_tests DEPENDS
+    renderer_selection_tests
     pass_execution_tests
     frame_history_tests
     sm01_frame_context_tests

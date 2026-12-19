@@ -68,6 +68,8 @@ namespace demo
 			std::span<const uint32_t> meshIndices,
 			GltfUploadResult& ioResult,
 			rhi::CommandBuffer& cmd) = 0;
+		virtual SceneUploadResult commitSceneUploadPlan(const SceneAsset&, const SceneUploadPlan&,
+		                                              rhi::CommandBuffer&) = 0;
 		virtual void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn) = 0;
 		virtual void setSceneRenderingSuspended(bool suspended) = 0;
 		virtual void destroyGltfResources(const GltfUploadResult& result) = 0;
@@ -149,6 +151,8 @@ namespace demo
 		virtual const RTSubstituteCounters& getSubstituteCounters() const noexcept = 0;
 		virtual void resetSubstituteCounters() noexcept = 0;
 		virtual void resetRhiHotPathCounters() noexcept = 0;
+		virtual uint32_t frameSlotCount() const = 0;
+		virtual VisibilityDiagnostics visibilityDiagnostics() const = 0;
 		virtual const char* getBackendName() const = 0;
 		virtual GPUDrivenRuntimeStats getGPUDrivenRuntimeStats() const = 0;
 		virtual bool isExperimentalMeshletPathEnabled() const = 0;
@@ -343,6 +347,10 @@ namespace demo::legacy
 			rhi::CommandBuffer& cmd) override
 		{ gpu.uploadGltfModelBatch(model, textureIndices, materialIndices, meshIndices, ioResult, cmd); }
 
+		SceneUploadResult commitSceneUploadPlan(const SceneAsset& asset, const SceneUploadPlan& plan,
+		                                        rhi::CommandBuffer& commands) override
+		{ return gpu.commitSceneUploadPlan(asset, plan, commands); }
+
 		void executeUploadCommand(std::function<void(rhi::CommandBuffer&)> uploadFn) override
 		{ gpu.executeUploadCommand(std::move(uploadFn)); }
 
@@ -484,7 +492,7 @@ namespace demo::legacy
 		{ return gpu.getFlaxGIDebugViewSet(); }
 
 		bool supportsRayQueryInCompute() override
-		{ return gpu.getRHIDevice().queryCapabilities().rayQueryInCompute; }
+		{ return gpu.usesHybridGraph() && gpu.getRHIDevice().queryCapabilities().rayQueryInCompute; }
 	};
 
 	class LegacyReferenceControl final : public IReferenceControl
@@ -592,6 +600,10 @@ namespace demo::legacy
 
 		void resetRhiHotPathCounters() noexcept override
 		{ gpu.resetRhiHotPathCounters(); }
+
+		uint32_t frameSlotCount() const override { return gpu.getFrameSlotCount(); }
+		VisibilityDiagnostics visibilityDiagnostics() const override
+		{ return gpu.getRenderDevice().getVisibilityDiagnostics(); }
 
 		const char* getBackendName() const override
 		{ return "GPUDrivenRenderer"; }

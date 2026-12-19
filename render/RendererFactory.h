@@ -2,6 +2,9 @@
 
 #include "IRenderer.h"
 #include "LegacyRendererAdapter.h"
+#include "FrontierRenderer.h"
+#include "MobileRenderer.h"
+#include "HMobileRenderer.h"
 #include "../rhi/RHIFactory.h"
 
 #include <cstdint>
@@ -11,11 +14,6 @@
 
 namespace demo
 {
-	enum class RendererType : std::uint8_t
-	{
-		legacyGpuDriven,
-	};
-
 	struct RendererCreateResult
 	{
 	private:
@@ -23,7 +21,7 @@ namespace demo
 
 		// Immutable borrows are bound before ownership transfers. The result
 		// stays in place so no moved-from result can retain dangling views.
-		RendererCreateResult(std::unique_ptr<LegacyRendererAdapter> instance, std::string message)
+		RendererCreateResult(std::unique_ptr<RendererSession> instance, std::string message)
 			: diagnostic(std::move(message))
 			, surfaceFactory(instance ? &instance->m_surfaceFactory : nullptr)
 			, rendererUi(instance ? &instance->m_rendererUi : nullptr)
@@ -75,29 +73,37 @@ namespace demo
 	{
 	public:
 		[[nodiscard]] static RendererCreateResult create(
-			RendererType type, rhi::BackendType backend = rhi::defaultBackend())
+			RendererType type = RendererType::automatic)
 		{
-			if (type != RendererType::legacyGpuDriven)
-				return {nullptr, "Unknown renderer type " + std::to_string(static_cast<unsigned>(type)) +
-					" for backend " + rhi::toString(backend)};
+			return create(type, backendFor(type, rhi::defaultBackend()));
+		}
 
-			if (!LegacyRendererAdapter::isBackendAvailable(backend))
-				return {nullptr, std::string("legacyGpuDriven backend ") + rhi::toString(backend) +
-					" (" + std::to_string(static_cast<unsigned>(backend)) + ") is unavailable in this build"};
-
+		[[nodiscard]] static RendererCreateResult create(RendererType type, rhi::BackendType backend)
+		{
+			const auto expected = rendererFor(backend);
+			if (type == RendererType::automatic) type = expected;
+			if (expected == RendererType::automatic || (type != expected && type != RendererType::legacyGpuDriven))
+				return {nullptr, std::string(rendererName(type)) + " cannot use backend " + rhi::toString(backend)};
+			if (!rhi::isBackendAvailable(backend))
+				return {nullptr, std::string(rendererName(type)) + " backend unavailable in this build: " + rhi::toString(backend)};
 			try
 			{
-				return {std::make_unique<LegacyRendererAdapter>(backend), {}};
+				switch (type)
+				{
+				case RendererType::frontier: return {std::make_unique<FrontierRenderer>(), {}};
+				case RendererType::mobile: return {std::make_unique<MobileRenderer>(), {}};
+				case RendererType::hmobile: return {std::make_unique<HMobileRenderer>(), {}};
+				case RendererType::legacyGpuDriven: return {std::make_unique<LegacyRendererAdapter>(backend), {}};
+				default: return {nullptr, "Invalid renderer type"};
+				}
 			}
 			catch (const std::exception& error)
 			{
-				return {nullptr, std::string("Failed to construct legacyGpuDriven on ") +
-					rhi::toString(backend) + ": " + error.what()};
+				return {nullptr, std::string(rendererName(type)) + " construction failed: " + error.what()};
 			}
 			catch (...)
 			{
-				return {nullptr, std::string("Unknown error constructing legacyGpuDriven on ") +
-					rhi::toString(backend)};
+				return {nullptr, std::string(rendererName(type)) + " construction failed"};
 			}
 		}
 	};

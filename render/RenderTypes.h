@@ -6,6 +6,7 @@
 
 #include "../common/Handles.h"
 #include "../rhi/RHIHandles.h"
+#include "../rhi/RHIQueue.h"
 #include "../rhi/RHITypes.h"
 #include "../scene/SceneLight.h"
 #include "../scene/SceneAsset.h"
@@ -614,8 +615,18 @@ namespace demo
 	};
 #endif
 
+	struct PassProfileIdentity
+	{
+		uint64_t frameNumber{};
+		uint64_t executionSerial{};
+		uint32_t slot{};
+		rhi::SubmissionToken submission{};
+	};
+
 	struct RuntimeProfileSnapshot
 	{
+		PassProfileIdentity identity{};
+		std::vector<uint8_t> gpuPassAvailable;
 		std::vector<std::string> passNames;
 		std::vector<double> cpuPassDurationsMs;
 		std::vector<double> gpuPassDurationsMs;

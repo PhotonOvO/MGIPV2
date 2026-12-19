@@ -63,6 +63,7 @@ struct EditorOverlayDrawConstants
 #else
 
 #include <glm/glm.hpp>
+#include "../DebugDraw.h"
 
 #include <array>
 #include <cstddef>
@@ -113,12 +114,7 @@ struct alignas(16) EditorOverlayFrameUniforms final {
   glm::uvec4 flags{};
 };
 
-struct alignas(16) EditorOverlayLineInstance final {
-  glm::vec4 startWidth{};
-  glm::vec4 endAlpha{};
-  glm::vec4 color{};
-  glm::vec4 thirdMode{};
-};
+using EditorOverlayLineInstance = demo::WorldDebugInstance;
 
 struct EditorOverlayGizmoVertex final {
   glm::vec3 position{};

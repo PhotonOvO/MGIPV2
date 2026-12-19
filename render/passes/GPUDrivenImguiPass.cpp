@@ -62,6 +62,18 @@ namespace demo
 				return;
 			}
 
+			const auto& id = profile.identity;
+			if (!id.submission.isValid())
+			{
+				ImGui::TextUnformatted("Waiting for a submitted profile...");
+				return;
+			}
+			ImGui::Text("Frame %llu  Slot %u  Execution %llu  Queue %u/%u  Submission %llu",
+				static_cast<unsigned long long>(id.frameNumber), id.slot,
+				static_cast<unsigned long long>(id.executionSerial),
+				id.submission.queue.index, id.submission.queue.generation,
+				static_cast<unsigned long long>(id.submission.value));
+			ImGui::TextDisabled("Pass durations include dependency barriers. GPU timestamps add recording overhead.");
 			static ImGuiUtils::ProfilerGraph cpuGraph(240);
 			static ImGuiUtils::ProfilerGraph gpuGraph(240);
 			static std::vector<legit::ProfilerTask> cpuTasks;
@@ -77,13 +89,14 @@ namespace demo
 				legit::Colors::turqoise,
 			};
 
-			auto buildTasks = [&](const std::vector<double>& durationsMs, std::vector<legit::ProfilerTask>& outTasks)
+			auto buildTasks = [&](const std::vector<double>& durationsMs, std::vector<legit::ProfilerTask>& outTasks, bool gpu)
 			{
 				outTasks.clear();
 				outTasks.reserve(std::min(profile.passNames.size(), durationsMs.size()));
 				double cursorSeconds = 0.0;
 				for (size_t i = 0; i < profile.passNames.size() && i < durationsMs.size(); ++i)
 				{
+					if (gpu && (i >= profile.gpuPassAvailable.size() || !profile.gpuPassAvailable[i])) continue;
 					const double durationSeconds = std::max(0.0, durationsMs[i]) * 1e-3;
 					if (durationSeconds <= 0.0)
 					{
@@ -100,8 +113,8 @@ namespace demo
 				}
 			};
 
-			buildTasks(profile.cpuPassDurationsMs, cpuTasks);
-			buildTasks(profile.gpuPassDurationsMs, gpuTasks);
+			buildTasks(profile.cpuPassDurationsMs, cpuTasks, false);
+			buildTasks(profile.gpuPassDurationsMs, gpuTasks, true);
 			cpuGraph.LoadFrameData(cpuTasks.data(), cpuTasks.size());
 			if (profile.gpuValid)
 			{

@@ -4,7 +4,8 @@
 //
 // * default: a minimal RHI workload (fullscreen triangle) emitting PNG (LDR) or
 //   PFM (HDR) with an explicit extent/format/color space.
-// * --legacy-device: the legacy adapter. It drives the real
+// * --legacy-device or --hmobile-device: select a scene renderer through
+//   RendererFactory. Both drive the real
 //   GPUDrivenRenderer/PassExecutor pipeline from explicit RenderParams,
 //   replaying the hidden-window automation capture (warmup/motion/hold frames at
 //   a fixed dt, csm camera trajectory) so H05 can compare both paths on
@@ -14,7 +15,7 @@
 #include "render/GPURuntime.h"
 #include "render/Presentation.h"
 #include "render/Camera.h"
-#include "render/GPUDrivenRenderer.h"
+#include "render/RendererFactory.h"
 #include "render/RenderDevice.h"
 #include "render/SceneViewResolver.h"
 #include "render/rt/intro/IntroHybridPipeline.h"
@@ -476,12 +477,14 @@ AutomationPose automationPose(const LegacyOptions& options, uint64_t frame)
   return pose;
 }
 
-void runLegacy(demo::GPUDrivenRenderer& renderer, const LegacyOptions& options)
+void runScene(const demo::RendererCreateResult& session, const LegacyOptions& options)
 {
   require(options.totalFrames() > 0u, "legacy automation needs at least one frame");
-  renderer.initHeadless({options.width, options.height}, TextureFormat::rgba8Unorm);
+  require(session.renderer->initializeHeadless({options.width, options.height}, TextureFormat::rgba8Unorm),
+          "headless renderer initialization failed");
+  std::cerr << "[RenderHarness] renderer=" << demo::rendererName(session.renderer->support().type) << '\n';
   std::cerr << "[RenderHarness] legacy headless=1 ring="
-            << renderer.getFrameSlotCount() << " swapchain=0 surface=0 imGui=0\n";
+            << session.telemetry->frameSlotCount() << " swapchain=0 surface=0 imGui=0\n";
 
   demo::GltfLoader loader;
   demo::GltfModel model;
@@ -502,22 +505,22 @@ void runLegacy(demo::GPUDrivenRenderer& renderer, const LegacyOptions& options)
   require(validation.valid, "legacy scene upload plan failed validation");
 
   demo::SceneUploadResult upload;
-  renderer.executeUploadCommand([&](demo::rhi::CommandBuffer& cmd) {
-    upload = renderer.commitSceneUploadPlan(*asset, plan, cmd);
+  session.sceneUpload->executeUploadCommand([&](demo::rhi::CommandBuffer& cmd) {
+    upload = session.sceneUpload->commitSceneUploadPlan(*asset, plan, cmd);
   });
-  renderer.waitForIdle();
+  session.sceneUpload->waitForIdle();
 
   // Match the app's automation schedule: the fallback step keeps every raster
   // substitute and only runs PrepareLights + DeferredCombine.
   const bool rayQueryInCompute =
-    renderer.getRenderDevice().getRHIDevice().queryCapabilities().rayQueryInCompute;
-  renderer.setIntroSchedule(demo::introBuildSchedule(
+    session.giDebug->supportsRayQueryInCompute();
+  session.referenceControl->setIntroSchedule(demo::introBuildSchedule(
     {.mode = demo::IntroMode::Realtime,
      .step = demo::kIntroFallbackStep,
      .rayTracingAvailable = rayQueryInCompute,
      .desktopTarget = true}));
   if(options.noDdgi)
-    renderer.setDDGIEnabled(false);
+    session.giDebug->setDDGIEnabled(false);
 
   demo::Camera camera;
   camera.setClipSpaceConvention(demo::clipspace::BackendConvention::metal);
@@ -582,7 +585,9 @@ void runLegacy(demo::GPUDrivenRenderer& renderer, const LegacyOptions& options)
       debug.flaxGIDebugMode = 0;
       debug.flaxGIDebugTelemetryEnabled = false;
     }
-    renderer.render(params);
+    demo::RenderOutput frameOutput{};
+    session.renderer->record({&params}, frameOutput);
+    require(frameOutput.recorded, "headless scene frame not submitted");
   };
   for(uint32_t preroll = 0; preroll < options.preroll; ++preroll)
     renderFrame(automationPose(options, 0u), -static_cast<float>(options.preroll - preroll) * fixedDt);
@@ -594,19 +599,19 @@ void runLegacy(demo::GPUDrivenRenderer& renderer, const LegacyOptions& options)
     {
       // The app dumps the settled frame after its submission, through the
       // upload manager's own copy submission.
-      renderer.requestOutputTextureDump(options.output.c_str());
-      const bool dumped = renderer.flushPendingOutputTextureDump();
+      session.outputCapture->requestOutputTextureDump(options.output.c_str());
+      const bool dumped = session.outputCapture->flushPendingOutputTextureDump();
       std::cerr << "[FRAME_DUMP] marker=" << (dumped ? "written" : "failed")
                 << " path=" << options.output << " frame=" << frame << '\n';
       require(dumped, "headless legacy pipeline dump failed");
     }
   }
-  renderer.waitForIdle();
+  session.sceneUpload->waitForIdle();
   // A301/M02-107: expose the visibility lifecycle counters for the validator. They are
   // observable state, not a test hook: the same accessor is what a runbook would read.
   {
     const demo::VisibilityDiagnostics& diagnostics =
-      renderer.getRenderDevice().getVisibilityDiagnostics();
+      session.telemetry->visibilityDiagnostics();
     std::cerr << "[RenderHarness] visibility counters ring-alloc=" << diagnostics.ringAllocations
               << " slot-reuse=" << diagnostics.slotReuse
               << " readbacks=" << diagnostics.readbacks
@@ -617,7 +622,7 @@ void runLegacy(demo::GPUDrivenRenderer& renderer, const LegacyOptions& options)
             << " dump-frame=" << dumpFrame << " size=" << options.width << 'x'
             << options.height << " scene=" << options.scene << '\n';
   std::cerr << "[RenderHarness] legacy shutdown begin\n";
-  renderer.shutdownHeadless();
+  session.renderer->shutdown();
   std::cerr << "[RenderHarness] legacy complete\n";
 }
 
@@ -630,6 +635,7 @@ int main(int argc, char** argv)
   // phase-1 parser ever sees them.
   LegacyOptions legacy;
   bool legacyMode = false;
+  demo::RendererType sceneRenderer = demo::RendererType::legacyGpuDriven;
   try
   {
     for(int index = 1; index < argc; ++index)
@@ -640,8 +646,12 @@ int main(int argc, char** argv)
           throw std::runtime_error(std::string("missing value for ") + what);
         return std::string_view{argv[++index]};
       };
-      if(arg == "--legacy-device")
+      if(arg == "--legacy-device" || arg == "--hmobile-device")
+      {
+        require(!legacyMode, "choose exactly one headless scene renderer");
         legacyMode = true;
+        if(arg == "--hmobile-device") sceneRenderer = demo::RendererType::hmobile;
+      }
       else if(arg == "--width")
         legacy.width = static_cast<uint32_t>(std::stoul(std::string(next("--width"))));
       else if(arg == "--height")
@@ -680,15 +690,16 @@ int main(int argc, char** argv)
   {
     try
     {
-      demo::GPUDrivenRenderer renderer(demo::rhi::BackendType::metal);
-      runLegacy(renderer, legacy);
+      auto session = demo::RendererFactory::create(sceneRenderer, demo::rhi::BackendType::metal);
+      require(bool(session), session.diagnostic.c_str());
+      runScene(session, legacy);
       std::cerr << "[MGIP_SHUTDOWN] begin\n";
       std::cerr << "[MGIP_SHUTDOWN] app-released\n";
       return 0;
     }
     catch(const std::exception& error)
     {
-      std::cerr << "[RenderHarness] legacy-device failed: " << error.what() << '\n';
+      std::cerr << "[RenderHarness] scene renderer failed: " << error.what() << '\n';
       return 1;
     }
   }

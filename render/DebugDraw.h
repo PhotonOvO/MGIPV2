@@ -10,6 +10,13 @@
 
 namespace demo {
 
+struct alignas(16) WorldDebugInstance final {
+  glm::vec4 startWidth{};
+  glm::vec4 endAlpha{};
+  glm::vec4 color{};
+  glm::vec4 thirdMode{};
+};
+
 enum class DebugDrawDepth { sceneOccluded, alwaysVisible };
 enum class DebugDrawPrimitive { line, triangle };
 

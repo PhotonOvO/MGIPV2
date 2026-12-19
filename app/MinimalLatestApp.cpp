@@ -143,6 +143,7 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 [[nodiscard]] AutomationOptions parseAutomationOptions(int argc, char** argv, bool& showHelp)
 {
 	AutomationOptions options{};
+	bool backendSpecified = false;
 	for(int index = 1; index < argc; ++index)
 	{
 		const std::string_view argument(argv[index]);
@@ -150,8 +151,18 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		{
 			showHelp = true;
 		}
+		else if(const std::string_view value = optionValue(argument, "--renderer"); !value.empty())
+		{
+			if(value == "auto") options.rendererType = demo::RendererType::automatic;
+			else if(value == "frontier") options.rendererType = demo::RendererType::frontier;
+			else if(value == "mobile") options.rendererType = demo::RendererType::mobile;
+			else if(value == "hmobile") options.rendererType = demo::RendererType::hmobile;
+			else if(value == "legacy") options.rendererType = demo::RendererType::legacyGpuDriven;
+			else throw std::invalid_argument("Unknown --renderer value: " + std::string(value));
+		}
 		else if(const std::string_view value = optionValue(argument, "--backend"); !value.empty())
 		{
+			backendSpecified = true;
 			if(value == "vulkan") options.backend = demo::rhi::BackendType::vulkan;
 			else if(value == "d3d12") options.backend = demo::rhi::BackendType::d3d12;
 			else if(value == "metal") options.backend = demo::rhi::BackendType::metal;
@@ -589,13 +600,15 @@ void validateEditorTransactionOptions(AutomationOptions& options)
 		options.captureSyncDirectory = options.editorVisualSyncDirectory;
 		options.captureControlFrame = true;
 	}
+	if (!backendSpecified)
+		options.backend = demo::backendFor(options.rendererType, options.backend);
 	return options;
 }
 
 void printUsage()
 {
 	std::cout
-	    << "Usage: Demo [--backend=vulkan|d3d12|metal]\n"
+	    << "Usage: Demo [--backend=vulkan|d3d12|metal] [--renderer=auto|frontier|mobile|hmobile|legacy]\n"
 	    << "            [--automation=csm-translate-stop|csm-rotate-stop]\n"
 	    << "            [--fixed-dt=SECONDS] [--warmup-frames=N]\n"
 	    << "            [--motion-frames=N] [--hold-frames=N]\n"

@@ -1,7 +1,10 @@
 #include "StochasticDirectLightFeature.h"
 
 #include "../ArgumentTables.h"
-#include "../GPUDrivenRenderer.h"
+#include "../DDGIConfig.h"
+#include "../scene/TemporalSurfaceHistory.h"
+#include "../RenderTypes.h"
+#include "../../common/logger.h"
 #include "AccelerationStructureManager.h"
 #include "SignalReconstruction.h"
 #include "../scene/GPUGeometryMaterialDB.h"
@@ -515,16 +518,16 @@ namespace demo
 		m_cbvLayout = {};
 	}
 
-	void StochasticDirectLightFeature::executeDirectLight(GPUDrivenRenderer& renderer,
+	void StochasticDirectLightFeature::executeDirectLight(const DirectLightingInputs& inputs,
 	                                                      const PassContext& context)
 	{
 		if (!isDirectLightReady() || context.commandBuffer == nullptr || context.params == nullptr
 			|| context.params->cameraUniforms == nullptr || context.transientAllocator == nullptr
-			|| !renderer.isHybridRTDirectLightingActive())
+			|| !inputs.direct || !inputs.complete())
 		{
 			return;
 		}
-		const auto& asManager = renderer.getASManager();
+		const auto& asManager = (*inputs.acceleration);
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		if (!asManager.isValid() || frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull()
 			|| m_extent.width == 0u || m_extent.height == 0u)
@@ -532,9 +535,9 @@ namespace demo
 			return;
 		}
 
-		const auto& geomMatDB = renderer.getGeometryMaterialDB();
+		const auto& geomMatDB = (*inputs.geometry);
 		const auto bindlessTexViews = geomMatDB.getBindlessTextureViews();
-		const demo::DDGIConfig& cfg = renderer.getDDGIConfig();
+		const demo::DDGIConfig& cfg = (*inputs.config);
 		const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
 		const glm::mat4 invViewProj = glm::inverse(camera.viewProjection);
 
@@ -560,13 +563,13 @@ namespace demo
 		params.extentAndInvExtent[2] = 1.0f / static_cast<float>(m_extent.width);
 		params.extentAndInvExtent[3] = 1.0f / static_cast<float>(m_extent.height);
 
-		params.params0[0] = static_cast<float>(renderer.getTemporalFrameCounter());
+		params.params0[0] = static_cast<float>(inputs.temporalFrame);
 		// Diagnostic mask (E4): bit1 gates the direct-pass local candidates.
 		const char* directMaskEnv = std::getenv("MGIP_LOCAL_LIGHTS_MASK");
 		const bool directLocalOn = directMaskEnv == nullptr
 			|| (static_cast<uint32_t>(std::strtoul(directMaskEnv, nullptr, 10)) & 1u) != 0u;
-		params.params0[1] = directLocalOn ? static_cast<float>(renderer.getActivePointLightCount()) : 0.0f;
-		params.params0[2] = directLocalOn ? static_cast<float>(renderer.getActiveSpotLightCount()) : 0.0f;
+		params.params0[1] = directLocalOn ? static_cast<float>(inputs.pointCount) : 0.0f;
+		params.params0[2] = directLocalOn ? static_cast<float>(inputs.spotCount) : 0.0f;
 		// 1 = single-sample MC NEE (Step 4), 8 = streaming RIS (Step 7). Same kernel and the same
 		// one visibility ray per pixel either way; only the candidate stream length changes.
 		params.params0[3] = static_cast<float>(std::clamp(cfg.rtDirectRisCandidates, 1u, 8u));
@@ -595,7 +598,7 @@ namespace demo
 			: 0.0f;
 		params.params2[3] = std::clamp(cfg.rtDirectRestirSpatialRadiusPx, 2.0f, 48.0f);
 		// P0-2: emissive instances the direct pass samples as an area light (0 = feature off).
-		params.params3[0] = static_cast<float>(renderer.getEmissiveLightCount());
+		params.params3[0] = static_cast<float>(inputs.emissiveCount);
 
 		if (std::getenv("MGIP_EMITTER_TRACE") != nullptr)
 		{
@@ -604,7 +607,7 @@ namespace demo
 			{
 				++logged;
 				LOGI("[EmitterTrace] direct params3.x(emitters)=%.0f srv9bound=%d",
-				     params.params3[0], renderer.getEmissiveLightBuffer().isNull() ? 0 : 1);
+				     params.params3[0], inputs.emissive.isNull() ? 0 : 1);
 			}
 		}
 		const TransientAllocator::Allocation cbvAlloc =
@@ -614,25 +617,25 @@ namespace demo
 		std::memcpy(cbvAlloc.cpuPtr, &params, sizeof(RTDirectParamsCBV));
 		context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTDirectParamsCBV));
 
-		RenderDevice& rd = renderer.getRenderDevice();
+		RenderDevice& rd = (*inputs.device);
 		std::vector<rhi::ArgumentWrite> srvWrites;
 		srvWrites.reserve(11u + bindlessTexViews.size());
 		srvWrites.push_back({.binding = 0, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[0]});
 		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]});
 		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.sceneDepthView});
-		if (!renderer.getRTGIInstanceBuffer().isNull())
-			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGIInstanceBuffer()});
-		if (!renderer.getRTGeometryVertexArena().isNull())
-			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGeometryVertexArena()});
-		if (!renderer.getRTGeometryIndexArena().isNull())
-			srvWrites.push_back({.binding = 6, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGeometryIndexArena()});
-		const rhi::BufferHandle pointBuf = renderer.getRTGIPointLightBuffer(context.frameIndex);
-		const rhi::BufferHandle spotBuf = renderer.getRTGISpotLightBuffer(context.frameIndex);
+		if (!inputs.instances.isNull())
+			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.instances});
+		if (!inputs.vertices.isNull())
+			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.vertices});
+		if (!inputs.indices.isNull())
+			srvWrites.push_back({.binding = 6, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.indices});
+		const rhi::BufferHandle pointBuf = inputs.points;
+		const rhi::BufferHandle spotBuf = inputs.spots;
 		if (!pointBuf.isNull())
 			srvWrites.push_back({.binding = 7, .type = rhi::ArgumentType::storageBuffer, .buffer = pointBuf});
 		if (!spotBuf.isNull())
 			srvWrites.push_back({.binding = 8, .type = rhi::ArgumentType::storageBuffer, .buffer = spotBuf});
-		const rhi::BufferHandle emissiveBuf = renderer.getEmissiveLightBuffer();
+		const rhi::BufferHandle emissiveBuf = inputs.emissive;
 		if (!emissiveBuf.isNull())
 		{
 			srvWrites.push_back({.binding = 9, .type = rhi::ArgumentType::storageBuffer, .buffer = emissiveBuf});
@@ -657,7 +660,7 @@ namespace demo
 			{.binding = 1, .type = rhi::ArgumentType::storageTexture, .textureView = m_directSpecularRawView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
-			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearRepeatSampler()},
+			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = inputs.sampler},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> cbvWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::uniformBuffer,
@@ -696,7 +699,7 @@ namespace demo
 				                               rhi::HazardFlags::bufferWrites);
 				m_restir.consumeClearPending();
 			}
-			const uint64_t temporalFrame = renderer.getTemporalFrameCounter();
+			const uint64_t temporalFrame = inputs.temporalFrame;
 			const rhi::BufferHandle prevReservoirBuf = m_restir.getReadBuffer(temporalFrame);
 			const rhi::BufferHandle currReservoirBuf = m_restir.getWriteBuffer(temporalFrame);
 			const std::array<rhi::ArgumentWrite, 4> restirUavWrites{{
@@ -762,9 +765,9 @@ namespace demo
 		                               rhi::HazardFlags::textureWrites);
 
 		// Reconstruct both demodulated diffuse and GGX specular via unified SignalReconstruction.
-		const uint32_t readIdx = static_cast<uint32_t>(renderer.getTemporalFrameCounter() & 1u);
+		const uint32_t readIdx = static_cast<uint32_t>(inputs.temporalFrame & 1u);
 		const uint32_t writeIdx = readIdx ^ 1u;
-		const auto& surfaceHistory = renderer.getTemporalSurfaceHistory();
+		const auto& surfaceHistory = (*inputs.surface);
 		const rhi::BufferHandle cameraBuffer =
 			context.cameraAllocValid ? context.transientAllocator->getBufferHandle() : rhi::BufferHandle{};
 
@@ -808,7 +811,7 @@ namespace demo
 			req.resolvedImage = m_directDiffuseResolved;
 			req.variancePhiL = 3.5f;
 			req.roughnessEdgeWeight = 0.0f;
-			renderer.getSignalReconstruction().execute(rd, context, req);
+			(*inputs.reconstruction).execute(rd, context, req);
 		}
 		{
 			SignalReconstruction::DenoiseRequest req = base;
@@ -822,22 +825,22 @@ namespace demo
 			req.resolvedImage = m_directSpecularResolved;
 			req.variancePhiL = 3.0f;
 			req.roughnessEdgeWeight = 12.0f;
-			renderer.getSignalReconstruction().execute(rd, context, req);
+			(*inputs.reconstruction).execute(rd, context, req);
 		}
 
 		context.commandBuffer->endEvent();
 	}
 
-	void StochasticDirectLightFeature::executeRTAO(GPUDrivenRenderer& renderer,
+	void StochasticDirectLightFeature::executeRTAO(const DirectLightingInputs& inputs,
 	                                               const PassContext& context) const
 	{
 		if (!isRTAOReady() || context.commandBuffer == nullptr || context.params == nullptr
 			|| context.params->cameraUniforms == nullptr || context.transientAllocator == nullptr
-			|| !renderer.isRTAOActive())
+			|| !inputs.ao || !inputs.complete())
 		{
 			return;
 		}
-		const auto& asManager = renderer.getASManager();
+		const auto& asManager = (*inputs.acceleration);
 		const GPUDrivenFrameTargets* frameTargets = context.params->frameTargets;
 		if (!asManager.isValid() || frameTargets == nullptr || frameTargets->surface.sceneDepthView.isNull()
 			|| m_extent.width == 0u || m_extent.height == 0u)
@@ -845,9 +848,9 @@ namespace demo
 			return;
 		}
 
-		const auto& geomMatDB = renderer.getGeometryMaterialDB();
+		const auto& geomMatDB = (*inputs.geometry);
 		const auto bindlessTexViews = geomMatDB.getBindlessTextureViews();
-		const demo::DDGIConfig& cfg = renderer.getDDGIConfig();
+		const demo::DDGIConfig& cfg = (*inputs.config);
 		const shaderio::CameraUniforms& camera = *context.params->cameraUniforms;
 		const glm::mat4 invViewProj = glm::inverse(camera.viewProjection);
 
@@ -861,7 +864,7 @@ namespace demo
 		params.extentAndInvExtent[1] = static_cast<float>(m_extent.height);
 		params.extentAndInvExtent[2] = 1.0f / static_cast<float>(m_extent.width);
 		params.extentAndInvExtent[3] = 1.0f / static_cast<float>(m_extent.height);
-		params.params0[0] = static_cast<float>(renderer.getTemporalFrameCounter());
+		params.params0[0] = static_cast<float>(inputs.temporalFrame);
 		params.params0[1] = std::max(cfg.rtaoRadius, 0.25f);
 		params.params0[2] = static_cast<float>(std::clamp(cfg.rtaoRaysPerPixel, 1u, 4u));
 		params.params0[3] = 0.015f;
@@ -875,17 +878,17 @@ namespace demo
 		std::memcpy(cbvAlloc.cpuPtr, &params, sizeof(RTAOParamsCBV));
 		context.transientAllocator->flushAllocation(cbvAlloc, sizeof(RTAOParamsCBV));
 
-		RenderDevice& rd = renderer.getRenderDevice();
+		RenderDevice& rd = (*inputs.device);
 		std::vector<rhi::ArgumentWrite> srvWrites;
 		srvWrites.reserve(10u + bindlessTexViews.size());
 		srvWrites.push_back({.binding = 1, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.gbufferViews[1]});
 		srvWrites.push_back({.binding = 2, .type = rhi::ArgumentType::sampledTexture, .textureView = frameTargets->surface.sceneDepthView});
-		if (!renderer.getRTGIInstanceBuffer().isNull())
-			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGIInstanceBuffer()});
-		if (!renderer.getRTGeometryVertexArena().isNull())
-			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGeometryVertexArena()});
-		if (!renderer.getRTGeometryIndexArena().isNull())
-			srvWrites.push_back({.binding = 6, .type = rhi::ArgumentType::storageBuffer, .buffer = renderer.getRTGeometryIndexArena()});
+		if (!inputs.instances.isNull())
+			srvWrites.push_back({.binding = 3, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.instances});
+		if (!inputs.vertices.isNull())
+			srvWrites.push_back({.binding = 5, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.vertices});
+		if (!inputs.indices.isNull())
+			srvWrites.push_back({.binding = 6, .type = rhi::ArgumentType::storageBuffer, .buffer = inputs.indices});
 		srvWrites.push_back({.binding = 10, .type = rhi::ArgumentType::accelerationStructure, .accelerationStructure = asManager.getTLAS()});
 		if (!geomMatDB.getMaterialBuffer().isNull())
 			srvWrites.push_back({.binding = 12, .type = rhi::ArgumentType::storageBuffer, .buffer = geomMatDB.getMaterialBuffer()});
@@ -905,7 +908,7 @@ namespace demo
 			{.binding = 0, .type = rhi::ArgumentType::storageTexture, .textureView = m_rtaoRawView},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> smpWrites{{
-			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = renderer.getLinearRepeatSampler()},
+			{.binding = 0, .type = rhi::ArgumentType::sampler, .sampler = inputs.sampler},
 		}};
 		const std::array<rhi::ArgumentWrite, 1> cbvWrites{{
 			{.binding = 0, .type = rhi::ArgumentType::uniformBuffer,
@@ -941,9 +944,9 @@ namespace demo
 		context.commandBuffer->barrier(rhi::StageFlags::compute, rhi::StageFlags::compute,
 		                               rhi::HazardFlags::textureWrites);
 
-		const uint32_t readIdx = static_cast<uint32_t>(renderer.getTemporalFrameCounter() & 1u);
+		const uint32_t readIdx = static_cast<uint32_t>(inputs.temporalFrame & 1u);
 		const uint32_t writeIdx = readIdx ^ 1u;
-		const auto& surfaceHistory = renderer.getTemporalSurfaceHistory();
+		const auto& surfaceHistory = (*inputs.surface);
 		const rhi::BufferHandle cameraBuffer =
 			context.cameraAllocValid ? context.transientAllocator->getBufferHandle() : rhi::BufferHandle{};
 
@@ -978,7 +981,7 @@ namespace demo
 		req.variancePhiL = 3.0f;
 		req.hitDistAdaptiveStrength = 0.0f;
 		req.roughnessEdgeWeight = 0.0f;
-		renderer.getSignalReconstruction().execute(rd, context, req);
+		(*inputs.reconstruction).execute(rd, context, req);
 
 		context.commandBuffer->endEvent();
 	}
@@ -1000,8 +1003,7 @@ namespace demo
 
 	void StochasticDirectLightPass::execute(const PassContext& context) const
 	{
-		if (m_renderer != nullptr)
-			m_renderer->getStochasticDirectLightFeature().executeDirectLight(*m_renderer, context);
+		m_feature.executeDirectLight(m_inputs, context);
 	}
 
 	PassNode::HandleSlice<PassResourceDependency> RTAOPass::getDependencies() const
@@ -1021,7 +1023,6 @@ namespace demo
 
 	void RTAOPass::execute(const PassContext& context) const
 	{
-		if (m_renderer != nullptr)
-			m_renderer->getStochasticDirectLightFeature().executeRTAO(*m_renderer, context);
+		m_feature.executeRTAO(m_inputs, context);
 	}
 } // namespace demo

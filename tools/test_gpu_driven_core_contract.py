@@ -332,7 +332,7 @@ class SteadyStateAllocationContractTests(unittest.TestCase):
         renderer = read("render/GPUDrivenRenderer.cpp")
         body = function_source(renderer, "rhi::ArgumentTableHandle GPUDrivenRenderer::acquireSSRTempArgumentTable")
 
-        self.assertIn('m_screenBindings.persistent(getRHIDevice(), m_ssrLayoutHandle, "gpu-driven-ssr-temp")', body)
+        self.assertIn('m_screenSpaceModule.screenBindings.persistent(getRHIDevice(), m_screenSpaceModule.ssrLayoutHandle, "gpu-driven-ssr-temp")', body)
         self.assertNotIn("createTemporaryArgumentTable", body)
         # Reuse is only safe if the binding signature is compared before rewriting.
         for signature_member in (

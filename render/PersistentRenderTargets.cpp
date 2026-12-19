@@ -14,29 +14,29 @@ namespace demo
 			view = {};
 			image = {};
 		};
-		destroyTarget(aoRawImage, aoRawView);
-		destroyTarget(aoDenoisedImage, aoDenoisedView);
-		destroyTarget(ssrRawImage, ssrRawView);
-		destroyTarget(ssrDenoisedImage, ssrDenoisedView);
-		destroyTarget(shadowAtlasImage, shadowAtlasView);
-		destroyTarget(rtgiDiffuseRaw, rtgiDiffuseRawView);
-		destroyTarget(rtReflectionRaw, rtReflectionRawView);
+		destroyTarget(screenSpace.aoRawImage, screenSpace.aoRawView);
+		destroyTarget(screenSpace.aoDenoisedImage, screenSpace.aoDenoisedView);
+		destroyTarget(screenSpace.ssrRawImage, screenSpace.ssrRawView);
+		destroyTarget(screenSpace.ssrDenoisedImage, screenSpace.ssrDenoisedView);
+		destroyTarget(shadow.shadowAtlasImage, shadow.shadowAtlasView);
+		destroyTarget(hybridRT.rtgiDiffuseRaw, hybridRT.rtgiDiffuseRawView);
+		destroyTarget(hybridRT.rtReflectionRaw, hybridRT.rtReflectionRawView);
 		for (uint32_t i = 0; i < 2u; ++i)
 		{
-			destroyTarget(rtgiDiffuseHistory[i], rtgiDiffuseHistoryView[i]);
-			destroyTarget(rtReflectionHistory[i], rtReflectionHistoryView[i]);
+			destroyTarget(reconstruction.rtgiDiffuseHistory[i], reconstruction.rtgiDiffuseHistoryView[i]);
+			destroyTarget(reconstruction.rtReflectionHistory[i], reconstruction.rtReflectionHistoryView[i]);
 		}
-		destroyTarget(rtgiDiffuseResolved, rtgiDiffuseResolvedView);
-		destroyTarget(rtReflectionResolved, rtReflectionResolvedView);
-		rtgiAppliedResolutionScale = 0.0f;
-		rtgiTraceExtent = {};
+		destroyTarget(reconstruction.rtgiDiffuseResolved, reconstruction.rtgiDiffuseResolvedView);
+		destroyTarget(reconstruction.rtReflectionResolved, reconstruction.rtReflectionResolvedView);
+		hybridRT.rtgiAppliedResolutionScale = 0.0f;
+		hybridRT.rtgiTraceExtent = {};
 
-		phase7HalfExtent = {};
+		screenSpace.phase7HalfExtent = {};
 		m_sceneExtent = {};
 	}
 
 	PersistentRenderTargets::Change PersistentRenderTargets::resize(
-		rhi::Device& device, rhi::Extent2D sceneExtent, float rtgiScale, const Upload& upload)
+		rhi::Device& device, rhi::Extent2D sceneExtent, float rtgiScale, const Upload& upload, bool hybrid)
 	{
 		const rhi::Extent2D halfExtent{
 			std::max(1u, (sceneExtent.width + 1u) / 2u),
@@ -48,10 +48,10 @@ namespace demo
 		};
 		const bool extentUnchanged =
 			m_sceneExtent.width == sceneExtent.width && m_sceneExtent.height == sceneExtent.height;
-		const bool scaleUnchanged = (rtgiAppliedResolutionScale == rtgiScale);
-		const bool targetsPresent = !aoRawImage.isNull() && !aoDenoisedImage.isNull()
-			&& !ssrRawImage.isNull() && !ssrDenoisedImage.isNull()
-			&& !shadowAtlasImage.isNull() && !rtgiDiffuseRaw.isNull();
+		const bool scaleUnchanged = !hybrid || (hybridRT.rtgiAppliedResolutionScale == rtgiScale);
+		const bool targetsPresent = !screenSpace.aoRawImage.isNull() && !screenSpace.aoDenoisedImage.isNull()
+			&& !screenSpace.ssrRawImage.isNull() && !screenSpace.ssrDenoisedImage.isNull()
+			&& !shadow.shadowAtlasImage.isNull() && (hybrid == !hybridRT.rtgiDiffuseRaw.isNull());
 		if (extentUnchanged && scaleUnchanged && targetsPresent)
 		{
 			return Change::none;
@@ -125,15 +125,15 @@ namespace demo
 		constexpr rhi::ClearColorValue kRTReflectionNoTrace{0.0f, 0.0f, 0.0f, -1.0f};
 		const auto destroyRtgiTargets = [&]()
 		{
-			destroyTarget(rtgiDiffuseRaw, rtgiDiffuseRawView);
-			destroyTarget(rtReflectionRaw, rtReflectionRawView);
+			destroyTarget(hybridRT.rtgiDiffuseRaw, hybridRT.rtgiDiffuseRawView);
+			destroyTarget(hybridRT.rtReflectionRaw, hybridRT.rtReflectionRawView);
 			for (uint32_t i = 0; i < 2u; ++i)
 			{
-				destroyTarget(rtgiDiffuseHistory[i], rtgiDiffuseHistoryView[i]);
-				destroyTarget(rtReflectionHistory[i], rtReflectionHistoryView[i]);
+				destroyTarget(reconstruction.rtgiDiffuseHistory[i], reconstruction.rtgiDiffuseHistoryView[i]);
+				destroyTarget(reconstruction.rtReflectionHistory[i], reconstruction.rtReflectionHistoryView[i]);
 			}
-			destroyTarget(rtgiDiffuseResolved, rtgiDiffuseResolvedView);
-			destroyTarget(rtReflectionResolved, rtReflectionResolvedView);
+			destroyTarget(reconstruction.rtgiDiffuseResolved, reconstruction.rtgiDiffuseResolvedView);
+			destroyTarget(reconstruction.rtReflectionResolved, reconstruction.rtReflectionResolvedView);
 		};
 		const auto createRtgiTargets = [&]()
 		{
@@ -142,23 +142,23 @@ namespace demo
 				kStorageColorUsage | rhi::TextureUsageFlags::transferSrc;
 			// RTGI diffuse + RT reflection raw/history at trace resolution; resolved at full res.
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, rtgiDiffuseRaw, rtgiDiffuseRawView, &kSSRClearBlack);
+			                    rhi::TextureAspect::color, hybridRT.rtgiDiffuseRaw, hybridRT.rtgiDiffuseRawView, &kSSRClearBlack);
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, rtReflectionRaw, rtReflectionRawView, &kRTReflectionNoTrace);
+			                    rhi::TextureAspect::color, hybridRT.rtReflectionRaw, hybridRT.rtReflectionRawView, &kRTReflectionNoTrace);
 			for (uint32_t i = 0; i < 2u; ++i)
 			{
 				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-				                    rhi::TextureAspect::color, rtgiDiffuseHistory[i], rtgiDiffuseHistoryView[i],
+				                    rhi::TextureAspect::color, reconstruction.rtgiDiffuseHistory[i], reconstruction.rtgiDiffuseHistoryView[i],
 				                    &kSSRClearBlack);
 				createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-				                    rhi::TextureAspect::color, rtReflectionHistory[i], rtReflectionHistoryView[i],
+				                    rhi::TextureAspect::color, reconstruction.rtReflectionHistory[i], reconstruction.rtReflectionHistoryView[i],
 				                    &kSSRClearBlack);
 			}
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, rtgiDiffuseResolved, rtgiDiffuseResolvedView,
+			                    rhi::TextureAspect::color, reconstruction.rtgiDiffuseResolved, reconstruction.rtgiDiffuseResolvedView,
 			                    &kSSRClearBlack);
 			createImageResource(rhi::TextureFormat::rgba16Sfloat, rtgiExtent, rtgiUsage,
-			                    rhi::TextureAspect::color, rtReflectionResolved, rtReflectionResolvedView,
+			                    rhi::TextureAspect::color, reconstruction.rtReflectionResolved, reconstruction.rtReflectionResolvedView,
 			                    &kRTReflectionNoTrace);
 
 		};
@@ -172,34 +172,34 @@ namespace demo
 			device.waitIdle();
 			destroyRtgiTargets();
 			createRtgiTargets();
-			rtgiAppliedResolutionScale = rtgiScale;
-			rtgiTraceExtent = rtgiExtent;
+			hybridRT.rtgiAppliedResolutionScale = rtgiScale;
+			hybridRT.rtgiTraceExtent = hybrid ? rtgiExtent : rhi::Extent2D{};
 			return Change::traceOnly;
 		}
 
 		// Full rebuild: extent changed or first allocation.
-		destroyTarget(aoRawImage, aoRawView);
-		destroyTarget(aoDenoisedImage, aoDenoisedView);
-		destroyTarget(ssrRawImage, ssrRawView);
-		destroyTarget(ssrDenoisedImage, ssrDenoisedView);
-		destroyTarget(shadowAtlasImage, shadowAtlasView);
+		destroyTarget(screenSpace.aoRawImage, screenSpace.aoRawView);
+		destroyTarget(screenSpace.aoDenoisedImage, screenSpace.aoDenoisedView);
+		destroyTarget(screenSpace.ssrRawImage, screenSpace.ssrRawView);
+		destroyTarget(screenSpace.ssrDenoisedImage, screenSpace.ssrDenoisedView);
+		destroyTarget(shadow.shadowAtlasImage, shadow.shadowAtlasView);
 		destroyRtgiTargets();
 		m_sceneExtent = sceneExtent;
-		phase7HalfExtent = halfExtent;
-		rtgiAppliedResolutionScale = rtgiScale;
-		rtgiTraceExtent = rtgiExtent;
+		screenSpace.phase7HalfExtent = halfExtent;
+		hybridRT.rtgiAppliedResolutionScale = rtgiScale;
+		hybridRT.rtgiTraceExtent = hybrid ? rtgiExtent : rhi::Extent2D{};
 		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, aoRawImage, aoRawView, &kAOClearWhite);
+		                    rhi::TextureAspect::color, screenSpace.aoRawImage, screenSpace.aoRawView, &kAOClearWhite);
 		createImageResource(rhi::TextureFormat::r16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, aoDenoisedImage, aoDenoisedView, &kAOClearWhite);
+		                    rhi::TextureAspect::color, screenSpace.aoDenoisedImage, screenSpace.aoDenoisedView, &kAOClearWhite);
 		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, ssrRawImage, ssrRawView, &kSSRClearBlack);
+		                    rhi::TextureAspect::color, screenSpace.ssrRawImage, screenSpace.ssrRawView, &kSSRClearBlack);
 		createImageResource(rhi::TextureFormat::rgba16Sfloat, halfExtent, kStorageColorUsage,
-		                    rhi::TextureAspect::color, ssrDenoisedImage, ssrDenoisedView, &kSSRClearBlack);
-		createRtgiTargets();
-		createImageResource(rhi::TextureFormat::d32Sfloat, shadowAtlasExtent,
+		                    rhi::TextureAspect::color, screenSpace.ssrDenoisedImage, screenSpace.ssrDenoisedView, &kSSRClearBlack);
+		if (hybrid) createRtgiTargets();
+		createImageResource(rhi::TextureFormat::d32Sfloat, shadow.shadowAtlasExtent,
 		                    rhi::TextureUsageFlags::depthAttachment | rhi::TextureUsageFlags::sampled,
-		                    rhi::TextureAspect::depth, shadowAtlasImage, shadowAtlasView, nullptr);
+		                    rhi::TextureAspect::depth, shadow.shadowAtlasImage, shadow.shadowAtlasView, nullptr);
 		return Change::full;
 	}
 }

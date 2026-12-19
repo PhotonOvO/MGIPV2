@@ -43,6 +43,14 @@ int main()
 		upscale.submitted(false);
 	}
 	if (!state.metalFxHistoryValid || state.taaHistoryValid) return 6;
+	state.denoise.diffuse = true;
+	history.resetTAA();
+	if (!state.metalFxHistoryValid || !state.denoise.diffuse) return 9;
+	history.resetMetalFx();
+	if (state.metalFxHistoryValid || !state.denoise.diffuse) return 10;
+	state.taaHistoryValid = true;
+	history.resetDenoise();
+	if (!state.taaHistoryValid || state.denoise.diffuse) return 11;
 	history.resetImages();
 	if (state.metalFxHistoryValid || state.previousCameraValid || state.taaHistoryWriteIndex) return 7;
 	history.shutdown();
